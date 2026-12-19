@@ -1582,7 +1582,7 @@ const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
 // add list. Do not pre-grey unverified providers: try binding first
 // (aggregation alone is valuable even without group chat), and only
 // list a provider here after a real-device test shows it cannot bind.
-const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set<string>([]);
+const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set<string>(["instinct", "today"]); // Lb real-device test 2026-12-20: app-only, no web login
 
 // Providers pinned to the end of the add list while still clickable
 // (unverified binding, e.g. Duet is waitlist-gated). Kept separate
@@ -1590,9 +1590,14 @@ const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set<string>([]);
 const SORT_LAST_PROVIDER_IDS = new Set<string>(["duet"]);
 
 function sortProvidersForAddList(providers: ProviderInfo[]): ProviderInfo[] {
-  const normal = providers.filter((p) => !SORT_LAST_PROVIDER_IDS.has(p.id));
-  const last = providers.filter((p) => SORT_LAST_PROVIDER_IDS.has(p.id));
-  return [...normal, ...last];
+  const normal = providers.filter(
+    (p) => !SORT_LAST_PROVIDER_IDS.has(p.id) && !UNSUPPORTED_BUILTIN_PROVIDER_IDS.has(p.id)
+  );
+  const last = providers.filter(
+    (p) => SORT_LAST_PROVIDER_IDS.has(p.id) && !UNSUPPORTED_BUILTIN_PROVIDER_IDS.has(p.id)
+  );
+  const unsupported = providers.filter((p) => UNSUPPORTED_BUILTIN_PROVIDER_IDS.has(p.id));
+  return [...normal, ...last, ...unsupported];
 }
 
 function isUnsupportedProvider(provider?: ProviderInfo | null): boolean {
