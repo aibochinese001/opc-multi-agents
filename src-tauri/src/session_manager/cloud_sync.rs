@@ -197,12 +197,14 @@ impl SessionManager {
             ui_zoom_percent: Some(s.ui_zoom_percent),
             auto_approve: Some(s.auto_approve),
             isolate_same_proxy_keep_alive: Some(s.isolate_same_proxy_keep_alive),
-            max_warm_desktop_views: Some(s.max_warm_desktop_views),
+            // Perf preferences are device-local: exporting them would let
+            // one device re-raise the warm pool / polling on another.
+            max_warm_desktop_views: None,
             idle_reclaim_mins: Some(s.idle_reclaim_mins),
-            silent_sync_interval_mins: Some(s.silent_sync_interval_mins),
+            silent_sync_interval_mins: None,
             enable_protocol_transport: Some(s.enable_protocol_transport),
-            reply_notification_enabled: Some(s.reply_notification_enabled),
-            reply_sound_enabled: Some(s.reply_sound_enabled),
+            reply_notification_enabled: None,
+            reply_sound_enabled: None,
             reply_sound_preset: Some(s.reply_sound_preset.clone()),
             reply_sound_volume: Some(s.reply_sound_volume),
             notify_only_when_background: Some(s.notify_only_when_background),
@@ -1236,24 +1238,19 @@ impl SessionManager {
             if let Some(v) = prefs.isolate_same_proxy_keep_alive {
               s.isolate_same_proxy_keep_alive = v;
             }
-            if let Some(v) = prefs.max_warm_desktop_views {
-              s.max_warm_desktop_views = v.clamp(1, 12);
-            }
+            // Device-local perf prefs: ignore values from other devices
+            // (older versions still send them) so sync cannot undo the
+            // low-power defaults on this machine.
+            let _ = prefs.max_warm_desktop_views;
             if let Some(v) = prefs.idle_reclaim_mins {
               s.idle_reclaim_mins = v.clamp(1, 240);
             }
-            if let Some(v) = prefs.silent_sync_interval_mins {
-              s.silent_sync_interval_mins = v.clamp(1, 1440);
-            }
+            let _ = prefs.silent_sync_interval_mins;
             if let Some(v) = prefs.enable_protocol_transport {
               s.enable_protocol_transport = v;
             }
-            if let Some(v) = prefs.reply_notification_enabled {
-              s.reply_notification_enabled = v;
-            }
-            if let Some(v) = prefs.reply_sound_enabled {
-              s.reply_sound_enabled = v;
-            }
+            let _ = prefs.reply_notification_enabled;
+            let _ = prefs.reply_sound_enabled;
             if let Some(v) = prefs.reply_sound_preset {
               s.reply_sound_preset = v;
             }
@@ -1491,6 +1488,9 @@ impl SessionManager {
       }
       if restored_app_config {
         self.auto_approve.store(locked.store.settings.auto_approve, Ordering::SeqCst);
+        if locked.store.settings.auto_approve {
+          self.ensure_auto_approve_watcher_started(app.clone());
+        }
         self.ui_zoom_percent.store(locked.store.settings.ui_zoom_percent, Ordering::SeqCst);
         #[cfg(desktop)]
         crate::platform::set_prevent_sleep(locked.store.settings.prevent_sleep);
