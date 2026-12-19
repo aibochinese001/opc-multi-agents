@@ -1542,9 +1542,10 @@ const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   yuanbao: { src: "/logos/yuanbao.png", fullBleed: true },
   qianwen: { src: "/logos/qianwen.png", fullBleed: true },
   manus: { src: "/logos/manus.png", fullBleed: true },
+  grok: { src: "/logos/grok.png", fullBleed: true },
 };
 
-const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set(["grok"]);
+const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set<string>([]);
 
 function isUnsupportedProvider(provider?: ProviderInfo | null): boolean {
   if (!provider) return false;

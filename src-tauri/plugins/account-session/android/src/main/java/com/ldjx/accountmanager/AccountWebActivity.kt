@@ -189,7 +189,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if (window.__maamNetHooked) return;
                 window.__maamNetHooked = true;
                 const initHost = (location.hostname || '').toLowerCase();
-                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn') || initHost === 'yuanbao.tencent.com' || initHost === 'qianwen.com' || initHost.endsWith('.qianwen.com');
+                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn') || initHost === 'x.com' || initHost.endsWith('.x.com') || initHost === 'grok.com' || initHost.endsWith('.grok.com') || initHost === 'yuanbao.tencent.com' || initHost === 'qianwen.com' || initHost.endsWith('.qianwen.com');
                 const setQuota = (text, pct) => {
                   if (!text) return;
                   const cleanPct = typeof pct === 'number' && Number.isFinite(pct)
@@ -725,7 +725,7 @@ class AccountWebActivity : AppCompatActivity() {
                 const customBase = isCustom ? baseDomain(customHost) : '';
                 const isPrimary = isCustom
                   ? (matchesDomain(host, customHost) || matchesDomain(host, customBase))
-                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'cue.cn' || host.endsWith('.cue.cn') || host === 'manus.cn' || host.endsWith('.manus.cn') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'lightvela.com' || host.endsWith('.lightvela.com') || host === 'lightvela.ai' || host.endsWith('.lightvela.ai') || host === 'instinct.com' || host.endsWith('.instinct.com') || host === 'lingguang.com' || host.endsWith('.lingguang.com') || host === 'today.ai' || host.endsWith('.today.ai') || host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'yuanbao.tencent.com' || host === 'qianwen.com' || host.endsWith('.qianwen.com'));
+                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'cue.cn' || host.endsWith('.cue.cn') || host === 'manus.cn' || host.endsWith('.manus.cn') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'lightvela.com' || host.endsWith('.lightvela.com') || host === 'lightvela.ai' || host.endsWith('.lightvela.ai') || host === 'instinct.com' || host.endsWith('.instinct.com') || host === 'lingguang.com' || host.endsWith('.lingguang.com') || host === 'today.ai' || host.endsWith('.today.ai') || host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'grok.com' || host.endsWith('.grok.com') || host === 'yuanbao.tencent.com' || host === 'qianwen.com' || host.endsWith('.qianwen.com'));
                 const isExternalLoginHost =
                   host === 'meta.com' || host.endsWith('.meta.com') ||
                   host === 'facebook.com' || host.endsWith('.facebook.com') ||
@@ -1113,11 +1113,13 @@ class AccountWebActivity : AppCompatActivity() {
                   host === 'lightvela.ai' || host.endsWith('.lightvela.ai') ||
                   host === 'lingguang.com' || host.endsWith('.lingguang.com') ||
                   host === 'today.ai' || host.endsWith('.today.ai') ||
-                  host === 'todayai.cn' || host.endsWith('.todayai.cn') ||
+                  host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'grok.com' || host.endsWith('.grok.com') ||
                   host === 'yuanbao.tencent.com' ||
                   host === 'qianwen.com' || host.endsWith('.qianwen.com') ||
-                  host === 'manus.im' || host.endsWith('.manus.im');
-                if (isGenericWebHost && !hasChatComposer && !hasVisibleLoginInput()) {
+                  host === 'manus.im' || host.endsWith('.manus.im') ||
+                  host === 'x.com' || host.endsWith('.x.com') ||
+                  host === 'grok.com' || host.endsWith('.grok.com');
+                if (isGenericWebHost && !hasChatComposer && !hasVisibleLoginInput() && !/(login|signin)/.test(path)) {
                   const hasAccountFeature =
                     ['退出登录', '我的账号', '个人中心', '控制台', 'Log out', 'Sign out', 'My account']
                       .some((w) => bodyText.includes(w)) ||
