@@ -321,3 +321,87 @@ async fn login_dedups_same_device_id_and_stale_offline_same_platform() {
 
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn user_avatar_upload_profile_and_login_roundtrip() {
+  let (base, dir) = spawn_test_server(RegisterMode::FirstOnly, None).await;
+  let http = reqwest::Client::new();
+
+  // Unauthenticated avatar access is rejected.
+  let unauth = http
+    .put(format!("{base}/v1/auth/avatar"))
+    .json(&json!({ "avatarUrl": "data:image/png;base64,iVBORw0KGgo=" }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(unauth.status().as_u16(), 401);
+
+  let reg: Value = http
+    .post(format!("{base}/v1/auth/register"))
+    .json(&json!({ "username": "carol", "password": "secret123" }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(reg["avatarUrl"], Value::Null);
+  let tok = reg["accessToken"].as_str().unwrap().to_string();
+
+  // Invalid payloads rejected.
+  let bad = http
+    .put(format!("{base}/v1/auth/avatar"))
+    .bearer_auth(&tok)
+    .json(&json!({ "avatarUrl": "https://example.com/a.png" }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(bad.status().as_u16(), 400);
+
+  let avatar = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+  let put = http
+    .put(format!("{base}/v1/auth/avatar"))
+    .bearer_auth(&tok)
+    .json(&json!({ "avatarUrl": avatar }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(put.status().as_u16(), 200);
+
+  let profile: Value = http
+    .get(format!("{base}/v1/auth/profile"))
+    .bearer_auth(&tok)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(profile["username"], json!("carol"));
+  assert_eq!(profile["avatarUrl"], json!(avatar));
+
+  // Login and device list carry the avatar for other devices.
+  let login: Value = http
+    .post(format!("{base}/v1/auth/login"))
+    .json(&json!({ "username": "carol", "password": "secret123" }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(login["avatarUrl"], json!(avatar));
+  let tok2 = login["accessToken"].as_str().unwrap().to_string();
+  let devices: Value = http
+    .get(format!("{base}/v1/auth/devices"))
+    .bearer_auth(&tok2)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(devices["avatarUrl"], json!(avatar));
+
+  let _ = std::fs::remove_dir_all(dir);
+}

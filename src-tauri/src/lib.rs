@@ -2403,6 +2403,19 @@ async fn account_refresh_profile(
 }
 
 #[tauri::command]
+async fn account_upload_avatar(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  avatar_url: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以修改账号头像".to_string());
+  }
+  mgr.account_upload_avatar(&app, avatar_url).await
+}
+
+#[tauri::command]
 async fn account_list_devices(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3558,6 +3571,7 @@ pub fn run() {
       self_hosted_sync_pull_events_now,
       account_auth,
       account_refresh_profile,
+      account_upload_avatar,
       account_list_devices,
       account_revoke_device,
       account_logout,

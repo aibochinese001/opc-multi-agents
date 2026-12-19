@@ -5611,6 +5611,10 @@ function shouldShowChatTimeDivider(prevMs: number | null, currMs: number): boole
 }
 
 function renderUserAvatarHtml(): string {
+  const avatarUrl = snapshot?.cloudAccount?.avatarUrl?.trim();
+  if (avatarUrl) {
+    return `<div class="chat-user-avatar has-image" aria-hidden="true"><img src="${escapeHtml(avatarUrl)}" alt="" /></div>`;
+  }
   return `<div class="chat-user-avatar" aria-hidden="true">${ICON_ME}</div>`;
 }
 
@@ -8882,7 +8886,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card account-modal-card">
           <div class="account-profile-banner">
-            <div class="account-banner-avatar">${escapeHtml(initial)}</div>
+            <div class="account-banner-avatar">${acct?.avatarUrl ? `<img src="${escapeHtml(acct.avatarUrl)}" alt="" />` : escapeHtml(initial)}</div>
             <div class="account-banner-main">
               <div class="account-banner-title-row">
                 <span class="account-banner-name">${escapeHtml(uname)}</span>
@@ -8897,6 +8901,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 ${showProUi && expLabel ? ` · ${tHtml("到期：{0}", expLabel)}` : ""}
               </div>
             </div>
+            <button id="account-avatar-upload-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("上传头像")}</button>
+            <input id="account-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
             <button id="account-refresh-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${aModal.devicesBusy ? tHtml("刷新中") : tHtml("刷新")}</button>
           </div>
 
@@ -16772,6 +16778,39 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     document.querySelector("#account-auth-submit-btn")?.addEventListener("click", () => {
       void submitAccountAuth();
     });
+
+    document.querySelector("#account-avatar-upload-btn")?.addEventListener("click", () => {
+      if (modal.kind !== "account" || modal.busy) return;
+      document.querySelector<HTMLInputElement>("#account-avatar-file-input")?.click();
+    });
+
+    document
+      .querySelector<HTMLInputElement>("#account-avatar-file-input")
+      ?.addEventListener("change", async (ev) => {
+        const input = ev.target as HTMLInputElement;
+        const file = input.files?.[0];
+        input.value = "";
+        const cur = modal;
+        if (!file || cur.kind !== "account" || cur.busy) return;
+        cur.busy = true;
+        cur.error = undefined;
+        cur.hint = undefined;
+        render();
+        try {
+          const dataUrl = await processCustomAvatarFile(file);
+          snapshot = await invoke<ManagerSnapshot>("account_upload_avatar", {
+            avatarUrl: dataUrl,
+          });
+          if (modal === cur) cur.hint = t("头像已更新");
+        } catch (err) {
+          if (modal === cur) cur.error = String(err);
+        } finally {
+          if (modal === cur) {
+            cur.busy = false;
+            render();
+          }
+        }
+      });
 
     document.querySelector("#account-refresh-btn")?.addEventListener("click", () => {
       const cur = modal;

@@ -137,7 +137,8 @@ impl AppState {
           id TEXT PRIMARY KEY,
           username TEXT UNIQUE NOT NULL,
           password_hash TEXT NOT NULL,
-          created_at_ms INTEGER NOT NULL
+          created_at_ms INTEGER NOT NULL,
+          avatar_url TEXT
         );
 
         CREATE TABLE IF NOT EXISTS devices (
@@ -187,6 +188,19 @@ impl AppState {
         "#,
       )
       .map_err(|e| format!("failed to initialize sqlite schema: {e}"))?;
+    // Migration: avatar_url column for databases created before user avatars.
+    let has_avatar_col: bool = conn
+      .prepare("PRAGMA table_info(users)")
+      .and_then(|mut stmt| {
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        Ok(cols.flatten().any(|c| c == "avatar_url"))
+      })
+      .unwrap_or(false);
+    if !has_avatar_col {
+      conn
+        .execute("ALTER TABLE users ADD COLUMN avatar_url TEXT", [])
+        .map_err(|e| format!("failed to migrate users.avatar_url: {e}"))?;
+    }
 
     Ok(Arc::new(Self {
       db: Mutex::new(conn),
@@ -256,6 +270,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route("/v1/auth/devices", get(list_devices_handler))
     .route("/v1/auth/devices/:device_id", delete(revoke_device_handler))
     .route("/v1/auth/logout", post(logout_handler))
+    .route("/v1/auth/profile", get(profile_handler))
+    .route(
+      "/v1/auth/avatar",
+      axum::routing::put(put_avatar_handler).delete(delete_avatar_handler),
+    )
     .route("/v1/snapshot", get(get_snapshot_handler).put(put_snapshot_handler))
     .route("/v1/events", get(get_events_handler).post(post_events_handler))
     .route("/v1/ws", get(ws_handler))
@@ -664,6 +683,7 @@ async fn register_handler(
     "username": username,
     "deviceId": device_id,
     "accessToken": token,
+    "avatarUrl": Value::Null,
   }))
   .into_response()
 }
@@ -705,6 +725,7 @@ async fn login_handler(
   if !verify_password(&req.password, &pwd_hash) {
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   }
+  let avatar_url = user_avatar_url(&conn, &user_id);
   let active_ids = active_device_ids_for_user(&state, &user_id);
   let Ok((device_id, token)) = upsert_device_session(
     &conn,
@@ -721,6 +742,7 @@ async fn login_handler(
     "username": username,
     "deviceId": device_id,
     "accessToken": token,
+    "avatarUrl": avatar_url,
   }))
   .into_response()
 }
@@ -759,8 +781,10 @@ async fn list_devices_handler(State(state): State<Arc<AppState>>, headers: Heade
     return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询设备失败");
   };
   let devices: Vec<Value> = mapped.flatten().collect();
+  let avatar_url = user_avatar_url(&conn, &authed.user_id);
   Json(json!({
     "username": authed.username,
+    "avatarUrl": avatar_url,
     "devices": devices,
   }))
   .into_response()
@@ -808,6 +832,127 @@ async fn logout_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) 
   }
   state.disconnect_device(&authed.user_id, &authed.device_id);
   Json(json!({ "ok": true })).into_response()
+}
+
+
+const MAX_AVATAR_DATA_URL_BYTES: usize = 256 * 1024;
+
+fn validate_avatar_data_url(raw: &str) -> Result<String, Response> {
+  let clean = raw.trim();
+  if clean.is_empty() {
+    return Err(json_error(
+      StatusCode::BAD_REQUEST,
+      "invalid_avatar",
+      "头像数据为空",
+    ));
+  }
+  if clean.len() > MAX_AVATAR_DATA_URL_BYTES {
+    return Err(json_error(
+      StatusCode::PAYLOAD_TOO_LARGE,
+      "avatar_too_large",
+      "头像图片过大（上限 256KB）",
+    ));
+  }
+  let ok_prefix = [
+    "data:image/png;base64,",
+    "data:image/jpeg;base64,",
+    "data:image/webp;base64,",
+  ]
+  .iter()
+  .any(|p| clean.starts_with(p));
+  if !ok_prefix {
+    return Err(json_error(
+      StatusCode::BAD_REQUEST,
+      "invalid_avatar",
+      "头像仅支持 PNG / JPG / WebP 图片",
+    ));
+  }
+  Ok(clean.to_string())
+}
+
+fn user_avatar_url(conn: &Connection, user_id: &str) -> Option<String> {
+  conn
+    .query_row(
+      "SELECT avatar_url FROM users WHERE id = ?1",
+      params![user_id],
+      |r| r.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .flatten()
+    .filter(|v| !v.trim().is_empty())
+}
+
+async fn profile_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  let avatar = {
+    let conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    user_avatar_url(&conn, &authed.user_id)
+  };
+  Json(json!({
+    "userId": authed.user_id,
+    "username": authed.username,
+    "avatarUrl": avatar,
+  }))
+  .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PutAvatarReq {
+  avatar_url: String,
+}
+
+async fn put_avatar_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<PutAvatarReq>,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  let avatar = match validate_avatar_data_url(&req.avatar_url) {
+    Ok(v) => v,
+    Err(resp) => return resp,
+  };
+  let changed = {
+    let conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    conn
+      .execute(
+        "UPDATE users SET avatar_url = ?1 WHERE id = ?2",
+        params![avatar, authed.user_id],
+      )
+      .unwrap_or(0)
+  };
+  if changed == 0 {
+    return json_error(StatusCode::NOT_FOUND, "user_not_found", "账号不存在");
+  }
+  Json(json!({ "ok": true, "avatarUrl": avatar })).into_response()
+}
+
+async fn delete_avatar_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  if let Ok(conn) = state.db.lock() {
+    let _ = conn.execute(
+      "UPDATE users SET avatar_url = NULL WHERE id = ?1",
+      params![authed.user_id],
+    );
+  }
+  Json(json!({ "ok": true, "avatarUrl": Value::Null })).into_response()
 }
 
 async fn get_snapshot_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {

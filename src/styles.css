@@ -15943,3 +15943,17 @@ body.wx-split-dragging {
   letter-spacing: -0.02em;
   text-overflow: clip;
 }
+
+.chat-user-avatar.has-image,
+.account-banner-avatar:has(> img) {
+  overflow: hidden;
+  padding: 0;
+}
+.chat-user-avatar.has-image img,
+.account-banner-avatar > img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  border-radius: inherit;
+}

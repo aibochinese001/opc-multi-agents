@@ -4308,6 +4308,7 @@ impl SessionManager {
         plan_expires_at_ms: auth.plan_expires_at_ms,
         max_devices: 0,
         logged_in_at_ms: now_ms(),
+        avatar_url: auth.avatar_url.clone().unwrap_or_default(),
       };
       locked.store.settings.webdav = next.clone();
       if let Err(err) = locked.persist_metadata() {
@@ -4545,6 +4546,7 @@ impl SessionManager {
         plan_expires_at_ms: auth.plan_expires_at_ms,
         max_devices: 0,
         logged_in_at_ms: now_ms(),
+        avatar_url: auth.avatar_url.clone().unwrap_or_default(),
       };
 
       let (can_link_webdav, identity_changed) = {
@@ -4651,6 +4653,8 @@ impl SessionManager {
       }
       locked.store.cloud_account.plan_expires_at_ms = resp.plan_expires_at_ms;
       locked.store.cloud_account.max_devices = resp.max_devices;
+      locked.store.cloud_account.avatar_url =
+        resp.avatar_url.clone().unwrap_or_default();
       let _ = locked.persist_metadata();
       Self::snapshot_from_locked(&locked)
     };
@@ -4674,6 +4678,24 @@ impl SessionManager {
     }
     let _ = self.account_list_devices(app).await?;
     Ok(self.get_snapshot().await)
+  }
+
+  pub async fn account_upload_avatar(
+    &self,
+    app: &AppHandle,
+    avatar_url: String,
+  ) -> Result<ManagerSnapshot, String> {
+    let (url, token, _dev_id) = self.resolve_logged_account_credentials().await?;
+    let saved =
+      crate::self_hosted_sync::upload_avatar(app, &url, &token, &avatar_url).await?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.store.cloud_account.avatar_url = saved.unwrap_or_default();
+      locked.persist_metadata()?;
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
   }
 
   pub async fn account_revoke_device(
