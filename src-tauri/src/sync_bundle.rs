@@ -896,14 +896,14 @@ pub async fn fetch_lan_sync_bundle(
   .await
   .map_err(|_| {
     if cfg!(target_os = "android") {
-      "连接发送端超时，请确认两台设备在同一局域网且未关闭共享弹窗，并在系统设置中授予叠号“本地网络”权限".to_string()
+      "连接发送端超时，请确认两台设备在同一局域网且未关闭共享弹窗，并在系统设置中授予智能组织引擎“本地网络”权限".to_string()
     } else {
       "连接发送端超时，请确认两台设备在同一局域网且未关闭共享弹窗".to_string()
     }
   })?
   .map_err(|e| {
     if cfg!(target_os = "android") && e.kind() == std::io::ErrorKind::PermissionDenied {
-      format!("无法连接到 {ip}:{port}：{e}（请在系统设置中授予叠号“本地网络”权限）")
+      format!("无法连接到 {ip}:{port}：{e}（请在系统设置中授予智能组织引擎“本地网络”权限）")
     } else {
       format!("无法连接到 {ip}:{port}：{e}")
     }
@@ -1949,7 +1949,7 @@ pub async fn upload_cloud_sync_bundle(
           "POST",
           "https://api.github.com/gists".to_string(),
           serde_json::json!({
-            "description": "Diehao Encrypted Cloud Sync Vault (AES-256-GCM)",
+            "description": "Smart Organization Engine Encrypted Cloud Sync Vault (AES-256-GCM)",
             "public": false,
             "files": files_obj
           })
@@ -2347,7 +2347,7 @@ pub async fn test_webdav_connection(
     return Err("WebDAV 认证失败，请检查账号或应用密码".to_string());
   }
   if head_status == 403 {
-    return Err("WebDAV 目标目录无访问权限（HTTP 403），如使用坚果云请指定子目录（例如 /dav/diehao/）".to_string());
+    return Err("WebDAV 目标目录无访问权限（HTTP 403），如使用坚果云请指定子目录（例如 /dav/smart-organization-engine/）".to_string());
   }
   let file_exists = (200..300).contains(&head_status);
   let message = if file_exists {

@@ -1,11 +1,11 @@
 {
   "extName": {
-    "message": "叠号浏览器伴侣"
+    "message": "智能组织引擎浏览器伴侣"
   },
   "extDesc": {
-    "message": "连接本地叠号桌面端，让 Muse / Hark / Cue / Dot / 小豆及自定义模型安全读取网页并自动操作 Chrome。"
+    "message": "连接本地智能组织引擎桌面端，让 Muse / Hark / Cue / Dot / 小豆及自定义模型安全读取网页并自动操作 Chrome。"
   },
   "actionTitle": {
-    "message": "打开叠号侧边栏"
+    "message": "打开智能组织引擎侧边栏"
   }
 }
