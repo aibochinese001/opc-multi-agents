@@ -202,7 +202,28 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "idmsa.apple.com".to_string(),
       ],
     },
-    builtin_web_provider("instinct", "Instinct", "https://app.instinct.com/", &["instinct.com"]),
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId("instinct".to_string()),
+        name: "Instinct".to_string(),
+        short_name: "Instinct".to_string(),
+        enabled: true,
+        status_text: "网页隔离".to_string(),
+        entry_url: "https://app.instinct.com/login".to_string(),
+        homepage_url: "https://instinct.com/".to_string(),
+        callback_origins: vec![
+          "https://app.instinct.com".to_string(),
+          "https://instinct.com".to_string(),
+        ],
+        verified_methods: vec!["phone".to_string(), "cookie".to_string()],
+        is_custom: false,
+      },
+      allowed_hosts: vec![
+        "instinct.com".to_string(),
+        "appleid.apple.com".to_string(),
+        "idmsa.apple.com".to_string(),
+      ],
+    },
     builtin_web_provider(
       "grok",
       "Grok Bot",
@@ -355,7 +376,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         name: "Gemini · Google".to_string(),
         short_name: "Gemini".to_string(),
         enabled: true,
-        status_text: "暂未支持".to_string(),
+        status_text: "已启用".to_string(),
         entry_url: "https://gemini.google.com/app".to_string(),
         homepage_url: "https://gemini.google.com/app".to_string(),
         callback_origins: vec!["https://gemini.google.com".to_string()],
