@@ -27262,6 +27262,7 @@ async function bootstrap(): Promise<void> {
     }
   }
   render();
+  (window as unknown as { __maamAppMounted?: boolean }).__maamAppMounted = true;
   syncDesktopLeftPaneWidthToBackend(true);
   scheduleDesktopLayoutSyncAfterZoom();
   void (async () => {
