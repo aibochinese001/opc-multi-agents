@@ -9605,7 +9605,7 @@ function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>):
       <div class="group-msg-col">
         <div class="group-msg-head">${escapeHtml(name)} · ${escapeHtml(formatChatDividerTime(message.createdAtMs))}</div>
         <div class="group-bubble ${role}">
-          <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(content || message.error || "", [])}</div>
+          <div class="group-msg-text md-rendered">${renderMessageTextCached(content || message.error || "", [], message.status !== "streaming" && message.status !== "sending" && message.status !== "queued")}</div>
           ${renderMessageMediaHtml(message.media ?? [])}
         </div>
       </div>
@@ -9711,7 +9711,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                     <div class="group-msg-user-col">
                       <div class="group-bubble user">
                         ${userMediaHtml}
-                        ${msg.content.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, [])}</div>` : ""}
+                        ${msg.content.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextCached(msg.content, [])}</div>` : ""}
                       </div>
                       ${msg.content.trim() || userMedia.length > 0 ? `<div class="chat-msg-actions user">${msg.content.trim() ? `<button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button>` : ""}<button class="mini-link-btn" data-resend-direct-msg-id="${escapeHtml(msg.id)}" type="button" ${cueDirectSending ? "disabled" : ""}>${tHtml("重发")}</button></div>` : ""}
                     </div>
@@ -9740,7 +9740,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               const noteActionsHtml = "";
               const bodyContent =
                 displayDirectContent.trim() || mediaHtml
-                  ? `${displayDirectContent.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(displayDirectContent, [])}</div>` : ""}${mediaHtml}`
+                  ? `${displayDirectContent.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextCached(displayDirectContent, [], msg.status !== "streaming" && msg.status !== "sending" && msg.status !== "queued")}</div>` : ""}${mediaHtml}`
                   : hasNoteActions
                     ? ""
                     : msg.status === "sending"
@@ -11170,6 +11170,50 @@ function renderMessageTextWithMentions(content: string, memberAliases: string[])
   return out || renderPlainTextWithMentions(content, memberAliases);
 }
 
+// Desktop Markdown HTML cache: group chats re-render up to 120 messages on
+// every snapshot; completed messages never change, so cache their rendered
+// HTML by content hash + aliases. Streaming messages bypass the cache
+// (callers pass cacheable=false) so partial chunks never pollute it.
+// Mobile keeps the original uncached path.
+const MARKDOWN_HTML_CACHE_MAX = 600;
+const markdownHtmlCache = new Map<string, string>();
+
+function hashMarkdownContent(content: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < content.length; i += 1) {
+    const code = content.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193);
+    h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(36)}.${(h2 >>> 0).toString(36)}`;
+}
+
+function renderMessageTextCached(
+  content: string,
+  memberAliases: string[],
+  cacheable = true
+): string {
+  if (!cacheable || !content || !isDesktopPerfGate()) {
+    return renderMessageTextWithMentions(content, memberAliases);
+  }
+  const key = `${content.length}:${hashMarkdownContent(content)}:${memberAliases.join("\u0001")}`;
+  const hit = markdownHtmlCache.get(key);
+  if (hit !== undefined) {
+    // Refresh recency so hot messages survive eviction.
+    markdownHtmlCache.delete(key);
+    markdownHtmlCache.set(key, hit);
+    return hit;
+  }
+  const html = renderMessageTextWithMentions(content, memberAliases);
+  markdownHtmlCache.set(key, html);
+  if (markdownHtmlCache.size > MARKDOWN_HTML_CACHE_MAX) {
+    const oldest = markdownHtmlCache.keys().next().value;
+    if (oldest !== undefined) markdownHtmlCache.delete(oldest);
+  }
+  return html;
+}
+
 function formatReviewStageChain(labels: string[]): string {
   if (labels.length < 2) return "";
   return labels
@@ -11546,7 +11590,7 @@ function renderGroupMessagesHtml(
                 : "";
               const userMediaHtml = renderMessageMediaHtml(msg.media ?? []);
               const userTextHtml = msg.content.trim()
-                ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>`
+                ? `<div class="group-msg-text md-rendered">${renderMessageTextCached(msg.content, memberAliases)}</div>`
                 : !userMediaHtml
                   ? `<div class="group-msg-text md-rendered"></div>`
                   : "";
@@ -11629,7 +11673,7 @@ function renderGroupMessagesHtml(
             const noteActionsHtml = "";
             const bodyContent =
               displayGroupContent.trim() || mediaHtml
-                ? `${displayGroupContent.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(displayGroupContent, memberAliases)}</div>` : ""}${mediaHtml}`
+                ? `${displayGroupContent.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextCached(displayGroupContent, memberAliases, !isRunning(msg))}</div>` : ""}${mediaHtml}`
                 : hasNoteActions
                   ? ""
                   : msg.status === "queued"
@@ -12515,8 +12559,11 @@ function render(): void {
 
   bindEvents(snapshot, provider);
   if (!isMobilePlatform(snapshot.platform)) {
-    if (!isLiquidPerfMode()) ensureGooFilter();
-    attachLiquidLens(
+    // Performance mode: skip liquid lens mounting entirely (it measures
+    // layout on every render). Navigation still works via plain clicks.
+    if (!isLiquidPerfMode()) {
+      ensureGooFilter();
+      attachLiquidLens(
       document.querySelector<HTMLElement>(".wx-left-rail .wx-rail-nav"),
       "rail-ai",
       {
@@ -12551,14 +12598,15 @@ function render(): void {
         onSelect: (el) => el.click(),
       }
     );
-    attachLiquidLens(document.querySelector<HTMLElement>(".settings-nav-col"), "settings-nav", {
-      axis: "y",
-      goo: false,
-      itemSelector: ".settings-nav-item",
-      activeSelector: ".settings-nav-item.active",
-      iconSelector: ".settings-nav-dot",
-      onSelect: (el) => el.click(),
-    });
+      attachLiquidLens(document.querySelector<HTMLElement>(".settings-nav-col"), "settings-nav", {
+        axis: "y",
+        goo: false,
+        itemSelector: ".settings-nav-item",
+        activeSelector: ".settings-nav-item.active",
+        iconSelector: ".settings-nav-dot",
+        onSelect: (el) => el.click(),
+      });
+    }
     if (shouldAnimateModal && modal.kind !== "none") {
       const cardEl = document.querySelector<HTMLElement>(".wx-desktop > .inline-modal .modal-card");
       animateModalMorphOpen(cardEl, lastModalTriggerRect);
