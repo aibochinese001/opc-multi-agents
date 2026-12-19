@@ -550,6 +550,20 @@ async fn set_account_keepalive_pinned(
 }
 
 #[tauri::command]
+async fn confirm_account_logged_in(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以手动确认登录".to_string());
+  }
+  mgr.confirm_account_logged_in(&app, &provider_id, &uuid).await
+}
+
+#[tauri::command]
 async fn set_android_keepalive_service(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3448,6 +3462,7 @@ pub fn run() {
       set_account_lightweight_chat,
       prewarm_account,
       set_account_keepalive_pinned,
+      confirm_account_logged_in,
       set_android_keepalive_service,
       open_battery_optimization_settings,
       batch_set_lightweight_chat,

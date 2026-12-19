@@ -528,6 +528,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     if (window !== window.top) return;
     const initHost = (location.hostname || '').toLowerCase();
     const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn') || initHost === 'x.com' || initHost.endsWith('.x.com') || initHost === 'grok.com' || initHost.endsWith('.grok.com') || initHost === 'yuanbao.tencent.com' || initHost === 'qianwen.com' || initHost.endsWith('.qianwen.com') || initHost === 'workbuddy.cn' || initHost.endsWith('.workbuddy.cn') || initHost === 'workbuddy.ai' || initHost.endsWith('.workbuddy.ai') || initHost === 'qoder.com' || initHost.endsWith('.qoder.com') || initHost === 'qoder.cn' || initHost.endsWith('.qoder.cn');
+    const isGenericAuthHost = /(?:^|\.)(?:instinct\.com|lightvela\.com|lightvela\.ai|lingguang\.com|today\.ai|todayai\.cn|x\.com|grok\.com|qianwen\.com|manus\.im|workbuddy\.cn|workbuddy\.ai|qoder\.com|qoder\.cn)$/.test(initHost) || initHost === 'yuanbao.tencent.com';
     const origFetch = window.fetch;
     const authCheck = window.__maamAuthCheck || {
       status: 'unknown',
@@ -1428,6 +1429,24 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                     if (typeof window.__maamVerifySession === 'function') {
                       window.__maamVerifySession(true);
                     }
+                  } else if (isGenericAuthHost) {
+                    // Optional endpoints on generic providers 401 while
+                    // logged in; only a visible login form corroborates
+                    // a real logout. Otherwise leave status untouched
+                    // (probe-side invalid also expires after 30s).
+                    const loginFormVisible = Array.from(document.querySelectorAll('input[type="password"], input[type="email"], input[type="tel"]')).some((inp) => {
+                      if (inp.disabled || inp.readOnly) return false;
+                      const r = inp.getBoundingClientRect();
+                      if (r.width <= 20 || r.height <= 15) return false;
+                      try {
+                        const st = getComputedStyle(inp);
+                        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+                      } catch (_) {}
+                      return r.bottom > 0 && r.top < window.innerHeight;
+                    });
+                    if (loginFormVisible) {
+                      markAuthInvalid('http_401_login_form');
+                    }
                   } else {
                     markAuthInvalid('http_401');
                   }
@@ -1441,6 +1460,11 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                       }
                     }).catch(() => {});
                   }
+                } else if (
+                  res.ok && isGenericAuthHost &&
+                  /\/(?:user|profile|account|me|session|auth)(?:\/|$|\?)/i.test(reqPath)
+                ) {
+                  markAuthOk();
                 } else if (
                   res.ok &&
                   (reqPath === '/api/client-version' ||
@@ -2062,9 +2086,9 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         localStorage.removeItem('__maam_cached_quota__');
         localStorage.removeItem('__maam_cached_quota_detail_v2__');
       } catch (_) {}
-      return JSON.stringify({ auth: false, loggedOut: true, staleSession: Boolean(staleSession), pageError: '', typed: typed || phone, email: '', displayName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null, pendingHotkey });
+      return JSON.stringify({ auth: false, loggedOut: true, staleSession: Boolean(staleSession), pageError: '', authDiag: window.__maamAuthDiag || '', typed: typed || phone, email: '', displayName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null, pendingHotkey });
     };
-    const makeLoading = () => JSON.stringify({ auth: false, loggedOut: false, staleSession: false, pageError: '', pageDiag: '', typed: typed || phone, email: '', displayName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null, pendingHotkey });
+    const makeLoading = () => JSON.stringify({ auth: false, loggedOut: false, staleSession: false, pageError: '', pageDiag: '', authDiag: window.__maamAuthDiag || '', typed: typed || phone, email: '', displayName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null, pendingHotkey });
     const makePageError = (msg) => {
       let pageDiag = '';
       try {
@@ -2108,22 +2132,45 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     if (document.readyState === 'loading') {
       return makeLoading();
     }
-    const loginInputs = document.querySelectorAll('input[type="email"], input[type="password"], input[type="tel"], input[autocomplete="one-time-code"], input[autocomplete*="email" i], input[inputmode="email"], input[inputmode="numeric"], input[name*="email" i], input[name*="phone" i], input[name*="code" i], input[name*="otp" i], input[id*="email" i], input[id*="code" i], input[id*="otp" i], input[maxlength="1"], input[maxlength="6"], input[placeholder*="邮箱"], input[placeholder*="手机"], input[placeholder*="验证码"], input[placeholder*="email" i], input[placeholder*="phone" i], input[placeholder*="code" i], input[aria-label*="邮箱"], input[aria-label*="验证码"], input[aria-label*="email" i], input[aria-label*="code" i]');
+    // Weak selectors (maxlength=1/6, inputmode=numeric alone) matched
+    // ordinary search/quantity boxes on console pages and pinned
+    // generic providers in logged-out; only strong login signals count.
+    const loginInputs = document.querySelectorAll('input[type="email"], input[type="password"], input[type="tel"], input[autocomplete="one-time-code"], input[autocomplete*="email" i], input[inputmode="email"], input[name*="email" i], input[name*="phone" i], input[name*="otp" i], input[id*="email" i], input[id*="otp" i], input[placeholder*="邮箱"], input[placeholder*="手机"], input[placeholder*="验证码"], input[placeholder*="email" i], input[placeholder*="phone" i], input[placeholder*="verification code" i], input[aria-label*="邮箱"], input[aria-label*="验证码"], input[aria-label*="email" i]');
+    const isReallyVisible = (el) => {
+      if (!el || !el.isConnected) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 4 || r.height <= 4) return false;
+      if (r.bottom <= 0 || r.right <= 0 || r.top >= window.innerHeight || r.left >= window.innerWidth) return false;
+      let node = el;
+      while (node && node !== document.body) {
+        try {
+          const st = getComputedStyle(node);
+          if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || parseFloat(st.opacity || '1') === 0) return false;
+        } catch (_) { break; }
+        node = node.parentElement;
+      }
+      return true;
+    };
     const hasVisibleLoginInput = () => {
       for (const inp of loginInputs) {
         if (inp.disabled || inp.readOnly) continue;
         const r = inp.getBoundingClientRect();
-        if (r.width > 20 && r.height > 15) return true;
+        if (r.width > 20 && r.height > 15 && isReallyVisible(inp)) return true;
       }
       return false;
     };
     const activeEl = document.activeElement;
     const hasFocusedInput = Boolean(activeEl && activeEl.tagName === 'INPUT' && !activeEl.disabled && !activeEl.readOnly);
-    const hasChatComposer = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).some((el) => {
+    const hasChatComposer = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="textbox"]')).some((el) => {
       if (el.disabled || el.readOnly) return false;
+      if (el.getAttribute && el.getAttribute('aria-readonly') === 'true') return false;
       const r = el.getBoundingClientRect();
-      return r.width > 120 && r.height > 20;
+      return r.width > 60 && r.height > 16 && isReallyVisible(el);
     });
+    window.__maamAuthDiag = 'host=' + host + ' path=' + path +
+      ' composer=' + (hasChatComposer ? 1 : 0) +
+      ' loginInput=' + (hasVisibleLoginInput() ? 1 : 0) +
+      ' authCheck=' + ((window.__maamAuthCheck && window.__maamAuthCheck.status) || 'none');
     if (isExternalLoginHost) {
       if (/^\/(login|signin|signup|auth)\b/.test(path) || hasVisibleLoginInput()) {
         return makeLoggedOut(false);
@@ -2197,7 +2244,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         return makeLoggedOut(false);
       }
     }
-    if (/^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
+    const isAuthSuccessPath = /(?:login|signin|sign-in|auth)[-_/]?(?:success|callback|complete|done)|\/oauth[-_/]?callback|\/callback(?:\/|$)/.test(path);
+    if (!isAuthSuccessPath && /^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
       return makeLoggedOut(false);
     }
     let cachedBodyText = null;
@@ -2209,7 +2257,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     };
     const isDomLoginSuspected =
       (!hasChatComposer && !/^\/(settings|profile|account)\b/.test(path) && (hasVisibleLoginInput() || hasFocusedInput)) ||
-      (!hasChatComposer && /登录或创建账户|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple|Continue with email|使用邮箱继续|输入验证码|验证码|verification code|enter the code|enter code|check your email|检查你的邮箱|手机号或邮箱/i.test(getBodyText()));
+      (!hasChatComposer && /登录或创建账户|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple|Continue with email|使用邮箱继续|check your email|检查你的邮箱|手机号或邮箱/i.test(getBodyText())) ||
+      (!hasChatComposer && hasVisibleLoginInput() && /输入验证码|验证码|verification code|enter the code|enter code/i.test(getBodyText()));
     if (isDomLoginSuspected) {
       if (host.endsWith('muse.ai')) {
         const acMuse = window.__maamAuthCheck;
@@ -2260,16 +2309,64 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       host === 'manus.im' || host.endsWith('.manus.im') ||
       host === 'x.com' || host.endsWith('.x.com') ||
       host === 'grok.com' || host.endsWith('.grok.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn');
+    const genericBodyText = isGenericWebHost ? getBodyText() : '';
+    const genericAccountFeature = isGenericWebHost && (
+      ['退出登录', '退出账号', '我的账号', '我的账户', '个人中心', '控制台', '工作台', '新建任务', '新建对话', '历史记录', '任务列表', '我的智能体', '账号设置', '账户设置', 'Log out', 'Sign out', 'My account', 'New task', 'New chat', 'History', 'Settings']
+        .some((w) => genericBodyText.includes(w)) ||
+      Array.from(document.querySelectorAll('[class*="avatar" i] img, img[alt*="avatar" i], [data-testid*="avatar" i], [class*="avatar" i][role="img"], [role="img"][aria-label*="avatar" i]'))
+        .some((el) => isReallyVisible(el)) ||
+      Array.from(document.querySelectorAll('[class*="avatar" i], [class*="user" i][class*="head" i]')).slice(0, 40)
+        .some((el) => {
+          if (!isReallyVisible(el)) return false;
+          try {
+            const bg = getComputedStyle(el).backgroundImage || '';
+            return bg.includes('url(') && !/default|placeholder|guest/i.test(bg);
+          } catch (_) { return false; }
+        }));
+    const genericProminentLoginBtn = isGenericWebHost && Array.from(document.querySelectorAll('button, a, [role="button"]')).some((el) => {
+      if (!isReallyVisible(el)) return false;
+      const label = ((el.innerText || el.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
+      if (!/^(?:登录|立即登录|登录\/注册|注册|免费注册|Log in|Sign in|Sign up|Get started)$/i.test(label)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 56 && r.height > 24;
+    });
+    const genericSubstantial = isGenericWebHost &&
+      genericBodyText.replace(/\s+/g, '').length > 160 &&
+      document.querySelectorAll('a, button, [role="button"]').length >= 4;
+    const genericLoginPath = !isAuthSuccessPath && /^\/(login|signin|sign-in|signup|auth|sso|verify-phone)(?:\/|$)/.test(path);
     const genericWebAuthed = isGenericWebHost &&
       document.readyState === 'complete' &&
-      !/(login|signin)/.test(path) &&
+      !genericLoginPath &&
       !hasVisibleLoginInput() &&
-      (['退出登录', '我的账号', '个人中心', '控制台', 'Log out', 'Sign out', 'My account']
-        .some((w) => getBodyText().includes(w)) ||
-       Boolean(document.querySelector('[class*="avatar" i] img, img[alt*="avatar" i], [data-testid*="avatar" i]')));
+      (hasChatComposer ||
+        ((genericAccountFeature || genericSubstantial) && !genericProminentLoginBtn));
+    const manualConfirmEligible = isGenericWebHost &&
+      document.readyState === 'complete' &&
+      !genericLoginPath &&
+      !hasVisibleLoginInput() &&
+      genericSubstantial;
+    window.__maamAuthDiag = [
+      'host=' + host,
+      'path=' + path,
+      'composer=' + (hasChatComposer ? 1 : 0),
+      'loginInput=' + (hasVisibleLoginInput() ? 1 : 0),
+      'feature=' + (genericAccountFeature ? 1 : 0),
+      'substantial=' + (genericSubstantial ? 1 : 0),
+      'loginBtn=' + (genericProminentLoginBtn ? 1 : 0),
+      'authCheck=' + ((window.__maamAuthCheck && window.__maamAuthCheck.status) || 'none'),
+      'genericAuthed=' + (genericWebAuthed ? 1 : 0),
+      'manualEligible=' + (manualConfirmEligible ? 1 : 0)
+    ].join(' ');
     if (!hasChatComposer) {
       const ac = window.__maamAuthCheck;
-      if (ac && ac.status === 'invalid') {
+      if (ac && ac.status === 'invalid' && isGenericWebHost &&
+          Date.now() - (ac.checkedAt || 0) > 30000) {
+        // Generic providers have no session API: an old 401 from an
+        // optional endpoint must not poison detection forever.
+        ac.status = 'unknown';
+        ac.reason = '';
+      }
+      if (ac && ac.status === 'invalid' && !genericWebAuthed) {
         return makeLoggedOut(!(hasVisibleLoginInput() || hasFocusedInput || Boolean(typed || phone)));
       }
       const hasErrorActionBtn = Array.from(document.querySelectorAll('button, a, [role="button"]')).some((el) => {
@@ -2646,6 +2743,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       loggedOut: false,
       staleSession: false,
       pageError: '',
+      authDiag: window.__maamAuthDiag || '',
       typed: typed || phone,
       email: foundEmail,
       displayName,

@@ -455,6 +455,8 @@ export const english = {
   "取消": "Cancel",
   "账号设置": "Account settings",
   "上传头像": "Upload avatar",
+  "我已登录，手动确认": "I am logged in, confirm manually",
+  "已在账号页完成登录但状态仍显示待登录时使用；需停留在主域名非登录页，之后探针明确判定退出时会推翻。": "Use when you finished logging in on the account page but the status still shows pending; stay on a non-login page of the primary domain. A later clear logged-out probe overrides this.",
   "支持 PNG / JPG / WebP，自动居中裁剪为正方形，保存后生效": "PNG / JPG / WebP supported. Center-cropped to a square; applies after saving.",
   "请选择图片文件（PNG / JPG / WebP）": "Please choose an image file (PNG / JPG / WebP)",
   "头像图片过大，请选择 10MB 以内的图片": "Avatar image is too large. Please choose an image under 10 MB.",
