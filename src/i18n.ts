@@ -91,6 +91,9 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "仅智能组织引擎主界面可以查看支付配置": "Only the Smart Organization Engine main window can view payment config",
   "仅智能组织引擎主界面可以创建支付订单": "Only the Smart Organization Engine main window can create payment orders",
   "仅智能组织引擎主界面可以查询支付状态": "Only the Smart Organization Engine main window can check payment status",
+  "该服务有专用登录判定，无需手动确认": "This service has dedicated login detection; manual confirmation is not needed",
+  "请先打开账号页面完成登录，停留在主域名非登录页后再手动确认": "Open the account page and finish logging in first, stay on a non-login page of the primary domain, then confirm manually",
+  "当前页面不满足手动确认条件（需在主域名、非登录页且无登录表单）": "The current page does not meet manual-confirmation conditions (primary domain, non-login page, no login form)",
   "每日上限": "Daily limit",
   "每月上限": "Monthly limit",
   "周限额": "Weekly limit",
@@ -490,7 +493,6 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
       "拉起系统浏览器失败": "Failed to open system browser",
       "Hark 授权失败": "Hark authorization failed",
       "写入 Cookie 失败": "Failed to write cookies",
-      "读取账号 Cookie 失败": "Failed to read account cookies",
       "访问 Windows WebView2 失败": "Failed to access Windows WebView2",
       "提交账号记录写盘失败": "Failed to save account record",
       "下载更新包失败": "Failed to download update",
@@ -521,7 +523,6 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
   [/^小豆(?:会话|登录态)已失效\s*\(([^)]+)\)$/, (_, code) => `Xiaodou session expired (${code})`],
   [/^(获取设备列表失败|获取账号状态失败|获取支付配置失败|创建支付订单失败|查询支付状态失败|上传头像失败)（HTTP (\d+)）$/, (_, what, code) => {
     const map: Record<string, string> = {
-      "获取设备列表失败": "Failed to load devices",
       "获取账号状态失败": "Failed to load account status",
       "获取支付配置失败": "Failed to load payment config",
       "创建支付订单失败": "Failed to create payment order",

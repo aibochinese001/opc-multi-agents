@@ -1812,6 +1812,9 @@ pub struct CloudAccountSession {
   /// User avatar data URL from the self-hosted account (local cache).
   #[serde(default)]
   pub avatar_url: String,
+  /// Personal-instance exempt account: hide all commerce UI.
+  #[serde(default)]
+  pub exempt: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1833,6 +1836,8 @@ pub struct CloudAccountSnapshot {
   pub is_official: bool,
   #[serde(default)]
   pub avatar_url: String,
+  #[serde(default)]
+  pub exempt: bool,
 }
 
 impl CloudAccountSession {
@@ -1870,6 +1875,7 @@ impl CloudAccountSession {
       } else {
         String::new()
       },
+      exempt: logged_in && self.exempt,
     }
   }
 }
