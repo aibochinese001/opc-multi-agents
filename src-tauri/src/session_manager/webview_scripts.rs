@@ -527,7 +527,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     if (location.protocol !== 'https:') return;
     if (window !== window.top) return;
     const initHost = (location.hostname || '').toLowerCase();
-    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn');
+    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn');
     const origFetch = window.fetch;
     const authCheck = window.__maamAuthCheck || {
       status: 'unknown',
@@ -2040,7 +2040,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       host === 'muse.ai' || host.endsWith('.muse.ai') ||
       host === 'app.hark.com' || host.endsWith('.hark.com') ||
       host === 'cue.im' || host.endsWith('.cue.im') ||
-      host === 'manus.im' || host.endsWith('.manus.im') || host === 'cue.cn' || host.endsWith('.cue.cn') || host === 'manus.cn' || host.endsWith('.manus.cn') ||
+      host === 'manus.im' || host.endsWith('.manus.im') ||
       host === 'doubao.com' || host.endsWith('.doubao.com') ||
       host === 'lightvela.com' || host.endsWith('.lightvela.com') ||
       host === 'lightvela.ai' || host.endsWith('.lightvela.ai') ||

@@ -300,8 +300,6 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "https://www.cue.im".to_string(),
           "https://manus.im".to_string(),
           "https://www.manus.im".to_string(),
-          "https://cue.cn".to_string(),
-          "https://manus.cn".to_string(),
         ],
         verified_methods: vec![
           "email".to_string(),
@@ -312,9 +310,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
       },
       allowed_hosts: vec![
         "cue.im".to_string(),
-        "cue.cn".to_string(),
         "manus.im".to_string(),
-        "manus.cn".to_string(),
         "api.manus.im".to_string(),
         "manuscdn.com".to_string(),
         "manus.space".to_string(),
