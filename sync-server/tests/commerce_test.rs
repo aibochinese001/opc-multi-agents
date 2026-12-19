@@ -637,3 +637,118 @@ async fn legacy_database_users_are_grandfathered_buyout() {
 
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn audit_hardening_avatar_settings_atomicity_and_duplicate_notify() {
+  let (base, dir) = spawn(RegisterMode::True, Some(ADMIN_TOKEN)).await;
+  let http = reqwest::Client::new();
+  let (_, reg) = register(&http, &base, "hardening1").await;
+  let tok = reg["accessToken"].as_str().unwrap().to_string();
+
+  // Avatar payloads that are not real images of the declared kind fail.
+  for bad in [
+    "data:image/png;base64,\"><script>alert(1)</script>",
+    "data:image/png;base64,/9j/4AAQSkZJRg==",
+    "data:image/webp;base64,iVBORw0KGgo=",
+  ] {
+    let resp = http
+      .put(format!("{base}/v1/auth/avatar"))
+      .bearer_auth(&tok)
+      .json(&json!({ "avatarUrl": bad }))
+      .send()
+      .await
+      .unwrap();
+    assert_eq!(resp.status().as_u16(), 400, "{bad}");
+  }
+
+  // Admin settings: a rejected field must not leave earlier fields saved.
+  let (status, _) = admin_put_settings(
+    &http,
+    &base,
+    json!({ "trialDays": 9, "priceCents": 0 }),
+  )
+  .await;
+  assert_eq!(status, 400);
+  let settings: Value = http
+    .get(format!("{base}/v1/admin/settings"))
+    .bearer_auth(ADMIN_TOKEN)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(settings["trialDays"], json!(1), "trialDays must be unchanged");
+
+  // LIKE wildcards in the admin user search are literal, not patterns.
+  let users: Value = http
+    .get(format!("{base}/v1/admin/users"))
+    .query(&[("q", "%")])
+    .bearer_auth(ADMIN_TOKEN)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(users["total"], json!(0));
+
+  // Duplicate callback keys are rejected even with an otherwise valid
+  // signature over the duplicated parameter set.
+  let (status, _) = admin_put_settings(
+    &http,
+    &base,
+    json!({
+      "epayApiUrl": "https://pay.example.test",
+      "epayPid": "1001",
+      "epayKey": "testkey123"
+    }),
+  )
+  .await;
+  assert_eq!(status, 200);
+  let order: Value = http
+    .post(format!("{base}/v1/pay/orders"))
+    .bearer_auth(&tok)
+    .json(&json!({ "method": "wxpay" }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let out_trade_no = order["outTradeNo"].as_str().unwrap().to_string();
+  let mut params: Vec<(String, String)> = [
+    ("pid", "1001"),
+    ("trade_no", "EPAYDUP001"),
+    ("out_trade_no", out_trade_no.as_str()),
+    ("type", "wxpay"),
+    ("money", "99.00"),
+    ("money", ""),
+    ("trade_status", "TRADE_SUCCESS"),
+  ]
+  .iter()
+  .map(|(k, v)| (k.to_string(), v.to_string()))
+  .collect();
+  let sign = epay_sign(&params, "testkey123");
+  params.push(("sign".to_string(), sign));
+  params.push(("sign_type".to_string(), "MD5".to_string()));
+  let resp = http
+    .post(format!("{base}/v1/pay/notify"))
+    .form(&params)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.text().await.unwrap(), "fail");
+  let profile: Value = http
+    .get(format!("{base}/v1/auth/profile"))
+    .bearer_auth(&tok)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(profile["plan"], json!("trial"));
+
+  let _ = std::fs::remove_dir_all(&dir);
+}

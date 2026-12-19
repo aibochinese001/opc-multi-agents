@@ -5,7 +5,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use hmac::Hmac;
@@ -26,6 +26,9 @@ use tower_http::cors::{Any, CorsLayer};
 use uuid::Uuid;
 
 const PASSWORD_PBKDF2_ITERS: u32 = 200_000;
+/// Well-formed but never-matching password hash for timing equalization.
+const DUMMY_PASSWORD_HASH: &str =
+  "v1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const MAX_EVENTS_BATCH: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -135,6 +138,14 @@ impl AppState {
     let blobs_dir = config.data_dir.join("blobs");
     std::fs::create_dir_all(&blobs_dir)
       .map_err(|e| format!("failed to create blobs dir: {e}"))?;
+    // The DB holds password/token hashes and the plaintext epay key in
+    // settings; keep the data tree owner-only on unix (best-effort).
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      let _ = std::fs::set_permissions(&config.data_dir, std::fs::Permissions::from_mode(0o700));
+      let _ = std::fs::set_permissions(&blobs_dir, std::fs::Permissions::from_mode(0o700));
+    }
     let db_path = config.data_dir.join("sync.db");
     let conn =
       Connection::open(&db_path).map_err(|e| format!("failed to open sqlite db: {e}"))?;
@@ -278,6 +289,14 @@ impl AppState {
     }
     seed_default_settings(&conn)
       .map_err(|e| format!("failed to seed default settings: {e}"))?;
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      for suffix in ["", "-wal", "-shm"] {
+        let f = config.data_dir.join(format!("sync.db{suffix}"));
+        let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600));
+      }
+    }
 
     Ok(Arc::new(Self {
       db: Mutex::new(conn),
@@ -289,6 +308,19 @@ impl AppState {
   }
 
   fn broadcast_user(&self, user_id: &str, exclude_device_id: Option<&str>, text: &str) {
+    // Never push sync payloads to sockets whose entitlement has lapsed
+    // (trial expiry / admin revoke / disable) since they connected; the
+    // socket read loop also re-checks, but only on its 60s cadence.
+    let entitled = self
+      .db
+      .lock()
+      .ok()
+      .and_then(|conn| load_entitlement(&conn, self, user_id))
+      .map(|ent| !ent.disabled && !ent.trial_expired())
+      .unwrap_or(false);
+    if !entitled {
+      return;
+    }
     let targets: Vec<mpsc::UnboundedSender<WsOutbound>> = {
       let guard = match self.ws_clients.lock() {
         Ok(g) => g,
@@ -901,6 +933,9 @@ async fn login_handler(
     .flatten();
   let Some((user_id, pwd_hash, plan, trial_expires_at_ms, paid_at_ms, disabled, is_first)) = row
   else {
+    // Burn the same PBKDF2 work as a real verify so response timing does
+    // not reveal whether the username exists.
+    let _ = verify_password(&req.password, DUMMY_PASSWORD_HASH);
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   };
   if !verify_password(&req.password, &pwd_hash) {
@@ -1064,18 +1099,40 @@ fn validate_avatar_data_url(raw: &str) -> Result<String, Response> {
       "头像图片过大（上限 256KB）",
     ));
   }
-  let ok_prefix = [
-    "data:image/png;base64,",
-    "data:image/jpeg;base64,",
-    "data:image/webp;base64,",
+  let kind = [
+    ("data:image/png;base64,", "png"),
+    ("data:image/jpeg;base64,", "jpeg"),
+    ("data:image/webp;base64,", "webp"),
   ]
   .iter()
-  .any(|p| clean.starts_with(p));
-  if !ok_prefix {
+  .find_map(|(p, k)| clean.strip_prefix(p).map(|b64| (*k, b64)));
+  let Some((kind, b64)) = kind else {
     return Err(json_error(
       StatusCode::BAD_REQUEST,
       "invalid_avatar",
       "头像仅支持 PNG / JPG / WebP 图片",
+    ));
+  };
+  // Strictly decode and check magic bytes so arbitrary payloads (quotes,
+  // markup, other file types) can never be stored and echoed to clients
+  // that render avatarUrl into an <img src>.
+  let Ok(bytes) = BASE64_STANDARD.decode(b64) else {
+    return Err(json_error(
+      StatusCode::BAD_REQUEST,
+      "invalid_avatar",
+      "头像数据不是有效的 Base64 图片",
+    ));
+  };
+  let magic_ok = match kind {
+    "png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
+    "jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+    _ => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+  };
+  if !magic_ok {
+    return Err(json_error(
+      StatusCode::BAD_REQUEST,
+      "invalid_avatar",
+      "头像图片内容与声明的格式不一致",
     ));
   }
   Ok(clean.to_string())
@@ -2228,6 +2285,51 @@ fn parse_money_to_cents(raw: &str) -> Option<i64> {
   yuan.checked_mul(100)?.checked_add(frac_cents)
 }
 
+/// A Host value we are willing to embed into signed epay notify/return
+/// URLs: hostname/IPv4 with optional port, or bracketed IPv6 with
+/// optional port. Anything else (path/query/userinfo injection) is
+/// rejected so an authenticated caller cannot steer the gateway's
+/// callback to an arbitrary URL path.
+fn valid_host_header(host: &str) -> bool {
+  if host.is_empty() || host.len() > 255 {
+    return false;
+  }
+  let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+    match rest.split_once(']') {
+      Some((ip, "")) => (ip, None),
+      Some((ip, p)) => match p.strip_prefix(':') {
+        Some(port) => (ip, Some(port)),
+        None => return false,
+      },
+      None => return false,
+    }
+  } else {
+    match host.rsplit_once(':') {
+      Some((name, port)) if !name.contains(':') => (name, Some(port)),
+      _ => (host, None),
+    }
+  };
+  if let Some(port) = port {
+    if port.is_empty()
+      || port.len() > 5
+      || !port.bytes().all(|b| b.is_ascii_digit())
+      || port.parse::<u32>().map(|p| p > 65535).unwrap_or(true)
+    {
+      return false;
+    }
+  }
+  if name.is_empty()
+    || name.starts_with(['.', '-'])
+    || name.ends_with(['.', '-'])
+    || name.contains("..")
+  {
+    return false;
+  }
+  name
+    .bytes()
+    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+}
+
 fn public_base_url(state: &AppState, headers: &HeaderMap) -> String {
   if let Some(base) = &state.config.public_base_url {
     return base.clone();
@@ -2243,7 +2345,7 @@ fn public_base_url(state: &AppState, headers: &HeaderMap) -> String {
     .get(header::HOST)
     .and_then(|v| v.to_str().ok())
     .map(str::trim)
-    .filter(|h| !h.is_empty())
+    .filter(|h| valid_host_header(h))
     .unwrap_or("localhost");
   format!("{proto}://{host}")
 }
@@ -2537,6 +2639,18 @@ async fn get_order_handler(
 /// order is (now or already) paid. Amount, pid, type and signature are all
 /// checked; repeat notifications are idempotent.
 fn process_epay_notify(state: &AppState, params: &[(String, String)]) -> bool {
+  // Reject duplicate keys outright: signing covers every entry while
+  // param_get reads the first, and empty values are excluded from the
+  // signature, so duplicates are only ever an ambiguity attack.
+  let mut seen: HashSet<&str> = HashSet::new();
+  if params.iter().any(|(k, _)| !seen.insert(k.as_str())) {
+    return false;
+  }
+  if let Some(sign_type) = param_get(params, "sign_type") {
+    if !sign_type.trim().eq_ignore_ascii_case("MD5") {
+      return false;
+    }
+  }
   let Some(out_trade_no) = param_get(params, "out_trade_no").map(str::trim) else {
     return false;
   };
@@ -2571,9 +2685,6 @@ fn process_epay_notify(state: &AppState, params: &[(String, String)]) -> bool {
     .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
     .collect::<Vec<_>>()
     .join("&");
-  if order.status == "paid" {
-    return true;
-  }
   let money_ok = param_get(params, "money")
     .and_then(parse_money_to_cents)
     .map(|cents| cents == order.amount_cents)
@@ -2588,6 +2699,11 @@ fn process_epay_notify(state: &AppState, params: &[(String, String)]) -> bool {
     );
     return false;
   }
+  // Idempotent ack only after amount/type match, so a mismatched payment
+  // is never acknowledged as success just because the order is paid.
+  if order.status == "paid" {
+    return true;
+  }
   let trade_no = param_get(params, "trade_no").map(str::trim);
   activate_order(&mut conn, &order.id, trade_no, Some(&raw)).is_ok()
 }
@@ -2600,6 +2716,15 @@ fn collect_callback_params(query: &HashMap<String, String>, body: &Bytes) -> Vec
   if !body.is_empty() {
     let text = String::from_utf8_lossy(body);
     let trimmed = text.trim();
+    // Merge body params into query params. An identical key+value pair
+    // (gateway mirroring params in both) is deduplicated, but a repeated
+    // key with a *different* value is kept so process_epay_notify can
+    // reject the ambiguous callback instead of silently picking one.
+    let mut push_param = |k: String, v: String| {
+      if !params.iter().any(|(pk, pv)| *pk == k && *pv == v) {
+        params.push((k, v));
+      }
+    };
     if trimmed.starts_with('{') {
       if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
         for (k, v) in map {
@@ -2607,16 +2732,12 @@ fn collect_callback_params(query: &HashMap<String, String>, body: &Bytes) -> Vec
             Value::String(s) => s,
             other => other.to_string(),
           };
-          if !params.iter().any(|(pk, _)| *pk == k) {
-            params.push((k, value));
-          }
+          push_param(k, value);
         }
       }
     } else {
       for (k, v) in parse_form_params(trimmed) {
-        if !params.iter().any(|(pk, _)| *pk == k) {
-          params.push((k, v));
-        }
+        push_param(k, v);
       }
     }
   }
@@ -2648,7 +2769,7 @@ async fn pay_return_handler(
     let _ = process_epay_notify(&state, &params);
   }
   (
-    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+    HTML_SECURITY_HEADERS,
     "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
      <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
      <title>支付完成</title></head>\
@@ -2660,6 +2781,15 @@ async fn pay_return_handler(
   )
     .into_response()
 }
+
+const HTML_SECURITY_HEADERS: [(header::HeaderName, &str); 6] = [
+  (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+  (header::X_FRAME_OPTIONS, "DENY"),
+  (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+  (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+  (header::REFERRER_POLICY, "no-referrer"),
+  (header::CACHE_CONTROL, "no-store"),
+];
 
 // ----- admin panel -----
 
@@ -2677,6 +2807,22 @@ impl AppState {
     };
     for tx in targets {
       let _ = tx.send(WsOutbound::Close);
+    }
+  }
+
+  /// Cut live sockets when an admin action left the user restricted
+  /// (revoke / trial shortened past expiry), instead of waiting for the
+  /// socket loop's periodic re-check. Exempt users stay connected.
+  fn disconnect_user_if_restricted(&self, user_id: &str) {
+    let restricted = self
+      .db
+      .lock()
+      .ok()
+      .and_then(|conn| load_entitlement(&conn, self, user_id))
+      .map(|ent| ent.disabled || ent.trial_expired())
+      .unwrap_or(false);
+    if restricted {
+      self.disconnect_user(user_id);
     }
   }
 }
@@ -2710,7 +2856,7 @@ async fn admin_page_handler(State(state): State<Arc<AppState>>) -> Response {
   if state.config.admin_token.is_none() {
     return (
       StatusCode::SERVICE_UNAVAILABLE,
-      [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+      HTML_SECURITY_HEADERS,
       "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>管理后台未启用</title></head>\
        <body style=\"font-family:system-ui;background:#0b0e14;color:#e6e9f0;display:grid;place-items:center;min-height:100vh;margin:0\">\
        <div style=\"text-align:center;padding:24px\"><h1 style=\"font-size:20px\">管理后台未启用</h1>\
@@ -2718,11 +2864,7 @@ async fn admin_page_handler(State(state): State<Arc<AppState>>) -> Response {
     )
       .into_response();
   }
-  (
-    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-    ADMIN_HTML,
-  )
-    .into_response()
+  (HTML_SECURITY_HEADERS, ADMIN_HTML).into_response()
 }
 
 fn admin_settings_json(settings: &CommerceSettings) -> Value {
@@ -2775,56 +2917,114 @@ async fn admin_put_settings_handler(
   if let Err(resp) = require_admin(&state, &headers) {
     return resp;
   }
-  let conn = match state.db.lock() {
-    Ok(c) => c,
-    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
-  };
-  if let Some(days) = body_i64(&body, &["trialDays", "trial_days"]) {
-    if !(0..=3650).contains(&days) {
-      return json_error(StatusCode::BAD_REQUEST, "invalid_trial_days", "试用天数需在 0~3650 之间");
+  // Validate everything before applying anything: a rejected field must
+  // not leave earlier fields of the same request already saved.
+  let mut trial_days: Option<i64> = None;
+  if body.get("trialDays").is_some() || body.get("trial_days").is_some() {
+    match body_i64(&body, &["trialDays", "trial_days"]) {
+      Some(days) if (0..=3650).contains(&days) => trial_days = Some(days),
+      _ => {
+        return json_error(
+          StatusCode::BAD_REQUEST,
+          "invalid_trial_days",
+          "试用天数需在 0~3650 之间",
+        )
+      }
     }
-    let _ = set_setting(&conn, "trial_days", &days.to_string());
   }
-  if let Some(cents) = body_i64(&body, &["priceCents", "price_cents"]) {
-    if !(1..=100_000_000).contains(&cents) {
-      return json_error(StatusCode::BAD_REQUEST, "invalid_price", "买断价格无效");
+  let mut price_cents: Option<i64> = None;
+  if body.get("priceCents").is_some() || body.get("price_cents").is_some() {
+    match body_i64(&body, &["priceCents", "price_cents"]) {
+      Some(cents) if (1..=100_000_000).contains(&cents) => price_cents = Some(cents),
+      _ => return json_error(StatusCode::BAD_REQUEST, "invalid_price", "买断价格无效"),
     }
-    let _ = set_setting(&conn, "price_cents", &cents.to_string());
   }
-  if let Some(url) = body_string(&body, &["epayApiUrl", "epay_api_url"]) {
+  let mut epay_api_url: Option<String> = None;
+  if body.get("epayApiUrl").is_some() || body.get("epay_api_url").is_some() {
+    let Some(url) = body_string(&body, &["epayApiUrl", "epay_api_url"]) else {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_epay_api_url",
+        "易支付接口地址需以 http(s):// 开头",
+      );
+    };
     let clean = url.trim().trim_end_matches('/').to_string();
-    if !clean.is_empty() && !clean.starts_with("http://") && !clean.starts_with("https://") {
-      return json_error(StatusCode::BAD_REQUEST, "invalid_epay_api_url", "易支付接口地址需以 http(s):// 开头");
+    if clean.len() > 512
+      || (!clean.is_empty() && !clean.starts_with("http://") && !clean.starts_with("https://"))
+    {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_epay_api_url",
+        "易支付接口地址需以 http(s):// 开头",
+      );
     }
-    let _ = set_setting(&conn, "epay_api_url", &clean);
+    epay_api_url = Some(clean);
   }
-  if let Some(pid) = body_string(&body, &["epayPid", "epay_pid"]) {
+  let mut epay_pid: Option<String> = None;
+  if body.get("epayPid").is_some() || body.get("epay_pid").is_some() {
+    let Some(pid) = body_string(&body, &["epayPid", "epay_pid"]) else {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_epay_pid", "商户 ID 过长");
+    };
     let clean = pid.trim().to_string();
     if clean.len() > 64 {
       return json_error(StatusCode::BAD_REQUEST, "invalid_epay_pid", "商户 ID 过长");
     }
-    let _ = set_setting(&conn, "epay_pid", &clean);
+    epay_pid = Some(clean);
   }
   // Key is write-only: empty/missing keeps the stored key; explicit clear wipes it.
-  if body
-    .get("epayKeyClear")
-    .and_then(|v| v.as_bool())
-    .unwrap_or(false)
-  {
-    let _ = set_setting(&conn, "epay_key", "");
-  } else if let Some(key) = body_string(&body, &["epayKey", "epay_key"]) {
-    let clean = key.trim().to_string();
-    if !clean.is_empty() {
-      if clean.len() > 256 {
+  let mut epay_key: Option<String> = None;
+  if let Some(clear) = body.get("epayKeyClear") {
+    match clear.as_bool() {
+      Some(true) => epay_key = Some(String::new()),
+      Some(false) => {}
+      None => {
         return json_error(StatusCode::BAD_REQUEST, "invalid_epay_key", "商户密钥过长");
       }
-      let _ = set_setting(&conn, "epay_key", &clean);
     }
   }
-  if let Some(methods) = body.get("payMethods").or_else(|| body.get("pay_methods")) {
-    if !methods.is_object() {
-      return json_error(StatusCode::BAD_REQUEST, "invalid_pay_methods", "支付方式配置无效");
+  if epay_key.is_none() && (body.get("epayKey").is_some() || body.get("epay_key").is_some()) {
+    let Some(key) = body_string(&body, &["epayKey", "epay_key"]) else {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_epay_key", "商户密钥过长");
+    };
+    let clean = key.trim().to_string();
+    if clean.len() > 256 {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_epay_key", "商户密钥过长");
     }
+    if !clean.is_empty() {
+      epay_key = Some(clean);
+    }
+  }
+  let pay_methods = body.get("payMethods").or_else(|| body.get("pay_methods"));
+  if let Some(methods) = pay_methods {
+    if !methods.is_object() {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_pay_methods",
+        "支付方式配置无效",
+      );
+    }
+  }
+
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  if let Some(days) = trial_days {
+    let _ = set_setting(&conn, "trial_days", &days.to_string());
+  }
+  if let Some(cents) = price_cents {
+    let _ = set_setting(&conn, "price_cents", &cents.to_string());
+  }
+  if let Some(url) = epay_api_url {
+    let _ = set_setting(&conn, "epay_api_url", &url);
+  }
+  if let Some(pid) = epay_pid {
+    let _ = set_setting(&conn, "epay_pid", &pid);
+  }
+  if let Some(key) = epay_key {
+    let _ = set_setting(&conn, "epay_key", &key);
+  }
+  if let Some(methods) = pay_methods {
     let current = load_settings(&conn).pay_methods;
     let mut merged = default_pay_methods();
     for (method, _) in PAY_METHODS {
@@ -2911,10 +3111,18 @@ async fn admin_list_users_handler(
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   };
   let limit = query.limit.unwrap_or(500).clamp(1, 2000);
-  let pattern = format!("%{}%", query.q.unwrap_or_default().trim().to_ascii_lowercase());
+  let q_escaped = query
+    .q
+    .unwrap_or_default()
+    .trim()
+    .to_ascii_lowercase()
+    .replace('\\', "\\\\")
+    .replace('%', "\\%")
+    .replace('_', "\\_");
+  let pattern = format!("%{q_escaped}%");
   let ids: Vec<String> = {
     let mut stmt = match conn.prepare(
-      "SELECT id FROM users WHERE username LIKE ?1 ORDER BY created_at_ms ASC, id ASC LIMIT ?2",
+      "SELECT id FROM users WHERE username LIKE ?1 ESCAPE '\\' ORDER BY created_at_ms ASC, id ASC LIMIT ?2",
     ) {
       Ok(s) => s,
       Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
@@ -3015,7 +3223,7 @@ async fn admin_extend_trial_handler(
     }
     return json_error(StatusCode::BAD_REQUEST, "invalid_days", "延长天数需在 -3650~3650 之间且不为 0");
   }
-  admin_update_user(&state, &headers, id.trim(), |conn, ent| {
+  let resp = admin_update_user(&state, &headers, id.trim(), |conn, ent| {
     if ent.effective_plan() == "buyout" && !ent.exempt {
       return Err(json_error(
         StatusCode::CONFLICT,
@@ -3031,7 +3239,11 @@ async fn admin_extend_trial_handler(
       params![next, id.trim()],
     );
     Ok(())
-  })
+  });
+  if resp.status() == StatusCode::OK {
+    state.disconnect_user_if_restricted(id.trim());
+  }
+  resp
 }
 
 async fn admin_revoke_user_handler(
@@ -3041,13 +3253,17 @@ async fn admin_revoke_user_handler(
 ) -> Response {
   // Note: the first user of a first_only server stays exempt regardless;
   // the returned user object carries exempt=true so the admin can see it.
-  admin_update_user(&state, &headers, id.trim(), |conn, _| {
+  let resp = admin_update_user(&state, &headers, id.trim(), |conn, _| {
     let _ = conn.execute(
       "UPDATE users SET plan = 'trial', trial_expires_at_ms = ?1, paid_at_ms = NULL WHERE id = ?2",
       params![now_ms() as i64, id.trim()],
     );
     Ok(())
-  })
+  });
+  if resp.status() == StatusCode::OK {
+    state.disconnect_user_if_restricted(id.trim());
+  }
+  resp
 }
 
 async fn admin_list_orders_handler(
@@ -3377,6 +3593,34 @@ mod commerce_unit_tests {
     assert_eq!(parse_money_to_cents("-1.00"), None);
     assert_eq!(parse_money_to_cents("abc"), None);
     assert_eq!(parse_money_to_cents(""), None);
+  }
+
+  #[test]
+  fn avatar_validation_requires_real_image_bytes() {
+    // Real 1x1-ish headers for each accepted kind.
+    assert!(validate_avatar_data_url("data:image/png;base64,iVBORw0KGgo=").is_ok());
+    assert!(validate_avatar_data_url("data:image/jpeg;base64,/9j/4AAQSkZJRg==").is_ok());
+    assert!(validate_avatar_data_url("data:image/webp;base64,UklGRgAAAABXRUJQ").is_ok());
+    // Markup / quote payloads and format mismatches are rejected.
+    assert!(validate_avatar_data_url("data:image/png;base64,\"><script>alert(1)</script>").is_err());
+    assert!(validate_avatar_data_url("data:image/png;base64,/9j/4AAQSkZJRg==").is_err());
+    assert!(validate_avatar_data_url("data:image/png;base64,not*base64*").is_err());
+    assert!(validate_avatar_data_url("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=").is_err());
+  }
+
+  #[test]
+  fn host_header_validation() {
+    assert!(valid_host_header("ai.opcgrow.org"));
+    assert!(valid_host_header("ai.opcgrow.org:8787"));
+    assert!(valid_host_header("144.34.182.184:8787"));
+    assert!(valid_host_header("[::1]:8787"));
+    assert!(!valid_host_header("evil.example/path"));
+    assert!(!valid_host_header("evil.example?x=1"));
+    assert!(!valid_host_header("user@evil.example"));
+    assert!(!valid_host_header("evil.example:99999"));
+    assert!(!valid_host_header("evil.example:abc"));
+    assert!(!valid_host_header(""));
+    assert!(!valid_host_header("-evil.example"));
   }
 
   #[test]

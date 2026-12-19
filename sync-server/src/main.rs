@@ -14,6 +14,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.data_dir.display(),
     config.allow_register
   );
+  if let Some(token) = &config.admin_token {
+    if token.chars().count() < 16 {
+      eprintln!(
+        "[diehao-sync-server] WARNING: ADMIN_TOKEN is shorter than 16 characters; \
+         use a long random token, the admin API has no built-in rate limit"
+      );
+    }
+  }
   let state = AppState::new(config)?;
   let app = build_router(state);
   let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
