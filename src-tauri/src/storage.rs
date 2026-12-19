@@ -142,6 +142,10 @@ pub struct WebDavConfig {
   pub auto_include_proxy: bool,
   #[serde(default)]
   pub auto_include_full_config: bool,
+  /// Opt-in: back up session cookies inside the encrypted sync payload.
+  /// Default off; enabling requires a sync passphrase of >= 8 chars.
+  #[serde(default)]
+  pub sync_session_cookies: bool,
   #[serde(default)]
   pub sync_passphrase: String,
   #[serde(default)]
@@ -196,6 +200,7 @@ impl Default for WebDavConfig {
       auto_push_interval_mins: default_auto_push_interval_mins(),
       auto_include_proxy: false,
       auto_include_full_config: false,
+      sync_session_cookies: false,
       sync_passphrase: String::new(),
       last_sync_at_ms: 0,
       last_remote_exported_at_ms: 0,
@@ -2704,6 +2709,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .and_then(|v| v.as_bool())
       {
         settings.webdav.auto_include_full_config = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("syncSessionCookies")
+        .or_else(|| webdav_obj.get("sync_session_cookies"))
+        .and_then(|v| v.as_bool())
+      {
+        settings.webdav.sync_session_cookies = v;
       }
       if let Some(v) = webdav_obj
         .get("syncPassphrase")

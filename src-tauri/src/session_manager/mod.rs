@@ -164,6 +164,9 @@ pub struct ManagerSnapshot {
   pub remote_control_sync_allowed: bool,
   #[serde(default)]
   pub cloud_account: crate::storage::CloudAccountSnapshot,
+  /// Metadata only; cookie values never enter the snapshot.
+  #[serde(default)]
+  pub pending_cookie_snapshots: Vec<crate::sync_bundle::PendingCookieSnapshotMeta>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -561,6 +564,10 @@ pub(crate) struct InnerState {
   keepalive_last_probe_ms: HashMap<AccountKey, u64>,
   cookie_identity_hints: HashMap<AccountKey, String>,
   recent_synced_cookie_keys: HashMap<AccountKey, u64>,
+  /// Session-cookie snapshots received via sync, parked for manual
+  /// restore. Persisted encrypted under app_data_dir; values stay out of
+  /// snapshots/logs/notices.
+  pending_cookie_snapshots: Vec<crate::sync_bundle::SessionCookieSnapshot>,
   cue_browser_waiting_uuid: Option<String>,
   hark_browser_waiting_uuid: Option<String>,
   dot_browser_waiting_uuid: Option<String>,
@@ -1507,6 +1514,10 @@ impl SessionManager {
     };
     #[cfg(not(desktop))]
     let slim_proxy_notice: Option<String> = None;
+    let pending_cookie_snapshots = cloud_sync::load_pending_cookie_snapshots(
+      &app_data_dir,
+      &loaded.store.settings.webdav.sync_passphrase,
+    );
 
     Self {
       #[cfg(desktop)]
@@ -1598,6 +1609,7 @@ impl SessionManager {
         keepalive_last_probe_ms: HashMap::new(),
         cookie_identity_hints: HashMap::new(),
         recent_synced_cookie_keys: HashMap::new(),
+        pending_cookie_snapshots,
         cue_browser_waiting_uuid: None,
         hark_browser_waiting_uuid: None,
         dot_browser_waiting_uuid: None,
@@ -2704,6 +2716,15 @@ impl SessionManager {
         .store
         .cloud_account
         .to_snapshot(crate::self_hosted_sync::official_server_url().as_deref()),
+      pending_cookie_snapshots: locked
+        .pending_cookie_snapshots
+        .iter()
+        .map(|s| crate::sync_bundle::PendingCookieSnapshotMeta {
+          provider_id: s.provider_id.clone(),
+          uuid: s.uuid.clone(),
+          exported_at_ms: s.exported_at_ms,
+        })
+        .collect(),
       remote_hosts: if crate::extensions::is_remote_control_sync_allowed(
         &locked.store.settings.webdav.url,
       ) {
