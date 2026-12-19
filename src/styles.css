@@ -5197,6 +5197,58 @@ body,
   flex-shrink: 0;
 }
 
+.group-round-status-bar.compact {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.group-round-status-bar.compact .group-round-chips {
+  flex: 1 1 100%;
+  max-height: 96px;
+  overflow-y: auto;
+}
+
+.group-round-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.group-round-sum {
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(127, 127, 127, 0.1);
+}
+
+.group-round-sum.active {
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.1);
+}
+
+.group-round-sum.warn {
+  color: #d97706;
+}
+
+.group-round-sum.err {
+  color: #dc2626;
+}
+
+.group-round-caret {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
+}
+
 .group-status-pill.queued {
   background: rgba(100, 116, 139, 0.15);
   color: #475569;

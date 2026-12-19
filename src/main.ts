@@ -1671,6 +1671,7 @@ let directSearchOpen = false;
 let directSearchQuery = "";
 let groupSearchOpen = false;
 let groupSearchQuery = "";
+let groupRoundExpanded = false;
 const cueDirectDrafts: Record<string, string> = {};
 const directAttachedFiles: Record<string, DirectDraftAttachment[]> = {};
 
@@ -14717,6 +14718,28 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
     })
     .join("");
   const quickStop = renderGroupStopButtonHtml(group, true);
+  if (isMobilePlatform(state.platform)) {
+    const activeN = entries.filter((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued").length;
+    const warnN = entries.filter((m) => m.status === "waiting_approval" || m.status === "needs_auth" || m.stageLabel === "已拦截空转").length;
+    const errN = entries.filter((m) => m.status === "error").length;
+    const doneN = entries.length - activeN - warnN - errN;
+    const parts = [
+      activeN > 0 ? `<span class="group-round-sum active">${escapeHtml(t("{0} 进行中", activeN))}</span>` : "",
+      warnN > 0 ? `<span class="group-round-sum warn">${escapeHtml(t("{0} 待确认", warnN))}</span>` : "",
+      errN > 0 ? `<span class="group-round-sum err">${escapeHtml(t("{0} 受阻", errN))}</span>` : "",
+    ].join("");
+    return `
+    <div class="group-round-status-bar compact${groupRoundExpanded ? " expanded" : ""}">
+      <button class="group-round-toggle" type="button" aria-expanded="${groupRoundExpanded ? "true" : "false"}">
+        <span class="group-round-label">${tHtml("本轮")} ${doneN}/${entries.length}</span>
+        ${parts}
+        <span class="group-round-caret">${groupRoundExpanded ? "▴" : "▾"}</span>
+      </button>
+      ${quickStop ? `<div class="group-round-ops">${quickStop}</div>` : ""}
+      ${groupRoundExpanded ? `<div class="group-round-chips">${chipsHtml}${overflow > 0 ? `<span class="group-round-more">+${overflow}</span>` : ""}</div>` : ""}
+    </div>
+  `;
+  }
   return `
     <div class="group-round-status-bar">
       <span class="group-round-label">${tHtml("本轮状态")}</span>
@@ -26975,6 +26998,13 @@ async function bootstrap(): Promise<void> {
 
   document.addEventListener("click", (ev) => {
     const target = ev.target as HTMLElement | null;
+    if (target?.closest(".group-round-toggle")) {
+      groupRoundExpanded = !groupRoundExpanded;
+      const liveSlot = document.querySelector<HTMLElement>("#group-live-status-slot");
+      const grp = snapshot?.groupChats.find((g) => g.id === snapshot?.activeGroupId);
+      if (liveSlot && snapshot && grp) liveSlot.innerHTML = renderGroupLiveStatusSlotHtml(snapshot, grp);
+      return;
+    }
     const historyButton = target?.closest<HTMLButtonElement>("button[data-history-owner]");
     if (historyButton) {
       void loadHistory(historyButton);
