@@ -2872,7 +2872,7 @@ function saveStringSetStorage(key: string, values: Set<string>): void {
   }
 }
 
-const CHAT_PLATFORM_FILTER_KEY = "maam_chat_platform_filter_v1";
+const CHAT_PLATFORM_FILTER_KEY = "maam_chat_platform_filter_v2";
 const CHAT_FILTER_PREFS_STORAGE_KEY = "maam_chat_filter_prefs_v1";
 type ChatFilterPrefs = {
   order: string[];
@@ -2880,9 +2880,11 @@ type ChatFilterPrefs = {
 };
 let chatPlatformFilter: string = (() => {
   try {
-    return localStorage.getItem(CHAT_PLATFORM_FILTER_KEY) || "all";
+    // Default to the group tab; resolveEffectiveChatFilter falls back to
+    // "all" when there are no group chats. Manual tab choices persist.
+    return localStorage.getItem(CHAT_PLATFORM_FILTER_KEY) || "group";
   } catch {
-    return "all";
+    return "group";
   }
 })();
 let chatFilterPrefs: ChatFilterPrefs = (() => {
@@ -2892,10 +2894,14 @@ let chatFilterPrefs: ChatFilterPrefs = (() => {
     const parsed = JSON.parse(raw) as Partial<ChatFilterPrefs> | null;
     return {
       order: Array.isArray(parsed?.order)
-        ? parsed.order.filter((x): x is string => typeof x === "string" && x !== "all")
+        ? parsed.order.filter(
+          (x): x is string => typeof x === "string" && x !== "all" && x !== "group"
+        )
         : [],
       hidden: Array.isArray(parsed?.hidden)
-        ? parsed.hidden.filter((x): x is string => typeof x === "string" && x !== "all")
+        ? parsed.hidden.filter(
+          (x): x is string => typeof x === "string" && x !== "all" && x !== "group"
+        )
         : [],
     };
   } catch {
@@ -2906,8 +2912,8 @@ let lastChatFilterBarScrollLeft = 0;
 
 function saveChatFilterPrefs(next: ChatFilterPrefs): void {
   chatFilterPrefs = {
-    order: next.order.filter((x) => x !== "all"),
-    hidden: next.hidden.filter((x) => x !== "all"),
+    order: next.order.filter((x) => x !== "all" && x !== "group"),
+    hidden: next.hidden.filter((x) => x !== "all" && x !== "group"),
   };
   try {
     localStorage.setItem(CHAT_FILTER_PREFS_STORAGE_KEY, JSON.stringify(chatFilterPrefs));
@@ -4488,9 +4494,7 @@ type ChatFilterPill = {
 };
 
 function buildDefaultChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] {
-  const pills: ChatFilterPill[] = [
-    { id: "all", label: t("全部"), count: 0, hasUnread: false, hasAlert: false },
-  ];
+  const pills: ChatFilterPill[] = [];
   if (state.groupChats.length > 0) {
     pills.push({
       id: "group",
@@ -4500,6 +4504,7 @@ function buildDefaultChatPlatformFilterPills(state: ManagerSnapshot): ChatFilter
       hasAlert: state.groupChats.some((g) => groupHasNeedsAuth(g)),
     });
   }
+  pills.push({ id: "all", label: t("全部"), count: 0, hasUnread: false, hasAlert: false });
   const byProvider = new Map<string, AccountRecord[]>();
   for (const acc of state.accounts) {
     const arr = byProvider.get(acc.providerId);
@@ -4539,8 +4544,10 @@ function buildDefaultChatPlatformFilterPills(state: ManagerSnapshot): ChatFilter
 function buildAllChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] {
   const defaults = buildDefaultChatPlatformFilterPills(state);
   if (chatFilterPrefs.order.length === 0) return defaults;
-  const allPill = defaults[0];
-  const rest = defaults.slice(1);
+  // "group" and "all" are pinned to the front (in that order); only the
+  // remaining platform tabs follow the user's custom order.
+  const fixed = defaults.filter((p) => p.id === "group" || p.id === "all");
+  const rest = defaults.filter((p) => p.id !== "group" && p.id !== "all");
   const rankMap = new Map<string, number>();
   chatFilterPrefs.order.forEach((id, idx) => {
     if (!rankMap.has(id)) rankMap.set(id, idx);
@@ -4553,19 +4560,20 @@ function buildAllChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill
     if (rb !== undefined) return 1;
     return 0;
   });
-  return [allPill, ...sorted];
+  return [...fixed, ...sorted];
 }
 
 function buildChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] {
   const hiddenSet = new Set(chatFilterPrefs.hidden);
   return buildAllChatPlatformFilterPills(state).filter(
-    (p) => p.id === "all" || !hiddenSet.has(p.id)
+    (p) => p.id === "all" || p.id === "group" || !hiddenSet.has(p.id)
   );
 }
 
 function resolveEffectiveChatFilter(pills: ChatFilterPill[]): string {
-  if (isUnsupportedProviderId(chatPlatformFilter, snapshot)) return "all";
-  return pills.some((p) => p.id === chatPlatformFilter) ? chatPlatformFilter : "all";
+  const fallback = pills.some((p) => p.id === "group") ? "group" : "all";
+  if (isUnsupportedProviderId(chatPlatformFilter, snapshot)) return fallback;
+  return pills.some((p) => p.id === chatPlatformFilter) ? chatPlatformFilter : fallback;
 }
 
 function matchesChatFilterForHit(hit: GlobalSearchHit, filter: string): boolean {
@@ -4579,7 +4587,7 @@ function matchesChatFilterForHit(hit: GlobalSearchHit, filter: string): boolean 
 
 function renderChatPlatformFilterBar(state: ManagerSnapshot, variant: "desktop" | "mobile"): string {
   const allPills = buildAllChatPlatformFilterPills(state);
-  if (allPills.length <= 2) return "";
+  if (allPills.length <= 1) return "";
   const rawPills = buildChatPlatformFilterPills(state);
   const pills = variant === "mobile" ? rawPills.filter((p) => !isUnsupportedProviderId(p.id, state)) : rawPills;
   const activeId = resolveEffectiveChatFilter(pills);
@@ -4662,14 +4670,14 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       timeMs: lastTs,
       activityMs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
+        <div class="wx-chat-row wx-chat-card ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : needsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(g.name)}</span>
+              <span class="wx-chat-name" title="${escapeHtml(g.name)}">${escapeHtml(g.name)}</span>
               <span class="wx-brand-tag group">${tHtml("群({0})", g.members.length)}</span>
               <span class="wx-chat-time">${escapeHtml(formatShortTime(lastTs))}</span>
             </div>
@@ -4736,7 +4744,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       timeMs,
       activityMs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
+        <div class="wx-chat-row wx-chat-card ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
@@ -4747,7 +4755,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+              <span class="wx-chat-name" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
@@ -4802,7 +4810,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       timeMs,
       activityMs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
+        <div class="wx-chat-row wx-chat-card ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
           <div class="wx-chat-avatar wx-ext-avatar">
             <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
             ${active ? `<span class="wx-online-pip"></span>` : ""}
@@ -4810,7 +4818,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
+              <span class="wx-chat-name" title="${escapeHtml(ext.name)}">${escapeHtml(ext.name)}</span>
               <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
               ${renderExternalAgentLocationBadges(state, ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
@@ -4881,7 +4889,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     `;
   }
 
-  return `<div class="wx-chat-list">${entries.map((e) => e.html).join("")}${hitsHtml}</div>`;
+  return `<div class="wx-chat-list wx-chat-grid">${entries.map((e) => e.html).join("")}${hitsHtml}</div>`;
 }
 
 function renderDesktopContactsTab(
@@ -10234,7 +10242,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "chat-filter-config") {
     const cfModal = modal;
-    const allItems = buildAllChatPlatformFilterPills(state).filter((p) => p.id !== "all");
+    const allItems = buildAllChatPlatformFilterPills(state).filter(
+      (p) => p.id !== "all" && p.id !== "group"
+    );
     const byId = new Map(allItems.map((p) => [p.id, p]));
     const hiddenSet = new Set(cfModal.hiddenDraft);
     const orderedIds = [
@@ -10264,7 +10274,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card filter-cfg-modal-card">
           <div class="modal-title">${tHtml("自定义顶部筛选标签")}</div>
-          <div class="modal-desc">${tHtml("勾选要显示的平台或分组，使用上下按钮调整先后顺序（「全部」固定在首位）。")}</div>
+          <div class="modal-desc">${tHtml("勾选要显示的平台或分组，使用上下按钮调整先后顺序（「群聊」「全部」固定在最前面）。")}</div>
           <div class="filter-cfg-list">${rowsHtml}</div>
           <div class="modal-footer brain-footer">
             <div class="brain-footer-left">
@@ -11885,14 +11895,14 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       timeMs: lastMsg?.createdAtMs ?? g.createdAtMs,
       activityMs,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
+        <div class="wx-chat-row wx-mob-chat-row wx-chat-card ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : hasNeedsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(g.name)}</span>
+              <span class="wx-chat-name" title="${escapeHtml(g.name)}">${escapeHtml(g.name)}</span>
               <span class="wx-brand-tag group">${tHtml("群({0})", g.members.length)}</span>
               ${isStreaming ? `<span class="loading-status-badge">${tHtml("回复中")}</span>` : ""}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
@@ -11967,7 +11977,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       timeMs: lastMsg?.createdAtMs ?? acc.createdAtMs,
       activityMs,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
+        <div class="wx-chat-row wx-mob-chat-row wx-chat-card ${active ? "active" : ""} ${pinned ? "pinned" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
@@ -11978,7 +11988,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+              <span class="wx-chat-name" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
@@ -12036,14 +12046,14 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       timeMs: lastMsg?.createdAtMs ?? ext.createdAtMs,
       activityMs,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${pinned ? "pinned" : ""}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
+        <div class="wx-chat-row wx-mob-chat-row wx-chat-card ${pinned ? "pinned" : ""}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
           <div class="wx-chat-avatar wx-ext-avatar">
             <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
             ${renderUnreadBadgeHtml(unread)}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
+              <span class="wx-chat-name" title="${escapeHtml(ext.name)}">${escapeHtml(ext.name)}</span>
               <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
               ${renderExternalAgentLocationBadges(state, ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
@@ -12121,7 +12131,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           </div>
         </div>
       `
-      : `<div class="im-chat-list wx-mob-chat-list">${entries.map((e) => e.html).join("")}${mobHitsHtml}</div>`;
+      : `<div class="im-chat-list wx-mob-chat-list wx-chat-grid wx-chat-grid-mobile">${entries.map((e) => e.html).join("")}${mobHitsHtml}</div>`;
 
   return `
     <div class="mobile-im-header wx-mob-header">
@@ -17192,7 +17202,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#chat-filter-config-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     const orderDraft = buildAllChatPlatformFilterPills(state)
-      .filter((p) => p.id !== "all")
+      .filter((p) => p.id !== "all" && p.id !== "group")
       .map((p) => p.id);
     const hiddenDraft = chatFilterPrefs.hidden.filter((id) => orderDraft.includes(id));
     void setModal({
@@ -17234,7 +17244,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#chat-filter-reset-btn")?.addEventListener("click", () => {
     if (modal.kind !== "chat-filter-config") return;
     modal.orderDraft = buildDefaultChatPlatformFilterPills(state)
-      .filter((p) => p.id !== "all")
+      .filter((p) => p.id !== "all" && p.id !== "group")
       .map((p) => p.id);
     modal.hiddenDraft = [];
     rerenderPreservingScroll();
@@ -17246,8 +17256,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       order: modal.orderDraft,
       hidden: modal.hiddenDraft,
     });
-    if (chatPlatformFilter !== "all" && chatFilterPrefs.hidden.includes(chatPlatformFilter)) {
-      setChatPlatformFilter("all");
+    if (
+      chatPlatformFilter !== "all" &&
+      chatPlatformFilter !== "group" &&
+      chatFilterPrefs.hidden.includes(chatPlatformFilter)
+    ) {
+      setChatPlatformFilter(state.groupChats.length > 0 ? "group" : "all");
     }
     await setModal({ kind: "none" });
     showInlineNotice(t("已保存筛选栏设置"));
@@ -17497,7 +17511,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       ev.preventDefault();
       if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
       const rect = row.getBoundingClientRect();
-      const insertBefore = ev.clientY < rect.top + rect.height / 2;
+      const insertBefore = row.closest(".wx-chat-grid")
+        ? ev.clientX < rect.left + rect.width / 2
+        : ev.clientY < rect.top + rect.height / 2;
       row.classList.toggle("drag-over-top", insertBefore);
       row.classList.toggle("drag-over-bottom", !insertBefore);
     });
