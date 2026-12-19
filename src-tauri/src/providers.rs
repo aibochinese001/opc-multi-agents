@@ -43,6 +43,18 @@ impl ProviderId {
     Self("today".to_string())
   }
 
+  pub fn yuanbao() -> Self {
+    Self("yuanbao".to_string())
+  }
+
+  pub fn qianwen() -> Self {
+    Self("qianwen".to_string())
+  }
+
+  pub fn manus() -> Self {
+    Self("manus".to_string())
+  }
+
   pub fn api() -> Self {
     Self("api".to_string())
   }
@@ -101,7 +113,7 @@ impl ProviderId {
     matches!(
       self.as_str(),
       "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "instinct" | "grok" | "lightvela"
-      | "lingguang" | "today"
+      | "lingguang" | "today" | "yuanbao" | "qianwen" | "manus"
     )
   }
 
@@ -500,6 +512,98 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         is_custom: false,
       },
       allowed_hosts: vec!["todayai.cn".to_string(), "today.ai".to_string()],
+    },
+    // Yuanbao (Tencent): web chat at yuanbao.tencent.com, WeChat/QQ
+    // login. WebView-isolated like LightVela.
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::yuanbao(),
+        name: "元宝 · 腾讯".to_string(),
+        short_name: "元宝".to_string(),
+        enabled: true,
+        status_text: "网页隔离".to_string(),
+        entry_url: "https://yuanbao.tencent.com/".to_string(),
+        homepage_url: "https://yuanbao.tencent.com/".to_string(),
+        callback_origins: vec!["https://yuanbao.tencent.com".to_string()],
+        verified_methods: vec![
+          "wechat".to_string(),
+          "qq".to_string(),
+          "cookie".to_string(),
+        ],
+        is_custom: false,
+      },
+      allowed_hosts: vec![
+        "yuanbao.tencent.com".to_string(),
+        "tencent.com".to_string(),
+        "qq.com".to_string(),
+        "gtimg.com".to_string(),
+        "qpic.cn".to_string(),
+      ],
+    },
+    // Qianwen (Alibaba): current web entry is qianwen.com (the old
+    // tongyi.aliyun.com now redirects to an Aliyun promo page).
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::qianwen(),
+        name: "千问 · 阿里".to_string(),
+        short_name: "千问".to_string(),
+        enabled: true,
+        status_text: "网页隔离".to_string(),
+        entry_url: "https://www.qianwen.com/".to_string(),
+        homepage_url: "https://www.qianwen.com/".to_string(),
+        callback_origins: vec![
+          "https://www.qianwen.com".to_string(),
+          "https://qianwen.com".to_string(),
+        ],
+        verified_methods: vec![
+          "phone".to_string(),
+          "wechat".to_string(),
+          "cookie".to_string(),
+        ],
+        is_custom: false,
+      },
+      allowed_hosts: vec![
+        "qianwen.com".to_string(),
+        "tongyi.com".to_string(),
+        "alicdn.com".to_string(),
+        "aliyun.com".to_string(),
+        "taobao.com".to_string(),
+        "alipay.com".to_string(),
+      ],
+    },
+    // Manus: standalone task agent at manus.im, separate from Cue.
+    // Login page offers email / Google / Apple (same account system
+    // as Cue, but the Cue token probe stays cue.im-only).
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::manus(),
+        name: "Manus".to_string(),
+        short_name: "Manus".to_string(),
+        enabled: true,
+        status_text: "网页隔离".to_string(),
+        entry_url: "https://manus.im/login".to_string(),
+        homepage_url: "https://manus.im/".to_string(),
+        callback_origins: vec![
+          "https://manus.im".to_string(),
+          "https://www.manus.im".to_string(),
+        ],
+        verified_methods: vec![
+          "email".to_string(),
+          "google".to_string(),
+          "apple".to_string(),
+          "cookie".to_string(),
+        ],
+        is_custom: false,
+      },
+      allowed_hosts: vec![
+        "manus.im".to_string(),
+        "api.manus.im".to_string(),
+        "manuscdn.com".to_string(),
+        "manus.space".to_string(),
+        "accounts.google.com".to_string(),
+        "appleid.apple.com".to_string(),
+        "idmsa.apple.com".to_string(),
+      ],
     },
   ]
 }
