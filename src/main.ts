@@ -8252,6 +8252,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
           <div class="modal-title">${title}</div>
+          ${creating && targetProviderId === "cue" && isMobilePlatform(state.platform) ? `<div class="cookie-detail-box warn cue-mobile-add-hint" role="note">${tHtml("Cue 请在电脑端添加登录，添加后移动端可同步使用")}</div>` : ""}
           ${creating && hasProExtensions() ? `
             <div class="settings-tabs" role="tablist" style="margin-bottom:10px;">
               <button class="settings-tab-btn${!isBatch ? " active" : ""}" type="button" data-add-mode="single" ${saving ? "disabled" : ""}>${tHtml("单个创建")}</button>
@@ -9581,7 +9582,11 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
       ${enabledProviders
         .map((p) => {
           const unsupported = isUnsupportedProvider(p);
-          return `<button class="mobile-quick-item ${unsupported ? "is-unsupported" : ""}" data-quick-add-provider="${escapeHtml(p.id)}" ${unsupported ? `title="${tHtml("暂未支持")}" disabled aria-disabled="true"` : ""} type="button">${renderProviderLogo(p, "mobile-quick-logo")}<span>${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</span></button>`;
+          const cueMobileHint =
+            p.id === "cue" && isMobilePlatform(state.platform)
+              ? `<span class="mobile-quick-item-hint">${tHtml("Cue 请在电脑端添加登录，添加后移动端可同步使用")}</span>`
+              : "";
+          return `<button class="mobile-quick-item ${unsupported ? "is-unsupported" : ""}" data-quick-add-provider="${escapeHtml(p.id)}" ${unsupported ? `title="${tHtml("暂未支持")}" disabled aria-disabled="true"` : ""} type="button">${renderProviderLogo(p, "mobile-quick-logo")}<span class="mobile-quick-item-label"><span>${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</span>${cueMobileHint}</span></button>`;
         })
         .join("")}
       
