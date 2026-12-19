@@ -60,6 +60,7 @@ export const english = {
   "导航": "Nav",
   "列表": "List",
   "新增 {0} 账号": "Add {0} account",
+  "Cue 请在电脑端添加登录，添加后移动端可同步使用": "Add Cue on desktop; it will sync to mobile for use",
   "发起多 AI 群聊": "Start a multi-AI chat",
   "添加自定义 AI 站点": "Add a custom AI site",
   "管理 API / CLI 成员": "Manage API / CLI agents",
