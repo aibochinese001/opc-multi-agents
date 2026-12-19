@@ -2088,10 +2088,25 @@ pub fn collect_active_pool_nodes_for_accounts<'a>(
   pool: &'a ProxyPool,
   accounts: &[crate::storage::AccountRecord],
 ) -> Vec<&'a SubscriptionNode> {
+  // Perf (desktop only; mobile behaviour unchanged): 8 active nodes per
+  // pool is plenty for pinned accounts plus rotation/failover candidates;
+  // 64 mostly bought extra listeners and health-check fan-out. Pinned
+  // nodes are still always included first, even beyond the cap.
   #[cfg(desktop)]
-  const MAX_ACTIVE_NODES_PER_POOL: usize = 64;
+  const MAX_ACTIVE_NODES_PER_POOL: usize = 8;
   #[cfg(not(desktop))]
   const MAX_ACTIVE_NODES_PER_POOL: usize = 24;
+
+  // Desktop only: no account bound to this pool means nothing can route
+  // through its local nodes (relay uses a cloned outbound, node tests use
+  // temp processes), so don't activate any node at all.
+  #[cfg(desktop)]
+  if !accounts
+    .iter()
+    .any(|a| a.proxy_pool_id.as_deref() == Some(pool.id.as_str()))
+  {
+    return Vec::new();
+  }
 
   let pinned_ids: std::collections::HashSet<&str> = accounts
     .iter()
@@ -2157,6 +2172,7 @@ mod desktop_runtime {
 
   struct ManagedChild {
     config_hash: String,
+    base_config_hash: String,
     config_path: PathBuf,
     bin_path: PathBuf,
     ports: Vec<u16>,
@@ -2176,6 +2192,13 @@ mod desktop_runtime {
   static CHAINED_ACCOUNT_URLS: OnceLock<std::sync::RwLock<HashMap<String, Url>>> =
     OnceLock::new();
   static RELAY_LOCAL_URL: OnceLock<std::sync::RwLock<Option<Url>>> = OnceLock::new();
+  // Tail of the long-running sing-box child's stderr, drained by a thread so
+  // the pipe can never fill up and block the core on log writes.
+  static SINGBOX_STDERR_TAIL: OnceLock<Mutex<String>> = OnceLock::new();
+  // Cached physical-interface detection (PowerShell/netstat spawn) with TTL.
+  static BYPASS_IFACE_CACHE: OnceLock<Mutex<Option<(std::time::Instant, Option<String>)>>> =
+    OnceLock::new();
+  const BYPASS_IFACE_CACHE_TTL: Duration = Duration::from_secs(300);
 
   pub fn resolve_singbox_binary() -> Result<PathBuf, String> {
     #[cfg(windows)]
@@ -2266,11 +2289,45 @@ mod desktop_runtime {
       const CREATE_NO_WINDOW: u32 = 0x0800_0000;
       cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let child = cmd
+    let mut child = cmd
       .spawn()
       .map_err(|e| format!("启动 sing-box 内核失败: {e}"))?;
     #[cfg(windows)]
     crate::platform::assign_child_to_kill_on_close_job(&child);
+    // Drain stderr continuously (keeping only a small tail for startup-error
+    // diagnostics); an undrained pipe would eventually block sing-box.
+    if let Ok(mut tail) = SINGBOX_STDERR_TAIL
+      .get_or_init(|| Mutex::new(String::new()))
+      .lock()
+    {
+      tail.clear();
+    }
+    if let Some(mut err) = child.stderr.take() {
+      std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = [0u8; 4096];
+        loop {
+          match err.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+              let chunk = String::from_utf8_lossy(&buf[..n]);
+              if let Some(lock) = SINGBOX_STDERR_TAIL.get() {
+                if let Ok(mut tail) = lock.lock() {
+                  tail.push_str(&chunk);
+                  if tail.len() > 8192 {
+                    let cut = tail.len() - 8192;
+                    let cut = (cut..tail.len())
+                      .find(|i| tail.is_char_boundary(*i))
+                      .unwrap_or(tail.len());
+                    tail.drain(..cut);
+                  }
+                }
+              }
+            }
+          }
+        }
+      });
+    }
     Ok(child)
   }
 
@@ -2289,11 +2346,12 @@ mod desktop_runtime {
     }
     for _ in 0..25 {
       if let Ok(Some(status)) = child.try_wait() {
-        let mut stderr_msg = String::new();
-        if let Some(mut err) = child.stderr.take() {
-          use std::io::Read;
-          let _ = err.read_to_string(&mut stderr_msg);
-        }
+        // Give the stderr drain thread a moment to collect the final lines.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stderr_msg = SINGBOX_STDERR_TAIL
+          .get()
+          .and_then(|lock| lock.lock().ok().map(|tail| tail.clone()))
+          .unwrap_or_default();
         let detail = stderr_msg.trim();
         return Err(if detail.is_empty() {
           format!("sing-box 启动后异常退出 ({status})")
@@ -2600,7 +2658,37 @@ mod desktop_runtime {
     Ok(dir)
   }
 
+  fn bypass_iface_cache_fresh() -> bool {
+    BYPASS_IFACE_CACHE
+      .get()
+      .and_then(|lock| lock.lock().ok())
+      .and_then(|guard| guard.as_ref().map(|(at, _)| at.elapsed() < BYPASS_IFACE_CACHE_TTL))
+      .unwrap_or(false)
+  }
+
   fn detect_physical_bypass_interface() -> Option<String> {
+    // Perf: detection spawns PowerShell (Windows) / netstat (macOS); cache
+    // the result for a few minutes instead of paying it on every sync.
+    if let Some(lock) = BYPASS_IFACE_CACHE.get() {
+      if let Ok(guard) = lock.lock() {
+        if let Some((at, iface)) = guard.as_ref() {
+          if at.elapsed() < BYPASS_IFACE_CACHE_TTL {
+            return iface.clone();
+          }
+        }
+      }
+    }
+    let iface = detect_physical_bypass_interface_uncached();
+    if let Ok(mut guard) = BYPASS_IFACE_CACHE
+      .get_or_init(|| Mutex::new(None))
+      .lock()
+    {
+      *guard = Some((std::time::Instant::now(), iface.clone()));
+    }
+    iface
+  }
+
+  fn detect_physical_bypass_interface_uncached() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
       for family in ["inet", "inet6"] {
@@ -2726,17 +2814,15 @@ mod desktop_runtime {
 
     let any_bypass = flat_items.iter().any(|(_, _, bypass)| *bypass)
       || relay_spec.as_ref().is_some_and(|r| r.bypass_tun);
-    let bypass_iface = if any_bypass {
-      detect_physical_bypass_interface()
-    } else {
-      None
-    };
 
+    // Base hash covers everything except the bypass interface, so an
+    // unchanged config can early-exit before paying for interface
+    // detection (a PowerShell spawn on Windows). While the cached
+    // detection is fresh the interface is treated as unchanged; after the
+    // TTL we re-detect and fall through to the full-hash comparison.
     let mut hasher = Sha256::new();
     hasher.update(if relay.enable_ipv6 { b"v6:1\n" } else { b"v6:0\n" });
     hasher.update(if has_ipv4_route() { b"v4:1\n" } else { b"v4:0\n" });
-    hasher.update(bypass_iface.as_deref().unwrap_or("").as_bytes());
-    hasher.update(b"\n");
     for (pid, node, bypass) in &flat_items {
       hasher.update(pid.as_bytes());
       hasher.update(b"|");
@@ -2761,13 +2847,43 @@ mod desktop_runtime {
         hasher.update(b"\n");
       }
     }
-    let next_hash = format!("{:x}", hasher.finalize());
+    let base_hash = format!("{:x}", hasher.finalize());
+
+    {
+      let lock = CHILD_STATE.get_or_init(|| Mutex::new(None));
+      if let Ok(mut guard) = lock.lock() {
+        if let Some(ref mut existing) = *guard {
+          if existing.base_config_hash == base_hash
+            && matches!(existing.child.try_wait(), Ok(None))
+            && (!any_bypass || bypass_iface_cache_fresh())
+          {
+            return Ok(());
+          }
+        }
+      }
+    }
+
+    let bypass_iface = if any_bypass {
+      detect_physical_bypass_interface()
+    } else {
+      None
+    };
+    let next_hash = {
+      let mut hasher = Sha256::new();
+      hasher.update(base_hash.as_bytes());
+      hasher.update(b"|");
+      hasher.update(bypass_iface.as_deref().unwrap_or("").as_bytes());
+      format!("{:x}", hasher.finalize())
+    };
 
     {
       let lock = CHILD_STATE.get_or_init(|| Mutex::new(None));
       if let Ok(mut guard) = lock.lock() {
         if let Some(ref mut existing) = *guard {
           if existing.config_hash == next_hash && matches!(existing.child.try_wait(), Ok(None)) {
+            // Refresh the stored base hash so the early exit above keeps
+            // working after a TTL re-detection with the same interface.
+            existing.base_config_hash = base_hash.clone();
             return Ok(());
           }
         }
@@ -2941,6 +3057,7 @@ mod desktop_runtime {
       child_lock.lock().ok().and_then(|mut guard| {
         guard.replace(ManagedChild {
           config_hash: next_hash,
+          base_config_hash: base_hash,
           config_path: cfg_path,
           bin_path: bin,
           ports: all_ports,
@@ -3729,7 +3846,7 @@ default            192.168.1.1        UGScIg                en0
       active_cue_agent_uid: None,
     };
     let picked = super::collect_active_pool_nodes_for_accounts(&pool, &[acc]);
-    assert_eq!(picked.len(), 50);
+    assert_eq!(picked.len(), 8);
     assert!(picked.iter().any(|n| n.id == "node_45"));
     assert_eq!(picked[0].id, "node_45");
   }
