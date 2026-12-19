@@ -1981,7 +1981,9 @@ function makeSearchSnippet(content: string, queryLower: string): string {
 function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24): GlobalSearchHit[] {
   const q = rawQuery.trim().toLowerCase();
   if (!q) return [];
-  const hits: GlobalSearchHit[] = [];
+  // 先收集命中（不生成 snippet），排序截断后再只为最终 limit 条生成
+  // snippet，结果与逐条生成完全一致，纯优化，移动/桌面共享。
+  const hits: Array<Omit<GlobalSearchHit, "snippet"> & { content: string }> = [];
   const provMap = new Map(state.providers.map((p) => [p.id, p]));
   const accMap = new Map(state.accounts.map((a) => [`${a.providerId}:${a.uuid}`, a]));
   const extMap = new Map((state.externalAgents ?? []).map((e) => [e.id, e]));
@@ -1996,7 +1998,7 @@ function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24)
         msgId: m.id,
         title: g.name,
         badge: m.senderName || (m.role === "user" ? t("我") : t("群聊")),
-        snippet: makeSearchSnippet(m.content, q),
+        content: m.content,
         createdAtMs: m.createdAtMs,
       });
     }
@@ -2021,7 +2023,7 @@ function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24)
         msgId: m.id,
         title,
         badge,
-        snippet: makeSearchSnippet(m.content, q),
+        content: m.content,
         createdAtMs: m.createdAtMs,
       });
     }
@@ -2037,7 +2039,7 @@ function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24)
           msgId: m.id,
           title: `${title} · ${topic.title}`,
           badge,
-          snippet: makeSearchSnippet(m.content, q),
+          content: m.content,
           createdAtMs: m.createdAtMs,
         });
       }
@@ -2045,7 +2047,10 @@ function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24)
   }
 
   hits.sort((a, b) => b.createdAtMs - a.createdAtMs);
-  return hits.slice(0, limit);
+  return hits.slice(0, limit).map(({ content, ...hit }) => ({
+    ...hit,
+    snippet: makeSearchSnippet(content, q),
+  }));
 }
 
 function collectDashboardAlertItems(state: ManagerSnapshot): Array<{
@@ -2211,29 +2216,49 @@ const DEFAULT_APPEARANCE: AppearanceConfig = {
   performanceMode: false,
 };
 
+const IS_WINDOWS_UA =
+  typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+const PERF_MODE_MIGRATION_KEY = "maam_perf_mode_migrated_v1";
+
 function loadAppearanceConfig(): AppearanceConfig {
+  let config: AppearanceConfig = { ...DEFAULT_APPEARANCE };
   try {
     const raw = localStorage.getItem(APPEARANCE_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_APPEARANCE };
-    const parsed = JSON.parse(raw) as Partial<AppearanceConfig>;
-    const accent =
-      typeof parsed.accent === "string" && /^#[0-9a-fA-F]{6}$/.test(parsed.accent.trim())
-        ? parsed.accent.trim()
-        : DEFAULT_APPEARANCE.accent;
-    const density: AppearanceDensity = parsed.density === "compact" ? "compact" : "comfortable";
-    const glassBlurPx = Number.isFinite(Number(parsed.glassBlurPx))
-      ? Math.max(0, Math.min(60, Math.round(Number(parsed.glassBlurPx))))
-      : DEFAULT_APPEARANCE.glassBlurPx;
-    return {
-      accent,
-      density,
-      glassBlurPx,
-      reduceMotion: Boolean(parsed.reduceMotion),
-      performanceMode: Boolean(parsed.performanceMode),
-    };
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<AppearanceConfig>;
+      const accent =
+        typeof parsed.accent === "string" && /^#[0-9a-fA-F]{6}$/.test(parsed.accent.trim())
+          ? parsed.accent.trim()
+          : DEFAULT_APPEARANCE.accent;
+      const density: AppearanceDensity = parsed.density === "compact" ? "compact" : "comfortable";
+      const glassBlurPx = Number.isFinite(Number(parsed.glassBlurPx))
+        ? Math.max(0, Math.min(60, Math.round(Number(parsed.glassBlurPx))))
+        : DEFAULT_APPEARANCE.glassBlurPx;
+      config = {
+        accent,
+        density,
+        glassBlurPx,
+        reduceMotion: Boolean(parsed.reduceMotion),
+        performanceMode: Boolean(parsed.performanceMode),
+      };
+    }
   } catch {
-    return { ...DEFAULT_APPEARANCE };
+    config = { ...DEFAULT_APPEARANCE };
   }
+  // Windows 桌面默认性能模式：新用户直接开启；已有配置迁移开启一次，
+  // 之后用户手动关闭不会再被强制打开。移动端 UA 不触发，外观不动。
+  if (IS_WINDOWS_UA) {
+    try {
+      if (!localStorage.getItem(PERF_MODE_MIGRATION_KEY)) {
+        config = { ...config, performanceMode: true };
+        localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(config));
+        localStorage.setItem(PERF_MODE_MIGRATION_KEY, "1");
+      }
+    } catch {
+      config = { ...config, performanceMode: true };
+    }
+  }
+  return config;
 }
 
 let appearanceConfig: AppearanceConfig = loadAppearanceConfig();
@@ -2306,7 +2331,6 @@ let snapshot: ManagerSnapshot | null = null;
 let proLicenseStatus: ProLicenseStatusSnapshot | null = null;
 let proPluginAvailable = false;
 let accountAuthOpSeq = 0;
-let hoverPrewarmTimer: number | null = null;
 
 function sameSyncOrigin(a: string | undefined, b: string | undefined): boolean {
   const cleanA = (a || "").trim().replace(/\/+$/, "").toLowerCase();
@@ -2391,13 +2415,6 @@ function formatLastSeenTime(ms: number): string {
   if (diff < 3_600_000) return t("{0} 分钟前", Math.floor(diff / 60_000));
   if (diff < 86_400_000) return t("{0} 小时前", Math.floor(diff / 3_600_000));
   return t("{0} 天前", Math.floor(diff / 86_400_000));
-}
-
-function clearHoverPrewarmTimer(): void {
-  if (hoverPrewarmTimer !== null) {
-    window.clearTimeout(hoverPrewarmTimer);
-    hoverPrewarmTimer = null;
-  }
 }
 
 let modal: ModalMode = { kind: "none" };
@@ -3441,6 +3458,119 @@ let lastCompositionEndMs = 0;
 let pendingRenderAfterComposition = false;
 let pendingFullRenderAfterBlur = false;
 
+// --- 渲染节流（Windows 精简降耗）---
+// 后端快照事件可能一秒多次到达：合并到同一帧只全量渲染一次；
+// 窗口不可见时只保存最新快照，恢复可见时渲染一次。
+let pendingRenderWhileHidden = false;
+let scheduledSnapshotRenderRaf: number | null = null;
+
+// 所有渲染节流只作用于桌面平台；移动端保持原有直接渲染节奏。
+function isDesktopPerfGate(): boolean {
+  return Boolean(snapshot) && !isMobilePlatform(snapshot?.platform);
+}
+
+function cancelScheduledSnapshotRender(): void {
+  if (scheduledSnapshotRenderRaf !== null) {
+    cancelAnimationFrame(scheduledSnapshotRenderRaf);
+    scheduledSnapshotRenderRaf = null;
+  }
+}
+
+function scheduleSnapshotRender(): void {
+  if (!isDesktopPerfGate()) {
+    render();
+    restoreScrollPosition();
+    return;
+  }
+  if (document.hidden) {
+    pendingRenderWhileHidden = true;
+    return;
+  }
+  if (scheduledSnapshotRenderRaf !== null) return;
+  scheduledSnapshotRenderRaf = requestAnimationFrame(() => {
+    scheduledSnapshotRenderRaf = null;
+    if (document.hidden) {
+      pendingRenderWhileHidden = true;
+      return;
+    }
+    if (imeComposing) {
+      pendingRenderAfterComposition = true;
+      return;
+    }
+    render();
+    restoreScrollPosition();
+  });
+}
+
+// 流式回复 patch 节流：每条消息独立，80ms 内只渲染最新内容，
+// 最后一个 chunk 由定时器保证一定渲染。
+const STREAM_PATCH_THROTTLE_MS = 80;
+type StreamPatchState = {
+  lastMs: number;
+  timer: number | null;
+  run: (() => void) | null;
+};
+const streamPatchStates = new Map<string, StreamPatchState>();
+
+function scheduleStreamPatch(mapKey: string, run: () => void): void {
+  let state = streamPatchStates.get(mapKey);
+  if (!state) {
+    state = { lastMs: 0, timer: null, run: null };
+    streamPatchStates.set(mapKey, state);
+    if (streamPatchStates.size > 256) {
+      for (const [k, v] of streamPatchStates) {
+        if (v.timer === null && k !== mapKey) streamPatchStates.delete(k);
+        if (streamPatchStates.size <= 128) break;
+      }
+    }
+  }
+  const st = state;
+  st.run = run;
+  const wait = st.lastMs + STREAM_PATCH_THROTTLE_MS - Date.now();
+  if (wait <= 0) {
+    if (st.timer !== null) {
+      window.clearTimeout(st.timer);
+      st.timer = null;
+    }
+    st.lastMs = Date.now();
+    const r = st.run;
+    st.run = null;
+    r?.();
+    return;
+  }
+  if (st.timer === null) {
+    st.timer = window.setTimeout(() => {
+      st.timer = null;
+      st.lastMs = Date.now();
+      const r = st.run;
+      st.run = null;
+      r?.();
+    }, wait);
+  }
+}
+
+// 搜索输入防抖：停顿 150ms 后才全量扫描+渲染。
+const searchRenderTimers = new Map<string, number>();
+
+function cancelSearchRender(key: string): void {
+  const timer = searchRenderTimers.get(key);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    searchRenderTimers.delete(key);
+  }
+}
+
+function scheduleSearchRender(key: string): void {
+  cancelSearchRender(key);
+  searchRenderTimers.set(
+    key,
+    window.setTimeout(() => {
+      searchRenderTimers.delete(key);
+      rerenderPreservingScroll();
+    }, 150)
+  );
+}
+
 function isImeComposingKeyEvent(ev: KeyboardEvent): boolean {
   return (
     ev.isComposing ||
@@ -3968,7 +4098,7 @@ function renderGroupAvatarGrid(
       const meta = resolveMemberMeta(state, m);
       const avUrl = resolveAccountAvatarUrl(meta.acc);
       if (avUrl) {
-        return `<span class="wx-gg-cell"><img src="${escapeHtml(avUrl)}" alt="" /></span>`;
+        return `<span class="wx-gg-cell"><img loading="lazy" decoding="async" src="${escapeHtml(avUrl)}" alt="" /></span>`;
       }
       const ch = Array.from((meta.alias || "A").trim())[0] || "A";
       const pid = m.providerId;
@@ -4748,7 +4878,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
-              return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
+              return av ? `<img loading="lazy" decoding="async" src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
             })()}
             <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(presence)}
@@ -4983,7 +5113,7 @@ function renderDesktopContactsTab(
                                 <div class="wx-contact-avatar ${isAlertSub ? "warn" : ""}">
                                   ${(() => {
                                     const av = resolveAccountAvatarUrl(acc);
-                                    return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
+                                    return av ? `<img loading="lazy" decoding="async" src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
                                   })()}
                                   ${renderPresencePip(presence)}
                                 </div>
@@ -5226,7 +5356,7 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
                  <div class="wx-contact-row" data-provider-id="${escapeHtml(a.providerId)}" data-switch-uuid="${escapeHtml(a.uuid)}">
                    <div class="wx-contact-avatar">${(() => {
                      const av = resolveAccountAvatarUrl(a);
-                     return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" draggable="false" data-avatar-fallback="${escapeHtml(computeAvatarText(a))}" />` : `<span>${escapeHtml(computeAvatarText(a))}</span>`;
+                     return av ? `<img loading="lazy" decoding="async" src="${escapeHtml(av)}" alt="" class="wx-avatar-img" draggable="false" data-avatar-fallback="${escapeHtml(computeAvatarText(a))}" />` : `<span>${escapeHtml(computeAvatarText(a))}</span>`;
                    })()}</div>
                    <div class="wx-contact-meta">
                      <div class="wx-contact-name">${escapeHtml(a.alias)}</div>
@@ -5509,7 +5639,7 @@ function renderDesktopDetailDrawer(
                     <span class="wx-drawer-grid-avatar">
                       ${(() => {
                         const av = resolveAccountAvatarUrl(accRec);
-                        return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(ch.toUpperCase())}" />` : `<span>${escapeHtml(ch.toUpperCase())}</span>`;
+                        return av ? `<img loading="lazy" decoding="async" src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(ch.toUpperCase())}" />` : `<span>${escapeHtml(ch.toUpperCase())}</span>`;
                       })()}
                       ${mPresence ? renderPresencePip(mPresence) : ""}
                     </span>
@@ -6402,7 +6532,7 @@ function renderMemberAvatarNode(
   const cls = acc ? acc.providerId : "custom";
   const initial = Array.from((acc?.alias || fallbackName).trim())[0]?.toUpperCase() || "#";
   if (avUrl) {
-    return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><img src="${escapeHtml(avUrl)}" class="avatar-photo" alt="" draggable="false" data-avatar-fallback="${escapeHtml(initial)}" /></div>`;
+    return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><img loading="lazy" decoding="async" src="${escapeHtml(avUrl)}" class="avatar-photo" alt="" draggable="false" data-avatar-fallback="${escapeHtml(initial)}" /></div>`;
   }
   return `<div class="avatar ${cls} ${escapeHtml(extraClass)}">${escapeHtml(initial)}</div>`;
 }
@@ -7760,7 +7890,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       <div class="thanks-avatar-circle ${badgeCls}">
                         ${
                           item.avatarDataUrl
-                            ? `<img src="${escapeHtml(item.avatarDataUrl)}" alt="${escapeHtml(item.name)}" class="thanks-avatar-img" draggable="false" />`
+                            ? `<img loading="lazy" decoding="async" src="${escapeHtml(item.avatarDataUrl)}" alt="${escapeHtml(item.name)}" class="thanks-avatar-img" draggable="false" />`
                             : `<span>${escapeHtml(initial)}</span>`
                         }
                       </div>
@@ -9076,7 +9206,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${!creating && currentAcc ? `
             <div class="account-avatar-editor">
               <div class="account-avatar-preview avatar ${escapeHtml(currentAcc.providerId)}${previewAvatarUrl ? " has-photo" : ""}" aria-hidden="true">
-                ${previewAvatarUrl ? `<img src="${escapeHtml(previewAvatarUrl)}" class="avatar-photo" alt="" draggable="false" data-avatar-fallback="${escapeHtml(previewInitial)}" />` : `<span id="account-avatar-preview-initial">${escapeHtml(previewInitial)}</span>`}
+                ${previewAvatarUrl ? `<img loading="lazy" decoding="async" src="${escapeHtml(previewAvatarUrl)}" class="avatar-photo" alt="" draggable="false" data-avatar-fallback="${escapeHtml(previewInitial)}" />` : `<span id="account-avatar-preview-initial">${escapeHtml(previewInitial)}</span>`}
               </div>
               <div class="account-avatar-meta">
                 <div id="account-avatar-preview-name" class="account-avatar-name">${escapeHtml(previewName)}</div>
@@ -11729,7 +11859,7 @@ function renderAccountRowHtml(
 
   const resolvedAvatarUrl = resolveAccountAvatarUrl(acc);
   const avatarNodeHtml = resolvedAvatarUrl
-    ? `<div class="avatar has-photo"><img src="${escapeHtml(resolvedAvatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
+    ? `<div class="avatar has-photo"><img loading="lazy" decoding="async" src="${escapeHtml(resolvedAvatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
     : `<div class="${avatarClass}">${escapeHtml(avatarText)}</div>`;
 
   const showManualAliasHint =
@@ -11981,7 +12111,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
-              return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" draggable="false" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
+              return av ? `<img loading="lazy" decoding="async" src="${escapeHtml(av)}" alt="" class="wx-avatar-img" draggable="false" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
             })()}
             <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(presence)}
@@ -13357,7 +13487,7 @@ function renderNativeDirectStageCard(
     : acc.proxyUrl ?? "";
   const stageAvatarUrl = resolveAccountAvatarUrl(acc);
   const avatarHtml = stageAvatarUrl
-    ? `<img src="${escapeHtml(stageAvatarUrl)}" alt="" class="cue-stage-avatar-img" />`
+    ? `<img loading="lazy" decoding="async" src="${escapeHtml(stageAvatarUrl)}" alt="" class="cue-stage-avatar-img" />`
     : `<div class="stage-logo-tile">${renderProviderLogo(provider)}</div>`;
 
   const authBadge = isAuthed
@@ -13415,7 +13545,7 @@ function renderNativeDirectStageCard(
   if (isAuthed) {
     const headerAvatarUrl = resolveAccountAvatarUrl(acc);
     const headerAvatar = headerAvatarUrl
-      ? `<img src="${escapeHtml(headerAvatarUrl)}" alt="" class="cue-direct-avatar" />`
+      ? `<img loading="lazy" decoding="async" src="${escapeHtml(headerAvatarUrl)}" alt="" class="cue-direct-avatar" />`
       : `<div class="cue-direct-logo">${renderProviderLogo(provider)}</div>`;
     const cueQuotaLabel = acc.quotaDetail
       ? [
@@ -17270,10 +17400,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const desktopSearchInput = document.querySelector<HTMLInputElement>("#desktop-search-input");
   desktopSearchInput?.addEventListener("input", () => {
     desktopSearchQuery = desktopSearchInput.value;
-    rerenderPreservingScroll();
+    scheduleSearchRender("desktop-search");
   });
 
   document.querySelector("#desktop-search-clear")?.addEventListener("click", () => {
+    cancelSearchRender("desktop-search");
     desktopSearchQuery = "";
     rerenderPreservingScroll();
   });
@@ -18388,10 +18519,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector<HTMLInputElement>("#group-search-input")?.addEventListener("input", (ev) => {
     groupSearchQuery = (ev.currentTarget as HTMLInputElement).value;
-    rerenderPreservingScroll();
+    if (isDesktopPerfGate()) scheduleSearchRender("group-search");
+    else rerenderPreservingScroll();
   });
 
   document.querySelector("#group-search-clear-btn")?.addEventListener("click", () => {
+    cancelSearchRender("group-search");
     groupSearchOpen = false;
     groupSearchQuery = "";
     rerenderPreservingScroll();
@@ -21827,9 +21960,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
     document.querySelector<HTMLInputElement>("#direct-search-input")?.addEventListener("input", (ev) => {
       directSearchQuery = (ev.currentTarget as HTMLInputElement).value;
-      rerenderPreservingScroll();
+      if (isDesktopPerfGate()) scheduleSearchRender("direct-search");
+      else rerenderPreservingScroll();
     });
     document.querySelector("#direct-search-clear-btn")?.addEventListener("click", () => {
+      cancelSearchRender("direct-search");
       directSearchOpen = false;
       directSearchQuery = "";
       rerenderPreservingScroll();
@@ -22956,38 +23091,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         });
     });
 
-    row.addEventListener("mouseenter", () => {
-      clearHoverPrewarmTimer();
-      if (isMobilePlatform(state.platform) || modal.kind !== "none" || busy) return;
-      const uuid = row.dataset.switchUuid;
-      if (!uuid) return;
-      const targetPid = resolveElementProviderId(row, provider.id);
-      if (
-        targetPid === "cue" ||
-        targetPid === "xiaodou" ||
-        targetPid === "dot" ||
-        targetPid === "api" ||
-        targetPid === "cli"
-      ) {
-        return;
-      }
-      const acc = state.accounts.find((a) => a.providerId === targetPid && a.uuid === uuid);
-      if (!acc || acc.lightweightChat) return;
-      const isActive =
-        state.activeAccount?.providerId === targetPid && state.activeAccount?.uuid === uuid;
-      const isWarm = state.warmAccounts.some(
-        (w) => w.providerId === targetPid && w.uuid === uuid
-      );
-      if (isActive || isWarm) return;
-      hoverPrewarmTimer = window.setTimeout(() => {
-        hoverPrewarmTimer = null;
-        void invoke("prewarm_account", { providerId: targetPid, uuid }).catch(() => {});
-      }, 260);
-    });
-
-    row.addEventListener("mouseleave", clearHoverPrewarmTimer);
-    row.addEventListener("mousedown", clearHoverPrewarmTimer);
-
     row.addEventListener("click", async (ev) => {
       if (
         (ev.target as HTMLElement | null)?.closest(".reorder-stack, .mob-drag-handle, [data-desktop-pin-id]") ||
@@ -22995,7 +23098,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       ) {
         return;
       }
-      clearHoverPrewarmTimer();
       const uuid = row.dataset.switchUuid;
       if (!uuid) return;
       const targetPid = resolveElementProviderId(row, provider.id);
@@ -26885,17 +26987,50 @@ async function bootstrap(): Promise<void> {
       ?? chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
     if (!message || message.status !== "streaming") return;
     message.content = content;
-    const container = document.querySelector<HTMLElement>(`.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`);
-    if (!container) return;
-    const body = container.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(id)}"] .group-msg-text`);
-    if (!body || (group ? groupSearchQuery : directSearchQuery)) {
-      if (imeComposing) pendingRenderAfterComposition = true;
-      else rerenderPreservingScroll();
+    const desktopGate = isDesktopPerfGate();
+    if (desktopGate && document.hidden) {
+      pendingRenderWhileHidden = true;
       return;
     }
-    const atBottom = chatScrollStates[key]?.atBottom ?? true;
-    body.innerHTML = renderMessageTextWithMentions(content, group ? computeGroupMemberAliasesForRender(snapshot, group) : []);
-    if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
+    const container = document.querySelector<HTMLElement>(`.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`);
+    if (!container) return;
+    // 桌面 80ms 节流：高频 chunk 只渲染最新全文；搜索开启/DOM 不存在时
+    // 也不再每 chunk 整页重建，同样走节流。移动端保持每 chunk 渲染。
+    const patchStreamNow = (): void => {
+      if (desktopGate && document.hidden) {
+        pendingRenderWhileHidden = true;
+        return;
+      }
+      const liveContainer = document.querySelector<HTMLElement>(
+        `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
+      );
+      if (!liveContainer) return;
+      const body = liveContainer.querySelector<HTMLElement>(
+        `.group-msg[data-msg-id="${CSS.escape(id)}"] .group-msg-text`
+      );
+      if (!body || (group ? groupSearchQuery : directSearchQuery)) {
+        if (imeComposing) pendingRenderAfterComposition = true;
+        else rerenderPreservingScroll();
+        return;
+      }
+      const liveGroup =
+        group && snapshot
+          ? snapshot.groupChats.find((entry) => entry.id === group.id) ?? group
+          : undefined;
+      const atBottom = chatScrollStates[key]?.atBottom ?? true;
+      body.innerHTML = renderMessageTextWithMentions(
+        message.content,
+        liveGroup && snapshot ? computeGroupMemberAliasesForRender(snapshot, liveGroup) : []
+      );
+      if (atBottom) {
+        setChatScrollTopProgrammatically(liveContainer, liveContainer.scrollHeight, true);
+      }
+    };
+    if (desktopGate) {
+      scheduleStreamPatch(`${key}\n${id}`, patchStreamNow);
+    } else {
+      patchStreamNow();
+    }
   }, { target: "manager" });
 
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
@@ -26909,7 +27044,19 @@ async function bootstrap(): Promise<void> {
         pendingRenderAfterComposition = false;
       }
     }
+    if (!isMobilePlatform(nextSnapshot.platform) && document.hidden) {
+      // 桌面窗口不可见：只保存最新快照，恢复可见时渲染一次。移动端不走此路径。
+      cancelScheduledSnapshotRender();
+      snapshot = nextSnapshot;
+      syncViewModeFromSnapshot(snapshot);
+      if (snapshot.activeAccount || !snapshot.switchingAccount) {
+        optimisticSwitching = null;
+      }
+      pendingRenderWhileHidden = true;
+      return;
+    }
     if (shouldDeferStateChangedWhileModalOpen(prevSnapshot, nextSnapshot)) {
+      cancelScheduledSnapshotRender();
       snapshot = nextSnapshot;
       syncViewModeFromSnapshot(snapshot);
       if (snapshot.activeAccount || !snapshot.switchingAccount) {
@@ -26918,6 +27065,7 @@ async function bootstrap(): Promise<void> {
       return;
     }
     if (imeComposing) {
+      cancelScheduledSnapshotRender();
       snapshot = nextSnapshot;
       syncViewModeFromSnapshot(snapshot);
       if (snapshot.activeAccount || !snapshot.switchingAccount) {
@@ -26950,6 +27098,7 @@ async function bootstrap(): Promise<void> {
           )
         : null;
       if (groupMetaSame && nextGroup && msgContainer) {
+        cancelScheduledSnapshotRender();
         saveScrollPosition();
         snapshot = nextSnapshot;
         syncViewModeFromSnapshot(snapshot);
@@ -26981,6 +27130,7 @@ async function bootstrap(): Promise<void> {
     ) {
       const nextCtx = buildDesktopExtensionContext(nextSnapshot);
       if (getDesktopExtensions().some((ext) => ext.patchOnSnapshot?.(prevSnapshot, nextCtx))) {
+        cancelScheduledSnapshotRender();
         snapshot = nextSnapshot;
         syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
         syncViewModeFromSnapshot(snapshot);
@@ -26998,8 +27148,8 @@ async function bootstrap(): Promise<void> {
     if (snapshot.activeAccount || !snapshot.switchingAccount) {
       optimisticSwitching = null;
     }
-    render();
-    restoreScrollPosition();
+    // 合并同一帧内的多次快照事件，只全量渲染一次。
+    scheduleSnapshotRender();
   });
 
   await listen<DownloadNoticeEvent>("download-event", (event) => {
@@ -27663,7 +27813,12 @@ async function bootstrap(): Promise<void> {
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
-      if (clearUnreadForActiveSelection(snapshot)) {
+      const clearedUnread = clearUnreadForActiveSelection(snapshot);
+      if (pendingRenderWhileHidden) {
+        pendingRenderWhileHidden = false;
+        render();
+        restoreScrollPosition();
+      } else if (clearedUnread) {
         rerenderPreservingScroll();
       }
       void maybeAutoCheckForUpdates();
