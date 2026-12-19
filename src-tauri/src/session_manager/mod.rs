@@ -56,10 +56,15 @@ const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
 const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
 #[cfg(desktop)]
 // Slim desktop build: at most 3 group members drive a WebView at once
-// (was 6). Protocol-direct members are unaffected; extra WebView
-// members queue on this semaphore instead of spawning more WebView2
-// process groups.
+// (was 6). Extra WebView members queue on this semaphore instead of
+// spawning more WebView2 process groups. This is the inner gate; the
+// total turn gate below additionally caps protocol/external turns.
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 3;
+/// Desktop group-chat total turn gate: protocol + WebView + external member
+/// turns share this budget so a large group cannot saturate the PC with
+/// parallel streaming/polling/state updates. Mobile is ungated.
+#[cfg(desktop)]
+const GROUP_DESKTOP_MAX_CONCURRENT_TURNS: usize = 3;
 
 mod webview_scripts;
 use webview_scripts::*;
@@ -1099,6 +1104,8 @@ pub struct SessionManager {
   download_directory: std::sync::RwLock<Option<PathBuf>>,
   #[cfg(desktop)]
   group_worker_semaphore: Arc<tokio::sync::Semaphore>,
+  #[cfg(desktop)]
+  group_turn_gate: Arc<tokio::sync::Semaphore>,
   #[cfg(windows)]
   windows_cookie_read_semaphore: Arc<tokio::sync::Semaphore>,
   protocol_cookie_read_lock: tokio::sync::Mutex<()>,
@@ -1349,6 +1356,10 @@ impl SessionManager {
       download_directory: std::sync::RwLock::new(loaded.store.settings.download_directory.clone()),
       #[cfg(desktop)]
       group_worker_semaphore: Arc::new(tokio::sync::Semaphore::new(GROUP_MAX_CONCURRENT_WORKERS)),
+      #[cfg(desktop)]
+      group_turn_gate: Arc::new(tokio::sync::Semaphore::new(
+        GROUP_DESKTOP_MAX_CONCURRENT_TURNS,
+      )),
       #[cfg(windows)]
       windows_cookie_read_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
       protocol_cookie_read_lock: tokio::sync::Mutex::new(()),

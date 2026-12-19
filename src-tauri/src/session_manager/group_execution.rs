@@ -988,6 +988,52 @@ impl SessionManager {
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
   ) -> Option<String> {
+    // Desktop total-concurrency gate (3): wraps exactly one member turn
+    // (protocol, WebView and external alike; follow-up turns recurse via
+    // the inner fn and stay inside this permit). Callers never hold the
+    // gate while waiting for another member: parallel dispatch spawns per
+    // member, review runs serially, A2A hops and commander summary each
+    // enter here only for their own turn after the previous permit was
+    // released, so no hold-and-wait cycle exists. The per-account member
+    // lock is taken inside (gate -> member lock); a lock holder either
+    // already owns a permit or bypasses the gate (direct follow-ups), so
+    // gate waiters can never block the lock holder. Mobile is ungated.
+    #[cfg(desktop)]
+    let _turn_permit = {
+      let stop_ver = self.group_stop_version(group_id);
+      let acquire = Arc::clone(&self.group_turn_gate).acquire_owned();
+      tokio::pin!(acquire);
+      loop {
+        match tokio::time::timeout(std::time::Duration::from_millis(250), &mut acquire).await {
+          Ok(Ok(permit)) => break permit,
+          Ok(Err(_)) => return None,
+          Err(_) => {
+            // Still queued (message keeps its Queued status, shown as
+            // 候场中). Bail out promptly when the user stops the group
+            // instead of lingering in the queue.
+            if self.group_stop_version(group_id) != stop_ver {
+              return None;
+            }
+            let stopped = {
+              let locked = self.inner.lock().await;
+              locked
+                .store
+                .group_chats
+                .iter()
+                .find(|group| group.id == group_id)
+                .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+                .is_none_or(|message| {
+                  message.status == GroupReplyStatus::Error
+                    && message.error.as_deref() == Some("已手动停止接力")
+                })
+            };
+            if stopped {
+              return None;
+            }
+          }
+        }
+      }
+    };
     self
       .run_group_member_turn_inner(
         app,
