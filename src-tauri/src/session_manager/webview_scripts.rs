@@ -527,7 +527,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     if (location.protocol !== 'https:') return;
     if (window !== window.top) return;
     const initHost = (location.hostname || '').toLowerCase();
-    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai');
+    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn');
     const origFetch = window.fetch;
     const authCheck = window.__maamAuthCheck || {
       status: 'unknown',
@@ -2043,7 +2043,11 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       host === 'manus.im' || host.endsWith('.manus.im') ||
       host === 'doubao.com' || host.endsWith('.doubao.com') ||
       host === 'lightvela.com' || host.endsWith('.lightvela.com') ||
-      host === 'lightvela.ai' || host.endsWith('.lightvela.ai');
+      host === 'lightvela.ai' || host.endsWith('.lightvela.ai') ||
+      host === 'instinct.com' || host.endsWith('.instinct.com') ||
+      host === 'lingguang.com' || host.endsWith('.lingguang.com') ||
+      host === 'today.ai' || host.endsWith('.today.ai') ||
+      host === 'todayai.cn' || host.endsWith('.todayai.cn');
     const isMetaAccountCenter = host === 'accountscenter.meta.com';
     const isExternalLoginHost =
       host === 'meta.com' || host.endsWith('.meta.com') ||
@@ -2236,6 +2240,25 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         window.__maamAuthCheck.checkedAt = Date.now();
       }
     }
+    // Generic web providers (Instinct/LightVela/灵光/Today) have no
+    // session API to verify against: a complete page on the primary
+    // host, off the login path, with no visible login input and an
+    // account feature (logout/account/console text or an avatar)
+    // counts as authenticated. Marketing pages with only a 登录
+    // button have no account feature and stay loading/logged-out.
+    const isGenericWebHost =
+      host === 'instinct.com' || host.endsWith('.instinct.com') ||
+      host === 'lightvela.com' || host.endsWith('.lightvela.com') ||
+      host === 'lightvela.ai' || host.endsWith('.lightvela.ai') ||
+      host === 'lingguang.com' || host.endsWith('.lingguang.com') ||
+      host === 'today.ai' || host.endsWith('.today.ai') ||
+      host === 'todayai.cn' || host.endsWith('.todayai.cn');
+    const genericWebAuthed = isGenericWebHost &&
+      document.readyState === 'complete' &&
+      !hasVisibleLoginInput() &&
+      (['退出登录', '我的账号', '个人中心', '控制台', 'Log out', 'Sign out', 'My account']
+        .some((w) => getBodyText().includes(w)) ||
+       Boolean(document.querySelector('[class*="avatar" i] img, img[alt*="avatar" i], [data-testid*="avatar" i]')));
     if (!hasChatComposer) {
       const ac = window.__maamAuthCheck;
       if (ac && ac.status === 'invalid') {
@@ -2273,7 +2296,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         }
         return makePageError(isDegradedMuseSettings ? '登录态异常，请退出或清理重登' : '页面出错，请检查代理或清理重登');
       }
-      if (!/^\/(settings|profile|account)\b/.test(path) && (!ac || ac.status !== 'ok')) {
+      if (!/^\/(settings|profile|account)\b/.test(path) && (!ac || ac.status !== 'ok') && !genericWebAuthed) {
         return makeLoading();
       }
     }
