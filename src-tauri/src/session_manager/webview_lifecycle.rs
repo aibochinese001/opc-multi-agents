@@ -1610,11 +1610,11 @@ impl SessionManager {
           event.preventDefault();
           event.stopImmediatePropagation();
           const loginDomains = ['qq.com', 'tencent.com', 'alipay.com', 'taobao.com', 'accounts.google.com', 'appleid.apple.com', 'github.com', 'auth.alipay.com', 'open.weixin.qq.com', 'weixin.qq.com'];
-          if (loginDomains.some(domain => matches(host, domain))) {
+          if (loginDomains.some(domain => matches(host, domain))) {{
             window.open(url.href, '_blank');
-          } else {
+          }} else {{
             window.open(url.href, '_blank', 'noopener,noreferrer');
-          }
+          }}
         }}
         window.addEventListener('click', openExternal, true);
         window.addEventListener('auxclick', openExternal, true);
