@@ -2305,6 +2305,12 @@ function formatLastSeenTime(ms: number): string {
   return t("{0} 天前", Math.floor(diff / 86_400_000));
 }
 
+// Commercial server prefilled in the login/register form when no server
+// address has been saved yet; users can delete it and fill their own.
+const DEFAULT_COMMERCE_SERVER_URL = "https://ai.opcgrow.org";
+// Session draft of the server-address field: once the user edits or clears
+// it, reopening the account modal in this session must not refill it.
+let accountServerUrlSessionDraft: string | null = null;
 let modal: ModalMode = { kind: "none" };
 let modalReturnStack: ModalMode[] = [];
 let optimisticSwitching: AccountKey | null = null;
@@ -14258,7 +14264,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       snapshot?.officialServerUrl?.trim() ||
       (snapshot?.settings.webdav?.provider === "self_hosted"
         ? snapshot.settings.webdav.url?.trim() || ""
-        : "");
+        : "") ||
+      DEFAULT_COMMERCE_SERVER_URL;
     const nextModal: Extract<ModalMode, { kind: "account" }> = {
       kind: "account",
       authTab: "login",
@@ -14266,7 +14273,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       password: "",
       confirmPassword: "",
       inviteCode: "",
-      serverUrl: opts?.serverUrl || defaultUrl,
+      serverUrl: opts?.serverUrl || (accountServerUrlSessionDraft !== null ? accountServerUrlSessionDraft : defaultUrl),
       payView: Boolean(opts?.payView) || (snapshot ? isTrialExpiredAccount(snapshot) : false),
       payConfig: null,
       payMethod: "",
@@ -17298,6 +17305,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     document.querySelector<HTMLInputElement>("#account-server-url-input")?.addEventListener("input", (ev) => {
       if (modal.kind === "account") {
         modal.serverUrl = (ev.currentTarget as HTMLInputElement).value;
+        accountServerUrlSessionDraft = modal.serverUrl;
         modal.error = undefined;
       }
     });
