@@ -1060,6 +1060,110 @@ struct DesktopEmitThrottle {
   last_emit: Option<std::time::Instant>,
   pending: Option<ManagerSnapshot>,
   scheduled: bool,
+  // Delta-event state: last snapshot actually sent to the frontend, so the
+  // next emit only carries domains that changed (desktop only; mobile keeps
+  // full snapshots). A full calibration snapshot is forced periodically.
+  last_sent: Option<ManagerSnapshot>,
+  seq: u64,
+  since_full: u32,
+  last_full: Option<std::time::Instant>,
+}
+
+/// Build the desktop `manager-state-changed` payload: either a full snapshot
+/// wrapper or a delta carrying only changed top-level domains. Field
+/// comparison is typed PartialEq (no serialization of unchanged domains);
+/// only changed domains are serialized into the payload.
+#[cfg(desktop)]
+fn build_desktop_delta_payload(
+  throttle: &mut DesktopEmitThrottle,
+  snap: &ManagerSnapshot,
+) -> Option<serde_json::Value> {
+  const FULL_EVERY_EMITS: u32 = 200;
+  const FULL_EVERY_SECS: u64 = 60;
+  let force_full = throttle.last_sent.is_none()
+    || throttle.since_full >= FULL_EVERY_EMITS
+    || throttle
+      .last_full
+      .is_none_or(|t| t.elapsed().as_secs() >= FULL_EVERY_SECS);
+  throttle.seq += 1;
+  let seq = throttle.seq;
+  if force_full {
+    throttle.last_sent = Some(snap.clone());
+    throttle.since_full = 0;
+    throttle.last_full = Some(std::time::Instant::now());
+    return Some(serde_json::json!({
+      "__delta": false,
+      "seq": seq,
+      "snapshot": snap,
+    }));
+  }
+  let prev = throttle.last_sent.as_ref().expect("checked above");
+  let mut changed = serde_json::Map::new();
+  macro_rules! domain {
+    ($name:literal, $field:ident) => {
+      if prev.$field != snap.$field {
+        changed.insert(
+          $name.to_string(),
+          serde_json::to_value(&snap.$field).unwrap_or(serde_json::Value::Null),
+        );
+      }
+    };
+  }
+  // providers has no PartialEq; it is small and rarely changes.
+  if serde_json::to_value(&prev.providers).ok() != serde_json::to_value(&snap.providers).ok() {
+    changed.insert(
+      "providers".to_string(),
+      serde_json::to_value(&snap.providers).unwrap_or(serde_json::Value::Null),
+    );
+  }
+  domain!("accounts", accounts);
+  domain!("selectedProviderId", selected_provider_id);
+  domain!("activeAccount", active_account);
+  domain!("switchingAccount", switching_account);
+  domain!("warmAccounts", warm_accounts);
+  domain!("lastCommitted", last_committed);
+  domain!("pendingCleanup", pending_cleanup);
+  domain!("conflicts", conflicts);
+  domain!("notice", notice);
+  domain!("modalActive", modal_active);
+  domain!("settings", settings);
+  domain!("globalShortcutActive", global_shortcut_active);
+  domain!("globalShortcutError", global_shortcut_error);
+  domain!("groupChats", group_chats);
+  domain!("historyStarts", history_starts);
+  domain!("activeGroupId", active_group_id);
+  domain!("externalAgents", external_agents);
+  domain!("cueDirectChats", cue_direct_chats);
+  domain!("proxyPools", proxy_pools);
+  domain!("accountErrors", account_errors);
+  domain!("cueBrowserWaitingUuid", cue_browser_waiting_uuid);
+  domain!("harkBrowserWaitingUuid", hark_browser_waiting_uuid);
+  domain!("dotBrowserWaitingUuid", dot_browser_waiting_uuid);
+  domain!("dotOauthAuthorizeUrl", dot_oauth_authorize_url);
+  domain!("geminiBrowserWaitingUuid", gemini_browser_waiting_uuid);
+  domain!("officialRelayUrl", official_relay_url);
+  domain!("officialServerUrl", official_server_url);
+  domain!("protocolCaptureEnabled", protocol_capture_enabled);
+  domain!("customProviders", custom_providers);
+  domain!("promptTemplates", prompt_templates);
+  domain!("notes", notes);
+  domain!("selfHostedSyncStatus", self_hosted_sync_status);
+  domain!("localDeviceId", local_device_id);
+  domain!("localDeviceName", local_device_name);
+  domain!("remoteHosts", remote_hosts);
+  domain!("remoteControlSyncAllowed", remote_control_sync_allowed);
+  domain!("cloudAccount", cloud_account);
+  if changed.is_empty() {
+    return None;
+  }
+  throttle.last_sent = Some(snap.clone());
+  throttle.since_full += 1;
+  Some(serde_json::json!({
+    "__delta": true,
+    "seq": seq,
+    "platform": snap.platform,
+    "changed": changed,
+  }))
 }
 
 pub struct SessionManager {
@@ -2860,7 +2964,7 @@ impl SessionManager {
     {
       const COALESCE_MS: u64 = 150;
       let now = std::time::Instant::now();
-      let mut emit_now = false;
+      let mut emit_payload: Option<serde_json::Value> = None;
       let mut schedule_delay: Option<std::time::Duration> = None;
       {
         let mut throttle = self
@@ -2873,7 +2977,7 @@ impl SessionManager {
         if elapsed_ms.is_none_or(|ms| ms >= COALESCE_MS) {
           throttle.last_emit = Some(now);
           throttle.pending = None;
-          emit_now = true;
+          emit_payload = build_desktop_delta_payload(&mut throttle, snap);
         } else {
           throttle.pending = Some(snap.clone());
           if !throttle.scheduled {
@@ -2883,8 +2987,8 @@ impl SessionManager {
           }
         }
       }
-      if emit_now {
-        let _ = app.emit("manager-state-changed", snap);
+      if let Some(payload) = emit_payload {
+        let _ = app.emit("manager-state-changed", payload);
       }
       if let Some(delay) = schedule_delay {
         let throttle = Arc::clone(&self.emit_throttle);
@@ -2892,18 +2996,23 @@ impl SessionManager {
         tauri::async_runtime::spawn(async move {
           tokio::time::sleep(delay).await;
           loop {
-            let pending = {
+            let payload = {
               let mut guard = throttle.lock().unwrap_or_else(|e| e.into_inner());
               let pending = guard.pending.take();
-              if pending.is_some() {
-                guard.last_emit = Some(std::time::Instant::now());
-              } else {
-                guard.scheduled = false;
+              match pending {
+                Some(pending) => {
+                  guard.last_emit = Some(std::time::Instant::now());
+                  build_desktop_delta_payload(&mut guard, &pending)
+                }
+                None => {
+                  guard.scheduled = false;
+                  None
+                }
               }
-              pending
             };
-            let Some(pending) = pending else { break };
-            let _ = app.emit("manager-state-changed", &pending);
+            if let Some(payload) = payload {
+              let _ = app.emit("manager-state-changed", payload);
+            }
             // More state may have arrived while emitting; coalesce again
             // instead of bursting.
             let has_more = {

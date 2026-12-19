@@ -79,6 +79,7 @@ import type {
   CloudSyncTestResult,
   CloudAccountDevicesResponse,
   LanSyncShareInfo,
+  ManagerDeltaPayload,
   ManagerSnapshot,
   NotificationClickTarget,
 
@@ -1958,6 +1959,8 @@ systemDarkQuery.addEventListener("change", () => {
 
 const inFlightGroupApprovals = new Set<string>();
 let snapshotEventSeq = 0;
+// Desktop delta-event sequence tracking (see manager-state-changed handler).
+let lastDeltaSeq = 0;
 
 let snapshot: ManagerSnapshot | null = null;
 let proLicenseStatus: ProLicenseStatusSnapshot | null = null;
@@ -20083,10 +20086,43 @@ async function bootstrap(): Promise<void> {
     }
   }, { target: "manager" });
 
-  await listen<ManagerSnapshot>("manager-state-changed", (event) => {
+  await listen<ManagerSnapshot | ManagerDeltaPayload>("manager-state-changed", (event) => {
     snapshotEventSeq += 1;
     const prevSnapshot = snapshot;
-    const nextSnapshot = event.payload;
+    // Desktop delta events: merge changed domains into the current snapshot.
+    // Full wrappers and plain snapshots (mobile) pass through unchanged.
+    // A sequence gap means a delta was lost: recover with a full fetch.
+    let nextSnapshot: ManagerSnapshot;
+    const rawPayload = event.payload as ManagerDeltaPayload;
+    if (rawPayload && typeof rawPayload === "object" && "__delta" in rawPayload) {
+      if (rawPayload.__delta === false && rawPayload.snapshot) {
+        lastDeltaSeq = rawPayload.seq;
+        nextSnapshot = rawPayload.snapshot;
+      } else if (
+        rawPayload.__delta === true &&
+        snapshot &&
+        rawPayload.seq === lastDeltaSeq + 1 &&
+        rawPayload.changed
+      ) {
+        lastDeltaSeq = rawPayload.seq;
+        nextSnapshot = { ...snapshot, ...rawPayload.changed } as ManagerSnapshot;
+      } else {
+        void (async () => {
+          try {
+            const fresh = await invoke<ManagerSnapshot>("get_manager_state");
+            snapshot = fresh;
+            lastDeltaSeq = rawPayload.seq;
+            syncViewModeFromSnapshot(snapshot);
+            scheduleSnapshotRender();
+          } catch {
+            // Next periodic full calibration will resync.
+          }
+        })();
+        return;
+      }
+    } else {
+      nextSnapshot = event.payload as ManagerSnapshot;
+    }
     if (imeComposing) {
       const ae = document.activeElement;
       if (!ae || (ae.tagName !== "INPUT" && ae.tagName !== "TEXTAREA")) {
