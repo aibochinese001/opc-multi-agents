@@ -55,7 +55,11 @@ const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
 #[cfg(desktop)]
 const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
 #[cfg(desktop)]
-const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
+// Slim desktop build: at most 3 group members drive a WebView at once
+// (was 6). Protocol-direct members are unaffected; extra WebView
+// members queue on this semaphore instead of spawning more WebView2
+// process groups.
+const GROUP_MAX_CONCURRENT_WORKERS: usize = 3;
 
 mod webview_scripts;
 use webview_scripts::*;
@@ -3495,7 +3499,9 @@ impl SessionManager {
           .map(|(k, entry)| (k.clone(), entry.last_used_ms))
           .collect();
         candidates.sort_by_key(|(_, last_used)| *last_used);
-        let keep_recent = (max_warm / 2).clamp(2, 6).min(locked.warm_pool.len());
+        // Keep only the most recent page (warm pool is 2 in the slim
+        // build: current account + 1) instead of retaining 2-6.
+        let keep_recent = (max_warm / 2).clamp(1, 3).min(locked.warm_pool.len());
         for (victim, _) in candidates {
           if locked.warm_pool.len() <= keep_recent {
             break;
@@ -3531,7 +3537,7 @@ impl SessionManager {
               && entry.paint_ready
               && entry.popup_label.is_none()
               && entry.last_used_ms > 0
-              && now.saturating_sub(entry.last_used_ms) >= 180_000
+              && now.saturating_sub(entry.last_used_ms) >= 15_000
               && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
               && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
               && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
@@ -3606,6 +3612,98 @@ impl SessionManager {
           }
         }
       }
+    }
+  }
+
+  /// Immediately TrySuspend a group member's page after its turn ends
+  /// (Windows desktop only; no-op elsewhere). The page stays in the warm
+  /// pool and is resumed by the existing layout/in-flight path on the
+  /// next round, so group chat keeps working while idle WebView2
+  /// processes stop burning CPU right away instead of after 180s.
+  /// Never suspends the visible account page, extra/split webviews,
+  /// popup pages, members still in flight, or pages reporting busy
+  /// reply tracking.
+  #[cfg(desktop)]
+  pub(super) async fn suspend_warm_entry_after_group_turn(&self, app: &AppHandle, key: &AccountKey) {
+    #[cfg(windows)]
+    {
+      let candidate = {
+        let locked = self.inner.lock().await;
+        let needs_auth_members = Self::group_needs_auth_members(&locked);
+        locked.warm_pool.get(key).and_then(|entry| {
+          let eligible = !entry.suspended.load(Ordering::SeqCst)
+            && entry.paint_ready
+            && entry.popup_label.is_none()
+            && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(key)
+            && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == key)
+            && locked.in_flight_group_members.get(key).copied().unwrap_or(0) == 0
+            && !needs_auth_members.contains(key);
+          eligible.then(|| {
+            (
+              entry.webview_label.clone(),
+              entry.view_instance_id,
+              Arc::clone(&entry.suspended),
+            )
+          })
+        })
+      };
+      let Some((wv_label, vid, suspended_flag)) = candidate else {
+        return;
+      };
+      let Some(wv) = app.get_webview(&wv_label) else {
+        return;
+      };
+      let busy_check_js = r#"(() => {
+  try {
+    const busy = Boolean(
+      (window.__maamWebReplyTracker && window.__maamWebReplyTracker.pending) ||
+      (window.__maamGroupJobs && Object.keys(window.__maamGroupJobs).length > 0)
+    );
+    return JSON.stringify({ busy });
+  } catch (_) {
+    return '{"busy":false}';
+  }
+})()"#;
+      if let Some(val) = Self::eval_json_callback(&wv, busy_check_js).await {
+        if val.get("busy").and_then(|v| v.as_bool()).unwrap_or(false) {
+          return;
+        }
+      }
+      // Re-check under lock: the user may have switched to this account
+      // or a new round may have started while we probed the page.
+      let still_idle = |locked: &InnerState| {
+        locked.warm_pool.get(key).is_some_and(|entry| {
+          entry.view_instance_id == vid
+            && !entry.suspended.load(Ordering::SeqCst)
+            && entry.popup_label.is_none()
+            && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(key)
+            && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == key)
+            && locked.in_flight_group_members.get(key).copied().unwrap_or(0) == 0
+        })
+      };
+      {
+        let locked = self.inner.lock().await;
+        if !still_idle(&locked) {
+          return;
+        }
+        locked.invalidate_webview_layout_cache(&wv.label());
+      }
+      let _ = wv.hide();
+      if platform::try_suspend_windows_webview(&wv).await {
+        let switched_back = {
+          let locked = self.inner.lock().await;
+          !still_idle(&locked)
+        };
+        if switched_back {
+          platform::resume_windows_webview(&wv);
+        } else {
+          suspended_flag.store(true, Ordering::SeqCst);
+        }
+      }
+    }
+    #[cfg(not(windows))]
+    {
+      let _ = (app, key);
     }
   }
 
