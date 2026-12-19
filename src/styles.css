@@ -3577,6 +3577,102 @@ body,
   border-color: rgba(248, 113, 113, 0.35);
 }
 
+.session-expiry-badge {
+  flex-shrink: 0;
+  max-width: 100%;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.session-expiry-badge.warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: #b45309;
+}
+
+.session-expiry-badge.critical,
+.session-expiry-badge.expired {
+  background: var(--danger-soft);
+  border-color: #fecaca;
+  color: #dc2626;
+}
+
+:root[data-theme="dark"] .session-expiry-badge.warn {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.35);
+  color: #fcd34d;
+}
+
+:root[data-theme="dark"] .session-expiry-badge.critical,
+:root[data-theme="dark"] .session-expiry-badge.expired {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: #fca5a5;
+}
+
+.proxy-badge.keepalive-pill {
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #047857;
+}
+
+:root[data-theme="dark"] .proxy-badge.keepalive-pill {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(52, 211, 153, 0.35);
+  color: #6ee7b7;
+}
+
+.account-health-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #f8fafc;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-sub);
+}
+
+.account-health-title {
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.account-health-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.account-health-row > span {
+  flex-shrink: 0;
+}
+
+.account-health-row > strong {
+  min-width: 0;
+  text-align: right;
+  font-weight: 500;
+  color: var(--text-main);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+:root[data-theme="dark"] .account-health-box {
+  background: #131b2b;
+  border-color: var(--border-strong);
+}
+
 .rail-group-icon {
   position: relative;
   overflow: visible;
