@@ -185,7 +185,10 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
     SiteAdapterConfig {
       id: "cue".to_string(),
       name: "Cue".to_string(),
-      host_patterns: svec(&["cue.im", "*.cue.im", "manus.im", "*.manus.im"]),
+      host_patterns: svec(&[
+        "cue.im", "*.cue.im", "manus.im", "*.manus.im", "cue.cn", "*.cue.cn", "manus.cn",
+        "*.manus.cn",
+      ]),
       composer_selectors: svec(&[
         "textarea",
         "[contenteditable=\"true\"]",
@@ -650,7 +653,7 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
     SiteAdapterConfig {
       id: "grok".to_string(),
       name: "Grok Bot".to_string(),
-      host_patterns: svec(&["x.com", "*.x.com", "grok.com", "*.grok.com"]),
+      host_patterns: svec(&["x.com", "*.x.com", "twitter.com", "*.twitter.com", "grok.com", "*.grok.com"]),
       composer_selectors: svec(&[
         "textarea[placeholder*=\"Ask\"]",
         "textarea[placeholder*=\"message\" i]",
@@ -1094,7 +1097,32 @@ fn host_matches_pattern(host: &str, pattern: &str) -> bool {
 }
 
 pub fn resolve_adapter_for_host(app_data_dir: &Path, host: &str) -> SiteAdapterConfig {
+  resolve_adapter_for_provider_host(app_data_dir, "", host)
+}
+
+/// Provider-aware variant: some hosts are shared by two providers
+/// (manus.im serves both Cue and the standalone Manus provider, and the
+/// Cue adapter is listed first), so a host-only first match would make
+/// the Manus adapter unreachable and run Manus accounts with Cue's
+/// enter-submit/API patterns. Prefer the adapter whose id equals the
+/// account's provider when it also matches the host; otherwise fall
+/// back to the plain host match (custom sites, cross-domain landings).
+pub fn resolve_adapter_for_provider_host(
+  app_data_dir: &Path,
+  provider_id: &str,
+  host: &str,
+) -> SiteAdapterConfig {
   let adapters = load_effective_adapters(app_data_dir);
+  if !provider_id.is_empty() {
+    if let Some(adapter) = adapters.iter().find(|a| {
+      a.id == provider_id
+        && a.host_patterns
+          .iter()
+          .any(|pat| host_matches_pattern(host, pat))
+    }) {
+      return adapter.clone();
+    }
+  }
   for adapter in &adapters {
     if adapter.id == "generic" {
       continue;
@@ -1506,7 +1534,8 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
 #[cfg(test)]
 mod tests {
   use super::{
-    get_adapters_snapshot, reset_overrides, resolve_adapter_for_host, validate_and_save_overrides,
+    get_adapters_snapshot, reset_overrides, resolve_adapter_for_host,
+    resolve_adapter_for_provider_host, validate_and_save_overrides,
   };
   use std::fs;
   use uuid::Uuid;
@@ -1524,6 +1553,35 @@ mod tests {
     assert_eq!(resolve_adapter_for_host(&dir, "sub.muse.ai").id, "muse");
     assert_eq!(resolve_adapter_for_host(&dir, "app.hark.com").id, "hark");
     assert_eq!(resolve_adapter_for_host(&dir, "unknown.example.org").id, "generic");
+    // manus.im is shared: host-only resolution keeps Cue (listed
+    // first), provider-aware resolution disambiguates.
+    assert_eq!(resolve_adapter_for_host(&dir, "manus.im").id, "cue");
+    assert_eq!(
+      resolve_adapter_for_provider_host(&dir, "manus", "manus.im").id,
+      "manus"
+    );
+    assert_eq!(
+      resolve_adapter_for_provider_host(&dir, "cue", "manus.im").id,
+      "cue"
+    );
+    assert_eq!(
+      resolve_adapter_for_provider_host(&dir, "cue", "cue.cn").id,
+      "cue"
+    );
+    assert_eq!(
+      resolve_adapter_for_provider_host(&dir, "cue", "manus.cn").id,
+      "cue"
+    );
+    assert_eq!(
+      resolve_adapter_for_provider_host(&dir, "grok", "twitter.com").id,
+      "grok"
+    );
+    // Provider adapter that does not match the host falls back to the
+    // host match instead of forcing the provider's selectors.
+    assert_eq!(
+      resolve_adapter_for_provider_host(&dir, "manus", "cue.im").id,
+      "cue"
+    );
     let _ = fs::remove_dir_all(&dir);
   }
 

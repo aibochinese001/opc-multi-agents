@@ -590,7 +590,8 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
     },
     // Manus: standalone task agent at manus.im, separate from Cue.
     // Login page offers email / Google / Apple (same account system
-    // as Cue, but the Cue token probe stays cue.im-only).
+    // as Cue; the shared session_id/UserInfo probe also runs on
+    // manus.im, with the generic-web fallback on top).
     ProviderSpec {
       info: ProviderInfo {
         id: ProviderId::manus(),
