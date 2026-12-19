@@ -399,6 +399,14 @@ type ModalMode =
   | { kind: "delete-group"; group: GroupChatRecord }
   | { kind: "about" }
   | {
+      kind: "app-update";
+      latestVersion: string;
+      currentVersion: string;
+      downloadUrl: string;
+      changelog: string;
+      forceUpdate: boolean;
+    }
+  | {
       kind: "feedback";
       contactDraft: string;
       contentDraft: string;
@@ -2289,14 +2297,127 @@ function renderAboutSectionHtml(): string {
   `;
 }
 
-function renderAboutEntryHtml(btnId: string, feedbackBtnId: string): string {
-  return `<div class="about-entry-row"><button id="${btnId}" class="about-entry-btn" type="button">${tHtml("关于")}</button><button id="${feedbackBtnId}" class="about-entry-btn" type="button">${tHtml("意见反馈")}</button></div>`;
+function renderAboutEntryHtml(btnId: string, feedbackBtnId: string, checkUpdateBtnId: string): string {
+  return `<div class="about-entry-row"><button id="${btnId}" class="about-entry-btn" type="button">${tHtml("关于")}</button><button id="${feedbackBtnId}" class="about-entry-btn" type="button">${tHtml("意见反馈")}</button><button id="${checkUpdateBtnId}" class="about-entry-btn" type="button">${tHtml("检查更新")}</button></div>`;
 }
 
 // Feedback opens as a child modal over the settings modal (return stack,
 // like about); from the desktop rail panel it opens standalone.
 function openFeedbackModal(): void {
   void setModal({ kind: "feedback", contactDraft: "", contentDraft: "" });
+}
+
+// ----- App update check (server-published latest_version) -----
+// The admin fills latest_version/download_url/changelog/force_update on
+// the commerce server; clients poll GET /v1/app/version through the
+// backend command (frontend CSP forbids direct external fetch). Logged-in
+// clients ask their login server, everyone else the commerce domain.
+type AppVersionInfo = {
+  latestVersion?: string;
+  downloadUrl?: string;
+  changelog?: string;
+  forceUpdate?: boolean;
+};
+
+const UPDATE_SNOOZE_KEY = "maam_update_snooze";
+let appUpdateCheckInFlight = false;
+let appUpdateForceRetries = 0;
+
+function compareAppVersions(a: string, b: string): number {
+  const parse = (raw: string): number[] =>
+    raw
+      .trim()
+      .replace(/^[vV]/, "")
+      .split(/[-+]/)[0]
+      .split(".")
+      .map((part) => {
+        const n = parseInt(part, 10);
+        return Number.isFinite(n) ? n : 0;
+      });
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+function appUpdateSnoozed(version: string): boolean {
+  try {
+    const raw = localStorage.getItem(UPDATE_SNOOZE_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { version?: string; untilMs?: number };
+    return parsed.version === version && (parsed.untilMs ?? 0) > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function snoozeAppUpdate(version: string): void {
+  try {
+    localStorage.setItem(
+      UPDATE_SNOOZE_KEY,
+      JSON.stringify({ version, untilMs: Date.now() + 24 * 60 * 60 * 1000 })
+    );
+  } catch {
+    // Storage unavailable: the prompt may reappear next launch.
+  }
+}
+
+async function checkAppUpdate(manual: boolean): Promise<void> {
+  if (appUpdateCheckInFlight) return;
+  appUpdateCheckInFlight = true;
+  try {
+    const acct = snapshot?.cloudAccount;
+    const webdav = snapshot?.settings.webdav;
+    const serverUrl =
+      (acct?.loggedIn && acct.serverUrl?.trim() ? acct.serverUrl.trim() : "") ||
+      (webdav?.provider === "self_hosted" && webdav.url?.trim() && webdav.authToken?.trim()
+        ? webdav.url.trim()
+        : "") ||
+      DEFAULT_COMMERCE_SERVER_URL;
+    const [info, currentVersion] = await Promise.all([
+      invoke<AppVersionInfo>("check_app_update", { serverUrl }),
+      getVersion(),
+    ]);
+    const latestVersion = (info.latestVersion ?? "").trim().replace(/^[vV]/, "");
+    const downloadUrl = (info.downloadUrl ?? "").trim();
+    const hasUpdate =
+      latestVersion.length > 0 &&
+      /^https?:\/\//i.test(downloadUrl) &&
+      compareAppVersions(latestVersion, currentVersion) > 0;
+    if (!hasUpdate) {
+      if (manual) showInlineNotice(t("当前已是最新版本。"));
+      return;
+    }
+    const forceUpdate = Boolean(info.forceUpdate);
+    if (!manual && !forceUpdate && appUpdateSnoozed(latestVersion)) return;
+    // Never stack over another dialog. A forced update retries for a
+    // while so it still lands once the current dialog closes.
+    if (modal.kind !== "none" && modal.kind !== "settings") {
+      if (!manual && forceUpdate && appUpdateForceRetries < 12) {
+        appUpdateForceRetries += 1;
+        window.setTimeout(() => void checkAppUpdate(false), 15_000);
+      }
+      return;
+    }
+    appUpdateForceRetries = 0;
+    await setModal({
+      kind: "app-update",
+      latestVersion,
+      currentVersion: currentVersion.trim(),
+      downloadUrl,
+      changelog: (info.changelog ?? "").trim(),
+      forceUpdate,
+    });
+  } catch {
+    // Startup checks fail silently; only manual checks report.
+    if (manual) showInlineNotice(t("检查更新失败，请稍后重试。"));
+  } finally {
+    appUpdateCheckInFlight = false;
+  }
 }
 
 function formatDevicePlatformTag(raw: string): string {
@@ -4557,7 +4678,7 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
     <div class="rail-settings-panel" role="dialog" aria-label="${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}">
       <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}</div>
       ${bodyHtml}
-      ${renderAboutEntryHtml("rail-about-entry-btn", "rail-feedback-entry-btn")}
+      ${renderAboutEntryHtml("rail-about-entry-btn", "rail-feedback-entry-btn", "rail-check-update-btn")}
     </div>
   `;
 }
@@ -7131,6 +7252,9 @@ function isModalCloseBlocked(m: ModalMode): boolean {
   if (m.kind === "feedback") {
     return Boolean(m.submitting);
   }
+  if (m.kind === "app-update") {
+    return m.forceUpdate;
+  }
   if (m.kind === "sync") {
     return Boolean(
       m.lanShareBusy ||
@@ -7303,7 +7427,7 @@ async function setModal(
     const isChildModal =
       (modal.kind === "cue-auth" && next.kind === "media-preview") ||
       (modal.kind === "settings" &&
-        (next.kind === "about" || next.kind === "feedback"));
+        (next.kind === "about" || next.kind === "feedback" || next.kind === "app-update"));
     if (isChildModal) {
       modalReturnStack.push(modal);
     } else if (next.kind === "none") {
@@ -7321,7 +7445,7 @@ async function setModal(
     cueDirectSending = false;
   }
   if (next.kind !== prevKind) {
-    if (prevKind === "settings" && modal.kind === "settings" && next.kind !== "settings" && next.kind !== "about" && next.kind !== "feedback") {
+    if (prevKind === "settings" && modal.kind === "settings" && next.kind !== "settings" && next.kind !== "about" && next.kind !== "feedback" && next.kind !== "app-update") {
       imQrPollSeq += 1;
       stopImStatusPolling();
       const savedZoom = clampUiZoomPercent(snapshot?.settings?.uiZoomPercent);
@@ -8220,7 +8344,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 <div class="settings-tab-body" role="tabpanel">
                   ${tabBodyHtml}
                 </div>
-                ${renderAboutEntryHtml("settings-about-entry-btn", "settings-feedback-entry-btn")}
+                ${renderAboutEntryHtml("settings-about-entry-btn", "settings-feedback-entry-btn", "settings-check-update-btn")}
                 ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
                 <div class="settings-content-footer">
                   <span class="modal-hint">${tHtml("外观与主题即时生效；其余选项点「保存」应用")}</span>
@@ -8252,7 +8376,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="settings-tab-body" role="tabpanel">
             ${tabBodyHtml}
           </div>
-          ${renderAboutEntryHtml("settings-about-entry-btn", "settings-feedback-entry-btn")}
+          ${renderAboutEntryHtml("settings-about-entry-btn", "settings-feedback-entry-btn", "settings-check-update-btn")}
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
@@ -9484,6 +9608,23 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${submitting ? "disabled" : ""}>${tHtml("取消")}</button>
             <button id="modal-confirm-btn" class="btn primary" type="button" ${submitting || !loggedIn || !fb.contentDraft.trim() ? "disabled" : ""}>${submitting ? tHtml("提交中...") : tHtml("提交反馈")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "app-update") {
+    const up = modal;
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="${tHtml("发现新版本")}">
+        <div class="modal-card app-update-modal-card">
+          <div class="modal-title">${tHtml("发现新版本")}</div>
+          <div class="modal-desc">${tHtml("最新 v{0}", escapeHtml(up.latestVersion))}${up.currentVersion ? ` · ${tHtml("当前 v{0}", escapeHtml(up.currentVersion))}` : ""}</div>
+          ${up.changelog ? `<div class="app-update-changelog">${escapeHtml(up.changelog)}</div>` : ""}
+          ${up.forceUpdate ? `<div class="update-hint-box" role="alert">${tHtml("本次为强制更新，请下载新版本后继续使用。")}</div>` : ""}
+          <div class="modal-footer">
+            ${up.forceUpdate ? "" : `<button id="app-update-later-btn" class="btn" type="button">${tHtml("稍后")}</button>`}
+            <button id="app-update-download-btn" class="btn primary" type="button">${tHtml("立即下载")}</button>
           </div>
         </div>
       </div>
@@ -17115,6 +17256,15 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     if (modal.kind !== "settings" || modal.saving) return;
     openFeedbackModal();
   });
+  document.querySelector("#rail-check-update-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    desktopRailSettingsPanel = null;
+    void checkAppUpdate(true);
+  });
+  document.querySelector("#settings-check-update-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings" || modal.saving) return;
+    void checkAppUpdate(true);
+  });
   document.querySelector("#rail-settings-backdrop")?.addEventListener("click", () => {
     desktopRailSettingsPanel = null;
     rerenderPreservingScroll();
@@ -21096,6 +21246,18 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   document.querySelector("#modal-cancel-btn")?.addEventListener("click", async () => {
     await requestCloseCurrentModal();
   });
+  document.querySelector("#app-update-later-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "app-update" || modal.forceUpdate) return;
+    snoozeAppUpdate(modal.latestVersion);
+    await closeCurrentModal();
+  });
+  document.querySelector("#app-update-download-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "app-update") return;
+    const url = modal.downloadUrl;
+    void invoke("open_external_url", { url }).catch(() => {
+      showInlineNotice(t("打开下载链接失败，请稍后重试。"));
+    });
+  });
 
   
 
@@ -22811,6 +22973,7 @@ async function bootstrap(): Promise<void> {
   }
   render();
   (window as unknown as { __maamAppMounted?: boolean }).__maamAppMounted = true;
+  window.setTimeout(() => void checkAppUpdate(false), 3500);
   syncDesktopLeftPaneWidthToBackend(true);
   scheduleDesktopLayoutSyncAfterZoom();
   void (async () => {

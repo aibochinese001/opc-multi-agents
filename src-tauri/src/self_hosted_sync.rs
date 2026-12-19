@@ -311,6 +311,21 @@ where
   Ok(out)
 }
 
+/// Public app-update info from GET /v1/app/version. Empty latest_version
+/// or download_url means no update is published.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppVersionInfo {
+  #[serde(default, alias = "latest_version")]
+  pub latest_version: String,
+  #[serde(default, alias = "download_url")]
+  pub download_url: String,
+  #[serde(default)]
+  pub changelog: String,
+  #[serde(default, alias = "force_update")]
+  pub force_update: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PayConfigInfo {
@@ -1094,6 +1109,21 @@ pub async fn pay_config(
     return Err(commerce_or_message(&body, format!("获取支付配置失败（HTTP {status}）")));
   }
   serde_json::from_str::<PayConfigInfo>(&body).map_err(|_| "解析支付配置响应失败".to_string())
+}
+
+pub async fn app_version(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+) -> Result<AppVersionInfo, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let url = format!("{clean_base}/v1/app/version");
+  let (status, body) =
+    cloud_http_request(app, "GET", &url, pay_headers(token, false), None, false).await?;
+  if !(200..300).contains(&status) {
+    return Err(format!("检查更新失败（HTTP {status}）"));
+  }
+  serde_json::from_str::<AppVersionInfo>(&body).map_err(|_| "解析更新信息失败".to_string())
 }
 
 pub async fn pay_create_order(

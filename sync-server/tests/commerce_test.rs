@@ -862,3 +862,77 @@ async fn admin_password_change_replaces_env_token() {
 
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn app_version_defaults_and_admin_update() {
+  let (base, _dir) = spawn(RegisterMode::True, Some(ADMIN_TOKEN)).await;
+  let http = reqwest::Client::new();
+
+  // Defaults: nothing published, no force update.
+  let v: Value = http
+    .get(format!("{base}/v1/app/version"))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(v["latest_version"], json!(""));
+  assert_eq!(v["download_url"], json!(""));
+  assert_eq!(v["changelog"], json!(""));
+  assert_eq!(v["force_update"], json!(false));
+
+  // Invalid version rejected, settings untouched.
+  let (status, _) = admin_put_settings(&http, &base, json!({ "latestVersion": "abc" })).await;
+  assert_eq!(status, 400);
+
+  // Publish an update (leading v is normalized away).
+  let (status, saved) = admin_put_settings(
+    &http,
+    &base,
+    json!({
+      "latestVersion": "v0.9.15",
+      "changelog": "修复若干问题",
+      "forceUpdate": true,
+      "downloadUrl": "https://example.com/app.apk"
+    }),
+  )
+  .await;
+  assert_eq!(status, 200);
+  assert_eq!(saved["latestVersion"], json!("0.9.15"));
+  assert_eq!(saved["changelog"], json!("修复若干问题"));
+  assert_eq!(saved["forceUpdate"], json!(true));
+
+  let v2: Value = http
+    .get(format!("{base}/v1/app/version"))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(v2["latest_version"], json!("0.9.15"));
+  assert_eq!(v2["latestVersion"], json!("0.9.15"));
+  assert_eq!(v2["download_url"], json!("https://example.com/app.apk"));
+  assert_eq!(v2["changelog"], json!("修复若干问题"));
+  assert_eq!(v2["force_update"], json!(true));
+
+  // Clearing the version stops the update push.
+  let (status, _) = admin_put_settings(
+    &http,
+    &base,
+    json!({ "latestVersion": "", "forceUpdate": false }),
+  )
+  .await;
+  assert_eq!(status, 200);
+  let v3: Value = http
+    .get(format!("{base}/v1/app/version"))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(v3["latest_version"], json!(""));
+  assert_eq!(v3["force_update"], json!(false));
+}
