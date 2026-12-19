@@ -1169,8 +1169,9 @@ impl SessionManager {
     }
     let initial_minimize = loaded.store.settings.minimize_to_tray;
     #[cfg(desktop)]
-    crate::platform::set_prevent_sleep(loaded.store.settings.prevent_sleep);
-    let initial_auto_approve = loaded.store.settings.auto_approve;
+    crate::platform::set_prevent_sleep(false); // Slim build: prevent-sleep removed on desktop
+    // Slim build: auto-approve removed on desktop.
+    let initial_auto_approve = !cfg!(desktop) && loaded.store.settings.auto_approve;
     let initial_ui_zoom = normalize_ui_zoom_percent(loaded.store.settings.ui_zoom_percent);
     let initial_provider = loaded
       .store
@@ -1192,6 +1193,32 @@ impl SessionManager {
     #[cfg(desktop)]
     let im_channels = crate::im_channel::ImChannelRuntime::new();
     let self_hosted_rt = crate::self_hosted_sync::SelfHostedRealtimeRuntime::new();
+
+    // Slim build: bound-proxy accounts connect directly on desktop. Keep
+    // the stored binding (sync/mobile unaffected) but tell the user
+    // explicitly instead of silently bypassing the old fail-closed proxy.
+    #[cfg(desktop)]
+    let slim_proxy_notice = {
+      let bound = loaded
+        .store
+        .accounts
+        .iter()
+        .filter(|a| {
+          a.proxy_pool_id.is_some()
+            || a.proxy_via_relay
+            || a.proxy_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+        })
+        .count();
+      if bound > 0 {
+        Some(format!(
+          "精简版桌面端已忽略代理配置：{bound} 个绑代理账号一律直连（系统 VPN），绑定记录保留供同步/移动端使用"
+        ))
+      } else {
+        None
+      }
+    };
+    #[cfg(not(desktop))]
+    let slim_proxy_notice: Option<String> = None;
 
     Self {
       current_seq: Arc::new(AtomicU64::new(1)),
@@ -1283,7 +1310,7 @@ impl SessionManager {
         gemini_browser_waiting_uuid: None,
         xiaodou_pending_clear: HashSet::new(),
         xiaodou_sms_pre_cookies: HashMap::new(),
-        notice: loaded.startup_notice,
+        notice: loaded.startup_notice.or(slim_proxy_notice),
         modal_active: false,
         desktop_drawer_open: false,
         desktop_left_pane_width: LEFT_PANE_WIDTH,
@@ -1506,7 +1533,9 @@ impl SessionManager {
   /// feature is actually enabled (startup with it on, settings toggle, or
   /// synced config). Mobile keeps the previous always-start behaviour.
   pub(crate) fn ensure_auto_approve_watcher_started(self: &Arc<Self>, app: AppHandle) {
-    if cfg!(desktop) && !self.auto_approve.load(Ordering::SeqCst) {
+    // Slim build: auto-approve watcher is removed on desktop (manual
+    // approval in chat still works). Mobile keeps previous behaviour.
+    if cfg!(desktop) {
       return;
     }
     if self
@@ -2223,6 +2252,10 @@ impl SessionManager {
 
   #[cfg(desktop)]
   async fn apply_global_shortcut_on(app: &AppHandle, shortcut: &str) -> Result<bool, String> {
+    // Slim build: global shortcuts (incl. desktop-control stop) removed.
+    let _ = (app, shortcut);
+    return Ok(false);
+    #[allow(unreachable_code)]
     let trimmed = shortcut.trim().to_string();
     let app_handle = app.clone();
     tokio::task::spawn_blocking(move || {
@@ -2428,6 +2461,11 @@ impl SessionManager {
     proxy_pool_id: Option<&str>,
     proxy_url: Option<&str>,
   ) -> Result<Option<Url>, String> {
+    // Slim build: desktop is direct-only (system VPN); proxy pools and
+    // per-scope proxies are disabled, stored config is kept for sync compat.
+    let _ = (scope_id, platform_tag, label, proxy_pool_id, proxy_url);
+    return Ok(None);
+    #[allow(unreachable_code)]
     let locked = self.inner.lock().await;
     if let Some(pool_id) = proxy_pool_id.map(str::trim).filter(|s| !s.is_empty()) {
       if let Some((_, candidates, active_idx, pinned, dynamic_rotating)) =
@@ -2473,6 +2511,15 @@ impl SessionManager {
     store: &AccountsStoreFile,
     account: &AccountRecord,
   ) -> Result<Option<Url>, String> {
+    // Slim build: desktop accounts always connect directly (system VPN).
+    // Proxy pool / per-account / relay proxy config remains in storage for
+    // sync compatibility and mobile, but is never applied on desktop.
+    #[cfg(desktop)]
+    {
+      let _ = (store, account);
+      return Ok(None);
+    }
+    #[cfg(not(desktop))]
     if let Some(pool_id) = account.proxy_pool_id.as_deref() {
       if let Some((_, candidates, active_idx, pinned, dynamic_rotating)) =
         Self::resolve_account_pool_route_candidates(
@@ -2663,25 +2710,12 @@ impl SessionManager {
   }
 
   pub(crate) async fn sync_singbox_runtime(&self, app: &AppHandle) -> Result<(), String> {
+    // Slim build: desktop never starts the sing-box sidecar. Shut down any
+    // leftover child and report success so callers proceed direct.
     #[cfg(desktop)]
     {
-      let (pools, relay_proxy, accounts) = {
-        let locked = self.inner.lock().await;
-        (
-          locked.store.proxy_pools.clone(),
-          locked.store.settings.relay_proxy.clone(),
-          locked.store.accounts.clone(),
-        )
-      };
-      crate::singbox_sidecar::sync_runtime(app, &pools, &relay_proxy, &accounts).await?;
-      let store_snapshot = {
-        let locked = self.inner.lock().await;
-        locked.store.clone()
-      };
-      for pool in &pools {
-        Self::sync_bound_pool_routes(&store_snapshot, &pool.id);
-      }
-      Self::sync_chained_account_routes(&store_snapshot);
+      let _ = app;
+      crate::singbox_sidecar::shutdown_all();
     }
     #[cfg(mobile)]
     {
@@ -2781,41 +2815,8 @@ impl SessionManager {
           let _ = mgr_cue.ensure_cue_listener(&app_cue).await;
         });
       }
-      {
-        let bridge_cfg = {
-          let locked = self.inner.lock().await;
-          locked.store.settings.browser_bridge.clone()
-        };
-        if bridge_cfg.enabled {
-          self
-            .browser_bridge
-            .sync_with_config(Arc::clone(self), app.clone(), bridge_cfg)
-            .await;
-        }
-      }
-      {
-        let local_mcp_cfg = {
-          let locked = self.inner.lock().await;
-          locked.store.settings.local_mcp.clone()
-        };
-        if local_mcp_cfg.enabled {
-          self
-            .local_mcp
-            .sync_with_config(Arc::clone(self), local_mcp_cfg)
-            .await;
-        }
-      }
-      {
-        let im_cfgs = {
-          let locked = self.inner.lock().await;
-          locked.store.settings.im_channels.clone()
-        };
-        if im_cfgs.iter().any(|c| c.enabled) {
-          self
-            .im_channels
-            .sync_channels(Arc::clone(self), app.clone(), im_cfgs);
-        }
-      }
+      // Slim build: browser bridge, local MCP server and IM channels are
+      // never started on desktop, even if old config has them enabled.
       // Reply-notify watcher intentionally not started (desktop slim).
     }
 
@@ -2954,6 +2955,9 @@ impl SessionManager {
       }
     });
 
+    // Slim build: Gemini keepalive polling removed on desktop; mobile
+    // keeps the previous 9-minute rotation.
+    #[cfg(mobile)]
     {
       let mgr_gemini = Arc::clone(self);
       let app_gemini = app.clone();

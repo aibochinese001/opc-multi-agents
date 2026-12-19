@@ -3343,6 +3343,8 @@ pub fn run() {
           mgr_smoke.run_protocol_smoke_test(&app_smoke).await;
         });
       }
+      // Slim build: no remote site-adapter sync on desktop.
+      #[cfg(mobile)]
       if site_adapters::has_server_configured() {
         let adapters_dir = app.path().app_data_dir()?;
         tauri::async_runtime::spawn(async move {

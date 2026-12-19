@@ -1224,6 +1224,8 @@ impl SessionManager {
           locked.notice = Some("账号归属核对失败，已回到管理页".to_string());
           return Ok(Self::snapshot_from_locked(&locked));
         };
+        // Slim build: desktop ignores stored proxy config entirely.
+        #[cfg(not(desktop))]
         platform::parse_account_proxy(acc.proxy_url.as_deref().unwrap_or_default())?;
         locked.active_group_id = None;
         locked.selected_provider_id = key.provider_id.clone();

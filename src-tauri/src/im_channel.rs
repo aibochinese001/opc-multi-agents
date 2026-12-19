@@ -1096,8 +1096,12 @@ impl ImChannelRuntime {
     self: &Arc<Self>,
     mgr: Arc<SessionManager>,
     app: AppHandle,
-    channels: Vec<ImChannelConfig>,
+    mut channels: Vec<ImChannelConfig>,
   ) {
+    // Slim build: IM channels never run on desktop.
+    for ch in &mut channels {
+      ch.enabled = false;
+    }
     self.stop_all();
     let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
     if let Ok(mut st_map) = self.statuses.lock() {

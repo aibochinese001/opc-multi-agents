@@ -908,6 +908,7 @@ impl SessionManager {
     port: u16,
     regenerate_token: bool,
   ) -> Result<(ManagerSnapshot, crate::storage::LocalMcpStatus), String> {
+    let enabled = false; // Slim build: local MCP server removed on desktop.
     if port < 1024 {
       return Err("端口号须在 1024 ~ 65535 之间".to_string());
     }
@@ -1033,6 +1034,13 @@ impl SessionManager {
     next.local_brain_agent_id = next.local_brain_agent_id.as_deref().and_then(normalize_uuid);
     next.local_brain_agent_keys =
       crate::storage::normalize_local_brain_agent_keys(&next.local_brain_agent_keys);
+    // Slim build: computer control / remote control removed; the local
+    // brain agent selection above is core and is preserved.
+    #[cfg(desktop)]
+    {
+      next.enabled = false;
+      next.allow_remote_control = false;
+    }
 
     let snap = {
       let mut locked = self.inner.lock().await;

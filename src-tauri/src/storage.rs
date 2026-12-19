@@ -295,6 +295,36 @@ pub fn apply_perf_defaults_migration(settings: &mut AppSettings) -> bool {
   true
 }
 
+/// One-time slim-build migration (desktop only): switch off every non-core
+/// background feature in existing configs. Stored values (proxy pools,
+/// channels, brain selection, sync config) are kept for data/sync
+/// compatibility; only the enable flags are cleared. Core sync, login,
+/// group/single chat and the local brain selection are untouched.
+pub fn apply_slim_defaults_migration(settings: &mut AppSettings) -> bool {
+  if !cfg!(desktop) || settings.slim_defaults_migrated_v1 {
+    return false;
+  }
+  settings.auto_approve = false;
+  settings.global_shortcut.clear();
+  settings.prevent_sleep = false;
+  settings.ai_note_access_enabled = false;
+  settings.relay_proxy.enabled = false;
+  settings.browser_bridge.enabled = false;
+  settings.local_mcp.enabled = false;
+  settings.local_gateway.enabled = false;
+  for ch in &mut settings.im_channels {
+    ch.enabled = false;
+  }
+  for srv in &mut settings.mcp_servers {
+    srv.enabled = false;
+  }
+  // Computer control off; local brain agent selection preserved.
+  settings.computer_use.enabled = false;
+  settings.computer_use.allow_remote_control = false;
+  settings.slim_defaults_migrated_v1 = true;
+  true
+}
+
 pub fn normalize_idle_reclaim_mins(raw: u16) -> u16 {
   raw.min(MAX_IDLE_RECLAIM_MINS)
 }
@@ -829,6 +859,9 @@ pub struct AppSettings {
   /// One-time perf-defaults migration marker; absent in old stores.
   #[serde(default)]
   pub perf_defaults_migrated_v1: bool,
+  /// One-time slim-build migration marker; absent in old stores.
+  #[serde(default)]
+  pub slim_defaults_migrated_v1: bool,
   #[serde(default = "default_reply_sound_preset")]
   pub reply_sound_preset: String,
   #[serde(default = "default_reply_sound_volume")]
@@ -888,6 +921,7 @@ impl Default for AppSettings {
       // Fresh desktop installs already get the low-power defaults.
       // Mobile stays unmigrated so a store moved to desktop still migrates.
       perf_defaults_migrated_v1: cfg!(desktop),
+      slim_defaults_migrated_v1: cfg!(desktop),
       reply_sound_preset: default_reply_sound_preset(),
       reply_sound_volume: default_reply_sound_volume(),
       reply_sound_custom_name: None,
@@ -2302,6 +2336,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       .or_else(|| settings_obj.get("perf_defaults_migrated_v1"))
       .and_then(|v| v.as_bool())
       .unwrap_or(false);
+    settings.slim_defaults_migrated_v1 = settings_obj
+      .get("slimDefaultsMigratedV1")
+      .or_else(|| settings_obj.get("slim_defaults_migrated_v1"))
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
     settings.download_directory = settings_obj
       .get("downloadDirectory")
       .and_then(|value| value.as_str())
@@ -3558,6 +3597,9 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
   if apply_perf_defaults_migration(&mut settings) {
     dirty = true;
   }
+  if apply_slim_defaults_migration(&mut settings) {
+    dirty = true;
+  }
 
   Ok((
     AccountsStoreFile {
@@ -3682,7 +3724,9 @@ fn validate_legacy_counts(raw: &Value, store: &AccountsStoreFile) -> Result<(), 
 
 pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
   let (mut storage, mut store, mut startup_notice) = AccountStorage::open(path);
-  if apply_perf_defaults_migration(&mut store.settings) && storage.error().is_none() {
+  let perf_migrated = apply_perf_defaults_migration(&mut store.settings);
+  let slim_migrated = apply_slim_defaults_migration(&mut store.settings);
+  if (perf_migrated || slim_migrated) && storage.error().is_none() {
     if let Err(error) = storage.save(&mut store, MessageWrites::Unchanged) {
       startup_notice = Some(error);
     }

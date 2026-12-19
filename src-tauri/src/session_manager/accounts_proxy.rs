@@ -380,6 +380,9 @@ impl SessionManager {
     proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
   ) -> Result<ProxyTestResult, String> {
+    #[cfg(desktop)]
+    return Err("精简版已移除代理与网络诊断，桌面端一律直连".to_string());
+    #[allow(unreachable_code)]
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let entry_url = resolve_provider(&provider_id)
       .ok_or_else(|| "未找到对应的服务配置".to_string())?
@@ -760,6 +763,12 @@ impl SessionManager {
     &self,
     source: &str,
   ) -> Result<Vec<SubscriptionNode>, String> {
+    #[cfg(desktop)]
+    {
+      let _ = source;
+      return Err("精简版已移除代理订阅，桌面端一律直连".to_string());
+    }
+    #[cfg(not(desktop))]
     crate::singbox_sidecar::fetch_subscription_nodes(source).await
   }
 
@@ -1259,6 +1268,9 @@ impl SessionManager {
     bypass_tun: bool,
     enable_ipv6: Option<bool>,
   ) -> Result<Vec<ProxyPoolNodeTestResult>, String> {
+    #[cfg(desktop)]
+    return Err("精简版已移除代理测速，桌面端一律直连".to_string());
+    #[allow(unreachable_code)]
     let has_nonempty_manual = raw_proxies
       .iter()
       .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'));
@@ -1348,6 +1360,13 @@ impl SessionManager {
     &self,
     raw_provider: &str,
   ) -> Result<Vec<AccountProxyHealthResult>, String> {
+    // Slim build: no proxy health probing on desktop.
+    #[cfg(desktop)]
+    {
+      let _ = raw_provider;
+      return Ok(Vec::new());
+    }
+    #[allow(unreachable_code)]
     let provider_id =
       ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let spec = resolve_provider(&provider_id)
