@@ -140,12 +140,12 @@
   .price-list li{display:flex;gap:11px;align-items:flex-start;color:#d7e0ef}
   .price-list svg{flex:none;margin-top:4px;color:var(--accent-3)}
   .pay-label{margin-top:30px;font-size:13px;letter-spacing:.2em;color:var(--faint)}
-  .pay-methods{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;margin-top:14px;min-height:38px}
+  .pay-methods{display:flex;flex-wrap:nowrap;gap:8px;justify-content:center;margin-top:14px;min-height:38px}
   .pay-chip{padding:8px 18px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border-strong);
     font-size:14.5px;font-weight:600}
   .pay-badge{display:inline-flex;align-items:center;justify-content:center;background:#fff;border-radius:12px;
-    padding:8px 16px;min-width:76px;height:44px;box-shadow:0 4px 16px rgba(0,0,0,.25)}
-  .pay-badge img{height:28px;width:auto;max-width:110px;object-fit:contain;display:block}
+    padding:6px 12px;min-width:54px;height:36px;box-shadow:0 4px 16px rgba(0,0,0,.25)}
+  .pay-badge img{height:24px;width:auto;max-width:52px;object-fit:contain;display:block}
   .price-cta{margin-top:32px}
   .price-cta .btn{padding:14px 34px;font-size:16px;border-radius:14px}
 
@@ -259,6 +259,7 @@
     box-shadow:0 16px 38px rgba(70,110,255,.22)}
   .logo-tile img{width:52px;height:52px;object-fit:contain;border-radius:14px;
     filter:drop-shadow(0 6px 16px rgba(0,0,0,.45))}
+  .logo-tile img.hark-logo{background:#f2f5fb;padding:10px;box-shadow:0 0 0 1px rgba(255,255,255,.35),0 6px 22px rgba(160,190,255,.35)}
   .logo-tile span{font-size:14.5px;font-weight:600;color:#d7e0ef}
   .logo-tile.more{justify-content:center;border-style:dashed;color:var(--muted)}
   .logo-tile.more .more-mark{width:52px;height:52px;border-radius:14px;display:flex;align-items:center;justify-content:center;
@@ -352,7 +353,7 @@
     <p data-i18n="providersTitle">已接入的智能体</p>
     <div class="logo-wall">
       <div class="logo-tile"><img src="logos/muse.png" alt="Muse" loading="lazy"><span>Muse</span></div>
-      <div class="logo-tile"><img src="logos/hark.svg" alt="Hark" loading="lazy"><span>Hark</span></div>
+      <div class="logo-tile"><img class="hark-logo" src="logos/hark.svg" alt="Hark" loading="lazy"><span>Hark</span></div>
       <div class="logo-tile"><img src="logos/cue.png" alt="Cue" loading="lazy"><span>Cue</span></div>
       <div class="logo-tile"><img src="logos/dot.png" alt="Dot" loading="lazy"><span>Dot</span></div>
       <div class="logo-tile"><img src="logos/xiaodou.png" data-i18n-alt="doubao" alt="豆包" loading="lazy"><span data-i18n="doubao">豆包</span></div>
@@ -428,6 +429,8 @@
           <div class="pay-methods" id="pay-methods">
             <span class="pay-badge"><img src="logos/pay-wxpay.png" alt="微信支付" title="微信支付"></span>
             <span class="pay-badge"><img src="logos/pay-alipay.png" alt="支付宝" title="支付宝"></span>
+            <span class="pay-badge"><img src="logos/pay-ecny.png" alt="数字人民币" title="数字人民币"></span>
+            <span class="pay-badge"><img src="logos/pay-usdt.png" alt="USDT" title="USDT"></span>
           </div>
           <div class="price-cta">
             <a class="btn btn-primary" href="#start" data-i18n="trialCta">免费试用 <span class="js-trial">1</span> 天</a>
@@ -775,7 +778,7 @@
   var PAY_ICONS = {
     "微信支付": "logos/pay-wxpay.png",
     "支付宝": "logos/pay-alipay.png",
-    "数字人民币": "logos/pay-ecny.svg",
+    "数字人民币": "logos/pay-ecny.png",
     "USDT": "logos/pay-usdt.png"
   };
 
@@ -787,6 +790,11 @@
 
   // 容错解析多种可能的返回形态，返回已启用方式的展示名数组（可能为空）
   function parsePayConfig(data) {
+    if (data && Array.isArray(data.displayMethods)) {
+      var disp = {};
+      data.displayMethods.forEach(function (m) { var l = payLabelOf(m); if (l) disp[l] = true; });
+      return PAY_ORDER.filter(function (label) { return disp[label]; });
+    }
     var found = {};
     function add(raw) {
       var label = labelFor(raw);

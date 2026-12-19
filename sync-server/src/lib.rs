@@ -2081,6 +2081,15 @@ impl CommerceSettings {
     (enabled, epay_type)
   }
 
+  /// Methods checked in admin (for display, regardless of Epay type filled).
+  fn display_methods(&self) -> Vec<&'static str> {
+    PAY_METHODS
+      .iter()
+      .map(|(m, _)| *m)
+      .filter(|m| self.method_config(m).0)
+      .collect()
+  }
+
   fn available_methods(&self) -> Vec<&'static str> {
     PAY_METHODS
       .iter()
@@ -2504,6 +2513,7 @@ async fn pay_config_handler(State(state): State<Arc<AppState>>) -> Response {
     "downloadUrl": settings.download_url.trim(),
     "methods": methods,
     "enabledMethods": enabled_methods,
+    "displayMethods": settings.display_methods(),
   }))
   .into_response()
 }

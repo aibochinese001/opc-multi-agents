@@ -9101,7 +9101,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       const methodIcon = (id: string): string => {
         if (id === "wxpay") return "/logos/pay-wxpay.png";
         if (id === "alipay") return "/logos/pay-alipay.png";
-        if (id === "ecny") return "/logos/pay-ecny.svg";
+        if (id === "ecny") return "/logos/pay-ecny.png";
         if (id === "usdt") return "/logos/pay-usdt.png";
         return "";
       };
