@@ -140,7 +140,6 @@ export interface WebDavConfig {
   autoPushIntervalMins?: number;
   autoIncludeProxy?: boolean;
   autoIncludeFullConfig?: boolean;
-  syncSessionCookies?: boolean;
   syncDeviceId?: string;
   syncEventsCursor?: number;
   syncRealtimeEnabled?: boolean;
@@ -838,7 +837,6 @@ export interface ManagerSnapshot {
   remoteHosts?: RemoteHostPresence[];
   remoteControlSyncAllowed?: boolean;
   cloudAccount?: CloudAccountSnapshot;
-  pendingCookieSnapshots?: PendingCookieSnapshotMeta[];
 }
 
 export interface UpdateCheckResult {
@@ -883,12 +881,6 @@ export interface ExportSyncBundleResponse {
   cookieAccountCount: number;
 }
 
-export interface PendingCookieSnapshotMeta {
-  providerId: string;
-  uuid: string;
-  exportedAtMs: number;
-}
-
 export interface SyncImportSummary {
   addedAccounts: number;
   updatedAccounts: number;
@@ -899,7 +891,6 @@ export interface SyncImportSummary {
   mergedProxyPools?: number;
   mergedMcpServers?: number;
   restoredAppConfig?: boolean;
-  pendingCookieSnapshots?: number;
 }
 
 export interface SpecialThanksItem {

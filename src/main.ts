@@ -83,7 +83,6 @@ import type {
   LanSyncShareInfo,
   ManagerDeltaPayload,
   ManagerSnapshot,
-  PendingCookieSnapshotMeta,
   NotificationClickTarget,
 
   LocalMcpStatus,
@@ -489,7 +488,6 @@ type ModalMode =
       webdavAutoIntervalMins: number;
       webdavAutoIncludeProxy: boolean;
       webdavAutoIncludeFullConfig: boolean;
-      syncSessionCookies: boolean;
       selfHostedAuthMode: "login" | "register";
       selfHostedPassDraft: string;
       selfHostedInviteDraft: string;
@@ -6516,14 +6514,12 @@ function authEventLabel(event: string | undefined): string {
       return t("已掉线");
     case "egress_ip_changed":
       return t("出口 IP 变化");
-    case "cookie_restored":
-      return t("已恢复登录态备份");
     default:
       return raw;
   }
 }
 
-function renderAccountHealthHtml(acc: AccountRecord, pending?: PendingCookieSnapshotMeta): string {
+function renderAccountHealthHtml(acc: AccountRecord): string {
   const verifiedText =
     acc.lastSessionVerifiedAtMs && acc.lastSessionVerifiedAtMs > 0
       ? formatLocalDateTime(acc.lastSessionVerifiedAtMs)
@@ -6541,12 +6537,6 @@ function renderAccountHealthHtml(acc: AccountRecord, pending?: PendingCookieSnap
     <div class="account-health-row"><span>${tHtml("最近事件")}</span><strong>${escapeHtml(authEventLabel(acc.lastAuthEvent))}</strong></div>
     ${acc.lastEgressIp ? `<div class="account-health-row"><span>${tHtml("出口 IP")}</span><strong>${escapeHtml(acc.lastEgressIp)}</strong></div>` : ""}
     ${acc.keepalivePinned ? `<div class="account-health-row"><span>${tHtml("保活优先")}</span><strong>${tHtml("已开启")}</strong></div>` : ""}
-    ${pending ? `<div class="account-health-row"><span>${tHtml("登录态备份")}</span><strong>${escapeHtml(formatLocalDateTime(pending.exportedAtMs))}</strong></div>
-    <div class="sync-ops-row">
-      <button class="btn mini-test-btn" data-apply-cookie-snapshot="${escapeHtml(acc.uuid)}" data-provider-id="${escapeHtml(acc.providerId)}" type="button">${tHtml("恢复同步备份的登录态（备份于 {0}）", escapeHtml(formatLocalDateTime(pending.exportedAtMs)))}</button>
-      <button class="btn mini-test-btn" data-discard-cookie-snapshot="${escapeHtml(acc.uuid)}" data-provider-id="${escapeHtml(acc.providerId)}" type="button">${tHtml("丢弃备份")}</button>
-    </div>
-    <div class="modal-hint">${tHtml("恢复需手动确认；换设备/IP 恢复可能触发服务商验证码。")}</div>` : ""}
   </div>`;
 }
 
@@ -7553,10 +7543,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <input id="sync-webdav-auto-full" type="checkbox" ${modal.webdavAutoIncludeFullConfig ? "checked" : ""} ${busyAny ? "disabled" : ""} />
               <span>${tHtml("后台自动备份包含全量配置（Cookie + 内置大脑 + 应用设置）")}</span>
             </label>
-            <label class="sync-relay-toggle">
-              <input id="sync-session-cookies" type="checkbox" ${modal.syncSessionCookies ? "checked" : ""} ${busyAny ? "disabled" : ""} />
-              <span>${tHtml("加密备份登录态到同步（口令至少 8 位；恢复需手动确认，换设备可能触发验证码）")}</span>
-            </label>
             <div class="sync-inline-row">
               <input id="sync-webdav-sync-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置端到端加密口令（至少 4 位，本机加密不传服务端）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
               <button id="sync-webdav-auto-save-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavAutoSaving ? t("保存中...") : syncActive ? t("保存设置") : t("开启官方同步")}</button>
@@ -7648,10 +7634,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <input id="sync-webdav-auto-full" type="checkbox" ${modal.webdavAutoIncludeFullConfig ? "checked" : ""} ${busyAny ? "disabled" : ""} />
               <span>${tHtml("后台自动备份包含全量配置（Cookie + 内置大脑 + 应用设置）")}</span>
             </label>
-            <label class="sync-relay-toggle">
-              <input id="sync-session-cookies" type="checkbox" ${modal.syncSessionCookies ? "checked" : ""} ${busyAny ? "disabled" : ""} />
-              <span>${tHtml("加密备份登录态到同步（口令至少 8 位；恢复需手动确认，换设备可能触发验证码）")}</span>
-            </label>
             <div class="sync-inline-row">
               <input id="sync-webdav-sync-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("端到端加密口令（至少 4 位，本机加密不传服务端）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
               <button id="sync-webdav-auto-save-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavAutoSaving ? t("保存中...") : t("保存设置")}</button>
@@ -7736,10 +7718,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <input id="sync-webdav-auto-full" type="checkbox" ${modal.webdavAutoIncludeFullConfig ? "checked" : ""} ${busyAny ? "disabled" : ""} />
               <span>${tHtml("自动同步中包含全量配置（内置大脑 / MCP / 网关 / IM / 应用设置）")}</span>
             </label>
-            <label class="sync-relay-toggle">
-              <input id="sync-session-cookies" type="checkbox" ${modal.syncSessionCookies ? "checked" : ""} ${busyAny ? "disabled" : ""} />
-              <span>${tHtml("加密备份登录态到同步（口令至少 8 位；恢复需手动确认，换设备可能触发验证码）")}</span>
-            </label>
             <div class="sync-inline-row">
               <label class="modal-desc" for="sync-webdav-auto-interval">${tHtml("定时同步间隔（分钟）")}</label>
               <select id="sync-webdav-auto-interval" class="modal-input webdav-interval-select" ${busyAny ? "disabled" : ""}>
@@ -7814,7 +7792,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${tabBody}
           ${
             summary
-              ? `<div class="sync-summary-box">${tHtml("同步成功：新增 {0} 个账号，更新 {1} 个账号，收到 {2} 个待恢复登录态备份{3}{4}{5}{6}", summary.addedAccounts, summary.updatedAccounts, summary.pendingCookieSnapshots ?? 0, summary.mergedGroups > 0 ? t("，合并 {0} 个群聊", summary.mergedGroups) : "", (summary.mergedProxyPools ?? 0) > 0 ? t("，合并 {0} 个代理池", summary.mergedProxyPools ?? 0) : "", summary.restoredAppConfig ? t("，已恢复全量配置{0}", (summary.mergedMcpServers ?? 0) > 0 ? t("（含 {0} 个 MCP）", summary.mergedMcpServers ?? 0) : "") : "", "")}</div>`
+              ? `<div class="sync-summary-box">${tHtml("同步成功：新增 {0} 个账号，更新 {1} 个账号，写入 {2} 个登录态{3}{4}{5}{6}", summary.addedAccounts, summary.updatedAccounts, summary.importedCookieAccounts, summary.mergedGroups > 0 ? t("，合并 {0} 个群聊", summary.mergedGroups) : "", (summary.mergedProxyPools ?? 0) > 0 ? t("，合并 {0} 个代理池", summary.mergedProxyPools ?? 0) : "", summary.restoredAppConfig ? t("，已恢复全量配置{0}", (summary.mergedMcpServers ?? 0) > 0 ? t("（含 {0} 个 MCP）", summary.mergedMcpServers ?? 0) : "") : "", summary.skippedCookieAccounts > 0 ? t("（{0} 个 Cookie 写入跳过）", summary.skippedCookieAccounts) : "")}</div>`
               : ""
           }
           ${modal.copyHint ? `<div class="modal-hint">${escapeHtml(tBackend(modal.copyHint))}</div>` : ""}
@@ -8091,7 +8069,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <input id="modal-keepalive-toggle" class="setting-checkbox" type="checkbox" ${modal.keepalivePinned ? "checked" : ""} ${saving ? "disabled" : ""} />
               <span>${tHtml("保活优先（钉住后不被空闲回收/冻结，适合重要账号）")}</span>
             </label>
-            ${renderAccountHealthHtml(currentAcc, (state.pendingCookieSnapshots ?? []).find((x) => x.providerId === currentAcc.providerId && x.uuid === currentAcc.uuid))}
+            ${renderAccountHealthHtml(currentAcc)}
           ` : ""}
           ${cookieInfo ? `<div class="cookie-detail-box ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.detailText)}</span></div>` : ""}
           ${isBatch ? `
@@ -13878,7 +13856,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       webdavAutoIntervalMins: state.settings.webdav?.autoPushIntervalMins ?? 15,
       webdavAutoIncludeProxy: false,
       webdavAutoIncludeFullConfig: savedIncludeFullConfig,
-      syncSessionCookies: Boolean(state.settings.webdav?.syncSessionCookies),
       selfHostedAuthMode: "login",
       selfHostedPassDraft: "",
       selfHostedInviteDraft: "",
@@ -17000,7 +16977,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         autoPushIntervalMins: cur.webdavAutoIntervalMins,
         autoIncludeProxy: cur.includeProxy,
         autoIncludeFullConfig: checked,
-        syncSessionCookies: cur.syncSessionCookies,
       })
         .then((nextSnap) => {
           snapshot = nextSnap;
@@ -17133,7 +17109,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     
     cur.webdavAutoIncludeFullConfig = savedFull;
     cur.includeFullConfig = savedFull;
-    cur.syncSessionCookies = Boolean(w.syncSessionCookies);
     cur.webdavAutoIncludeProxy = false;
     cur.includeProxy = false;
     cur.selfHostedRealtimeEnabled = w.syncRealtimeEnabled ?? true;
@@ -17581,18 +17556,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     }
     render();
   });
-  document.querySelector<HTMLInputElement>("#sync-session-cookies")?.addEventListener("change", (ev) => {
-    if (modal.kind !== "sync") return;
-    const checked = (ev.currentTarget as HTMLInputElement).checked;
-    if (checked && modal.webdavSyncPassDraft.trim().length < 8) {
-      modal.syncSessionCookies = false;
-      modal.error = t("开启加密备份登录态需要同步口令至少 8 位，请先设置更强的同步口令");
-      render();
-      return;
-    }
-    modal.syncSessionCookies = checked;
-    modal.error = undefined;
-  });
   document.querySelector<HTMLSelectElement>("#sync-webdav-auto-interval")?.addEventListener("change", (ev) => {
     if (modal.kind !== "sync") return;
     modal.webdavAutoIntervalMins = Number((ev.currentTarget as HTMLSelectElement).value) || 15;
@@ -17616,7 +17579,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         autoPushIntervalMins: cur.webdavAutoIntervalMins,
         autoIncludeProxy: isSelfHosted ? cur.includeProxy : cur.webdavAutoIncludeProxy,
         autoIncludeFullConfig: isSelfHosted ? cur.includeFullConfig : cur.webdavAutoIncludeFullConfig,
-        syncSessionCookies: cur.syncSessionCookies,
       });
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
@@ -19763,48 +19725,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     if (imported && modal === currentModal) {
       await setModal({ kind: "none" });
     }
-  });
-
-  document.querySelectorAll<HTMLButtonElement>("[data-apply-cookie-snapshot]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const currentModal = modal;
-      if (currentModal.kind !== "rename" || currentModal.saving) return;
-      currentModal.error = undefined;
-      currentModal.saving = true;
-      render();
-      let ok = false;
-      try {
-        ok = await callCommand("apply_account_cookie_snapshot", {
-          providerId: btn.dataset.providerId || currentModal.account.providerId,
-          uuid: btn.dataset.applyCookieSnapshot || currentModal.account.uuid,
-        });
-      } finally {
-        currentModal.saving = false;
-        if (modal === currentModal && !ok) render();
-      }
-      if (ok && modal === currentModal) {
-        await setModal({ kind: "none" });
-      }
-    });
-  });
-
-  document.querySelectorAll<HTMLButtonElement>("[data-discard-cookie-snapshot]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const currentModal = modal;
-      if (currentModal.kind !== "rename" || currentModal.saving) return;
-      currentModal.error = undefined;
-      currentModal.saving = true;
-      render();
-      try {
-        await callCommand("discard_account_cookie_snapshot", {
-          providerId: btn.dataset.providerId || currentModal.account.providerId,
-          uuid: btn.dataset.discardCookieSnapshot || currentModal.account.uuid,
-        });
-      } finally {
-        currentModal.saving = false;
-        if (modal === currentModal) render();
-      }
-    });
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-toggle-group-member]").forEach((btn) => {

@@ -104,33 +104,6 @@ pub struct SyncAppConfigBundle {
   pub preferences: Option<SyncAppPreferences>,
 }
 
-/// One account's session-cookie backup inside the encrypted sync payload.
-/// `cookies_json` is the exported cookie JSON (same format as the manual
-/// copy/import cookie flow). It must only ever live inside encrypted
-/// payloads/files: never log it, never put it in snapshots or notices.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionCookieSnapshot {
-  pub provider_id: String,
-  pub uuid: String,
-  #[serde(default)]
-  pub exported_at_ms: u64,
-  pub cookies_json: String,
-  /// Dot OAuth credentials ride along so manual restore can revive the
-  /// protocol session too; same encrypted-only rule as cookies_json.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub dot_oauth_credentials: Option<crate::protocol_dot::DotOAuthCredentials>,
-}
-
-/// Metadata-only view of a pending cookie snapshot for the UI snapshot.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingCookieSnapshotMeta {
-  pub provider_id: String,
-  pub uuid: String,
-  pub exported_at_ms: u64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncBundlePayload {
@@ -164,10 +137,6 @@ pub struct SyncBundlePayload {
   pub provider_order: Vec<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub app_config: Option<SyncAppConfigBundle>,
-  /// Opt-in session-cookie backups (sync_session_cookies). Old bundles
-  /// without this field import fine; receivers never auto-apply these.
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  pub session_cookies: Vec<SessionCookieSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,10 +181,6 @@ pub struct SyncImportSummary {
   pub merged_mcp_servers: usize,
   #[serde(default)]
   pub restored_app_config: bool,
-  /// Session-cookie snapshots received and parked for manual restore
-  /// (never auto-applied on pull).
-  #[serde(default)]
-  pub pending_cookie_snapshots: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -376,71 +341,6 @@ pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBu
 
   serde_json::from_slice::<SyncBundlePayload>(&plaintext)
     .map_err(|_| "同步备份内容解析失败".to_string())
-}
-
-
-/// Encrypt an arbitrary UTF-8 secret (e.g. pending cookie snapshots stored
-/// locally) with the sync passphrase, reusing the sync envelope format.
-pub fn encrypt_secret_text(plaintext: &str, passphrase: &str) -> Result<String, String> {
-  let pass = validate_sync_passphrase(passphrase)?;
-  let mut salt = [0u8; 16];
-  let mut nonce_bytes = [0u8; 12];
-  OsRng.fill_bytes(&mut salt);
-  OsRng.fill_bytes(&mut nonce_bytes);
-  let mut key = [0u8; 32];
-  pbkdf2_hmac::<Sha256>(pass.as_bytes(), &salt, PBKDF2_ITERATIONS, &mut key);
-  let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "初始化加密器失败".to_string())?;
-  let nonce = Nonce::from_slice(&nonce_bytes);
-  let ciphertext = cipher
-    .encrypt(nonce, plaintext.as_bytes())
-    .map_err(|_| "加密数据失败".to_string())?;
-  let env = EncryptedSyncEnvelope {
-    magic: SYNC_BUNDLE_MAGIC.to_string(),
-    version: SYNC_BUNDLE_VERSION,
-    kdf: "pbkdf2-sha256".to_string(),
-    iterations: PBKDF2_ITERATIONS,
-    cipher: "aes-256-gcm".to_string(),
-    salt_b64: B64.encode(salt),
-    nonce_b64: B64.encode(nonce_bytes),
-    ciphertext_b64: B64.encode(ciphertext),
-    created_at_ms: now_ms(),
-    source_platform: crate::platform::current_platform_name().to_string(),
-    account_count: 0,
-  };
-  serde_json::to_string(&env).map_err(|e| format!("生成加密包失败: {e}"))
-}
-
-pub fn decrypt_secret_text(bundle_json: &str, passphrase: &str) -> Result<String, String> {
-  let pass = validate_sync_passphrase(passphrase)?;
-  let env: EncryptedSyncEnvelope =
-    serde_json::from_str(bundle_json.trim()).map_err(|_| "加密数据格式无效".to_string())?;
-  if env.magic != SYNC_BUNDLE_MAGIC || env.version != SYNC_BUNDLE_VERSION {
-    return Err("不支持的加密数据版本".to_string());
-  }
-  if env.cipher != "aes-256-gcm" || env.kdf != "pbkdf2-sha256" {
-    return Err("不支持的加密算法".to_string());
-  }
-  if !(10_000..=1_000_000).contains(&env.iterations) {
-    return Err("加密参数无效".to_string());
-  }
-  let salt = B64.decode(env.salt_b64.trim()).map_err(|_| "加密数据损坏（salt）".to_string())?;
-  let nonce_bytes = B64
-    .decode(env.nonce_b64.trim())
-    .map_err(|_| "加密数据损坏（nonce）".to_string())?;
-  let ciphertext = B64
-    .decode(env.ciphertext_b64.trim())
-    .map_err(|_| "加密数据损坏（ciphertext）".to_string())?;
-  if nonce_bytes.len() != 12 {
-    return Err("加密数据 nonce 长度无效".to_string());
-  }
-  let mut key = [0u8; 32];
-  pbkdf2_hmac::<Sha256>(pass.as_bytes(), &salt, env.iterations, &mut key);
-  let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "初始化解密器失败".to_string())?;
-  let nonce = Nonce::from_slice(&nonce_bytes);
-  let plaintext = cipher
-    .decrypt(nonce, ciphertext.as_ref())
-    .map_err(|_| "口令错误或加密数据已损坏".to_string())?;
-  String::from_utf8(plaintext).map_err(|_| "加密数据内容无效".to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2607,7 +2507,6 @@ mod tests {
       }],
       account_cookies: cookies,
       dot_oauth_credentials: BTreeMap::new(),
-      session_cookies: Vec::new(),
       group_chats: Vec::new(),
       deleted_group_chats: Vec::new(),
       external_agents: Vec::new(),

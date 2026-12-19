@@ -550,37 +550,6 @@ async fn set_account_keepalive_pinned(
 }
 
 #[tauri::command]
-async fn apply_account_cookie_snapshot(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  provider_id: String,
-  uuid: String,
-) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅智能组织引擎主界面可以恢复登录态备份".to_string());
-  }
-  mgr
-    .apply_account_cookie_snapshot(&app, &provider_id, &uuid)
-    .await
-}
-
-#[tauri::command]
-async fn discard_account_cookie_snapshot(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  provider_id: String,
-  uuid: String,
-) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅智能组织引擎主界面可以丢弃登录态备份".to_string());
-  }
-  mgr
-    .discard_account_cookie_snapshot(&app, &provider_id, &uuid)
-    .await
-}
-
 #[tauri::command]
 async fn set_android_keepalive_service(
   app: AppHandle,
@@ -2024,7 +1993,6 @@ async fn update_cloud_sync_config(
   auto_push_interval_mins: u16,
   auto_include_proxy: bool,
   auto_include_full_config: Option<bool>,
-  sync_session_cookies: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅智能组织引擎主界面可以配置云端自动同步".to_string());
@@ -2041,7 +2009,6 @@ async fn update_cloud_sync_config(
       auto_push_interval_mins,
       auto_include_proxy,
       auto_include_full_config,
-      sync_session_cookies,
     )
     .await
 }
@@ -3482,8 +3449,6 @@ pub fn run() {
       set_account_lightweight_chat,
       prewarm_account,
       set_account_keepalive_pinned,
-      apply_account_cookie_snapshot,
-      discard_account_cookie_snapshot,
       set_android_keepalive_service,
       open_battery_optimization_settings,
       batch_set_lightweight_chat,
