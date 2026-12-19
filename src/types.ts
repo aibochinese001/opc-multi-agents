@@ -753,6 +753,8 @@ export interface CloudAccountSnapshot {
   deviceId: string;
   plan: string;
   planExpiresAtMs: number;
+  trialExpiresAtMs?: number;
+  paidAtMs?: number;
   maxDevices: number;
   loggedInAtMs: number;
   isOfficial: boolean;
@@ -763,8 +765,29 @@ export interface CloudAccountDevicesResponse {
   username: string;
   plan: string;
   planExpiresAtMs: number;
+  trialExpiresAtMs?: number;
+  paidAtMs?: number;
   maxDevices: number;
   devices: SelfHostedDeviceInfo[];
+}
+
+export interface PayMethodInfo {
+  id: string;
+  label: string;
+}
+
+export interface PayConfigInfo {
+  priceCents: number;
+  methods: PayMethodInfo[];
+}
+
+export interface PayOrderInfo {
+  orderId: string;
+  payUrl: string;
+}
+
+export interface PayOrderStatusInfo {
+  status: string;
 }
 
 export interface ProLicenseStatusSnapshot {

@@ -2467,6 +2467,47 @@ async fn account_logout(
 }
 
 #[tauri::command]
+async fn pay_config(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  server_url: Option<String>,
+) -> Result<self_hosted_sync::PayConfigInfo, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以查看支付配置".to_string());
+  }
+  mgr.pay_config(&app, server_url).await
+}
+
+#[tauri::command]
+async fn pay_create_order(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  server_url: Option<String>,
+  method: String,
+) -> Result<self_hosted_sync::PayOrderInfo, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以创建支付订单".to_string());
+  }
+  mgr.pay_create_order(&app, server_url, method).await
+}
+
+#[tauri::command]
+async fn pay_order_status(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  server_url: Option<String>,
+  order_id: String,
+) -> Result<self_hosted_sync::PayOrderStatusInfo, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以查询支付状态".to_string());
+  }
+  mgr.pay_order_status(&app, server_url, order_id).await
+}
+
+#[tauri::command]
 async fn self_hosted_sync_pull_events_now(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3590,6 +3631,9 @@ pub fn run() {
       account_list_devices,
       account_revoke_device,
       account_logout,
+      pay_config,
+      pay_create_order,
+      pay_order_status,
       get_browser_bridge_status,
       update_browser_bridge_config,
       open_browser_extension_dir,

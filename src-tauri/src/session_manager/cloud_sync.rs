@@ -4261,6 +4261,43 @@ impl SessionManager {
     )
     .await?;
 
+    if auth.restricted {
+      // Trial expired: keep only the account session so the payment flow
+      // can create an order; sync config/credentials stay untouched.
+      let mut locked = self.inner.lock().await;
+      locked.store.cloud_account = crate::storage::CloudAccountSession {
+        server_url: clean_url.clone(),
+        user_id: auth.user_id.clone(),
+        username: auth.username.clone(),
+        access_token: auth.access_token.clone(),
+        device_id: auth.device_id.clone(),
+        plan: if auth.plan.trim().is_empty() {
+          "trial".to_string()
+        } else {
+          auth.plan.clone()
+        },
+        plan_expires_at_ms: auth.plan_expires_at_ms,
+        trial_expires_at_ms: auth.trial_expires_at_ms,
+        paid_at_ms: auth.paid_at_ms,
+        max_devices: 0,
+        logged_in_at_ms: now_ms(),
+        avatar_url: auth.avatar_url.clone().unwrap_or_default(),
+      };
+      let _ = locked.persist_metadata();
+      let snap = Self::snapshot_from_locked(&locked);
+      drop(locked);
+      self.emit_snapshot(app, &snap);
+      return Err(crate::self_hosted_sync::commerce_error(
+        "trial_expired",
+        &serde_json::json!({
+          "code": "trial_expired",
+          "plan": auth.plan,
+          "trialExpiresAt": auth.trial_expires_at_ms,
+        })
+        .to_string(),
+      ));
+    }
+
     let (next_cfg, prev_local_has_data) = {
       let mut locked = self.inner.lock().await;
       let has_data = !locked.store.accounts.is_empty()
@@ -4306,6 +4343,8 @@ impl SessionManager {
           auth.plan
         },
         plan_expires_at_ms: auth.plan_expires_at_ms,
+        trial_expires_at_ms: auth.trial_expires_at_ms,
+        paid_at_ms: auth.paid_at_ms,
         max_devices: 0,
         logged_in_at_ms: now_ms(),
         avatar_url: auth.avatar_url.clone().unwrap_or_default(),
@@ -4506,7 +4545,7 @@ impl SessionManager {
           (w.provider == CloudSyncProvider::SelfHosted && !w.url.trim().is_empty())
             .then(|| w.url.trim().to_string())
         })
-        .ok_or_else(|| "未配置服务器地址，请填写服务地址".to_string())?;
+        .ok_or_else(|| "请先填写服务器地址".to_string())?;
       (url, dev_id)
     };
     let (local_dev_id, _) =
@@ -4528,6 +4567,36 @@ impl SessionManager {
     )
     .await?;
 
+    if auth.restricted {
+      // Trial expired: save the restricted session for the payment flow
+      // only; do not link sync, pull, or start realtime.
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        locked.store.cloud_account = crate::storage::CloudAccountSession {
+          server_url: clean_url.clone(),
+          user_id: auth.user_id,
+          username: auth.username.clone(),
+          access_token: auth.access_token,
+          device_id: auth.device_id.clone(),
+          plan: if auth.plan.trim().is_empty() {
+            "trial".to_string()
+          } else {
+            auth.plan
+          },
+          plan_expires_at_ms: auth.plan_expires_at_ms,
+          trial_expires_at_ms: auth.trial_expires_at_ms,
+          paid_at_ms: auth.paid_at_ms,
+          max_devices: 0,
+          logged_in_at_ms: now_ms(),
+          avatar_url: auth.avatar_url.clone().unwrap_or_default(),
+        };
+        locked.persist_metadata()?;
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+      return Ok(snap);
+    }
+
     let (rt_cfg, should_pull) = {
       let mut locked = self.inner.lock().await;
       let previous_account = locked.store.cloud_account.clone();
@@ -4544,6 +4613,8 @@ impl SessionManager {
           auth.plan
         },
         plan_expires_at_ms: auth.plan_expires_at_ms,
+        trial_expires_at_ms: auth.trial_expires_at_ms,
+        paid_at_ms: auth.paid_at_ms,
         max_devices: 0,
         logged_in_at_ms: now_ms(),
         avatar_url: auth.avatar_url.clone().unwrap_or_default(),
@@ -4625,6 +4696,40 @@ impl SessionManager {
     let resp = match crate::self_hosted_sync::list_devices_with_profile(app, &url, &token).await {
       Ok(r) => r,
       Err(err) => {
+        if err.starts_with(crate::self_hosted_sync::COMMERCE_ERROR_PREFIX) {
+          // Trial expired / account disabled: keep the session (payment
+          // flow needs it), refresh plan info from the error body.
+          let body = err
+            .splitn(3, ':')
+            .nth(2)
+            .unwrap_or("")
+            .to_string();
+          let mut locked = self.inner.lock().await;
+          if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+            let plan = val
+              .get("plan")
+              .and_then(|v| v.as_str())
+              .map(str::trim)
+              .filter(|p| !p.is_empty())
+              .map(ToString::to_string);
+            if let Some(plan) = plan {
+              locked.store.cloud_account.plan = plan;
+            } else if err.contains(":trial_expired:") {
+              locked.store.cloud_account.plan = "trial".to_string();
+            }
+            let trial_ms = crate::self_hosted_sync::parse_time_value_ms(
+              val.get("trialExpiresAt").or_else(|| val.get("trialExpiresAtMs")),
+            );
+            if trial_ms > 0 {
+              locked.store.cloud_account.trial_expires_at_ms = trial_ms;
+            }
+          }
+          let _ = locked.persist_metadata();
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          return Err(err);
+        }
         if err.contains("已失效") {
           let mut locked = self.inner.lock().await;
           locked.store.cloud_account = crate::storage::CloudAccountSession::default();
@@ -4652,6 +4757,12 @@ impl SessionManager {
         locked.store.cloud_account.plan = resp.plan.clone();
       }
       locked.store.cloud_account.plan_expires_at_ms = resp.plan_expires_at_ms;
+      if resp.trial_expires_at_ms > 0 || resp.plan.trim().eq_ignore_ascii_case("buyout") {
+        locked.store.cloud_account.trial_expires_at_ms = resp.trial_expires_at_ms;
+      }
+      if resp.paid_at_ms > 0 {
+        locked.store.cloud_account.paid_at_ms = resp.paid_at_ms;
+      }
       locked.store.cloud_account.max_devices = resp.max_devices;
       locked.store.cloud_account.avatar_url =
         resp.avatar_url.clone().unwrap_or_default();
@@ -4676,8 +4787,129 @@ impl SessionManager {
     if !is_logged {
       return Ok(self.get_snapshot().await);
     }
+    // Prefer the profile endpoint (plan / trial / buyout state); older
+    // servers without it fall back to the devices call as before.
+    if let Ok((url, token, _dev_id)) = self.resolve_logged_account_credentials().await {
+      match crate::self_hosted_sync::fetch_profile(app, &url, &token).await {
+        Ok(profile) => {
+          let snap = {
+            let mut locked = self.inner.lock().await;
+            if !profile.username.trim().is_empty() {
+              locked.store.cloud_account.username = profile.username.clone();
+            }
+            if !profile.user_id.trim().is_empty() {
+              locked.store.cloud_account.user_id = profile.user_id.clone();
+            }
+            if !profile.plan.trim().is_empty() {
+              locked.store.cloud_account.plan = profile.plan.clone();
+            }
+            locked.store.cloud_account.plan_expires_at_ms = profile.plan_expires_at_ms;
+            if profile.trial_expires_at_ms > 0
+              || profile.plan.trim().eq_ignore_ascii_case("buyout")
+            {
+              locked.store.cloud_account.trial_expires_at_ms = profile.trial_expires_at_ms;
+            }
+            if profile.paid_at_ms > 0 {
+              locked.store.cloud_account.paid_at_ms = profile.paid_at_ms;
+            }
+            if profile.max_devices > 0 {
+              locked.store.cloud_account.max_devices = profile.max_devices;
+            }
+            if let Some(avatar) = profile.avatar_url.clone() {
+              locked.store.cloud_account.avatar_url = avatar;
+            }
+            let _ = locked.persist_metadata();
+            Self::snapshot_from_locked(&locked)
+          };
+          self.emit_snapshot(app, &snap);
+          return Ok(snap);
+        }
+        Err(err)
+          if err.starts_with(crate::self_hosted_sync::COMMERCE_ERROR_PREFIX)
+            || err.contains("已失效") =>
+        {
+          // Route through devices handling so session/plan state updates
+          // exactly as before, then surface the error.
+          let _ = self.account_list_devices(app).await;
+          return Err(err);
+        }
+        Err(_) => {}
+      }
+    }
     let _ = self.account_list_devices(app).await?;
     Ok(self.get_snapshot().await)
+  }
+
+  /// Resolve (server_url, token) for payment calls. The token is only
+  /// attached when the target server matches the logged-in account (or
+  /// the configured self-hosted sync) origin, so an explicit serverUrl
+  /// can never exfiltrate the session token to another host.
+  async fn resolve_pay_credentials(
+    &self,
+    server_url: Option<String>,
+  ) -> Result<(String, String), String> {
+    let locked = self.inner.lock().await;
+    let acct = &locked.store.cloud_account;
+    let w = &locked.store.settings.webdav;
+    let explicit = server_url
+      .as_deref()
+      .map(str::trim)
+      .filter(|v| !v.is_empty())
+      .map(ToString::to_string);
+    let url = explicit
+      .clone()
+      .or_else(|| {
+        if acct.is_logged_in() {
+          Some(acct.server_url.clone())
+        } else if w.provider == CloudSyncProvider::SelfHosted && !w.url.trim().is_empty() {
+          Some(w.url.clone())
+        } else {
+          crate::self_hosted_sync::official_server_url()
+        }
+      })
+      .ok_or_else(|| "请先填写服务器地址".to_string())?;
+    let token = if acct.is_logged_in()
+      && crate::self_hosted_sync::same_server_origin(&acct.server_url, &url)
+    {
+      acct.access_token.clone()
+    } else if w.provider == CloudSyncProvider::SelfHosted
+      && !w.auth_token.trim().is_empty()
+      && crate::self_hosted_sync::same_server_origin(&w.url, &url)
+    {
+      w.auth_token.clone()
+    } else {
+      String::new()
+    };
+    Ok((url, token))
+  }
+
+  pub async fn pay_config(
+    &self,
+    app: &AppHandle,
+    server_url: Option<String>,
+  ) -> Result<crate::self_hosted_sync::PayConfigInfo, String> {
+    let (url, token) = self.resolve_pay_credentials(server_url).await?;
+    crate::self_hosted_sync::pay_config(app, &url, &token).await
+  }
+
+  pub async fn pay_create_order(
+    &self,
+    app: &AppHandle,
+    server_url: Option<String>,
+    method: String,
+  ) -> Result<crate::self_hosted_sync::PayOrderInfo, String> {
+    let (url, token) = self.resolve_pay_credentials(server_url).await?;
+    crate::self_hosted_sync::pay_create_order(app, &url, &token, &method).await
+  }
+
+  pub async fn pay_order_status(
+    &self,
+    app: &AppHandle,
+    server_url: Option<String>,
+    order_id: String,
+  ) -> Result<crate::self_hosted_sync::PayOrderStatusInfo, String> {
+    let (url, token) = self.resolve_pay_credentials(server_url).await?;
+    crate::self_hosted_sync::pay_order_status(app, &url, &token, &order_id).await
   }
 
   pub async fn account_upload_avatar(
