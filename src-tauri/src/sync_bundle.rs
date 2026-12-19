@@ -350,12 +350,26 @@ struct EncryptedEventEnvelope {
 }
 
 fn cached_event_master_key(passphrase: &str, scope: &str) -> [u8; 32] {
-  static CACHE: OnceLock<StdMutex<HashMap<(String, String), [u8; 32]>>> = OnceLock::new();
+  // Cache key is a hash of the passphrase, never the plaintext, so a memory
+  // dump does not hand out the sync passphrase. Entries expire after
+  // CACHE_TTL and the map is capped, bounding how long derived keys linger.
+  const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+  static CACHE: OnceLock<
+    StdMutex<HashMap<(String, String), ([u8; 32], std::time::Instant)>>,
+  > = OnceLock::new();
   let map = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
-  let key_id = (passphrase.to_string(), scope.to_string());
+  let pass_hash = {
+    let mut hasher = Sha256::new();
+    hasher.update(b"maam-ev-cache-key-v1:");
+    hasher.update(passphrase.as_bytes());
+    format!("{:x}", hasher.finalize())
+  };
+  let key_id = (pass_hash, scope.to_string());
   if let Ok(guard) = map.lock() {
-    if let Some(hit) = guard.get(&key_id) {
-      return *hit;
+    if let Some((hit, stored_at)) = guard.get(&key_id) {
+      if stored_at.elapsed() < CACHE_TTL {
+        return *hit;
+      }
     }
   }
   let mut master = [0u8; 32];
@@ -367,10 +381,11 @@ fn cached_event_master_key(passphrase: &str, scope: &str) -> [u8; 32] {
     &mut master,
   );
   if let Ok(mut guard) = map.lock() {
+    guard.retain(|_, (_, stored_at)| stored_at.elapsed() < CACHE_TTL);
     if guard.len() >= 16 {
       guard.clear();
     }
-    guard.insert(key_id, master);
+    guard.insert(key_id, (master, std::time::Instant::now()));
   }
   master
 }

@@ -1156,9 +1156,9 @@ fn build_desktop_delta_payload(
     || throttle
       .last_full
       .is_none_or(|t| t.elapsed().as_secs() >= FULL_EVERY_SECS);
-  throttle.seq += 1;
-  let seq = throttle.seq;
   if force_full {
+    throttle.seq += 1;
+    let seq = throttle.seq;
     throttle.last_sent = Some(snap.clone());
     throttle.since_full = 0;
     throttle.last_full = Some(std::time::Instant::now());
@@ -1225,8 +1225,12 @@ fn build_desktop_delta_payload(
   domain!("remoteControlSyncAllowed", remote_control_sync_allowed);
   domain!("cloudAccount", cloud_account);
   if changed.is_empty() {
+    // No emit: do not consume a seq, or the frontend reads the gap as a
+    // dropped event and falls back to a full snapshot pull.
     return None;
   }
+  throttle.seq += 1;
+  let seq = throttle.seq;
   throttle.last_sent = Some(snap.clone());
   throttle.since_full += 1;
   Some(serde_json::json!({
@@ -3191,7 +3195,11 @@ impl SessionManager {
       {
         let mgr_flush = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
-          let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(400));
+          // 2s cadence: pending persists are coalesced writes, the
+          // immediate-save path does not go through here, so a slower
+          // background tick only delays coalesced flushes slightly while
+          // avoiding a global-lock grab every 400ms at idle.
+          let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
           interval.tick().await;
           loop {
             interval.tick().await;

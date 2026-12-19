@@ -2950,17 +2950,22 @@ async fn reset_site_adapter_overrides(
   mgr.reset_site_adapter_overrides().await
 }
 
+// Online update is disabled in this build: the updater module still points
+// at the upstream official releases, and installing those over this build
+// would mix signing/data systems. The private release repo also needs auth,
+// so there is no safe in-app update channel; users install new builds
+// manually from the release page.
 #[tauri::command]
-async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult, String> {
-  updater::check_for_updates(&app).await
+async fn check_for_updates(_app: AppHandle) -> Result<UpdateCheckResult, String> {
+  Err("自有版不支持在线更新，请从发布页手动下载新版安装".to_string())
 }
 
 #[tauri::command]
 async fn download_and_install_update(
-  app: AppHandle,
-  request: InstallUpdateRequest,
+  _app: AppHandle,
+  _request: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
-  updater::download_and_install_update(&app, request).await
+  Err("自有版不支持在线更新，请从发布页手动下载新版安装".to_string())
 }
 
 #[tauri::command]
