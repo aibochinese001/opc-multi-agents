@@ -1806,7 +1806,6 @@ impl SessionManager {
                       None,
                       hop_depth,
                       false,
-                      None,
                     ))
                     .await;
                   });

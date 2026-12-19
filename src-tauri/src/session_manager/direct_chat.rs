@@ -4424,7 +4424,6 @@ impl SessionManager {
                   None,
                   msg_hop_depth,
                   false,
-                  None,
                 ))
                 .await;
                 workflow_resume_mid = followup_msg_id;
