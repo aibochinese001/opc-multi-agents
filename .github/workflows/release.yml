@@ -99,6 +99,19 @@ jobs:
       - name: Build social-bridge sidecar binaries
         if: steps.pro_overlay.outputs.enabled == 'true'
         run: node .pro-overlay/scripts/build-social-bridge.mjs --targets ${{ matrix.targets }} --out-dir src-tauri/binaries
+      # Test gate: desktop Rust cannot be compiled on the dev server, so run
+      # the unit tests here before packaging. A failure stops the job and no
+      # installer is produced. --release reuses the dependency artifacts the
+      # Tauri build needs anyway; the frontend build comes first because
+      # tauri::generate_context! embeds ../dist at compile time.
+      - name: Build frontend (for Rust test compile)
+        run: npm run build
+      - name: Run Rust unit tests
+        env:
+          DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
+          DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
+          MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
+        run: cargo test --release --locked --manifest-path src-tauri/Cargo.toml --target ${{ matrix.targets }}
       - env:
           DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
