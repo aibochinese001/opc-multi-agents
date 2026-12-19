@@ -445,18 +445,70 @@ impl InnerState {
   }
 
   pub(crate) fn persist(&mut self) -> Result<(), String> {
-    self.storage.save(&mut self.store, MessageWrites::All)
+    let result = self.storage.save(&mut self.store, MessageWrites::All);
+    #[cfg(desktop)]
+    if result.is_ok() {
+      // A full immediate save also covers any coalesced pending save.
+      self.pending_persist = false;
+      self.pending_persist_all = false;
+      self.last_persist_ms = now_ms();
+    }
+    result
   }
 
   pub(crate) fn persist_metadata(&mut self) -> Result<(), String> {
-    self.storage.save(&mut self.store, MessageWrites::Unchanged)
+    let result = self.storage.save(&mut self.store, MessageWrites::Unchanged);
+    #[cfg(desktop)]
+    if result.is_ok() {
+      self.last_persist_ms = now_ms();
+    }
+    result
   }
 
   fn persist_message(&mut self, id: &str) -> Result<(), String> {
-    self.storage.save(&mut self.store, MessageWrites::Only(id))
+    let result = self.storage.save(&mut self.store, MessageWrites::Only(id));
+    #[cfg(desktop)]
+    if result.is_ok() {
+      self.last_persist_ms = now_ms();
+    }
+    result
   }
 
   fn persist_or_notify(&mut self, changes: MessageWrites<'_>) {
+    #[cfg(desktop)]
+    {
+      // Coalesce bursts (group-chat member state transitions, quota
+      // probes): at most one save per 400ms from this path; the deferred
+      // save is flushed by the background task in run_startup_tasks and on
+      // app exit. Crash window is therefore <400ms of metadata/message
+      // state, the same order as the previous synchronous path losing an
+      // in-flight turn.
+      let now = now_ms();
+      if self.last_persist_ms != 0 && now.saturating_sub(self.last_persist_ms) < 400 {
+        self.pending_persist = true;
+        if matches!(changes, MessageWrites::All | MessageWrites::Only(_)) {
+          self.pending_persist_all = true;
+        }
+        return;
+      }
+      self.last_persist_ms = now;
+      self.pending_persist = false;
+      self.pending_persist_all = false;
+    }
+    if let Err(error) = self.storage.save(&mut self.store, changes) {
+      self.notice = Some(error);
+    }
+  }
+
+  #[cfg(desktop)]
+  pub(crate) fn flush_pending_persist(&mut self) {
+    if !self.pending_persist {
+      return;
+    }
+    self.pending_persist = false;
+    let all = std::mem::take(&mut self.pending_persist_all);
+    self.last_persist_ms = now_ms();
+    let changes = if all { MessageWrites::All } else { MessageWrites::Unchanged };
     if let Err(error) = self.storage.save(&mut self.store, changes) {
       self.notice = Some(error);
     }
@@ -537,6 +589,16 @@ pub(crate) struct InnerState {
   self_hosted_sync_status: crate::self_hosted_sync::SelfHostedSyncStatus,
   pub(crate) remote_hosts: HashMap<String, crate::storage::RemoteHostPresence>,
   last_direct_stream_push_ms: HashMap<String, u64>,
+  // Desktop persist coalescing: persist_or_notify calls inside a 400ms
+  // window collapse into one deferred save flushed by a background task
+  // (and on exit). Explicit persist()/persist_metadata()/persist_message()
+  // remain immediate, so user-visible operations stay durable.
+  #[cfg(desktop)]
+  last_persist_ms: u64,
+  #[cfg(desktop)]
+  pending_persist: bool,
+  #[cfg(desktop)]
+  pending_persist_all: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1550,6 +1612,12 @@ impl SessionManager {
         self_hosted_sync_status: Default::default(),
         remote_hosts: HashMap::new(),
         last_direct_stream_push_ms: HashMap::new(),
+        #[cfg(desktop)]
+        last_persist_ms: 0,
+        #[cfg(desktop)]
+        pending_persist: false,
+        #[cfg(desktop)]
+        pending_persist_all: false,
       }),
     }
   }
@@ -2094,6 +2162,15 @@ impl SessionManager {
   #[cfg_attr(not(desktop), allow(dead_code))]
   pub fn set_main_window_focused(&self, focused: bool) {
     self.main_window_focused.store(focused, Ordering::SeqCst);
+  }
+
+  #[cfg(desktop)]
+  pub fn flush_pending_persist_on_exit(&self) {
+    // Best effort at exit: if the inner lock is contended, the pending
+    // window is at most 400ms of coalesced state.
+    if let Ok(mut locked) = self.inner.try_lock() {
+      locked.flush_pending_persist();
+    }
   }
 
   pub fn set_ui_language(&self, english: bool) {
@@ -3111,6 +3188,22 @@ impl SessionManager {
       // Slim build: browser bridge, local MCP server and IM channels are
       // never started on desktop, even if old config has them enabled.
       // Reply-notify watcher intentionally not started (desktop slim).
+      {
+        let mgr_flush = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+          let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(400));
+          interval.tick().await;
+          loop {
+            interval.tick().await;
+            let mut locked = mgr_flush.inner.lock().await;
+            if locked.pending_persist
+              && now_ms().saturating_sub(locked.last_persist_ms) >= 400
+            {
+              locked.flush_pending_persist();
+            }
+          }
+        });
+      }
     }
 
     #[cfg(mobile)]

@@ -3526,6 +3526,7 @@ pub fn run() {
       if matches!(event, tauri::RunEvent::Exit) {
         #[cfg(desktop)]
         if let Some(mgr) = app_handle.try_state::<Arc<SessionManager>>() {
+          mgr.flush_pending_persist_on_exit();
           mgr.shutdown_local_services();
         }
         extensions::on_app_exit();

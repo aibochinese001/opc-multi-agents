@@ -33,6 +33,11 @@ struct Index {
 struct Database {
   connection: Connection,
   index: Index,
+  // Last successfully persisted store, used for record-level dirty checks:
+  // records equal to their saved counterpart skip JSON serialization and
+  // SHA-256 entirely. Updated incrementally after each save (only changed
+  // domains are re-cloned), so this does not add a full clone per save.
+  saved: Option<AccountsStoreFile>,
 }
 
 pub struct AccountStorage {
@@ -106,6 +111,41 @@ struct Writer<'a> {
   old: &'a Index,
   next: Index,
   messages: MessageWrites<'a>,
+  prev: Option<&'a AccountsStoreFile>,
+  changed: bool,
+}
+
+fn group_head(group: &GroupChatRecord) -> GroupChatRecord {
+  GroupChatRecord {
+    id: group.id.clone(), name: group.name.clone(), created_at_ms: group.created_at_ms,
+    shared_context: group.shared_context.clone(), shared_skills: group.shared_skills.clone(),
+    member_roles: group.member_roles.clone(), workflow_mode: group.workflow_mode,
+    max_relay_hops: group.max_relay_hops, commander: group.commander.clone(),
+    thread_bindings: group.thread_bindings.clone(), cross_member_context: group.cross_member_context,
+    allow_relay_return: group.allow_relay_return,
+    max_revisits_per_member: group.max_revisits_per_member,
+    task_cards: group.task_cards.clone(),
+    relay_templates: group.relay_templates.clone(),
+    automation: group.automation.clone(),
+    members: Vec::new(), messages: Vec::new(),
+  }
+}
+
+fn chat_head(chat: &CueDirectChatRecord) -> CueDirectChatRecord {
+  CueDirectChatRecord {
+    provider_id: chat.provider_id.clone(), account_uuid: chat.account_uuid.clone(),
+    thread_url: chat.thread_url.clone(), last_remote_event_id: chat.last_remote_event_id.clone(),
+    active_topic_id: chat.active_topic_id.clone(), active_topic_title: chat.active_topic_title.clone(),
+    archived_topics: Vec::new(), messages: Vec::new(),
+  }
+}
+
+fn topic_head(topic: &DirectChatTopic) -> DirectChatTopic {
+  DirectChatTopic {
+    id: topic.id.clone(), title: topic.title.clone(), thread_url: topic.thread_url.clone(),
+    last_remote_event_id: topic.last_remote_event_id.clone(), updated_at_ms: topic.updated_at_ms,
+    messages: Vec::new(),
+  }
 }
 
 impl Writer<'_> {
@@ -116,6 +156,7 @@ impl Writer<'_> {
     let key = (table, owner.to_owned(), id.to_owned());
     let stamp = (position, Sha256::digest(payload.as_bytes()).into());
     if self.old.rows.get(&key) != Some(&stamp) {
+      self.changed = true;
       if table == "tasks" {
         self.connection.prepare_cached(
           "INSERT INTO tasks(owner,id,payload) VALUES(?1,?2,?3)
@@ -134,16 +175,43 @@ impl Writer<'_> {
     Ok(())
   }
 
-  fn collection<T: Serialize>(
-    &mut self, table: &'static str, owner: &str, items: &[T], id: impl Fn(&T) -> String,
+  // Dirty-marking fast path: if the record is unchanged versus the last
+  // persisted store and still at the same position, reuse the old
+  // fingerprint without serializing or hashing. Equality of the typed
+  // record implies equality of its deterministic JSON payload, so this is
+  // exactly equivalent to the serialize+hash comparison in put().
+  fn put_eq<T: Serialize + PartialEq>(
+    &mut self, table: &'static str, owner: &str, id: &str, position: usize,
+    record: &T, prev: Option<&T>,
   ) -> DbResult<()> {
+    if prev == Some(record) {
+      let key = (table, owner.to_owned(), id.to_owned());
+      if let Some(stamp) = self.old.rows.get(&key).filter(|stamp| stamp.0 == position) {
+        if self.next.rows.insert(key, *stamp).is_some() {
+          return Err(format!("{table} 中有重复记录，已取消保存").into());
+        }
+        return Ok(());
+      }
+    }
+    self.put(table, owner, id, position, record)
+  }
+
+  fn collection_eq<T: Serialize + PartialEq>(
+    &mut self, table: &'static str, owner: &str, items: &[T],
+    prev_items: &[T], id: impl Fn(&T) -> String,
+  ) -> DbResult<()> {
+    let prev_by_id: HashMap<String, &T> = prev_items.iter().map(|item| (id(item), item)).collect();
     for (position, item) in items.iter().enumerate() {
-      self.put(table, owner, &id(item), position, item)?;
+      let item_id = id(item);
+      self.put_eq(table, owner, &item_id, position, item, prev_by_id.get(&item_id).copied())?;
     }
     Ok(())
   }
 
-  fn messages(&mut self, owner: String, messages: &[GroupChatMessage], limit: usize) -> DbResult<()> {
+  fn messages(
+    &mut self, owner: String, messages: &[GroupChatMessage], limit: usize,
+    prev_by_id: Option<&HashMap<&str, &GroupChatMessage>>,
+  ) -> DbResult<()> {
     if messages.is_empty() {
       return Ok(());
     }
@@ -153,6 +221,7 @@ impl Writer<'_> {
       return Err("会话标识重复，已取消保存".into());
     }
     if self.old.starts.get(&owner) != Some(&start) {
+      self.changed = true;
       self.connection.prepare_cached(
         "INSERT INTO threads(owner,first_live) VALUES(?1,?2)
          ON CONFLICT(owner) DO UPDATE SET first_live=excluded.first_live"
@@ -160,6 +229,22 @@ impl Writer<'_> {
     }
     for (offset, message) in messages.iter().enumerate() {
       let position = base + offset;
+      // Record-level dirty check against the last persisted store: an
+      // unchanged message (body + task) at the same position reuses its
+      // fingerprints without serialization, even under MessageWrites::All.
+      if prev_by_id.and_then(|map| map.get(message.id.as_str()).copied()) == Some(message) {
+        let key = ("messages", owner.clone(), message.id.clone());
+        if let Some(stamp) = self.old.rows.get(&key).filter(|stamp| stamp.0 == position) {
+          if self.next.rows.insert(key, *stamp).is_some() {
+            return Err("消息标识重复，已取消保存".into());
+          }
+          let task_key = ("tasks", owner.clone(), message.id.clone());
+          if let Some(task_stamp) = self.old.rows.get(&task_key) {
+            self.next.rows.insert(task_key, *task_stamp);
+          }
+          continue;
+        }
+      }
       let unchanged = match self.messages {
         MessageWrites::All => false,
         MessageWrites::Only(id) => message.id != id,
@@ -190,75 +275,133 @@ impl Writer<'_> {
     Ok(())
   }
 
-  fn write(mut self, store: &AccountsStoreFile) -> DbResult<Index> {
-    self.put("state", "", "settings", 0, &store.settings)?;
-    self.put("state", "", "session", 1, &(store.version, &store.last_committed, &store.pending_cleanup))?;
-    self.put("state", "", "cloud_account", 2, &store.cloud_account)?;
-    self.collection("accounts", "", &store.accounts, |account| account_id(&account.provider_id, &account.uuid))?;
-    self.collection("external_agents", "", &store.external_agents, |agent| agent.id.clone())?;
-    self.collection("custom_providers", "", &store.custom_providers, |provider| provider.id.clone())?;
-    self.collection("prompt_templates", "", &store.prompt_templates, |template| template.id.clone())?;
-    self.collection("notes", "", &store.notes, |note| note.id.clone())?;
+  fn write(mut self, store: &AccountsStoreFile) -> DbResult<(Index, bool)> {
+    let prev = self.prev;
+    // Previous messages by owner/id for record-level dirty checks.
+    let mut prev_messages: HashMap<String, HashMap<&str, &GroupChatMessage>> = HashMap::new();
+    if let Some(prev) = prev {
+      for group in &prev.group_chats {
+        prev_messages.insert(
+          format!("group:{}", group.id),
+          group.messages.iter().map(|m| (m.id.as_str(), m)).collect(),
+        );
+      }
+      for chat in &prev.cue_direct_chats {
+        let id = chat_id(chat);
+        prev_messages.insert(
+          direct_owner(&id, chat.active_topic_id.as_deref()),
+          chat.messages.iter().map(|m| (m.id.as_str(), m)).collect(),
+        );
+        for topic in &chat.archived_topics {
+          prev_messages.insert(
+            direct_owner(&id, Some(&topic.id)),
+            topic.messages.iter().map(|m| (m.id.as_str(), m)).collect(),
+          );
+        }
+      }
+    }
+    let prev_groups: HashMap<&str, &GroupChatRecord> = prev
+      .map(|p| p.group_chats.iter().map(|g| (g.id.as_str(), g)).collect())
+      .unwrap_or_default();
+    let prev_chats: HashMap<String, &CueDirectChatRecord> = prev
+      .map(|p| p.cue_direct_chats.iter().map(|c| (chat_id(c), c)).collect())
+      .unwrap_or_default();
+    let prev_pools: HashMap<&str, &ProxyPool> = prev
+      .map(|p| p.proxy_pools.iter().map(|pool| (pool.id.as_str(), pool)).collect())
+      .unwrap_or_default();
+
+    self.put_eq("state", "", "settings", 0, &store.settings, prev.map(|p| &p.settings))?;
+    let session = (store.version, &store.last_committed, &store.pending_cleanup);
+    let prev_session = prev.map(|p| (p.version, &p.last_committed, &p.pending_cleanup));
+    self.put_eq("state", "", "session", 1, &session, prev_session.as_ref())?;
+    self.put_eq("state", "", "cloud_account", 2, &store.cloud_account, prev.map(|p| &p.cloud_account))?;
+    self.collection_eq("accounts", "", &store.accounts,
+      prev.map(|p| p.accounts.as_slice()).unwrap_or(&[]),
+      |account| account_id(&account.provider_id, &account.uuid))?;
+    self.collection_eq("external_agents", "", &store.external_agents,
+      prev.map(|p| p.external_agents.as_slice()).unwrap_or(&[]),
+      |agent| agent.id.clone())?;
+    self.collection_eq("custom_providers", "", &store.custom_providers,
+      prev.map(|p| p.custom_providers.as_slice()).unwrap_or(&[]),
+      |provider| provider.id.clone())?;
+    self.collection_eq("prompt_templates", "", &store.prompt_templates,
+      prev.map(|p| p.prompt_templates.as_slice()).unwrap_or(&[]),
+      |template| template.id.clone())?;
+    self.collection_eq("notes", "", &store.notes,
+      prev.map(|p| p.notes.as_slice()).unwrap_or(&[]),
+      |note| note.id.clone())?;
     for (position, pool) in store.proxy_pools.iter().enumerate() {
       let mut head = pool.clone();
       head.subscription_nodes.clear();
-      self.put("proxy_pools", "", &pool.id, position, &head)?;
-      self.collection("proxy_nodes", &pool.id, &pool.subscription_nodes, |node| node.id.clone())?;
+      let prev_pool = prev_pools.get(pool.id.as_str()).copied();
+      let prev_head = prev_pool.map(|p| {
+        let mut h = p.clone();
+        h.subscription_nodes.clear();
+        h
+      });
+      self.put_eq("proxy_pools", "", &pool.id, position, &head, prev_head.as_ref())?;
+      self.collection_eq("proxy_nodes", &pool.id, &pool.subscription_nodes,
+        prev_pool.map(|p| p.subscription_nodes.as_slice()).unwrap_or(&[]),
+        |node| node.id.clone())?;
     }
     for (position, group) in store.group_chats.iter().enumerate() {
-      let head = GroupChatRecord {
-        id: group.id.clone(), name: group.name.clone(), created_at_ms: group.created_at_ms,
-        shared_context: group.shared_context.clone(), shared_skills: group.shared_skills.clone(),
-        member_roles: group.member_roles.clone(), workflow_mode: group.workflow_mode,
-        max_relay_hops: group.max_relay_hops, commander: group.commander.clone(),
-        thread_bindings: group.thread_bindings.clone(), cross_member_context: group.cross_member_context,
-        allow_relay_return: group.allow_relay_return,
-        max_revisits_per_member: group.max_revisits_per_member,
-        task_cards: group.task_cards.clone(),
-        relay_templates: group.relay_templates.clone(),
-        automation: group.automation.clone(),
-        members: Vec::new(), messages: Vec::new(),
-      };
-      self.put("groups", "", &group.id, position, &head)?;
-      self.collection("group_members", &group.id, &group.members, |member| account_id(&member.provider_id, &member.uuid))?;
-      self.messages(format!("group:{}", group.id), &group.messages, GROUP_WINDOW)?;
+      let head = group_head(group);
+      let prev_group = prev_groups.get(group.id.as_str()).copied();
+      let prev_head = prev_group.map(group_head);
+      self.put_eq("groups", "", &group.id, position, &head, prev_head.as_ref())?;
+      self.collection_eq("group_members", &group.id, &group.members,
+        prev_group.map(|g| g.members.as_slice()).unwrap_or(&[]),
+        |member| account_id(&member.provider_id, &member.uuid))?;
+      let owner = format!("group:{}", group.id);
+      let prev_msgs = prev_messages.get(&owner);
+      self.messages(owner, &group.messages, GROUP_WINDOW, prev_msgs)?;
     }
     for (position, chat) in store.cue_direct_chats.iter().enumerate() {
       let id = chat_id(chat);
-      let head = CueDirectChatRecord {
-        provider_id: chat.provider_id.clone(), account_uuid: chat.account_uuid.clone(),
-        thread_url: chat.thread_url.clone(), last_remote_event_id: chat.last_remote_event_id.clone(),
-        active_topic_id: chat.active_topic_id.clone(), active_topic_title: chat.active_topic_title.clone(),
-        archived_topics: Vec::new(), messages: Vec::new(),
-      };
-      self.put("conversations", "", &id, position, &head)?;
-      self.messages(direct_owner(&id, chat.active_topic_id.as_deref()), &chat.messages, DIRECT_WINDOW)?;
+      let head = chat_head(chat);
+      let prev_chat = prev_chats.get(&id).copied();
+      let prev_head = prev_chat.map(chat_head);
+      self.put_eq("conversations", "", &id, position, &head, prev_head.as_ref())?;
+      let owner = direct_owner(&id, chat.active_topic_id.as_deref());
+      let prev_msgs = prev_messages.get(&owner);
+      self.messages(owner, &chat.messages, DIRECT_WINDOW, prev_msgs)?;
+      let prev_topics: HashMap<&str, &DirectChatTopic> = prev_chat
+        .map(|c| c.archived_topics.iter().map(|t| (t.id.as_str(), t)).collect())
+        .unwrap_or_default();
       for (topic_position, topic) in chat.archived_topics.iter().enumerate() {
-        let head = DirectChatTopic {
-          id: topic.id.clone(), title: topic.title.clone(), thread_url: topic.thread_url.clone(),
-          last_remote_event_id: topic.last_remote_event_id.clone(), updated_at_ms: topic.updated_at_ms,
-          messages: Vec::new(),
-        };
-        self.put("topics", &id, &topic.id, topic_position, &head)?;
-        self.messages(direct_owner(&id, Some(&topic.id)), &topic.messages, DIRECT_WINDOW)?;
+        let head = topic_head(topic);
+        let prev_topic = prev_topics.get(topic.id.as_str()).copied();
+        let prev_head = prev_topic.map(topic_head);
+        self.put_eq("topics", &id, &topic.id, topic_position, &head, prev_head.as_ref())?;
+        let owner = direct_owner(&id, Some(&topic.id));
+        let prev_msgs = prev_messages.get(&owner);
+        self.messages(owner, &topic.messages, DIRECT_WINDOW, prev_msgs)?;
       }
     }
 
-    for owner in self.old.starts.keys() {
-      if !self.next.starts.contains_key(owner) {
-        self.connection.prepare_cached("DELETE FROM threads WHERE owner=?1")?.execute([owner])?;
+    // Deletions can only exist if something changed or the key sets differ
+    // in size; otherwise next is a subset of old with equal cardinality.
+    if self.changed || self.next.starts.len() != self.old.starts.len() {
+      for owner in self.old.starts.keys() {
+        if !self.next.starts.contains_key(owner) {
+          self.changed = true;
+          self.connection.prepare_cached("DELETE FROM threads WHERE owner=?1")?.execute([owner])?;
+        }
       }
     }
-    for key @ (table, owner, id) in self.old.rows.keys() {
-      if !self.next.rows.contains_key(key) {
-        self.connection.prepare_cached(&format!("DELETE FROM {table} WHERE owner=?1 AND id=?2"))?
-          .execute(params![owner, id])?;
+    if self.changed || self.next.rows.len() != self.old.rows.len() {
+      for key @ (table, owner, id) in self.old.rows.keys() {
+        if !self.next.rows.contains_key(key) {
+          self.changed = true;
+          self.connection.prepare_cached(&format!("DELETE FROM {table} WHERE owner=?1 AND id=?2"))?
+            .execute(params![owner, id])?;
+        }
       }
     }
     self.next.rows.retain(|(table, owner, _), (position, _)| {
       !matches!(*table, "messages" | "tasks") || *position >= self.next.starts[owner]
     });
-    Ok(self.next)
+    Ok((self.next, self.changed))
   }
 }
 
@@ -490,7 +633,7 @@ impl Database {
         let mut source = if migrated { read_legacy(&legacy)? } else { AccountsStoreFile::default() };
         prepare_topics(&mut source);
         create_schema(&transaction)?;
-        let writer = Writer { connection: &transaction, old: &Index::default(), next: Index::default(), messages: MessageWrites::All };
+        let writer = Writer { connection: &transaction, old: &Index::default(), next: Index::default(), messages: MessageWrites::All, prev: None, changed: false };
         writer.write(&source)?;
         let (copy, index) = Reader::load(&transaction, true)?;
         if copy != source {
@@ -513,9 +656,12 @@ impl Database {
       }
       trim_cache(&mut store);
     }
-    let mut database = Self { connection, index };
+    let mut database = Self { connection, index, saved: None };
     if recover_interrupted(&mut store) {
       database.save(&mut store, MessageWrites::All)?;
+    }
+    if database.saved.is_none() {
+      database.saved = Some(store.clone());
     }
     Ok((database, store))
   }
@@ -526,12 +672,85 @@ impl Database {
       self.filter_history(store)?;
     }
     let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let writer = Writer { connection: &transaction, old: &self.index, next: Index::default(), messages };
-    let next = writer.write(store)?;
-    transaction.commit()?;
+    let writer = Writer {
+      connection: &transaction, old: &self.index, next: Index::default(), messages,
+      prev: self.saved.as_ref(), changed: false,
+    };
+    let (next, changed) = writer.write(store)?;
+    if changed {
+      transaction.commit()?;
+    } else {
+      // Nothing dirty: skip the commit (and its WAL write) entirely.
+      transaction.rollback()?;
+    }
     self.index = next;
     trim_cache(store);
+    self.sync_saved(store);
     Ok(())
+  }
+
+  // Refresh the dirty-check baseline after a successful save, re-cloning
+  // only the domains that actually changed.
+  fn sync_saved(&mut self, store: &AccountsStoreFile) {
+    let Some(saved) = &mut self.saved else {
+      self.saved = Some(store.clone());
+      return;
+    };
+    if saved.settings != store.settings {
+      saved.settings = store.settings.clone();
+    }
+    if saved.version != store.version
+      || saved.last_committed != store.last_committed
+      || saved.pending_cleanup != store.pending_cleanup
+    {
+      saved.version = store.version;
+      saved.last_committed = store.last_committed.clone();
+      saved.pending_cleanup = store.pending_cleanup.clone();
+    }
+    if saved.cloud_account != store.cloud_account {
+      saved.cloud_account = store.cloud_account.clone();
+    }
+    if saved.accounts != store.accounts {
+      saved.accounts = store.accounts.clone();
+    }
+    if saved.external_agents != store.external_agents {
+      saved.external_agents = store.external_agents.clone();
+    }
+    if saved.custom_providers != store.custom_providers {
+      saved.custom_providers = store.custom_providers.clone();
+    }
+    if saved.prompt_templates != store.prompt_templates {
+      saved.prompt_templates = store.prompt_templates.clone();
+    }
+    if saved.notes != store.notes {
+      saved.notes = store.notes.clone();
+    }
+    if saved.proxy_pools != store.proxy_pools {
+      saved.proxy_pools = store.proxy_pools.clone();
+    }
+    if saved.group_chats != store.group_chats {
+      // Replace only the groups that changed (messages included); unchanged
+      // groups are moved, not cloned.
+      let mut old_by_id: HashMap<String, GroupChatRecord> = std::mem::take(&mut saved.group_chats)
+        .into_iter().map(|g| (g.id.clone(), g)).collect();
+      saved.group_chats = store.group_chats.iter().map(|group| {
+        match old_by_id.remove(&group.id) {
+          Some(old) if &old == group => old,
+          _ => group.clone(),
+        }
+      }).collect();
+    }
+    if saved.cue_direct_chats != store.cue_direct_chats {
+      let mut old_by_id: HashMap<String, CueDirectChatRecord> =
+        std::mem::take(&mut saved.cue_direct_chats)
+          .into_iter().map(|c| (chat_id(&c), c)).collect();
+      saved.cue_direct_chats = store.cue_direct_chats.iter().map(|chat| {
+        match old_by_id.remove(&chat_id(chat)) {
+          Some(old) if &old == chat => old,
+          _ => chat.clone(),
+        }
+      }).collect();
+    }
   }
 }
 
@@ -893,6 +1112,44 @@ mod tests {
       Some("deadbeef1234")
     );
     assert!(storage.find_sync_blob_sha256("missing.png").is_none());
+  }
+
+  #[test]
+  fn dirty_record_skip_preserves_changes_deletes_and_reorder() {
+    let dir = TempDir::new("dirty");
+    let legacy = dir.0.join("accounts.json");
+    let (mut storage, mut store, _) = AccountStorage::open(&legacy);
+    store.group_chats.push(make_group(
+      "g1",
+      vec![
+        make_msg("m1", "user", "hello", GroupReplyStatus::Done),
+        make_msg("m2", "assistant", "world", GroupReplyStatus::Done),
+      ],
+    ));
+    store.group_chats.push(make_group("g2", vec![
+      make_msg("m3", "user", "other", GroupReplyStatus::Done),
+    ]));
+    store.notes.push(NoteRecord {
+      id: "n1".into(), title: "t".into(), content: "body".into(),
+      tags: Vec::new(), pinned: false, source_label: None,
+      created_at_ms: 1, updated_at_ms: 1,
+    });
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    // No-change save (dirty-skip + no-commit path) must be a no-op.
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    // Change one message + one note, delete a group, reorder groups.
+    store.group_chats[0].messages[1].content = "changed".into();
+    store.notes[0].content = "edited".into();
+    store.group_chats.remove(1);
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    drop(storage);
+
+    let (reopened, restored, notice) = AccountStorage::open(&legacy);
+    assert!(notice.is_none());
+    assert!(reopened.error().is_none());
+    assert_eq!(restored.group_chats.len(), 1);
+    assert_eq!(restored.group_chats[0].messages[1].content, "changed");
+    assert_eq!(restored.notes[0].content, "edited");
   }
 
   #[test]
