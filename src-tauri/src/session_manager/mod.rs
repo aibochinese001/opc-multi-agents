@@ -1054,7 +1054,17 @@ struct RemoteToolExecResult {
   outbound_file_size_bytes: Option<u64>,
 }
 
+#[cfg(desktop)]
+#[derive(Default)]
+struct DesktopEmitThrottle {
+  last_emit: Option<std::time::Instant>,
+  pending: Option<ManagerSnapshot>,
+  scheduled: bool,
+}
+
 pub struct SessionManager {
+  #[cfg(desktop)]
+  emit_throttle: Arc<std::sync::Mutex<DesktopEmitThrottle>>,
   current_seq: Arc<AtomicU64>,
   active_view_id: Arc<AtomicU64>,
   #[cfg(desktop)]
@@ -1114,6 +1124,88 @@ pub struct SessionManager {
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
   pub(crate) inner: Mutex<InnerState>,
+}
+
+
+// Desktop snapshot slimming: notes / prompt templates / external agents /
+// proxy pools are being removed from the desktop UI, and their bulky fields
+// (note bodies, template bodies, API keys, subscription nodes) used to be
+// cloned + serialized on every state change. On desktop we keep only the
+// identity/metadata the remaining UI needs; storage and sync bundles are
+// untouched. Mobile snapshots keep the full data.
+fn slim_notes_for_snapshot(notes: &[NoteRecord]) -> Vec<NoteRecord> {
+  #[cfg(desktop)]
+  {
+    notes
+      .iter()
+      .map(|n| NoteRecord {
+        content: String::new(),
+        ..n.clone()
+      })
+      .collect()
+  }
+  #[cfg(not(desktop))]
+  {
+    notes.to_vec()
+  }
+}
+
+fn slim_prompt_templates_for_snapshot(templates: &[PromptTemplate]) -> Vec<PromptTemplate> {
+  #[cfg(desktop)]
+  {
+    templates
+      .iter()
+      .map(|t| PromptTemplate {
+        content: String::new(),
+        ..t.clone()
+      })
+      .collect()
+  }
+  #[cfg(not(desktop))]
+  {
+    templates.to_vec()
+  }
+}
+
+fn slim_external_agents_for_snapshot(agents: &[ExternalAgentRecord]) -> Vec<ExternalAgentRecord> {
+  #[cfg(desktop)]
+  {
+    agents
+      .iter()
+      .map(|a| ExternalAgentRecord {
+        base_url: String::new(),
+        api_key: String::new(),
+        model: String::new(),
+        command: String::new(),
+        args: Vec::new(),
+        workdir: None,
+        ..a.clone()
+      })
+      .collect()
+  }
+  #[cfg(not(desktop))]
+  {
+    agents.to_vec()
+  }
+}
+
+fn slim_proxy_pools_for_snapshot(pools: &[ProxyPool]) -> Vec<ProxyPool> {
+  #[cfg(desktop)]
+  {
+    pools
+      .iter()
+      .map(|pool| ProxyPool {
+        proxies: Vec::new(),
+        subscription_url: None,
+        subscription_nodes: Vec::new(),
+        ..pool.clone()
+      })
+      .collect()
+  }
+  #[cfg(not(desktop))]
+  {
+    pools.to_vec()
+  }
 }
 
 impl SessionManager {
@@ -1194,6 +1286,8 @@ impl SessionManager {
     let self_hosted_rt = crate::self_hosted_sync::SelfHostedRealtimeRuntime::new();
 
     Self {
+      #[cfg(desktop)]
+      emit_throttle: Arc::new(std::sync::Mutex::new(DesktopEmitThrottle::default())),
       current_seq: Arc::new(AtomicU64::new(1)),
       active_view_id: Arc::new(AtomicU64::new(0)),
       #[cfg(desktop)]
@@ -2305,9 +2399,9 @@ impl SessionManager {
       group_chats: locked.store.group_chats.clone(),
       history_starts: locked.storage.history_starts(),
       active_group_id: locked.active_group_id.clone(),
-      external_agents: locked.store.external_agents.clone(),
+      external_agents: slim_external_agents_for_snapshot(&locked.store.external_agents),
       cue_direct_chats: locked.store.cue_direct_chats.clone(),
-      proxy_pools: locked.store.proxy_pools.clone(),
+      proxy_pools: slim_proxy_pools_for_snapshot(&locked.store.proxy_pools),
       account_errors,
       cue_browser_waiting_uuid: locked.cue_browser_waiting_uuid.clone(),
       hark_browser_waiting_uuid: locked.hark_browser_waiting_uuid.clone(),
@@ -2318,8 +2412,8 @@ impl SessionManager {
       official_server_url: crate::self_hosted_sync::official_server_url(),
       protocol_capture_enabled: locked.protocol_capture_enabled,
       custom_providers: locked.store.custom_providers.clone(),
-      prompt_templates: locked.store.prompt_templates.clone(),
-      notes: locked.store.notes.clone(),
+      prompt_templates: slim_prompt_templates_for_snapshot(&locked.store.prompt_templates),
+      notes: slim_notes_for_snapshot(&locked.store.notes),
       self_hosted_sync_status: locked.self_hosted_sync_status.clone(),
       local_device_id: locked.store.settings.webdav.sync_device_id.clone(),
       local_device_name: crate::self_hosted_sync::default_device_name(),
@@ -2718,7 +2812,82 @@ impl SessionManager {
   }
 
   pub(crate) fn emit_snapshot(&self, app: &AppHandle, snap: &ManagerSnapshot) {
-    let _ = app.emit("manager-state-changed", snap);
+    // Desktop: coalesce snapshot events in a 150ms window (leading +
+    // trailing). State changes can fire many times per second during group
+    // chat; each event used to trigger a full frontend re-render. Only the
+    // event push is throttled -- command return values are unaffected, and
+    // the trailing edge guarantees the final state is always delivered.
+    // Mobile keeps immediate delivery.
+    #[cfg(not(desktop))]
+    {
+      let _ = app.emit("manager-state-changed", snap);
+    }
+    #[cfg(desktop)]
+    {
+      const COALESCE_MS: u64 = 150;
+      let now = std::time::Instant::now();
+      let mut emit_now = false;
+      let mut schedule_delay: Option<std::time::Duration> = None;
+      {
+        let mut throttle = self
+          .emit_throttle
+          .lock()
+          .unwrap_or_else(|e| e.into_inner());
+        let elapsed_ms = throttle
+          .last_emit
+          .map(|t| now.duration_since(t).as_millis() as u64);
+        if elapsed_ms.is_none_or(|ms| ms >= COALESCE_MS) {
+          throttle.last_emit = Some(now);
+          throttle.pending = None;
+          emit_now = true;
+        } else {
+          throttle.pending = Some(snap.clone());
+          if !throttle.scheduled {
+            throttle.scheduled = true;
+            let wait = COALESCE_MS - elapsed_ms.unwrap_or(0);
+            schedule_delay = Some(std::time::Duration::from_millis(wait.max(1)));
+          }
+        }
+      }
+      if emit_now {
+        let _ = app.emit("manager-state-changed", snap);
+      }
+      if let Some(delay) = schedule_delay {
+        let throttle = Arc::clone(&self.emit_throttle);
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+          tokio::time::sleep(delay).await;
+          loop {
+            let pending = {
+              let mut guard = throttle.lock().unwrap_or_else(|e| e.into_inner());
+              let pending = guard.pending.take();
+              if pending.is_some() {
+                guard.last_emit = Some(std::time::Instant::now());
+              } else {
+                guard.scheduled = false;
+              }
+              pending
+            };
+            let Some(pending) = pending else { break };
+            let _ = app.emit("manager-state-changed", &pending);
+            // More state may have arrived while emitting; coalesce again
+            // instead of bursting.
+            let has_more = {
+              let guard = throttle.lock().unwrap_or_else(|e| e.into_inner());
+              guard.pending.is_some()
+            };
+            if !has_more {
+              let mut guard = throttle.lock().unwrap_or_else(|e| e.into_inner());
+              if guard.pending.is_none() {
+                guard.scheduled = false;
+                break;
+              }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(COALESCE_MS)).await;
+          }
+        });
+      }
+    }
   }
 
   fn emit_stream_text(app: &AppHandle, key: &str, id: &str, content: &str) -> bool {
