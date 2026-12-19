@@ -1,5 +1,7 @@
 /// <reference types="vite/client" />
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
+import licenseText from "../LICENSE?raw";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, t, tBackend, tHtml } from "./i18n";
 
@@ -80,6 +82,7 @@ import type {
   CloudSyncPushResult,
   CloudSyncTestResult,
   CloudAccountDevicesResponse,
+  PayConfigInfo,
   LanSyncShareInfo,
   ManagerDeltaPayload,
   ManagerSnapshot,
@@ -436,6 +439,7 @@ type ModalMode =
       translationTargetLang: string;
       translationSecondaryLang: string;
       translationMuseUuids: string[];
+      showLicense?: boolean;
       error?: string;
       saving?: boolean;
     }
@@ -563,6 +567,17 @@ type ModalMode =
       maxDevices: number;
       error?: string;
       hint?: string;
+      // Commerce buyout payment view (inside the account modal).
+      payView?: boolean;
+      payConfig?: PayConfigInfo | null;
+      payConfigBusy?: boolean;
+      payMethod?: string;
+      payBusy?: boolean;
+      payOrderId?: string;
+      payUrl?: string;
+      payStatus?: "" | "pending" | "paid" | "timeout";
+      payError?: string;
+      payPollDeadlineMs?: number;
     };
 
 const groupApprovalInputDrafts: Record<string, string> = {};
@@ -2082,6 +2097,177 @@ function formatAccountExpiryLabel(ms: number | null | undefined): string {
   }
 }
 
+// ---- Commerce trial / buyout ----
+type CommercePlan = "trial" | "buyout" | "other";
+
+function commercePlanOf(state: ManagerSnapshot): CommercePlan {
+  const plan = (state.cloudAccount?.plan || "").trim().toLowerCase();
+  if (plan === "trial") return "trial";
+  if (plan === "buyout") return "buyout";
+  return "other";
+}
+
+function trialRemainingMs(state: ManagerSnapshot): number {
+  const exp = state.cloudAccount?.trialExpiresAtMs || 0;
+  return exp > 0 ? exp - Date.now() : 0;
+}
+
+function isTrialExpiredAccount(state: ManagerSnapshot): boolean {
+  return (
+    Boolean(state.cloudAccount?.loggedIn) &&
+    commercePlanOf(state) === "trial" &&
+    (state.cloudAccount?.trialExpiresAtMs || 0) > 0 &&
+    trialRemainingMs(state) <= 0
+  );
+}
+
+interface CommerceStatus {
+  plan: "trial" | "buyout";
+  expired: boolean;
+  urgent: boolean;
+  label: string;
+}
+
+function commerceStatusOf(state: ManagerSnapshot): CommerceStatus | null {
+  if (!state.cloudAccount?.loggedIn) return null;
+  const plan = commercePlanOf(state);
+  if (plan === "buyout") {
+    return { plan, expired: false, urgent: false, label: t("已买断") };
+  }
+  if (plan === "trial") {
+    const remainMs = trialRemainingMs(state);
+    const expired = remainMs <= 0 && (state.cloudAccount?.trialExpiresAtMs || 0) > 0;
+    const urgent = expired || (remainMs > 0 && remainMs < 6 * 3_600_000);
+    return {
+      plan,
+      expired,
+      urgent,
+      label: expired
+        ? t("试用已结束")
+        : (state.cloudAccount?.trialExpiresAtMs || 0) > 0
+          ? t("试用中 · 剩 {0}", formatTrialRemaining(remainMs))
+          : t("试用中"),
+    };
+  }
+  return null;
+}
+
+function formatTrialRemaining(ms: number): string {
+  if (ms <= 0) return t("试用已到期");
+  const totalMinutes = Math.ceil(ms / 60_000);
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  if (days >= 1) {
+    return hours > 0 ? t("{0} 天 {1} 小时", days, hours) : t("{0} 天", days);
+  }
+  if (hours >= 1) {
+    return minutes > 0 ? t("{0} 小时 {1} 分钟", hours, minutes) : t("{0} 小时", hours);
+  }
+  return t("{0} 分钟", Math.max(1, minutes));
+}
+
+function formatPriceCents(cents: number | null | undefined): string {
+  const value = cents && cents > 0 ? cents / 100 : 99;
+  return Number.isInteger(value) ? String(value) : value.toFixed(2);
+}
+
+interface CommerceErrorInfo {
+  code: "trial_expired" | "account_disabled";
+  plan?: string;
+  trialExpiresAtMs?: number;
+}
+
+function parseCommerceError(err: unknown): CommerceErrorInfo | null {
+  const raw = String(err ?? "");
+  const match = raw.match(/COMMERCE_ERROR:(trial_expired|account_disabled):([\s\S]*)$/);
+  if (!match) return null;
+  const info: CommerceErrorInfo = { code: match[1] as CommerceErrorInfo["code"] };
+  try {
+    const body = JSON.parse(match[2]) as Record<string, unknown>;
+    const scope =
+      (body.user as Record<string, unknown>) ||
+      (body.account as Record<string, unknown>) ||
+      body;
+    if (typeof scope.plan === "string") info.plan = scope.plan;
+    const rawExp = scope.trialExpiresAt ?? scope.trialExpiresAtMs;
+    if (typeof rawExp === "number" && rawExp > 0) {
+      info.trialExpiresAtMs = rawExp < 10_000_000_000 ? rawExp * 1000 : rawExp;
+    } else if (typeof rawExp === "string" && rawExp.trim()) {
+      const parsed = Date.parse(rawExp);
+      if (!Number.isNaN(parsed)) info.trialExpiresAtMs = parsed;
+    }
+  } catch {
+  }
+  return info;
+}
+
+function commerceErrorText(err: unknown): string {
+  const info = parseCommerceError(err);
+  if (info?.code === "trial_expired") {
+    return t("试用已到期，购买买断版后即可继续使用");
+  }
+  if (info?.code === "account_disabled") {
+    return t("账号已被禁用，请联系管理员");
+  }
+  return String(err ?? "");
+}
+
+let payPollTimer: number | null = null;
+let payPollSeq = 0;
+
+function stopPayPolling(): void {
+  payPollSeq += 1;
+  if (payPollTimer !== null) {
+    window.clearInterval(payPollTimer);
+    payPollTimer = null;
+  }
+}
+
+let appVersionLabel = "";
+let appVersionRequested = false;
+
+function ensureAppVersion(): void {
+  if (appVersionRequested) return;
+  appVersionRequested = true;
+  void getVersion()
+    .then((v) => {
+      appVersionLabel = v.trim();
+      if (appVersionLabel) render();
+    })
+    .catch(() => {
+      appVersionRequested = false;
+    });
+}
+
+function renderAboutSectionHtml(licenseBtnId: string): string {
+  ensureAppVersion();
+  return `
+    <div class="about-section">
+      <div class="about-title">${tHtml("关于")}</div>
+      <div class="about-product">${tHtml("智能组织引擎")}${appVersionLabel ? ` <span class="about-version">v${escapeHtml(appVersionLabel)}</span>` : ""}</div>
+      <div class="about-text">${tHtml("本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发，原项目采用 Apache License 2.0。")}</div>
+      <div class="about-text">${tHtml("改动说明：在原项目基础上增加了商用买断与试用、账号权益状态与支付等功能，并调整了部分界面文案。")}</div>
+      <div class="about-text">${tHtml("商标声明：各智能体平台的名称与图标归其各自权利人所有；本软件与这些平台无合作或授权关系，相关名称与图标仅作入口标识。")}</div>
+      <div>
+        <button id="${licenseBtnId}" class="mini-btn" type="button">${tHtml("查看 Apache License 2.0 全文")}</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderLicenseHtml(backBtnId: string): string {
+  return `
+    <div class="about-section">
+      <div class="about-title">Apache License 2.0</div>
+      <pre class="license-text">${escapeHtml(licenseText)}</pre>
+      <div>
+        <button id="${backBtnId}" class="mini-btn" type="button">${tHtml("返回关于")}</button>
+      </div>
+    </div>
+  `;
+}
+
 function formatDevicePlatformTag(raw: string): string {
   const clean = (raw || "").trim().toLowerCase();
   if (clean === "macos") return "macOS";
@@ -2674,8 +2860,9 @@ let desktopQuickMenuOpen = false;
 // PC rail inline settings: appearance / notifications live as icon buttons
 // next to the brain + custom-category buttons; clicking one opens a small
 // panel beside the rail instead of the old settings modal.
-type DesktopRailSettingsPanel = "appearance" | "notifications";
+type DesktopRailSettingsPanel = "appearance" | "notifications" | "about";
 let desktopRailSettingsPanel: DesktopRailSettingsPanel | null = null;
+let railShowLicense = false;
 // Draft + serialized save chain for rail inline app settings, so rapid
 // toggling cannot lose a change to callCommand's busy guard or stale state.
 type RailAppSettingsDraft = {
@@ -4062,6 +4249,9 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         <button id="rail-notifications-btn" class="wx-rail-util-btn ${desktopRailSettingsPanel === "notifications" ? "active" : ""}" title="${tHtml("消息提醒")}" aria-label="${tHtml("消息提醒")}" aria-expanded="${desktopRailSettingsPanel === "notifications" ? "true" : "false"}" type="button">
           ${(railAppSettingsDraft?.replyNotificationEnabled ?? state.settings.replyNotificationEnabled ?? true) ? ICON_BELL : ICON_BELL_OFF}
         </button>
+        <button id="rail-about-btn" class="wx-rail-util-btn ${desktopRailSettingsPanel === "about" ? "active" : ""}" title="${tHtml("关于")}" aria-label="${tHtml("关于")}" aria-expanded="${desktopRailSettingsPanel === "about" ? "true" : "false"}" type="button">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        </button>
       </div>
     </aside>
   `;
@@ -4243,7 +4433,11 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
   if (!desktopRailSettingsPanel || modal.kind !== "none") return "";
   const panel = desktopRailSettingsPanel;
   const bodyHtml =
-    panel === "appearance"
+    panel === "about"
+      ? railShowLicense
+        ? renderLicenseHtml("rail-license-back-btn")
+        : renderAboutSectionHtml("rail-license-btn")
+      : panel === "appearance"
       ? `
         <div class="appearance-section">
           <div class="appearance-row-head">
@@ -4331,8 +4525,8 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
       `;
   return `
     <div id="rail-settings-backdrop" class="rail-settings-backdrop"></div>
-    <div class="rail-settings-panel" role="dialog" aria-label="${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}">
-      <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}</div>
+    <div class="rail-settings-panel" role="dialog" aria-label="${panel === "appearance" ? tHtml("外观") : panel === "about" ? tHtml("关于") : tHtml("消息提醒")}">
+      <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : panel === "about" ? tHtml("关于") : tHtml("消息提醒")}</div>
       ${bodyHtml}
     </div>
   `;
@@ -7063,6 +7257,9 @@ async function setModal(
   if (modal.kind === "sync" && next.kind !== "sync" && modal.lanShareInfo) {
     void invoke("stop_lan_sync_share").catch(() => {});
   }
+  if (modal.kind === "account" && next.kind !== "account") {
+    stopPayPolling();
+  }
   if (!opts?.preserveReturnStack) {
     const isParentModal = modal.kind === "cue-auth";
     const isChildModal =
@@ -7658,7 +7855,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="sync-section">
             ${providerTabsHtml}
             <div class="modal-hint">${tHtml("连接你自己部署的同步服务端（Docker 或 Cloudflare），基于 WebSocket 实时同步群聊、单聊、笔记、账号与加密附件，服务端只存密文。")}</div>
-            <input id="sync-webdav-url" class="modal-input" maxlength="512" placeholder="${tHtml("自建服务端地址（如 https://hub.example.com 或 http://127.0.0.1:8787）")}" value="${escapeHtml(modal.webdavUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+            <input id="sync-webdav-url" class="modal-input" maxlength="512" placeholder="${tHtml("服务器地址（如 https://hub.example.com 或 http://127.0.0.1:8787）")}" value="${escapeHtml(modal.webdavUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
             <div class="self-hosted-auth-card">
               <div class="self-hosted-mode-tabs">
                 <button class="cloud-provider-tab ${modal.selfHostedAuthMode === "login" ? "active" : ""}" data-sh-auth-mode="login" type="button" ${busyAny ? "disabled" : ""}>${tHtml("登录已有账号")}</button>
@@ -7914,7 +8111,23 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="modal-hint">${tHtml("主题即时生效并自动保存在本地；消息提醒请点击右下角「保存」。")}</div>
     `;
 
-    const tabBodyHtml = activeTab === "notifications" ? notificationsTabHtml : appearanceTabHtml;
+    const commerce = commerceStatusOf(state);
+    const settingsAccountRowHtml = commerce
+      ? `
+        <div class="settings-account-row ${commerce.urgent ? "is-warn" : ""}">
+          <span class="settings-account-label">${tHtml("账号状态")}：<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span></span>
+          ${
+            commerce.plan === "trial"
+              ? `<button id="settings-buy-btn" class="btn primary account-buy-btn" type="button" ${saving ? "disabled" : ""}>${commerce.expired ? tHtml("立即买断") : tHtml("{0}元买断", formatPriceCents(null))}</button>`
+              : ""
+          }
+        </div>
+      `
+      : "";
+
+    const tabBodyHtml = modal.showLicense
+      ? renderLicenseHtml("settings-license-back-btn")
+      : `${activeTab === "notifications" ? notificationsTabHtml : appearanceTabHtml}${renderAboutSectionHtml("settings-license-btn")}`;
 
     const activeTabObj = settingsTabs.find((tb) => tb.id === activeTab) ?? settingsTabs[0];
 
@@ -7938,6 +8151,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </aside>
               <div class="settings-content-col">
                 <div class="settings-content-head">${escapeHtml(activeTabObj.label)}</div>
+                ${settingsAccountRowHtml}
                 <div class="settings-tab-body" role="tabpanel">
                   ${tabBodyHtml}
                 </div>
@@ -7968,6 +8182,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               )
               .join("")}
           </div>
+          ${settingsAccountRowHtml}
           <div class="settings-tab-body" role="tabpanel">
             ${tabBodyHtml}
           </div>
@@ -8811,6 +9026,81 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const loggedIn = Boolean(acct?.loggedIn);
     const anyBusy = aModal.busy || aModal.proBusy || aModal.devicesBusy || Boolean(aModal.revokingDeviceId);
 
+    if (aModal.payView) {
+      const cfg = aModal.payConfig;
+      const priceLabel = formatPriceCents(cfg?.priceCents);
+      const methods = cfg?.methods ?? [];
+      const methodLabel = (id: string, label: string): string => {
+        if (label.trim()) return label.trim();
+        if (id === "wxpay") return t("微信支付");
+        if (id === "alipay") return t("支付宝");
+        if (id === "ecny") return t("数字人民币");
+        if (id === "usdt") return "USDT";
+        return id;
+      };
+      const payBusy = Boolean(aModal.payBusy || aModal.payConfigBusy);
+      return `
+        <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+          <div class="modal-card account-modal-card">
+            <div class="account-modal-head">
+              ${renderAppLogoSvg("account-modal-logo")}
+              <div class="account-modal-head-meta">
+                <div class="modal-title">${tHtml("购买买断版")}</div>
+                <div class="modal-desc">${tHtml("一次买断，永久使用；支付成功后账号自动恢复")}</div>
+              </div>
+            </div>
+            <div class="pay-price-row">
+              <span class="pay-price">¥${escapeHtml(priceLabel)}</span>
+              <span class="account-section-meta">${tHtml("买断价（一次性）")}</span>
+            </div>
+            ${
+              aModal.payConfigBusy
+                ? `<div class="modal-hint">${tHtml("正在加载支付方式…")}</div>`
+                : methods.length === 0
+                  ? `<div class="update-error-box" role="alert">${tHtml("暂无可用支付方式，请联系管理员")}</div>`
+                  : `
+                    <div class="account-section-title">${tHtml("选择支付方式")}</div>
+                    <div class="pay-method-grid">
+                      ${methods
+                        .map(
+                          (m) => `
+                            <button class="pay-method-btn ${aModal.payMethod === m.id ? "active" : ""}" data-pay-method="${escapeHtml(m.id)}" type="button" ${payBusy || aModal.payStatus === "pending" ? "disabled" : ""}>${escapeHtml(methodLabel(m.id, m.label))}</button>
+                          `
+                        )
+                        .join("")}
+                    </div>
+                  `
+            }
+            ${
+              aModal.payStatus === "pending"
+                ? `<div class="update-hint-box">${tHtml("已打开收银台，请完成支付；正在自动确认支付结果…")}</div>`
+                : aModal.payStatus === "timeout"
+                  ? `<div class="update-error-box" role="alert">${tHtml("尚未确认到支付结果，如已付款请点击「刷新支付状态」")}</div>`
+                  : aModal.payStatus === "paid"
+                    ? `<div class="update-hint-box">${tHtml("支付成功，已买断")}</div>`
+                    : ""
+            }
+            ${aModal.payError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.payError))}</div>` : ""}
+            ${aModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.error))}</div>` : ""}
+            <div class="modal-footer">
+              <button id="account-pay-back-btn" class="btn" type="button" ${aModal.payBusy ? "disabled" : ""}>${tHtml("返回")}</button>
+              ${
+                aModal.payOrderId
+                  ? `<button id="account-pay-refresh-btn" class="btn" type="button" ${payBusy ? "disabled" : ""}>${tHtml("刷新支付状态")}</button>
+                     ${aModal.payUrl ? `<button id="account-pay-reopen-btn" class="btn" type="button" ${payBusy ? "disabled" : ""}>${tHtml("重新打开收银台")}</button>` : ""}`
+                  : ""
+              }
+              ${
+                !aModal.payConfig && !aModal.payConfigBusy
+                  ? `<button id="account-pay-reload-btn" class="btn primary" type="button">${tHtml("重新加载")}</button>`
+                  : `<button id="account-pay-submit-btn" class="btn primary" type="button" ${payBusy || methods.length === 0 || aModal.payStatus === "pending" ? "disabled" : ""}>${aModal.payBusy ? tHtml("下单中...") : tHtml("立即支付 ¥{0}", priceLabel)}</button>`
+              }
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
     if (!loggedIn) {
       const isReg = aModal.authTab === "register";
       return `
@@ -8901,6 +9191,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     ? `<span class="account-pro-badge ${isPro ? "is-pro" : "is-free"}">${isPro ? tHtml("Pro 会员") : tHtml("免费版")}</span>`
                     : ""
                 }
+                ${(() => {
+                  const commerce = commerceStatusOf(state);
+                  if (!commerce) return "";
+                  const badge = `<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span>`;
+                  if (commerce.plan === "buyout") return badge;
+                  const btnLabel = commerce.expired
+                    ? tHtml("立即买断")
+                    : tHtml("{0}元买断", formatPriceCents(aModal.payConfig?.priceCents));
+                  return `${badge}<button id="account-buy-btn" class="btn primary account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${btnLabel}</button>`;
+                })()}
               </div>
               <div class="account-banner-sub">
                 ${escapeHtml(acct?.isOfficial ? t("官方服务") : acct?.serverUrl || "")}
@@ -9874,6 +10174,11 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
                       ? `<span class="account-pro-badge ${isPro ? "is-pro" : "is-free"}">${isPro ? "PRO" : tHtml("免费版")}</span>`
                       : ""
                   }
+                  ${(() => {
+                    const commerce = commerceStatusOf(state);
+                    if (!commerce) return "";
+                    return `<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span>`;
+                  })()}
                 </div>
                 <div class="me-profile-sub">${
                   showProUi && isPro && expLabel
@@ -13757,8 +14062,118 @@ function bindGroupMessageRegionEvents(
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
-  const openAccountModal = async () => {
+  type AccountModal = Extract<ModalMode, { kind: "account" }>;
+
+  const loadPayConfig = async (cur: AccountModal): Promise<void> => {
+    if (cur.payConfigBusy) return;
+    cur.payConfigBusy = true;
+    cur.payError = undefined;
+    render();
+    try {
+      const cfg = await invoke<PayConfigInfo>("pay_config", {
+        serverUrl: cur.serverUrl.trim() || snapshot?.cloudAccount?.serverUrl || null,
+      });
+      if (modal !== cur) return;
+      cur.payConfig = cfg;
+      if (!cur.payMethod || !cfg.methods.some((m) => m.id === cur.payMethod)) {
+        cur.payMethod = cfg.methods[0]?.id || "";
+      }
+    } catch (err) {
+      if (modal === cur) cur.payError = commerceErrorText(err);
+    } finally {
+      if (modal === cur) {
+        cur.payConfigBusy = false;
+        render();
+      }
+    }
+  };
+
+  const enterPayView = (cur: AccountModal): void => {
+    cur.payView = true;
+    cur.error = undefined;
+    render();
+    if (!cur.payConfig) void loadPayConfig(cur);
+  };
+
+  const finishPaid = async (cur: AccountModal): Promise<void> => {
+    stopPayPolling();
+    cur.payStatus = "paid";
+    cur.payBusy = false;
+    render();
+    try {
+      snapshot = await invoke<ManagerSnapshot>("account_refresh_profile");
+      syncViewModeFromSnapshot(snapshot);
+    } catch {
+      // Payment already confirmed by order status; profile refresh is
+      // best-effort and the next account open will re-read it.
+    }
+    if (modal !== cur) return;
+    cur.payView = false;
+    cur.payOrderId = "";
+    cur.payUrl = "";
+    cur.hint = t("支付成功，已买断");
+    cur.error = undefined;
+    render();
+    try {
+      const res = await invoke<CloudAccountDevicesResponse>("account_list_devices");
+      if (modal === cur) {
+        cur.devices = res.devices;
+        cur.maxDevices = res.maxDevices;
+        render();
+      }
+    } catch {
+    }
+  };
+
+  const checkPayOrderOnce = async (cur: AccountModal): Promise<boolean> => {
+    if (!cur.payOrderId) return false;
+    const res = await invoke<{ status: string }>("pay_order_status", {
+      serverUrl: cur.serverUrl.trim() || snapshot?.cloudAccount?.serverUrl || null,
+      orderId: cur.payOrderId,
+    });
+    if (res.status.trim().toLowerCase() === "paid") {
+      await finishPaid(cur);
+      return true;
+    }
+    return false;
+  };
+
+  const startPayPolling = (cur: AccountModal): void => {
+    stopPayPolling();
+    const seq = payPollSeq;
+    cur.payStatus = "pending";
+    cur.payPollDeadlineMs = Date.now() + 5 * 60_000;
+    payPollTimer = window.setInterval(() => {
+      if (seq !== payPollSeq || modal !== cur || !cur.payOrderId) {
+        stopPayPolling();
+        return;
+      }
+      if (Date.now() > (cur.payPollDeadlineMs || 0)) {
+        stopPayPolling();
+        if (modal === cur && cur.payStatus === "pending") {
+          cur.payStatus = "timeout";
+          render();
+        }
+        return;
+      }
+      void checkPayOrderOnce(cur).catch(() => {
+        // Transient poll failures keep polling until the deadline.
+      });
+    }, 3000);
+  };
+
+  const openAccountModal = async (opts?: {
+    payView?: boolean;
+    serverUrl?: string;
+    username?: string;
+  }) => {
     if (modal.kind !== "none") return;
+    if (opts?.payView) {
+      try {
+        snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+      } catch {
+      }
+    }
     const acct = snapshot?.cloudAccount;
     const loggedIn = Boolean(acct?.loggedIn);
     const defaultUrl =
@@ -13770,11 +14185,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const nextModal: Extract<ModalMode, { kind: "account" }> = {
       kind: "account",
       authTab: "login",
-      username: acct?.username || "",
+      username: opts?.username || acct?.username || "",
       password: "",
       confirmPassword: "",
       inviteCode: "",
-      serverUrl: defaultUrl,
+      serverUrl: opts?.serverUrl || defaultUrl,
+      payView: Boolean(opts?.payView) || (snapshot ? isTrialExpiredAccount(snapshot) : false),
+      payConfig: null,
+      payMethod: "",
+      payStatus: "",
       showAdvancedServer: true,
       proCode: "",
       busy: false,
@@ -13785,6 +14204,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       maxDevices: acct?.maxDevices || 0,
     };
     await setModal(nextModal);
+    if (nextModal.payView) {
+      void loadPayConfig(nextModal);
+    }
     if (loggedIn) {
       const opSeq = accountAuthOpSeq;
       await syncProLicenseStatus(true);
@@ -13804,8 +14226,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (opSeq !== accountAuthOpSeq) return;
         if ((modal as ModalMode) === nextModal) {
           nextModal.devicesBusy = false;
-          nextModal.error = String(err);
-          render();
+          const commerce = parseCommerceError(err);
+          if (commerce?.code === "trial_expired") {
+            nextModal.error = commerceErrorText(err);
+            enterPayView(nextModal);
+          } else {
+            nextModal.error = commerceErrorText(err);
+            render();
+          }
         }
       }
     } else {
@@ -16490,6 +16918,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   // PC rail inline settings (appearance / notifications). The settings
   // modal entry is gone on desktop; mobile keeps #settings-btn above.
   const toggleRailSettingsPanel = (panel: DesktopRailSettingsPanel) => {
+    railShowLicense = false;
     desktopRailSettingsPanel = desktopRailSettingsPanel === panel ? null : panel;
     desktopQuickMenuOpen = false;
     rerenderPreservingScroll();
@@ -16501,6 +16930,28 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   document.querySelector("#rail-notifications-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     toggleRailSettingsPanel("notifications");
+  });
+  document.querySelector("#rail-about-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    toggleRailSettingsPanel("about");
+  });
+  document.querySelector("#rail-license-btn")?.addEventListener("click", () => {
+    railShowLicense = true;
+    rerenderPreservingScroll();
+  });
+  document.querySelector("#rail-license-back-btn")?.addEventListener("click", () => {
+    railShowLicense = false;
+    rerenderPreservingScroll();
+  });
+  document.querySelector("#settings-license-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings") return;
+    modal.showLicense = true;
+    render();
+  });
+  document.querySelector("#settings-license-back-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings") return;
+    modal.showLicense = false;
+    render();
   });
   document.querySelector("#rail-settings-backdrop")?.addEventListener("click", () => {
     desktopRailSettingsPanel = null;
@@ -16605,6 +17056,12 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     });
   
 
+  document.querySelector("#settings-buy-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings") return;
+    await setModal({ kind: "none" });
+    await openAccountModal({ payView: true });
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-settings-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "settings" || modal.saving) return;
@@ -16652,7 +17109,12 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         }
       } catch (err) {
         if (opSeq !== accountAuthOpSeq) return;
-        if (modal === cur) cur.error = String(err);
+        if (modal === cur) {
+          cur.error = commerceErrorText(err);
+          if (parseCommerceError(err)?.code === "trial_expired") {
+            enterPayView(cur);
+          }
+        }
       } finally {
         if (opSeq === accountAuthOpSeq && modal === cur) {
           cur.devicesBusy = false;
@@ -16708,15 +17170,28 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           cur.password = "";
           cur.confirmPassword = "";
           cur.inviteCode = "";
-          cur.hint = isReg ? t("注册并登录成功") : t("登录成功");
           cur.busy = false;
+          if (snapshot && isTrialExpiredAccount(snapshot)) {
+            cur.hint = undefined;
+            cur.error = t("试用已到期，购买买断版后即可继续使用");
+            enterPayView(cur);
+            return;
+          }
+          cur.hint = isReg ? t("注册并登录成功") : t("登录成功");
           await refreshAccountDevicesInModal(cur);
         }
       } catch (err) {
         if (modal === cur) {
           cur.busy = false;
-          cur.error = String(err);
-          render();
+          const commerce = parseCommerceError(err);
+          cur.error = commerceErrorText(err);
+          if (commerce?.code === "trial_expired") {
+            cur.password = "";
+            cur.confirmPassword = "";
+            enterPayView(cur);
+          } else {
+            render();
+          }
         }
       }
     };
@@ -16783,6 +17258,114 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
 
     document.querySelector("#account-auth-submit-btn")?.addEventListener("click", () => {
       void submitAccountAuth();
+    });
+
+    document.querySelector("#account-buy-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "account") return;
+      enterPayView(cur);
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-pay-method]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (modal.kind !== "account" || modal.payBusy) return;
+        modal.payMethod = btn.dataset.payMethod || "";
+        modal.payError = undefined;
+        render();
+      });
+    });
+
+    document.querySelector("#account-pay-back-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "account") return;
+      stopPayPolling();
+      cur.payView = false;
+      if (cur.payStatus === "pending") cur.payStatus = "timeout";
+      render();
+    });
+
+    document.querySelector("#account-pay-reload-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "account") return;
+      void loadPayConfig(cur);
+    });
+
+    document.querySelector("#account-pay-reopen-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "account" || !cur.payUrl) return;
+      void invoke("open_external_url", { url: cur.payUrl }).catch((err) => {
+        if (modal === cur) {
+          cur.payError = String(err);
+          render();
+        }
+      });
+    });
+
+    document.querySelector("#account-pay-refresh-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "account" || !cur.payOrderId || cur.payBusy) return;
+      cur.payBusy = true;
+      cur.payError = undefined;
+      render();
+      try {
+        const paid = await checkPayOrderOnce(cur);
+        if (!paid && modal === cur) {
+          cur.payError = t("尚未确认到支付结果，如已付款请稍后再刷新");
+          // Resume automatic confirmation for another window.
+          startPayPolling(cur);
+        }
+      } catch (err) {
+        if (modal === cur) cur.payError = commerceErrorText(err);
+      } finally {
+        if (modal === cur) {
+          cur.payBusy = false;
+          render();
+        }
+      }
+    });
+
+    document.querySelector("#account-pay-submit-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "account" || cur.payBusy || cur.payConfigBusy) return;
+      if (!cur.payMethod) {
+        cur.payError = t("请选择支付方式");
+        render();
+        return;
+      }
+      cur.payBusy = true;
+      cur.payError = undefined;
+      cur.error = undefined;
+      render();
+      try {
+        const order = await invoke<{ orderId: string; payUrl: string }>("pay_create_order", {
+          serverUrl: cur.serverUrl.trim() || snapshot?.cloudAccount?.serverUrl || null,
+          method: cur.payMethod,
+        });
+        if (modal !== cur) return;
+        cur.payOrderId = order.orderId;
+        cur.payUrl = order.payUrl;
+        try {
+          await invoke("open_external_url", { url: order.payUrl });
+        } catch (err) {
+          cur.payError = t("打开收银台失败，请点击「重新打开收银台」：{0}", String(err));
+        }
+        if (modal === cur) {
+          startPayPolling(cur);
+        }
+      } catch (err) {
+        if (modal === cur) {
+          const commerce = parseCommerceError(err);
+          cur.payError = commerceErrorText(err);
+          if (commerce?.code === "account_disabled") {
+            cur.error = commerceErrorText(err);
+          }
+        }
+      } finally {
+        if (modal === cur) {
+          cur.payBusy = false;
+          render();
+        }
+      }
     });
 
     document.querySelector("#account-avatar-upload-btn")?.addEventListener("click", () => {
@@ -16925,6 +17508,11 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     document.querySelector("#account-logout-btn")?.addEventListener("click", async () => {
       const cur = modal;
       if (cur.kind !== "account" || cur.busy) return;
+      stopPayPolling();
+      cur.payView = false;
+      cur.payOrderId = "";
+      cur.payUrl = "";
+      cur.payStatus = "";
       accountAuthOpSeq += 1;
       cur.busy = true;
       cur.devicesBusy = false;
@@ -17354,7 +17942,16 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
             : t("自建同步账号登录成功");
       }
     } catch (err) {
-      if (modal === cur) cur.error = String(err);
+      const commerce = parseCommerceError(err);
+      if (commerce?.code === "trial_expired" && modal === cur) {
+        const serverUrl = cur.webdavUrlDraft.trim();
+        const username = cur.webdavUserDraft.trim();
+        cur.selfHostedAuthBusy = false;
+        await setModal({ kind: "none" });
+        await openAccountModal({ payView: true, serverUrl, username });
+        return;
+      }
+      if (modal === cur) cur.error = commerceErrorText(err);
     } finally {
       if (modal === cur) {
         cur.selfHostedAuthBusy = false;
@@ -21978,6 +22575,10 @@ async function bootstrap(): Promise<void> {
     }
     if (snapshot) {
       rerenderPreservingScroll();
+      // Trial already expired: land on the payment page right away.
+      if (isTrialExpiredAccount(snapshot) && modal.kind === "none") {
+        document.querySelector<HTMLElement>("#open-account-btn")?.click();
+      }
     }
   })();
   if (!isMobilePlatform(snapshot.platform) && isDesktopSplitSocialActive()) {

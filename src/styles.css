@@ -15077,6 +15077,153 @@ body.wx-split-dragging {
   color: var(--wx-text-sub, #64748b);
 }
 
+.account-plan-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--primary, #2563eb) 12%, transparent);
+  color: var(--primary, #2563eb);
+}
+
+.account-plan-badge.is-buyout {
+  background: color-mix(in srgb, #16a34a 14%, transparent);
+  color: #16a34a;
+}
+
+.account-plan-badge.is-warn {
+  background: color-mix(in srgb, #dc2626 14%, transparent);
+  color: #dc2626;
+}
+
+.account-panel-section.account-commerce-warn {
+  border-color: color-mix(in srgb, #dc2626 45%, transparent);
+  background: color-mix(in srgb, #dc2626 7%, transparent);
+}
+
+.pay-price-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.pay-price {
+  font-size: 28px;
+  font-weight: 800;
+  color: var(--wx-text, var(--text-main));
+}
+
+.pay-method-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.pay-method-btn {
+  border: 1px solid var(--wx-border, var(--border));
+  background: var(--wx-card-bg, var(--list-bg));
+  color: var(--wx-text, var(--text-main));
+  font-size: 13.5px;
+  font-weight: 600;
+  padding: 11px 10px;
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.pay-method-btn.active {
+  border-color: var(--primary, #2563eb);
+  background: color-mix(in srgb, var(--primary, #2563eb) 10%, transparent);
+  color: var(--primary, #2563eb);
+}
+
+.pay-method-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.account-buy-btn {
+  padding: 3px 10px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.settings-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--wx-border, var(--border));
+  background: var(--lg-item-bg, rgba(127, 127, 127, 0.04));
+}
+
+.settings-account-row.is-warn {
+  border-color: color-mix(in srgb, #dc2626 45%, transparent);
+  background: color-mix(in srgb, #dc2626 7%, transparent);
+}
+
+.settings-account-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--wx-text, var(--text-main));
+}
+
+.about-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  margin-top: 10px;
+  border-radius: 11px;
+  border: 1px solid var(--wx-border, var(--border));
+  background: var(--lg-item-bg, rgba(127, 127, 127, 0.04));
+}
+
+.about-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--wx-text, var(--text-main));
+}
+
+.about-product {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--wx-text, var(--text-main));
+}
+
+.about-version {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--wx-text-sub, var(--text-sub));
+}
+
+.about-text {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--wx-text-sub, var(--text-sub));
+}
+
+.license-text {
+  max-height: 46vh;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--wx-text-sub, var(--text-sub));
+  margin: 0;
+}
+
 .me-profile-card.is-clickable {
   width: 100%;
   text-align: left;

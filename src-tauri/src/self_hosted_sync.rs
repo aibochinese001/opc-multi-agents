@@ -36,6 +36,146 @@ pub fn official_server_url() -> Option<String> {
   }
 }
 
+/// Commerce (trial/buyout) error channel: server error codes that the UI
+/// must handle structurally are returned as
+/// `COMMERCE_ERROR:<code>:<raw json body>` instead of a plain message.
+pub const COMMERCE_ERROR_PREFIX: &str = "COMMERCE_ERROR:";
+
+pub fn commerce_error(code: &str, body: &str) -> String {
+  format!("{COMMERCE_ERROR_PREFIX}{code}:{body}")
+}
+
+/// Extract a machine-readable error code (`code` / `error` / `errorCode`,
+/// possibly nested under `error`) from a server error body.
+pub fn error_code_of(body: &str) -> Option<String> {
+  let val: Value = serde_json::from_str(body).ok()?;
+  for key in ["code", "errorCode", "error"] {
+    if let Some(code) = val.get(key).and_then(|v| v.as_str()).map(str::trim) {
+      if !code.is_empty() {
+        return Some(code.to_string());
+      }
+    }
+  }
+  val
+    .get("error")
+    .and_then(|e| e.get("code"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|c| !c.is_empty())
+    .map(ToString::to_string)
+}
+
+fn is_commerce_code(code: &str) -> bool {
+  matches!(code, "trial_expired" | "account_disabled")
+}
+
+/// Parse a server time value into epoch milliseconds. Accepts epoch
+/// seconds/milliseconds (number or numeric string) and ISO-8601 /
+/// "YYYY-MM-DD HH:MM:SS" strings (treated as UTC when no offset given).
+pub fn parse_time_value_ms(v: Option<&Value>) -> u64 {
+  match v {
+    Some(Value::Number(n)) => n.as_f64().map(epoch_to_ms).unwrap_or(0),
+    Some(Value::String(s)) => parse_time_str_ms(s),
+    _ => 0,
+  }
+}
+
+fn epoch_to_ms(f: f64) -> u64 {
+  if !f.is_finite() || f <= 0.0 {
+    0
+  } else if f < 10_000_000_000.0 {
+    (f * 1000.0) as u64
+  } else {
+    f as u64
+  }
+}
+
+fn parse_time_str_ms(raw: &str) -> u64 {
+  let s = raw.trim();
+  if s.is_empty() {
+    return 0;
+  }
+  if let Ok(f) = s.parse::<f64>() {
+    return epoch_to_ms(f);
+  }
+  // ISO-8601-ish: YYYY-MM-DD[T ]HH:MM:SS(.fff)?(Z|±HH:MM)?
+  let bytes = s.as_bytes();
+  if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' {
+    return 0;
+  }
+  let num = |a: usize, b: usize| -> Option<i64> { s.get(a..b)?.parse::<i64>().ok() };
+  let (Some(year), Some(month), Some(day)) = (num(0, 4), num(5, 7), num(8, 10)) else {
+    return 0;
+  };
+  let (Some(hour), Some(min), Some(sec)) = (num(11, 13), num(14, 16), num(17, 19)) else {
+    return 0;
+  };
+  if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+    return 0;
+  }
+  let mut frac_ms: i64 = 0;
+  let mut rest = &s[19..];
+  if let Some(stripped) = rest.strip_prefix('.') {
+    let digits: String = stripped.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+      let mut padded = digits.clone();
+      while padded.len() < 3 {
+        padded.push('0');
+      }
+      frac_ms = padded[..3].parse::<i64>().unwrap_or(0);
+      rest = &stripped[digits.len()..];
+    }
+  }
+  let mut offset_secs: i64 = 0;
+  let rest = rest.trim();
+  if !rest.is_empty() && rest != "Z" && rest != "z" {
+    let sign: i64 = if rest.starts_with('-') { -1 } else { 1 };
+    let body = rest.trim_start_matches(['+', '-']).replace(':', "");
+    if body.len() >= 4 {
+      if let (Ok(oh), Ok(om)) = (body[..2].parse::<i64>(), body[2..4].parse::<i64>()) {
+        offset_secs = sign * (oh * 3600 + om * 60);
+      }
+    }
+  }
+  // Days from civil (Howard Hinnant's algorithm).
+  let y = if month <= 2 { year - 1 } else { year };
+  let era = if y >= 0 { y } else { y - 399 } / 400;
+  let yoe = y - era * 400;
+  let mp = (month + 9) % 12;
+  let doy = (153 * mp + 2) / 5 + day - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  let days = era * 146_097 + doe - 719_468;
+  let secs = days * 86_400 + hour * 3600 + min * 60 + sec - offset_secs;
+  if secs < 0 {
+    0
+  } else {
+    (secs as u64) * 1000 + frac_ms.max(0) as u64
+  }
+}
+
+fn de_time_ms<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  let v = Option::<Value>::deserialize(deserializer)?;
+  Ok(parse_time_value_ms(v.as_ref()))
+}
+
+pub fn now_epoch_ms() -> u64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_millis() as u64)
+    .unwrap_or(0)
+}
+
+/// True only for an explicit commerce trial whose expiry has passed.
+/// Personal/free/pro/buyout accounts are never restricted by this.
+pub fn is_trial_expired(plan: &str, trial_expires_at_ms: u64) -> bool {
+  plan.trim().eq_ignore_ascii_case("trial")
+    && trial_expires_at_ms > 0
+    && trial_expires_at_ms <= now_epoch_ms()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelfHostedAuthResult {
@@ -47,8 +187,16 @@ pub struct SelfHostedAuthResult {
   pub plan: String,
   #[serde(default)]
   pub plan_expires_at_ms: u64,
+  #[serde(default, alias = "trialExpiresAt", deserialize_with = "de_time_ms")]
+  pub trial_expires_at_ms: u64,
+  #[serde(default, alias = "paidAt", deserialize_with = "de_time_ms")]
+  pub paid_at_ms: u64,
   #[serde(default)]
   pub avatar_url: Option<String>,
+  /// Trial expired: session may only be used to reach the payment flow,
+  /// never to link/enable sync.
+  #[serde(default, skip_serializing)]
+  pub restricted: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -60,12 +208,120 @@ pub struct SelfHostedDevicesResponse {
   pub plan: String,
   #[serde(default)]
   pub plan_expires_at_ms: u64,
+  #[serde(default, alias = "trialExpiresAt", deserialize_with = "de_time_ms")]
+  pub trial_expires_at_ms: u64,
+  #[serde(default, alias = "paidAt", deserialize_with = "de_time_ms")]
+  pub paid_at_ms: u64,
   #[serde(default)]
   pub max_devices: u32,
   #[serde(default)]
   pub avatar_url: Option<String>,
   #[serde(default)]
   pub devices: Vec<SelfHostedDeviceInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfHostedProfileResponse {
+  #[serde(default)]
+  pub user_id: String,
+  #[serde(default)]
+  pub username: String,
+  #[serde(default)]
+  pub plan: String,
+  #[serde(default)]
+  pub plan_expires_at_ms: u64,
+  #[serde(default, alias = "trialExpiresAt", deserialize_with = "de_time_ms")]
+  pub trial_expires_at_ms: u64,
+  #[serde(default, alias = "paidAt", deserialize_with = "de_time_ms")]
+  pub paid_at_ms: u64,
+  #[serde(default)]
+  pub max_devices: u32,
+  #[serde(default)]
+  pub avatar_url: Option<String>,
+}
+
+// ---- Commerce payment (buyout) ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PayMethodInfo {
+  pub id: String,
+  #[serde(default)]
+  pub label: String,
+}
+
+fn de_pay_methods<'de, D>(deserializer: D) -> Result<Vec<PayMethodInfo>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  let raw = Vec::<Value>::deserialize(deserializer).unwrap_or_default();
+  let mut out = Vec::new();
+  for item in raw {
+    match item {
+      Value::String(id) if !id.trim().is_empty() => out.push(PayMethodInfo {
+        id: id.trim().to_string(),
+        label: String::new(),
+      }),
+      Value::Object(map) => {
+        let id = ["id", "method", "code"]
+          .iter()
+          .find_map(|k| map.get(*k).and_then(|v| v.as_str()))
+          .unwrap_or("")
+          .trim()
+          .to_string();
+        if id.is_empty() {
+          continue;
+        }
+        let label = ["label", "name", "title"]
+          .iter()
+          .find_map(|k| map.get(*k).and_then(|v| v.as_str()))
+          .unwrap_or("")
+          .trim()
+          .to_string();
+        out.push(PayMethodInfo { id, label });
+      }
+      _ => {}
+    }
+  }
+  Ok(out)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PayConfigInfo {
+  #[serde(default)]
+  pub price_cents: u64,
+  #[serde(default, deserialize_with = "de_pay_methods")]
+  pub methods: Vec<PayMethodInfo>,
+}
+
+fn de_string_flex<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  let v = Value::deserialize(deserializer)?;
+  Ok(match v {
+    Value::String(s) => s,
+    Value::Number(n) => n.to_string(),
+    _ => String::new(),
+  })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PayOrderInfo {
+  #[serde(default, deserialize_with = "de_string_flex")]
+  pub order_id: String,
+  #[serde(default)]
+  pub pay_url: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PayOrderStatusInfo {
+  #[serde(default)]
+  pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,13 +559,103 @@ fn bearer_headers(token: &str, json_body: bool) -> Result<HashMap<String, String
 
 fn parse_error_message(body: &str, fallback: String) -> String {
   if let Ok(val) = serde_json::from_str::<Value>(body) {
-    if let Some(msg) = val.get("message").and_then(|v| v.as_str()).map(str::trim) {
-      if !msg.is_empty() {
-        return msg.to_string();
+    for key in ["message", "errorMessage", "error"] {
+      if let Some(msg) = val.get(key).and_then(|v| v.as_str()).map(str::trim) {
+        if !msg.is_empty() {
+          return msg.to_string();
+        }
       }
     }
   }
   fallback
+}
+
+/// Commerce codes (trial_expired / account_disabled) keep their raw body so
+/// the UI can read plan info; everything else collapses to a message.
+fn commerce_or_message(body: &str, fallback: String) -> String {
+  match error_code_of(body) {
+    Some(code) if is_commerce_code(&code) => commerce_error(&code, body),
+    _ => parse_error_message(body, fallback),
+  }
+}
+
+/// A trial_expired login response may still carry a session token so the
+/// client can create a payment order. Extract it (top level or nested
+/// under user/account/data/profile) as a restricted auth result.
+fn extract_restricted_auth(
+  body: &str,
+  fallback_username: &str,
+  fallback_device_id: &str,
+) -> Option<SelfHostedAuthResult> {
+  let root: Value = serde_json::from_str(body).ok()?;
+  let mut scopes: Vec<&Value> = vec![&root];
+  for key in ["user", "account", "data", "profile"] {
+    if let Some(v) = root.get(key) {
+      if v.is_object() {
+        scopes.push(v);
+      }
+    }
+  }
+  let pick_str = |keys: &[&str]| -> String {
+    for scope in &scopes {
+      for key in keys {
+        if let Some(v) = scope.get(*key).and_then(|v| v.as_str()).map(str::trim) {
+          if !v.is_empty() {
+            return v.to_string();
+          }
+        }
+        if let Some(n) = scope.get(*key).and_then(|v| v.as_i64()) {
+          return n.to_string();
+        }
+      }
+    }
+    String::new()
+  };
+  let pick_time = |keys: &[&str]| -> u64 {
+    for scope in &scopes {
+      for key in keys {
+        let ms = parse_time_value_ms(scope.get(*key));
+        if ms > 0 {
+          return ms;
+        }
+      }
+    }
+    0
+  };
+  let access_token = pick_str(&["accessToken", "token", "access_token"]);
+  if access_token.is_empty() {
+    return None;
+  }
+  let plan = pick_str(&["plan"]);
+  Some(SelfHostedAuthResult {
+    user_id: pick_str(&["userId", "id"]),
+    username: {
+      let u = pick_str(&["username"]);
+      if u.is_empty() {
+        fallback_username.to_string()
+      } else {
+        u
+      }
+    },
+    device_id: {
+      let d = pick_str(&["deviceId"]);
+      if d.is_empty() {
+        fallback_device_id.to_string()
+      } else {
+        d
+      }
+    },
+    access_token,
+    plan: if plan.is_empty() { "trial".to_string() } else { plan },
+    plan_expires_at_ms: pick_time(&["planExpiresAtMs", "planExpiresAt"]),
+    trial_expires_at_ms: pick_time(&["trialExpiresAt", "trialExpiresAtMs"]),
+    paid_at_ms: pick_time(&["paidAt", "paidAtMs"]),
+    avatar_url: {
+      let a = pick_str(&["avatarUrl"]);
+      if a.is_empty() { None } else { Some(a) }
+    },
+    restricted: true,
+  })
 }
 
 static STABLE_HW_ID_CACHE: OnceLock<Option<String>> = OnceLock::new();
@@ -584,6 +930,17 @@ pub async fn auth_register_or_login(
   let (status, resp_body) =
     cloud_http_request(app, "POST", &endpoint, headers, Some(body.to_string()), false).await?;
   if !(200..300).contains(&status) {
+    if let Some(code) = error_code_of(&resp_body) {
+      if code == "trial_expired" {
+        if let Some(auth) = extract_restricted_auth(&resp_body, clean_user, effective_did) {
+          return Ok((clean_base, auth));
+        }
+        return Err(commerce_error(&code, &resp_body));
+      }
+      if code == "account_disabled" {
+        return Err(commerce_error(&code, &resp_body));
+      }
+    }
     return Err(parse_error_message(
       &resp_body,
       format!(
@@ -592,8 +949,11 @@ pub async fn auth_register_or_login(
       ),
     ));
   }
-  let parsed: SelfHostedAuthResult = serde_json::from_str(&resp_body)
+  let mut parsed: SelfHostedAuthResult = serde_json::from_str(&resp_body)
     .map_err(|_| "解析自建同步登录响应失败".to_string())?;
+  if is_trial_expired(&parsed.plan, parsed.trial_expires_at_ms) {
+    parsed.restricted = true;
+  }
   Ok((clean_base, parsed))
 }
 
@@ -610,10 +970,10 @@ pub async fn list_devices_with_profile(
     return Err("登录状态已失效，请重新登录".to_string());
   }
   if status == 403 {
-    return Err(parse_error_message(&body, "当前账号操作未获授权（HTTP 403）".to_string()));
+    return Err(commerce_or_message(&body, "当前账号操作未获授权（HTTP 403）".to_string()));
   }
   if !(200..300).contains(&status) {
-    return Err(parse_error_message(&body, format!("获取设备列表失败（HTTP {status}）")));
+    return Err(commerce_or_message(&body, format!("获取设备列表失败（HTTP {status}）")));
   }
   serde_json::from_str::<SelfHostedDevicesResponse>(&body)
     .map_err(|_| "解析账号与设备列表响应失败".to_string())
@@ -625,6 +985,142 @@ pub async fn list_devices(
   token: &str,
 ) -> Result<Vec<SelfHostedDeviceInfo>, String> {
   Ok(list_devices_with_profile(app, base_url, token).await?.devices)
+}
+
+/// GET /v1/auth/profile. Older servers without the endpoint yield the
+/// PROFILE_NOT_FOUND sentinel so callers can fall back to the devices call.
+pub const PROFILE_NOT_FOUND: &str = "PROFILE_NOT_FOUND";
+
+pub async fn fetch_profile(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+) -> Result<SelfHostedProfileResponse, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let headers = bearer_headers(token, false)?;
+  let url = format!("{clean_base}/v1/auth/profile");
+  let (status, body) = cloud_http_request(app, "GET", &url, headers, None, false).await?;
+  if status == 404 {
+    return Err(PROFILE_NOT_FOUND.to_string());
+  }
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(commerce_or_message(&body, format!("获取账号状态失败（HTTP {status}）")));
+  }
+  // Profile may be wrapped as { user: {...} } / { profile: {...} }.
+  if let Ok(val) = serde_json::from_str::<Value>(&body) {
+    for key in ["user", "profile", "account", "data"] {
+      if let Some(inner) = val.get(key).filter(|v| v.is_object()) {
+        if let Ok(parsed) = serde_json::from_value::<SelfHostedProfileResponse>(inner.clone()) {
+          if !parsed.plan.trim().is_empty() || !parsed.username.trim().is_empty() {
+            return Ok(parsed);
+          }
+        }
+      }
+    }
+  }
+  serde_json::from_str::<SelfHostedProfileResponse>(&body)
+    .map_err(|_| "解析账号状态响应失败".to_string())
+}
+
+fn pay_headers(token: &str, json_body: bool) -> HashMap<String, String> {
+  let mut headers = HashMap::new();
+  let tok = token.trim();
+  if !tok.is_empty() && !tok.contains('\r') && !tok.contains('\n') {
+    headers.insert("Authorization".to_string(), format!("Bearer {tok}"));
+  }
+  if json_body {
+    headers.insert(
+      "Content-Type".to_string(),
+      "application/json; charset=utf-8".to_string(),
+    );
+  }
+  headers
+}
+
+pub async fn pay_config(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+) -> Result<PayConfigInfo, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let url = format!("{clean_base}/v1/pay/config");
+  let (status, body) =
+    cloud_http_request(app, "GET", &url, pay_headers(token, false), None, false).await?;
+  if !(200..300).contains(&status) {
+    return Err(commerce_or_message(&body, format!("获取支付配置失败（HTTP {status}）")));
+  }
+  serde_json::from_str::<PayConfigInfo>(&body).map_err(|_| "解析支付配置响应失败".to_string())
+}
+
+pub async fn pay_create_order(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  method: &str,
+) -> Result<PayOrderInfo, String> {
+  let clean_method = method.trim().to_ascii_lowercase();
+  if !matches!(clean_method.as_str(), "wxpay" | "alipay" | "ecny" | "usdt") {
+    return Err("支付方式无效".to_string());
+  }
+  if token.trim().is_empty() {
+    return Err("请先登录账号后再购买".to_string());
+  }
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let url = format!("{clean_base}/v1/pay/orders");
+  let payload = json!({ "method": clean_method }).to_string();
+  let (status, body) =
+    cloud_http_request(app, "POST", &url, pay_headers(token, true), Some(payload), false).await?;
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(commerce_or_message(&body, format!("创建支付订单失败（HTTP {status}）")));
+  }
+  let order: PayOrderInfo =
+    serde_json::from_str(&body).map_err(|_| "解析支付订单响应失败".to_string())?;
+  if order.order_id.trim().is_empty() {
+    return Err("支付订单号为空".to_string());
+  }
+  let pay_url = order.pay_url.trim();
+  if !(pay_url.starts_with("https://") || pay_url.starts_with("http://")) {
+    return Err("收银台地址无效".to_string());
+  }
+  Ok(order)
+}
+
+pub async fn pay_order_status(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  order_id: &str,
+) -> Result<PayOrderStatusInfo, String> {
+  let clean_id = order_id.trim();
+  if clean_id.is_empty()
+    || clean_id.len() > 128
+    || !clean_id
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+  {
+    return Err("订单号无效".to_string());
+  }
+  if token.trim().is_empty() {
+    return Err("请先登录账号后再购买".to_string());
+  }
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let url = format!("{clean_base}/v1/pay/orders/{clean_id}");
+  let (status, body) =
+    cloud_http_request(app, "GET", &url, pay_headers(token, false), None, false).await?;
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(commerce_or_message(&body, format!("查询支付状态失败（HTTP {status}）")));
+  }
+  serde_json::from_str::<PayOrderStatusInfo>(&body)
+    .map_err(|_| "解析支付状态响应失败".to_string())
 }
 
 pub async fn upload_avatar(

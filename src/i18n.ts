@@ -63,6 +63,19 @@ export function tHtml(source: string, ...values: MessageValue[]): string {
 const CJK_RE = /[\u4e00-\u9fff]/;
 
 const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
+  "请先填写服务器地址": "Please enter the server address first",
+  "请先登录账号后再购买": "Please sign in before purchasing",
+  "支付方式无效": "Invalid payment method",
+  "订单号无效": "Invalid order ID",
+  "支付订单号为空": "Payment order ID is empty",
+  "收银台地址无效": "Invalid checkout URL",
+  "解析支付配置响应失败": "Failed to parse payment config response",
+  "解析支付订单响应失败": "Failed to parse payment order response",
+  "解析支付状态响应失败": "Failed to parse payment status response",
+  "解析账号状态响应失败": "Failed to parse account status response",
+  "仅智能组织引擎主界面可以查看支付配置": "Only the Smart Organization Engine main window can view payment config",
+  "仅智能组织引擎主界面可以创建支付订单": "Only the Smart Organization Engine main window can create payment orders",
+  "仅智能组织引擎主界面可以查询支付状态": "Only the Smart Organization Engine main window can check payment status",
   "每日上限": "Daily limit",
   "每月上限": "Monthly limit",
   "周限额": "Weekly limit",
