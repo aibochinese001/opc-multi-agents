@@ -591,6 +591,21 @@ class AccountWebActivity : AppCompatActivity() {
             "doc", "docx", "xls", "xlsx", "ppt", "pptx", "apk",
         )
 
+        // Providers whose mobile web entry funnels users to a native-app
+        // download instead of showing a sign-in form (Cue: the mobile page
+        // has no login window, the desktop page does). Their account
+        // WebViews load with a desktop Chrome UA so the desktop sign-in
+        // page is served. Default off: only providers listed here are
+        // affected, every other provider keeps the sanitized mobile UA.
+        // Add/remove provider ids here to change the list. Android-only:
+        // desktop builds already present a desktop UA, and the Custom Tab
+        // browser re-auth flow cannot set a UA at all.
+        private val DESKTOP_USER_AGENT_PROVIDER_IDS = setOf("cue")
+
+        // Chrome version kept in step with protocol_client::CHROME_UA.
+        private const val DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+
         private fun sanitizeAndroidUserAgent(raw: String): String {
             return raw
                 .replace("; wv)", ")")
@@ -2292,9 +2307,20 @@ class AccountWebActivity : AppCompatActivity() {
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                val cleanUa = sanitizeAndroidUserAgent(userAgentString)
-                if (cleanUa != userAgentString) {
-                    userAgentString = cleanUa
+                if (spec.providerId in DESKTOP_USER_AGENT_PROVIDER_IDS) {
+                    // configureAccountWebView runs before the main view's
+                    // first loadUrl and before the auth popup transport is
+                    // handed over, so the very first request already carries
+                    // the desktop UA. This is a per-WebView setting: the
+                    // per-account profile (cookies/session) is untouched,
+                    // and a parked/reused page keeps the UA it was created
+                    // with (the cache never survives a process restart).
+                    userAgentString = DESKTOP_USER_AGENT
+                } else {
+                    val cleanUa = sanitizeAndroidUserAgent(userAgentString)
+                    if (cleanUa != userAgentString) {
+                        userAgentString = cleanUa
+                    }
                 }
             }
             if (!isPopup && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
