@@ -582,6 +582,31 @@ async fn discard_account_cookie_snapshot(
 }
 
 #[tauri::command]
+async fn set_android_keepalive_service(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  enabled: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以设置后台保活服务".to_string());
+  }
+  mgr.set_android_keepalive_service(&app, enabled).await
+}
+
+#[tauri::command]
+async fn open_battery_optimization_settings(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以打开电池优化设置".to_string());
+  }
+  mgr.open_battery_optimization_settings(&app).await
+}
+
+#[tauri::command]
 async fn batch_set_lightweight_chat(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3459,6 +3484,8 @@ pub fn run() {
       set_account_keepalive_pinned,
       apply_account_cookie_snapshot,
       discard_account_cookie_snapshot,
+      set_android_keepalive_service,
+      open_battery_optimization_settings,
       batch_set_lightweight_chat,
       send_direct_message,
       resolve_direct_approval,

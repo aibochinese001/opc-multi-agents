@@ -3551,6 +3551,13 @@ impl SessionManager {
           });
         }
       }
+      MobileSessionEvent::KeepaliveWake {} => {
+        let mgr_wake = Arc::clone(self);
+        let app_wake = app.clone();
+        tauri::async_runtime::spawn(async move {
+          mgr_wake.run_keepalive_wake(&app_wake).await;
+        });
+      }
       MobileSessionEvent::UpdateProgress {
         stage,
         downloaded,

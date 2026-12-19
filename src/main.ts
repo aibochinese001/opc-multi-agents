@@ -412,6 +412,7 @@ type ModalMode =
       pickingDownloadDirectory?: boolean;
       replyNotificationEnabled: boolean;
       replySoundEnabled: boolean;
+      androidKeepaliveService: boolean;
       replySoundPreset: string;
       replySoundVolume: number;
       replySoundCustomName: string | null;
@@ -7863,6 +7864,25 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         </label>
         <div class="modal-hint">${tHtml("覆盖协议直聊与群聊 AI 回复，可随时关闭通知或声音；网页模式不触发。")}</div>
       </div>
+      ${
+        isMobile
+          ? `
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <span class="modal-desc">${tHtml("后台保活（安卓）")}</span>
+        </div>
+        <label class="setting-row" for="modal-android-keepalive-checkbox">
+          <span class="setting-label">${tHtml("后台保活服务")}</span>
+          <input id="modal-android-keepalive-checkbox" class="setting-checkbox" type="checkbox" ${modal.androidKeepaliveService ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>
+        <div class="modal-hint">${tHtml("开启后显示一条常驻通知，应用在后台每 30 分钟做一次轻量会话维护（不常驻网页，不卡顿），减少重新登录和验证码。建议同时把本应用加入电池优化白名单，避免被系统杀后台。")}</div>
+        <div class="sync-ops-row">
+          <button id="modal-battery-optimization-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("打开电池优化设置")}</button>
+        </div>
+      </div>
+      `
+          : ""
+      }
     `;
 
     
@@ -16409,6 +16429,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       downloadDirectory: state.settings.downloadDirectory ?? "",
       replyNotificationEnabled: state.settings.replyNotificationEnabled ?? true,
       replySoundEnabled: state.settings.replySoundEnabled ?? true,
+      androidKeepaliveService: state.settings.androidKeepaliveService ?? true,
       replySoundPreset: resolveReplySoundPreset(state.settings.replySoundPreset).id,
       replySoundVolume: Math.max(10, Math.min(100, state.settings.replySoundVolume ?? 85)),
       replySoundCustomName: state.settings.replySoundCustomName ?? null,
@@ -19588,6 +19609,14 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       modal.replyNotificationEnabled = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
+  document.querySelector<HTMLInputElement>("#modal-android-keepalive-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.androidKeepaliveService = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+  document.querySelector("#modal-battery-optimization-btn")?.addEventListener("click", () => {
+    void invoke("open_battery_optimization_settings").catch(() => {});
+  });
   document.querySelector<HTMLInputElement>("#modal-reply-sound-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
       modal.replySoundEnabled = (ev.currentTarget as HTMLInputElement).checked;
@@ -20701,6 +20730,16 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           replyNotificationEnabled: currentModal.replyNotificationEnabled,
           replySoundEnabled: currentModal.replySoundEnabled,
         });
+        if (
+          saved &&
+          isMobilePlatform(state.platform) &&
+          currentModal.androidKeepaliveService !==
+            (snapshot?.settings.androidKeepaliveService ?? true)
+        ) {
+          saved = await callCommand("set_android_keepalive_service", {
+            enabled: currentModal.androidKeepaliveService,
+          });
+        }
         if (saved && curBridge?.enabled && !isMobilePlatform(state.platform)) {
           try {
             const bridgeRes = await invoke<BrowserBridgeUpdateResponse>(
