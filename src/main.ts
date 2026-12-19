@@ -397,6 +397,7 @@ type ModalMode =
       hiddenDraft: string[];
     }
   | { kind: "delete-group"; group: GroupChatRecord }
+  | { kind: "about" }
   | {
       kind: "settings";
       tab: SettingsTab;
@@ -439,7 +440,6 @@ type ModalMode =
       translationTargetLang: string;
       translationSecondaryLang: string;
       translationMuseUuids: string[];
-      showLicense?: boolean;
       error?: string;
       saving?: boolean;
     }
@@ -2240,32 +2240,25 @@ function ensureAppVersion(): void {
     });
 }
 
-function renderAboutSectionHtml(licenseBtnId: string): string {
+// Compliance/about content sits behind a discreet secondary entry (a
+// small "关于" link at the bottom of the settings surfaces) and opens in
+// its own dialog; it is not shown on any first-level page.
+function renderAboutSectionHtml(): string {
   ensureAppVersion();
   return `
     <div class="about-section">
-      <div class="about-title">${tHtml("关于")}</div>
       <div class="about-product">${tHtml("智能组织引擎")}${appVersionLabel ? ` <span class="about-version">v${escapeHtml(appVersionLabel)}</span>` : ""}</div>
       <div class="about-text">${tHtml("本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发，原项目采用 Apache License 2.0。")}</div>
       <div class="about-text">${tHtml("改动说明：在原项目基础上增加了商用买断与试用、账号权益状态与支付等功能，并调整了部分界面文案。")}</div>
       <div class="about-text">${tHtml("商标声明：各智能体平台的名称与图标归其各自权利人所有；本软件与这些平台无合作或授权关系，相关名称与图标仅作入口标识。")}</div>
-      <div>
-        <button id="${licenseBtnId}" class="mini-btn" type="button">${tHtml("查看 Apache License 2.0 全文")}</button>
-      </div>
+      <div class="about-title">Apache License 2.0</div>
+      <pre class="license-text">${escapeHtml(licenseText)}</pre>
     </div>
   `;
 }
 
-function renderLicenseHtml(backBtnId: string): string {
-  return `
-    <div class="about-section">
-      <div class="about-title">Apache License 2.0</div>
-      <pre class="license-text">${escapeHtml(licenseText)}</pre>
-      <div>
-        <button id="${backBtnId}" class="mini-btn" type="button">${tHtml("返回关于")}</button>
-      </div>
-    </div>
-  `;
+function renderAboutEntryHtml(btnId: string): string {
+  return `<div class="about-entry-row"><button id="${btnId}" class="about-entry-btn" type="button">${tHtml("关于")}</button></div>`;
 }
 
 function formatDevicePlatformTag(raw: string): string {
@@ -2860,9 +2853,8 @@ let desktopQuickMenuOpen = false;
 // PC rail inline settings: appearance / notifications live as icon buttons
 // next to the brain + custom-category buttons; clicking one opens a small
 // panel beside the rail instead of the old settings modal.
-type DesktopRailSettingsPanel = "appearance" | "notifications" | "about";
+type DesktopRailSettingsPanel = "appearance" | "notifications";
 let desktopRailSettingsPanel: DesktopRailSettingsPanel | null = null;
-let railShowLicense = false;
 // Draft + serialized save chain for rail inline app settings, so rapid
 // toggling cannot lose a change to callCommand's busy guard or stale state.
 type RailAppSettingsDraft = {
@@ -4249,9 +4241,6 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         <button id="rail-notifications-btn" class="wx-rail-util-btn ${desktopRailSettingsPanel === "notifications" ? "active" : ""}" title="${tHtml("消息提醒")}" aria-label="${tHtml("消息提醒")}" aria-expanded="${desktopRailSettingsPanel === "notifications" ? "true" : "false"}" type="button">
           ${(railAppSettingsDraft?.replyNotificationEnabled ?? state.settings.replyNotificationEnabled ?? true) ? ICON_BELL : ICON_BELL_OFF}
         </button>
-        <button id="rail-about-btn" class="wx-rail-util-btn ${desktopRailSettingsPanel === "about" ? "active" : ""}" title="${tHtml("关于")}" aria-label="${tHtml("关于")}" aria-expanded="${desktopRailSettingsPanel === "about" ? "true" : "false"}" type="button">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-        </button>
       </div>
     </aside>
   `;
@@ -4433,11 +4422,7 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
   if (!desktopRailSettingsPanel || modal.kind !== "none") return "";
   const panel = desktopRailSettingsPanel;
   const bodyHtml =
-    panel === "about"
-      ? railShowLicense
-        ? renderLicenseHtml("rail-license-back-btn")
-        : renderAboutSectionHtml("rail-license-btn")
-      : panel === "appearance"
+    panel === "appearance"
       ? `
         <div class="appearance-section">
           <div class="appearance-row-head">
@@ -4525,9 +4510,10 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
       `;
   return `
     <div id="rail-settings-backdrop" class="rail-settings-backdrop"></div>
-    <div class="rail-settings-panel" role="dialog" aria-label="${panel === "appearance" ? tHtml("外观") : panel === "about" ? tHtml("关于") : tHtml("消息提醒")}">
-      <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : panel === "about" ? tHtml("关于") : tHtml("消息提醒")}</div>
+    <div class="rail-settings-panel" role="dialog" aria-label="${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}">
+      <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}</div>
       ${bodyHtml}
+      ${renderAboutEntryHtml("rail-about-entry-btn")}
     </div>
   `;
 }
@@ -7261,10 +7247,13 @@ async function setModal(
     stopPayPolling();
   }
   if (!opts?.preserveReturnStack) {
-    const isParentModal = modal.kind === "cue-auth";
+    // Child modals that return to their parent on close: media preview
+    // over cue-auth, and the about dialog over the settings modal (so
+    // unsaved settings drafts survive the detour).
     const isChildModal =
-      next.kind === "media-preview";
-    if (isParentModal && isChildModal) {
+      (modal.kind === "cue-auth" && next.kind === "media-preview") ||
+      (modal.kind === "settings" && next.kind === "about");
+    if (isChildModal) {
       modalReturnStack.push(modal);
     } else if (next.kind === "none") {
       modalReturnStack = [];
@@ -7281,7 +7270,7 @@ async function setModal(
     cueDirectSending = false;
   }
   if (next.kind !== prevKind) {
-    if (prevKind === "settings" && modal.kind === "settings" && next.kind !== "settings") {
+    if (prevKind === "settings" && modal.kind === "settings" && next.kind !== "settings" && next.kind !== "about") {
       imQrPollSeq += 1;
       stopImStatusPolling();
       const savedZoom = clampUiZoomPercent(snapshot?.settings?.uiZoomPercent);
@@ -8125,9 +8114,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       `
       : "";
 
-    const tabBodyHtml = modal.showLicense
-      ? renderLicenseHtml("settings-license-back-btn")
-      : `${activeTab === "notifications" ? notificationsTabHtml : appearanceTabHtml}${renderAboutSectionHtml("settings-license-btn")}`;
+    const tabBodyHtml =
+      activeTab === "notifications" ? notificationsTabHtml : appearanceTabHtml;
 
     const activeTabObj = settingsTabs.find((tb) => tb.id === activeTab) ?? settingsTabs[0];
 
@@ -8155,6 +8143,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 <div class="settings-tab-body" role="tabpanel">
                   ${tabBodyHtml}
                 </div>
+                ${renderAboutEntryHtml("settings-about-entry-btn")}
                 ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
                 <div class="settings-content-footer">
                   <span class="modal-hint">${tHtml("外观与主题即时生效；其余选项点「保存」应用")}</span>
@@ -8186,6 +8175,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="settings-tab-body" role="tabpanel">
             ${tabBodyHtml}
           </div>
+          ${renderAboutEntryHtml("settings-about-entry-btn")}
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
@@ -9355,6 +9345,19 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ${previewText ? `<button id="media-preview-copy-btn" class="btn" type="button">${tHtml("复制全文")}</button>` : ""}
             ${mp.localPath ? `<button class="btn primary" data-media-save-cache="${escapeHtml(mp.localPath)}" data-media-save-name="${escapeHtml(mp.name)}" type="button">${tHtml("保存到下载")}</button>` : ""}
             ${!mp.localPath && isSafeExternalHttpUrl(mp.url) ? `<a class="btn primary" href="${escapeHtml(mp.url)}" target="_blank" rel="noopener noreferrer">${tHtml("打开原链接")}</a>` : ""}
+            <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "about") {
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="${tHtml("关于")}">
+        <div class="modal-card about-modal-card">
+          <div class="modal-title">${tHtml("关于")}</div>
+          ${renderAboutSectionHtml()}
+          <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
           </div>
         </div>
@@ -16923,7 +16926,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   // PC rail inline settings (appearance / notifications). The settings
   // modal entry is gone on desktop; mobile keeps #settings-btn above.
   const toggleRailSettingsPanel = (panel: DesktopRailSettingsPanel) => {
-    railShowLicense = false;
     desktopRailSettingsPanel = desktopRailSettingsPanel === panel ? null : panel;
     desktopQuickMenuOpen = false;
     rerenderPreservingScroll();
@@ -16936,27 +16938,14 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     ev.stopPropagation();
     toggleRailSettingsPanel("notifications");
   });
-  document.querySelector("#rail-about-btn")?.addEventListener("click", (ev) => {
+  document.querySelector("#rail-about-entry-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    toggleRailSettingsPanel("about");
+    desktopRailSettingsPanel = null;
+    void setModal({ kind: "about" });
   });
-  document.querySelector("#rail-license-btn")?.addEventListener("click", () => {
-    railShowLicense = true;
-    rerenderPreservingScroll();
-  });
-  document.querySelector("#rail-license-back-btn")?.addEventListener("click", () => {
-    railShowLicense = false;
-    rerenderPreservingScroll();
-  });
-  document.querySelector("#settings-license-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "settings") return;
-    modal.showLicense = true;
-    render();
-  });
-  document.querySelector("#settings-license-back-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "settings") return;
-    modal.showLicense = false;
-    render();
+  document.querySelector("#settings-about-entry-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings" || modal.saving) return;
+    void setModal({ kind: "about" });
   });
   document.querySelector("#rail-settings-backdrop")?.addEventListener("click", () => {
     desktopRailSettingsPanel = null;
