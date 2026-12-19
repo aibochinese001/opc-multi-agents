@@ -415,6 +415,13 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
   [/^已同步\s*(\d+)\s*条最新消息与变更$/, (_, n) => `Synced ${n} new message(s) and update(s)`],
   [/^自建同步连接成功，云端已有快照（版本\s*#(\d+)）$/, (_, rev) => `Self-hosted sync connected; remote snapshot found (v${rev})`],
   [/^Muse VM 状态异常 \(([^)]+)\)，回退 WebView$/, (_, s) => `Muse VM abnormal state (${s}); fell back to WebView`],
+  [/^Muse 服务限流（429），请稍后重试(.*)$/, (_, ctx) => `Muse rate limited (429), retry later${ctx}`],
+  [/^Muse VM 启动中（([^）]+)），等待超时(.*)$/, (_, s, ctx) => `Muse VM starting (${s}), timed out${ctx}`],
+  [/^Muse VM 状态异常 \(([^)]+)\)(.*)$/, (_, s, ctx) => `Muse VM abnormal state (${s})${ctx}`],
+  [/^Muse VM 暂未分配(.*)$/, (_, ctx) => `Muse VM not assigned yet${ctx}`],
+  [/^Muse lease-vm 请求失败（HTTP (\d+)）(.*)$/, (_, c, ctx) => `Muse lease-vm failed (HTTP ${c})${ctx}`],
+  [/^Muse lease-vm 响应无法解析(.*)$/, (_, ctx) => `Muse lease-vm response unparsable${ctx}`],
+  [/^Muse lease-vm 网络失败: (.*)$/, (_, e) => `Muse lease-vm network failure: ${e}`],
   [/^(启动|恢复)自动拉取跳过：(.*)$/, (_, phase, reason) => `${phase === "启动" ? "Startup" : "Resume"} auto-pull skipped: ${tBackend(reason)}`],
   [/^(启动|恢复)自动合并失败：(.*)$/, (_, phase, reason) => `${phase === "启动" ? "Startup" : "Resume"} auto-merge failed: ${tBackend(reason)}`],
   [

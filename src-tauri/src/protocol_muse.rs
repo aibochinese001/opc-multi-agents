@@ -29,11 +29,23 @@ const MUSE_INLINE_TOTAL_IMAGE_MAX: usize = 3 * 1024 * 1024;
 const MUSE_SINGLE_WRITE_FALLBACK_MAX: usize = 8 * 1024 * 1024;
 #[cfg_attr(not(desktop), allow(dead_code))]
 const MUSE_MAX_LOCAL_STREAM_BYTES: u64 = 200 * 1024 * 1024;
-const CREDS_CACHE_TTL: Duration = Duration::from_secs(240);
+const CREDS_CACHE_TTL: Duration = Duration::from_secs(900);
 const SERVICE_DAEMON: u64 = 0;
 const SERVICE_SENTINEL: u64 = 1;
 
 static MUSE_CREDS_CACHE: OnceLock<Mutex<HashMap<String, (MuseGatewayCreds, Instant)>>> = OnceLock::new();
+/// Last vmType that successfully leased, keyed by the creds cache key
+/// (hash of cookie + proxy), so repeat leases try one type instead of both.
+static MUSE_VM_TYPE_PREF: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+/// Per-key async locks so concurrent callers for the same account share one
+/// lease attempt (singleflight) instead of stampeding lease-vm.
+static MUSE_CREDS_INFLIGHT: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+  OnceLock::new();
+/// Desktop-only gate: at most 3 concurrent Muse VM leases, so a group chat
+/// with many Muse members cannot burst lease-vm/wake requests. Mobile is
+/// unchanged (no gate).
+#[cfg(desktop)]
+static MUSE_LEASE_GATE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 static MUSE_SUB_ACTION_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static MUSE_SIDE_CHAT_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
@@ -732,50 +744,193 @@ async fn post_muse_json_with_retry(
   }
 }
 
+/// Diagnostics from the most recent lease attempt, surfaced in the error
+/// message instead of a generic "VM not assigned".
+#[derive(Default)]
+struct LeaseDiag {
+  http_code: Option<u16>,
+  status: String,
+  vm_type: String,
+  round: usize,
+  wake_http_code: Option<u16>,
+  net_err: Option<String>,
+  bad_json: bool,
+  rate_limited: bool,
+}
+
+fn lease_payload<'a>(v: &'a Value) -> &'a Value {
+  // Accept top-level, or nested under result/data (possibly both).
+  let mut cur = v;
+  for _ in 0..3 {
+    let has_status = cur.get("status").is_some() || cur.get("state").is_some();
+    let has_gw = cur.get("gatewayUrl").is_some() || cur.get("gateway_url").is_some();
+    if has_status || has_gw {
+      return cur;
+    }
+    if let Some(next) = cur.get("result").or_else(|| cur.get("data")) {
+      if next.is_object() {
+        cur = next;
+        continue;
+      }
+    }
+    break;
+  }
+  cur
+}
+
+fn lease_field<'a>(v: &'a Value, names: &[&str]) -> &'a str {
+  for name in names {
+    if let Some(s) = v.get(name).and_then(|x| x.as_str()) {
+      if !s.trim().is_empty() {
+        return s.trim();
+      }
+    }
+  }
+  ""
+}
+
+fn lease_status_kind(status_l: &str) -> &'static str {
+  match status_l {
+    "assigned" | "ready" | "running" | "active" | "allocated" | "provisioned" => "ready",
+    "pending" | "provisioning" | "queued" | "starting" | "creating" | "allocating"
+    | "waking" | "booting" | "initializing" | "in_progress" | "in-progress" | "processing"
+    | "waiting" | "preparing" => "pending",
+    "error" | "failed" | "disconnected" | "suspended" | "banned" | "denied" | "disabled"
+    | "revoked" | "terminated" => "fatal",
+    _ => "unknown",
+  }
+}
+
+fn lease_error_message(diag: &LeaseDiag) -> String {
+  let ctx = format!(
+    "（{}，第 {} 轮{}）",
+    if diag.vm_type.is_empty() { "-" } else { &diag.vm_type },
+    diag.round + 1,
+    diag
+      .http_code
+      .map(|c| format!("，HTTP {c}"))
+      .unwrap_or_default()
+  );
+  if diag.rate_limited {
+    return format!("Muse 服务限流（429），请稍后重试{ctx}");
+  }
+  let kind = lease_status_kind(&diag.status.to_ascii_lowercase());
+  if kind == "fatal" {
+    return format!("Muse VM 状态异常 ({}){ctx}", diag.status);
+  }
+  if kind == "pending" {
+    return format!("Muse VM 启动中（{}），等待超时{ctx}", diag.status);
+  }
+  if diag.bad_json {
+    return format!("Muse lease-vm 响应无法解析{ctx}");
+  }
+  if let Some(code) = diag.http_code {
+    if !(200..300).contains(&code) {
+      return format!("Muse lease-vm 请求失败（HTTP {code}）{ctx}");
+    }
+  }
+  if let Some(e) = &diag.net_err {
+    return format!("Muse lease-vm 网络失败: {e}{ctx}");
+  }
+  if !diag.status.is_empty() {
+    return format!("Muse VM 暂未分配（状态 {}）{ctx}", diag.status);
+  }
+  match diag.wake_http_code {
+    Some(code) if !(200..300).contains(&code) => {
+      format!("Muse VM 暂未分配（wake 返回 HTTP {code}）{ctx}")
+    }
+    _ => format!("Muse VM 暂未分配{ctx}"),
+  }
+}
+
 pub async fn fetch_gateway_creds(
   client: &reqwest::Client,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseGatewayCreds> {
-  let mut leased: Option<(String, String, String)> = None;
-  let mut fatal_status: Option<String> = None;
-  let mut last_lease_err: Option<String> = None;
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(50);
-  let mut consecutive_net_errs = 0usize;
+  // Desktop group chats can start many Muse members at once; gate only the
+  // lease phase (this function) to 3 concurrent, replies are not gated.
+  #[cfg(desktop)]
+  let _lease_permit = {
+    let gate = MUSE_LEASE_GATE
+      .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(3)))
+      .clone();
+    gate.acquire_owned().await.ok()
+  };
 
-  'wake_loop: for round in 0..14usize {
-    let rem_secs = deadline
-      .saturating_duration_since(tokio::time::Instant::now())
-      .as_secs();
-    if rem_secs < 2 {
+  let cache_key = muse_creds_cache_key(cookie_header, proxy_url);
+  let pref_type = MUSE_VM_TYPE_PREF
+    .get_or_init(|| Mutex::new(HashMap::new()))
+    .lock()
+    .ok()
+    .and_then(|g| g.get(&cache_key).cloned());
+  // Deterministic per-account jitter (0-500ms) to de-synchronise members.
+  let jitter_ms = cache_key
+    .bytes()
+    .take(8)
+    .fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(b as u64))
+    % 500;
+
+  let started = tokio::time::Instant::now();
+  let hard_cap = started + Duration::from_secs(180);
+  let mut deadline = started + Duration::from_secs(50);
+  let mut diag = LeaseDiag::default();
+  let mut leased: Option<(String, String, String)> = None;
+  let mut consecutive_net_errs = 0usize;
+  let mut round = 0usize;
+
+  'wake_loop: while round < 40 {
+    let now = tokio::time::Instant::now();
+    if now + Duration::from_secs(2) >= deadline.min(hard_cap) {
       break 'wake_loop;
     }
-    if round % 3 == 0 {
-      let _ = client
+    diag.round = round;
+    let rem_secs = deadline
+      .min(hard_cap)
+      .saturating_duration_since(now)
+      .as_secs()
+      .max(2);
+
+    if round % 3 == 0 && !diag.rate_limited {
+      match client
         .post(format!("{MUSE_ORIGIN}/api/hatch/vm/wake"))
         .headers(muse_headers(cookie_header))
         .timeout(Duration::from_secs(rem_secs.min(4)))
         .json(&serde_json::json!({ "retry_count": round }))
         .send()
-        .await;
+        .await
+      {
+        Ok(r) => diag.wake_http_code = Some(r.status().as_u16()),
+        Err(_) => {}
+      }
     }
 
-    for vm_type in ["standard", "hatch_vm"] {
-      let step_rem_secs = deadline
+    // Try the remembered type first; only fall through to the other type on
+    // a hard failure (HTTP error / fatal status / bad JSON), not while the
+    // VM is merely starting or the service is rate-limiting us.
+    let first = pref_type.as_deref().unwrap_or("standard");
+    let second = if first == "standard" { "hatch_vm" } else { "standard" };
+    let mut candidates = vec![first];
+    let mut wait_override: Option<Duration> = None;
+    let mut idx = 0;
+    while idx < candidates.len() {
+      let vm_type = candidates[idx];
+      idx += 1;
+      diag.vm_type = vm_type.to_string();
+      let step_rem = deadline
+        .min(hard_cap)
         .saturating_duration_since(tokio::time::Instant::now())
         .as_secs();
-      if step_rem_secs < 2 {
+      if step_rem < 2 {
         break 'wake_loop;
       }
-      let lease_url = format!("{MUSE_ORIGIN}/api/hatch/lease-vm");
-      let lease_body = serde_json::json!({ "vmType": vm_type });
       let resp = match post_muse_json_with_retry(
         client,
         proxy_url,
-        &lease_url,
+        &format!("{MUSE_ORIGIN}/api/hatch/lease-vm"),
         cookie_header,
-        &lease_body,
-        step_rem_secs.min(15),
+        &serde_json::json!({ "vmType": vm_type }),
+        step_rem.min(15),
       )
       .await
       {
@@ -785,62 +940,118 @@ pub async fn fetch_gateway_creds(
         }
         Err(e) => {
           consecutive_net_errs += 1;
-          last_lease_err = Some(e);
+          diag.net_err = Some(e);
+          diag.http_code = None;
           if consecutive_net_errs >= 3 {
             break 'wake_loop;
           }
           continue;
         }
       };
-      if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+      let code = resp.status().as_u16();
+      diag.http_code = Some(code);
+      diag.bad_json = false;
+      if code == 401 || code == 403 {
         return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
       }
-      if !resp.status().is_success() {
+      if code == 429 {
+        diag.rate_limited = true;
+        let retry_after = resp
+          .headers()
+          .get(reqwest::header::RETRY_AFTER)
+          .and_then(|v| v.to_str().ok())
+          .and_then(|v| v.trim().parse::<u64>().ok())
+          .map(Duration::from_secs);
+        let wait = retry_after
+          .unwrap_or(Duration::from_secs(10))
+          .clamp(Duration::from_secs(10), Duration::from_secs(60));
+        // Count the mandated wait into the budget instead of giving up.
+        let extended = tokio::time::Instant::now() + wait + Duration::from_secs(15);
+        if extended > deadline {
+          deadline = extended.min(hard_cap);
+        }
+        wait_override = Some(wait);
+        break;
+      }
+      diag.rate_limited = false;
+      if !(200..300).contains(&code) {
+        if candidates.len() == 1 {
+          candidates.push(second);
+        }
         continue;
       }
-      if let Ok(v) = resp.json::<Value>().await {
-        let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
-        let gw = v.get("gatewayUrl").and_then(|s| s.as_str()).unwrap_or("");
-        let vm_name = v.get("vmName").and_then(|s| s.as_str()).unwrap_or("");
-        let vm_id = v
-          .get("vmId")
-          .and_then(|s| s.as_str())
-          .filter(|s| !s.is_empty())
-          .unwrap_or(vm_name);
-        if status == "assigned" && !gw.is_empty() && !vm_id.is_empty() {
-          leased = Some((
-            vm_id.to_string(),
-            if vm_name.is_empty() { vm_id.to_string() } else { vm_name.to_string() },
-            gw.to_string(),
-          ));
-          break 'wake_loop;
+      let Ok(v) = resp.json::<Value>().await else {
+        diag.bad_json = true;
+        if candidates.len() == 1 {
+          candidates.push(second);
         }
-        let status_l = status.trim().to_ascii_lowercase();
-        if matches!(
-          status_l.as_str(),
-          "error" | "failed" | "disconnected" | "suspended" | "banned" | "denied" | "disabled"
-        ) {
-          fatal_status = Some(status.trim().to_string());
-          break 'wake_loop;
+        continue;
+      };
+      let payload = lease_payload(&v);
+      let status = lease_field(payload, &["status", "state"]);
+      diag.status = status.to_string();
+      let gw = lease_field(payload, &["gatewayUrl", "gateway_url", "gateway", "gatewayAddress"]);
+      let vm_name = lease_field(payload, &["vmName", "vm_name"]);
+      let vm_id = lease_field(payload, &["vmId", "vm_id", "id"]);
+      let vm_id = if vm_id.is_empty() { vm_name } else { vm_id };
+      let kind = lease_status_kind(&status.to_ascii_lowercase());
+      // Never treat as assigned without a gateway address and an identity.
+      if kind == "ready" && !gw.is_empty() && !vm_id.is_empty() {
+        if let Ok(mut g) = MUSE_VM_TYPE_PREF
+          .get_or_init(|| Mutex::new(HashMap::new()))
+          .lock()
+        {
+          g.insert(cache_key.clone(), vm_type.to_string());
         }
-      }
-    }
-
-    if round < 13 {
-      let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-      if rem <= Duration::from_millis(200) {
+        leased = Some((
+          vm_id.to_string(),
+          if vm_name.is_empty() { vm_id.to_string() } else { vm_name.to_string() },
+          gw.to_string(),
+        ));
         break 'wake_loop;
       }
-      tokio::time::sleep(rem.min(Duration::from_millis(1800))).await;
+      if kind == "fatal" {
+        if candidates.len() == 1 {
+          candidates.push(second);
+          continue;
+        }
+        break 'wake_loop;
+      }
+      if kind == "pending" && cfg!(desktop) {
+        // VM is starting: allow up to 120s total instead of 50s (desktop
+        // only; mobile timing is unchanged).
+        let extended = started + Duration::from_secs(120);
+        if extended > deadline {
+          deadline = extended;
+        }
+      }
+      // Pending/unknown/ready-without-gateway: wait and poll again with the
+      // same type only.
+      break;
     }
+
+    round += 1;
+    let backoff = wait_override.unwrap_or_else(|| {
+      if cfg!(desktop) {
+        // Exponential backoff + per-account jitter on desktop; mobile keeps
+        // its original fixed 1.8s poll.
+        let base = (1800u64 << round.min(3)).min(8000);
+        Duration::from_millis(base + jitter_ms)
+      } else {
+        Duration::from_millis(1800)
+      }
+    });
+    let rem = deadline
+      .min(hard_cap)
+      .saturating_duration_since(tokio::time::Instant::now());
+    if rem <= Duration::from_millis(200) {
+      break 'wake_loop;
+    }
+    tokio::time::sleep(backoff.min(rem)).await;
   }
 
   let Some((vm_id, vm_name, gateway_url)) = leased else {
-    let msg = fatal_status
-      .map(|s| format!("Muse VM 状态异常 ({s})，回退 WebView"))
-      .or_else(|| last_lease_err.map(|e| format!("Muse lease-vm 失败: {e}")))
-      .unwrap_or_else(|| "Muse VM 暂未分配，回退 WebView".to_string());
-    return ProtocolOutcome::FallbackWebView(msg);
+    return ProtocolOutcome::FallbackWebView(lease_error_message(&diag));
   };
 
   let token_url = format!("{MUSE_ORIGIN}/api/hatch/token");
@@ -858,12 +1069,22 @@ pub async fn fetch_gateway_creds(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse 获取 token 失败: {e}")),
   };
+  let tok_code = tok_resp.status().as_u16();
+  if tok_code == 401 || tok_code == 403 {
+    return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+  }
+  if !(200..300).contains(&tok_code) {
+    return ProtocolOutcome::FallbackWebView(format!(
+      "Muse 获取 token 失败（HTTP {tok_code}）"
+    ));
+  }
   let Ok(tok_json) = tok_resp.json::<Value>().await else {
     return ProtocolOutcome::FallbackWebView("Muse token JSON 无效".to_string());
   };
   let Some(auth_token) = tok_json.get("token").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
     return ProtocolOutcome::FallbackWebView("Muse 缺少 gateway auth_token".to_string());
   };
+  let auth_token = auth_token.to_string();
 
   let mut notary_token = tok_json
     .get("notary_token")
@@ -896,7 +1117,7 @@ pub async fn fetch_gateway_creds(
   ProtocolOutcome::Ok(MuseGatewayCreds {
     vm_id,
     gateway_url,
-    auth_token: auth_token.to_string(),
+    auth_token,
     notary_token,
   })
 }
@@ -1066,11 +1287,10 @@ fn encrypt_noise_request(
 }
 
 pub fn invalidate_account_caches(account_uuid: &str) {
-  if let Some(cache) = MUSE_CREDS_CACHE.get() {
-    if let Ok(mut guard) = cache.lock() {
-      guard.clear();
-    }
-  }
+  // Creds cache keys embed a hash of cookie + proxy, so re-login or a proxy
+  // change naturally lands on a fresh key; the old entry is orphaned and
+  // expires on its own. Clearing all accounts here only forced every other
+  // Muse account to re-lease at once, so creds are intentionally left alone.
   let clean_uuid = account_uuid.trim().to_ascii_lowercase();
   if !clean_uuid.is_empty() {
     let prefix = format!("{clean_uuid}::");
@@ -1090,16 +1310,38 @@ async fn get_cached_or_fetch_creds(
 ) -> ProtocolOutcome<MuseGatewayCreds> {
   let key = muse_creds_cache_key(cookie_header, proxy_url);
   let cache = MUSE_CREDS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-  if force_refresh {
-    if let Ok(mut guard) = cache.lock() {
-      guard.remove(&key);
+  let wait_started = Instant::now();
+
+  // Singleflight: concurrent callers for the same account queue on a per-key
+  // lock and reuse the winner's result instead of each leasing a VM.
+  let key_lock = {
+    let inflight = MUSE_CREDS_INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match inflight.lock() {
+      Ok(g) => g,
+      Err(p) => p.into_inner(),
+    };
+    if guard.len() > 128 {
+      guard.retain(|_, l| Arc::strong_count(l) > 1);
     }
-  } else if let Ok(mut guard) = cache.lock() {
+    guard
+      .entry(key.clone())
+      .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+      .clone()
+  };
+  let _flight = key_lock.lock().await;
+
+  if let Ok(mut guard) = cache.lock() {
     if let Some((creds, exp)) = guard.get(&key) {
-      if Instant::now() < *exp {
+      let fresh = Instant::now() < *exp;
+      // Inserted while we waited on the flight lock: reuse even when this
+      // caller asked for a force refresh, it is already brand new.
+      let inserted_while_waiting = *exp > wait_started + CREDS_CACHE_TTL;
+      if fresh && (!force_refresh || inserted_while_waiting) {
         return ProtocolOutcome::Ok(creds.clone());
       }
-      guard.remove(&key);
+      if !fresh {
+        guard.remove(&key);
+      }
     }
   }
 
@@ -1107,7 +1349,10 @@ async fn get_cached_or_fetch_creds(
     ProtocolOutcome::Ok(creds) => {
       if let Ok(mut guard) = cache.lock() {
         if guard.len() > 64 {
-          guard.clear();
+          guard.retain(|_, (_, exp)| Instant::now() < *exp);
+          if guard.len() > 64 {
+            guard.clear();
+          }
         }
         guard.insert(key, (creds.clone(), Instant::now() + CREDS_CACHE_TTL));
       }
@@ -7748,6 +7993,41 @@ pub(crate) async fn download_studio_muse_media(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn lease_payload_nested_and_status_kinds() {
+    let v = serde_json::json!({"result": {"data": {
+      "status": "Running", "gateway_url": "https://gw.example.com",
+      "vm_name": "vm-1", "vm_id": "id-1"
+    }}});
+    let payload = lease_payload(&v);
+    assert_eq!(lease_field(payload, &["gatewayUrl", "gateway_url"]), "https://gw.example.com");
+    assert_eq!(lease_field(payload, &["vmName", "vm_name"]), "vm-1");
+    assert_eq!(lease_status_kind("running"), "ready");
+    assert_eq!(lease_status_kind("provisioning"), "pending");
+    assert_eq!(lease_status_kind("banned"), "fatal");
+    assert_eq!(lease_status_kind("whatever"), "unknown");
+  }
+
+  #[test]
+  fn lease_error_message_surfaces_real_cause() {
+    let mut diag = LeaseDiag {
+      http_code: Some(429),
+      vm_type: "standard".into(),
+      round: 2,
+      rate_limited: true,
+      ..Default::default()
+    };
+    assert!(lease_error_message(&diag).contains("限流（429）"));
+    diag.rate_limited = false;
+    diag.http_code = Some(200);
+    diag.status = "provisioning".into();
+    assert!(lease_error_message(&diag).contains("启动中（provisioning）"));
+    diag.status = String::new();
+    diag.http_code = Some(502);
+    assert!(lease_error_message(&diag).contains("HTTP 502"));
+    assert!(!lease_error_message(&diag).contains("WebView"));
+  }
 
   #[test]
   fn pb_codec_roundtrip_and_noise_pattern_valid() {
