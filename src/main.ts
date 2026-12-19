@@ -61,6 +61,8 @@ import type {
 
   GroupChatMessage,
   GroupChatRecord,
+  GroupMemberRole,
+  GroupSharedSkill,
 
   GroupTaskCardStatus,
   GroupWorkflowMode,
@@ -323,6 +325,20 @@ type ModalMode =
       group?: GroupChatRecord;
       nameDraft: string;
       selectedMembers: AccountKey[];
+      error?: string;
+      saving?: boolean;
+    }
+  | {
+      kind: "group-knowledge";
+      group: GroupChatRecord;
+      tab: "context" | "skills" | "roles";
+      contextDraft: string;
+      skillsDraft: GroupSharedSkill[];
+      rolesDraft: GroupMemberRole[];
+      skillNameDraft: string;
+      skillDescDraft: string;
+      skillContentDraft: string;
+      editingSkillId: string | null;
       error?: string;
       saving?: boolean;
     }
@@ -1537,6 +1553,24 @@ function isUnsupportedProviderId(
 }
 
 
+
+const GROUP_SKILL_PRESETS: Array<Omit<GroupSharedSkill, "id" | "enabled">> = [
+  {
+    name: "极致简洁中文",
+    description: "约束各成员直接给结论和关键点，禁止寒暄和铺垫。",
+    content: "统一使用简体中文回复；直接给结论、关键依据和可执行方案，禁止客套和冗余铺垫。",
+  },
+  {
+    name: "架构与风险评审",
+    description: "从稳定性、边界情况、安全性和性能四个维度输出意见。",
+    content: "分析技术方案时优先检查边界情况、并发竞争、权限安全与资源占用，明确指出取舍与潜在风险。",
+  },
+  {
+    name: "交叉事实核查",
+    description: "要求先指出前序发言或前提中的漏洞，再补充新结论。",
+    content: "若共享上下文或前序成员发言存在矛盾、假设漏洞或遗漏，请先指出修正，再给出补充判断。",
+  },
+];
 
 const BUILTIN_BRAIN_AGENT_ID = "00000000-0000-4000-8000-000000000b01";
 const MOBILE_BRAIN_AGENT_ID = "00000000-0000-4000-8000-000000000b02";
@@ -5008,6 +5042,7 @@ function renderDesktopDetailDrawer(
           <div class="wx-drawer-section-title">${tHtml("群操作")}</div>
           <div class="wx-drawer-actions">
             <button id="drawer-group-edit-btn" class="wx-drawer-btn" type="button">${tHtml("编辑群名与成员")}</button>
+            <button id="drawer-group-knowledge-btn" class="wx-drawer-btn" type="button">${tHtml("配置共享上下文与技能")}</button>
             
             <button class="wx-drawer-btn" data-desktop-pin-id="${escapeHtml(`group:${group.id}`)}" type="button">${desktopPinnedIds.has(`group:${group.id}`) ? t("取消置顶群聊") : t("置顶该群聊")}</button>
             <button id="drawer-group-export-btn" class="wx-drawer-btn" type="button" ${group.messages.length === 0 ? "disabled" : ""}>${tHtml("导出聊天记录 (MD)")}</button>
@@ -6595,6 +6630,7 @@ function isModalCloseBlocked(m: ModalMode): boolean {
   
   if (
     m.kind === "group" ||
+    m.kind === "group-knowledge" ||
     m.kind === "custom-provider"
   ) {
     return Boolean(m.saving);
@@ -6818,6 +6854,7 @@ async function callCommand(
       (cmd === "clear_account_data" && modal.kind === "rename") ||
       (cmd === "import_account_cookies" && modal.kind === "rename") ||
       ((cmd === "create_group_chat" || cmd === "update_group_chat") && modal.kind === "group") ||
+      (cmd === "update_group_knowledge" && modal.kind === "group-knowledge") ||
             ((cmd === "upsert_external_agent" || cmd === "delete_external_agent") &&
         modal.kind === "brain") ||
       (cmd === "update_app_settings" && modal.kind === "settings")
@@ -7878,6 +7915,180 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     `;
   }
   
+  if (modal.kind === "group-knowledge") {
+    const kModal = modal;
+    const saving = Boolean(kModal.saving);
+    const enabledCount = kModal.skillsDraft.filter((s) => s.enabled).length;
+    const latestGroup = state.groupChats.find((g) => g.id === kModal.group.id) ?? kModal.group;
+
+    let tabBody = "";
+    if (kModal.tab === "context") {
+      tabBody = `
+        <div class="modal-desc">${tHtml("所有被 @ 唤醒的成员在首次进入或配置变更后自动增量同步此上下文，API / CLI 成员每轮自动携带。")}</div>
+        <textarea
+          id="modal-group-context-input"
+          class="modal-textarea"
+          rows="8"
+          maxlength="8000"
+          placeholder="${tHtml("例如：项目采用 Tauri + Rust + TypeScript；核心约束是低内存；当前正在排查…")}"
+          ${saving ? "disabled" : ""}
+        >${escapeHtml(kModal.contextDraft)}</textarea>
+        <div class="modal-hint"><span id="modal-group-context-count">${kModal.contextDraft.length}</span>${tHtml("/8000 字符 · 也可点消息「沉淀上下文」或顶部「沉淀本轮结论」")}</div>
+      `;
+    } else if (kModal.tab === "skills") {
+      const presetsHtml = GROUP_SKILL_PRESETS.map((p, idx) => {
+        const added = kModal.skillsDraft.some((s) => s.name === p.name);
+        return `<button class="skill-preset-chip" data-add-skill-preset="${idx}" type="button" title="${escapeHtml(t(p.description))}" ${saving || added ? "disabled" : ""}>${added ? "✓" : "+"} ${escapeHtml(t(p.name))}</button>`;
+      }).join("");
+
+      const skillsHtml =
+        kModal.skillsDraft.length === 0
+          ? `<div class="group-picker-empty">${tHtml("暂未添加共享技能，可点击上方预设或下方自定义添加。")}</div>`
+          : kModal.skillsDraft
+              .map(
+                (s) => `
+              <div class="skill-card ${s.enabled ? "" : "disabled"}">
+                <div class="skill-card-head">
+                  <label class="skill-toggle-label">
+                    <input type="checkbox" data-toggle-skill-id="${escapeHtml(s.id)}" ${s.enabled ? "checked" : ""} ${saving ? "disabled" : ""} />
+                    <span class="skill-card-name">${escapeHtml(s.name)}</span>
+                  </label>
+                  <div class="skill-card-ops">
+                    <button class="mini-btn" data-edit-skill-id="${escapeHtml(s.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("编辑")}</button>
+                    <button class="mini-btn danger-text" data-delete-skill-id="${escapeHtml(s.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
+                  </div>
+                </div>
+                <div class="skill-card-desc">${escapeHtml(s.description || s.content)}</div>
+              </div>
+            `
+              )
+              .join("");
+
+      tabBody = `
+        <div class="skill-presets-row">
+          <span class="skill-presets-label">${tHtml("预设：")}</span>
+          ${presetsHtml}
+        </div>
+        <div class="skills-list">${skillsHtml}</div>
+        <div class="skill-editor-box">
+          <div class="skill-editor-title">${kModal.editingSkillId ? t("编辑共享技能") : t("添加自定义技能")}</div>
+          <input id="modal-skill-name-input" class="modal-input" maxlength="48" placeholder="${tHtml("技能名称（如：代码审查规范）")}" value="${escapeHtml(kModal.skillNameDraft)}" ${saving ? "disabled" : ""} />
+          <input id="modal-skill-desc-input" class="modal-input" maxlength="120" placeholder="${tHtml("简短说明（选填）")}" value="${escapeHtml(kModal.skillDescDraft)}" ${saving ? "disabled" : ""} />
+          <textarea id="modal-skill-content-input" class="modal-textarea" rows="3" maxlength="2000" placeholder="${tHtml("输入注入给各 AI 成员的技能指令原文…")}" ${saving ? "disabled" : ""}>${escapeHtml(kModal.skillContentDraft)}</textarea>
+          <div class="skill-editor-actions">
+            ${kModal.editingSkillId ? `<button id="modal-skill-cancel-edit-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消编辑")}</button>` : ""}
+            <button id="modal-skill-save-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${kModal.editingSkillId ? t("更新技能") : t("+ 添加技能")}</button>
+          </div>
+        </div>
+      `;
+    } else if (kModal.tab === "roles") {
+      const roleRowsHtml = latestGroup.members
+        .map((m) => {
+          const meta = resolveMemberMeta(state, m);
+          const roleRec = kModal.rolesDraft.find((r) => sameAccountKey(r.member, m));
+          const curRole = roleRec?.role ?? "";
+          const curWorkNote = roleRec?.workNote ?? "";
+          const curCueAgentUid = roleRec?.cueAgentUid ?? "";
+          const cueAgentsList =
+            !meta.isExternal && meta.acc?.providerId === "cue" ? (meta.acc.cueAgents ?? []) : [];
+          const cueRoleSelectHtml =
+            cueAgentsList.length > 0
+              ? `
+                <select
+                  class="modal-input modal-select role-cue-agent-select"
+                  data-role-cue-agent-provider="${escapeHtml(m.providerId)}"
+                  data-role-cue-agent-uuid="${escapeHtml(m.uuid)}"
+                  ${saving ? "disabled" : ""}
+                >
+                  <option value="" ${!curCueAgentUid ? "selected" : ""}>${tHtml("默认 Cue Agent（按群聊会话自动）")}</option>
+                  ${cueAgentsList
+                    .map(
+                      (ag) =>
+                        `<option value="${escapeHtml(ag.agentUid)}" ${curCueAgentUid === ag.agentUid ? "selected" : ""}>${tHtml("Cue 角色：{0}", escapeHtml(ag.name))}</option>`
+                    )
+                    .join("")}
+                </select>
+              `
+              : "";
+          const binding = !meta.isExternal
+            ? (latestGroup.threadBindings ?? []).find((tb) => sameAccountKey(tb.member, m))
+            : undefined;
+          let boundShort = "";
+          if (binding) {
+            try {
+              const u = new URL(binding.threadUrl);
+              boundShort = `${u.hostname}${u.pathname}`;
+            } catch {
+              boundShort = binding.threadUrl;
+            }
+          }
+          const bindingHtml = meta.isExternal
+            ? `<div class="role-thread-row"><span class="thread-stateless-tag">${tHtml("无状态直连（每轮携带完整上下文）")}</span></div>`
+            : binding
+              ? `
+                <div class="role-thread-row">
+                  <span class="thread-bound-pill" title="${escapeHtml(binding.threadUrl)}">${tHtml("已绑定专属会话 · {0}", escapeHtml(boundShort))}</span>
+                  <button class="mini-btn" data-reset-thread-provider="${escapeHtml(m.providerId)}" data-reset-thread-uuid="${escapeHtml(m.uuid)}" type="button" ${saving ? "disabled" : ""}>${tHtml("重置会话")}</button>
+                </div>
+              `
+              : `<div class="role-thread-row"><span class="thread-unbound-tag">${tHtml("首次发消息时自动创建专属会话（不污染日常聊天）")}</span></div>`;
+
+          return `
+            <div class="role-row">
+              <div class="role-member-meta">
+                ${renderMemberAvatarNode(state, meta.acc, meta.alias, "mini", meta.ext?.kind)}
+                <span class="role-member-name">${escapeHtml(meta.alias)}</span>
+                <span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>
+              </div>
+              <input
+                class="modal-input role-input"
+                maxlength="120"
+                data-role-provider="${escapeHtml(m.providerId)}"
+                data-role-uuid="${escapeHtml(m.uuid)}"
+                placeholder="${tHtml("成员分工（如：前端性能优化与交互评审）")}"
+                value="${escapeHtml(curRole)}"
+                ${saving ? "disabled" : ""}
+              />
+              <textarea
+                class="modal-textarea role-worknote-input"
+                rows="2"
+                maxlength="4000"
+                data-worknote-provider="${escapeHtml(m.providerId)}"
+                data-worknote-uuid="${escapeHtml(m.uuid)}"
+                placeholder="${tHtml("个人长期工作笔记（派活/重开新聊天自动带上，不丢失）")}"
+                ${saving ? "disabled" : ""}
+              >${escapeHtml(curWorkNote)}</textarea>
+              ${cueRoleSelectHtml}
+              ${bindingHtml}
+            </div>
+          `;
+        })
+        .join("");
+
+      tabBody = `
+        <div class="modal-desc">${tHtml("配置各成员分工指令与长期工作笔记（换新会话自动携带），并可重置绑定的专属会话 URL。")}</div>
+        <div class="role-list">${roleRowsHtml || `<div class="group-picker-empty">${tHtml("暂无成员")}</div>`}</div>
+      `;
+    }
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card group-knowledge-modal-card">
+          <div class="modal-title">${tHtml("共享上下文 & 技能 · {0}", escapeHtml(latestGroup.name))}</div>
+          <div class="knowledge-tabs">
+            <button class="knowledge-tab ${kModal.tab === "context" ? "active" : ""}" data-knowledge-tab="context" type="button" ${saving ? "disabled" : ""}>${tHtml("共享上下文")}</button>
+            <button class="knowledge-tab ${kModal.tab === "skills" ? "active" : ""}" data-knowledge-tab="skills" type="button" ${saving ? "disabled" : ""}>${tHtml("共享技能 ({0})", enabledCount)}</button>
+            <button class="knowledge-tab ${kModal.tab === "roles" ? "active" : ""}" data-knowledge-tab="roles" type="button" ${saving ? "disabled" : ""}>${tHtml("分工 &amp; 笔记")}</button>
+          </div>
+          ${tabBody}
+          ${kModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(kModal.error))}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
+            <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : t("保存配置")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
   if (modal.kind === "brain") {
     const bModal = modal;
     const saving = Boolean(bModal.saving);
@@ -10748,6 +10959,30 @@ async function openEditGroupModal(group: GroupChatRecord): Promise<void> {
   });
 }
 
+async function openGroupKnowledgeModal(
+  group: GroupChatRecord,
+  tab: "context" | "skills" | "roles" = "context"
+): Promise<void> {
+  await setModal({
+    kind: "group-knowledge",
+    group,
+    tab,
+    contextDraft: group.sharedContext ?? "",
+    skillsDraft: (group.sharedSkills ?? []).map((s) => ({ ...s })),
+    rolesDraft: (group.memberRoles ?? []).map((r) => ({
+      member: { ...r.member },
+      role: r.role,
+      cueAgentUid: r.cueAgentUid ?? null,
+      workNote: r.workNote ?? "",
+      workNoteUpdatedAtMs: r.workNoteUpdatedAtMs ?? 0,
+    })),
+    skillNameDraft: "",
+    skillDescDraft: "",
+    skillContentDraft: "",
+    editingSkillId: null,
+  });
+}
+
 
 
 async function openBrainModal(_initialTab: "model" = "model"): Promise<void> {
@@ -11934,6 +12169,9 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     selectedAutoChannels
   );
   
+  const knowledgeCount =
+    (activeGroup.sharedContext?.trim() ? 1 : 0) +
+    (activeGroup.sharedSkills ?? []).filter((s) => s.enabled).length;
   const canPinRound = Boolean(getLatestRoundCompletedReplies(state, activeGroup));
 
   const groupQ = groupSearchQuery.trim().toLowerCase();
@@ -11992,7 +12230,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       </div>
       <div class="group-header-actions wx-group-hdr-ops">
         <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
-        
+        <button id="group-knowledge-btn" class="wx-hdr-btn ${knowledgeCount > 0 ? "active" : ""}" type="button" title="${tHtml("共享上下文与技能")}">${tHtml("知识库{0}", knowledgeCount > 0 ? ` (${knowledgeCount})` : "")}</button>
       </div>
     </div>
   `;
@@ -12105,6 +12343,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 : `
                   <button id="group-new-topic-btn" class="btn" type="button">${tHtml("新话题")}</button>
                   ${canPinRound ? `<button id="group-pin-round-btn" class="btn knowledge-btn" type="button">${ICON_PIN}<span>${tHtml("沉淀结论")}</span></button>` : ""}
+                  <button id="group-knowledge-btn" class="btn knowledge-btn" type="button">${tHtml("知识库{0}", knowledgeCount > 0 ? `<span class="count-badge">${knowledgeCount}</span>` : "")}</button>
                   
                   <button id="group-edit-members-btn" class="btn" type="button">${tHtml("编辑成员")}</button>
                   <button id="group-export-md-btn" class="btn" type="button" ${activeGroup.messages.length === 0 ? "disabled" : ""}>${tHtml("导出")}</button>
@@ -14147,6 +14386,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (g) await openEditGroupModal(g);
   });
 
+  document.querySelector("#drawer-group-knowledge-btn")?.addEventListener("click", async () => {
+    const g =
+      state.groupChats.find((x) => x.id === state.activeGroupId) ??
+      state.groupChats[0];
+    if (g) await openGroupKnowledgeModal(g);
+  });
+
   
 
   document.querySelector("#drawer-task-new-toggle-btn")?.addEventListener("click", () => {
@@ -14850,6 +15096,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#group-new-topic-clean-btn")?.addEventListener("click", () => {
     void startNewTopic(false);
+  });
+
+  document.querySelector("#group-knowledge-btn")?.addEventListener("click", async () => {
+    const activeGroup = state.activeGroupId
+      ? state.groupChats.find((g) => g.id === state.activeGroupId)
+      : undefined;
+    if (activeGroup) {
+      await openGroupKnowledgeModal(activeGroup);
+    }
   });
 
   document.querySelector("#group-pin-round-btn")?.addEventListener("click", async () => {
@@ -19390,7 +19645,258 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   
 
   
-document.querySelector("#modal-confirm-btn")?.addEventListener("click", async () => {
+  const commitKnowledgeSkillDraft = (
+    kModal: Extract<ModalMode, { kind: "group-knowledge" }>
+  ): boolean => {
+    const name = kModal.skillNameDraft.trim();
+    const desc = kModal.skillDescDraft.trim();
+    const content = kModal.skillContentDraft.trim();
+    if (!name || !content) {
+      kModal.error = !name ? t("请填写技能名称") : t("请填写技能指令内容");
+      return false;
+    }
+    if (kModal.editingSkillId) {
+      const idx = kModal.skillsDraft.findIndex((s) => s.id === kModal.editingSkillId);
+      if (idx >= 0) {
+        kModal.skillsDraft[idx] = {
+          ...kModal.skillsDraft[idx],
+          name,
+          description: desc,
+          content,
+        };
+      }
+    } else {
+      if (kModal.skillsDraft.length >= 30) {
+        kModal.error = t("单个群聊最多支持 30 个共享技能");
+        return false;
+      }
+      kModal.skillsDraft.push({
+        id: `skill_${Date.now()}_${kModal.skillsDraft.length}`,
+        name,
+        description: desc,
+        content,
+        enabled: true,
+      });
+    }
+    kModal.skillNameDraft = "";
+    kModal.skillDescDraft = "";
+    kModal.skillContentDraft = "";
+    kModal.editingSkillId = null;
+    kModal.error = undefined;
+    return true;
+  };
+
+  document.querySelectorAll<HTMLButtonElement>("[data-knowledge-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "group-knowledge" || modal.saving) return;
+      const nextTab = btn.dataset.knowledgeTab as
+        | "context"
+        | "skills"
+        | "roles"
+        | undefined;
+      if (nextTab && modal.tab !== nextTab) {
+        modal.tab = nextTab;
+        modal.error = undefined;
+        render();
+      }
+    });
+  });
+
+  const contextInputEl = document.querySelector<HTMLTextAreaElement>("#modal-group-context-input");
+  contextInputEl?.addEventListener("input", () => {
+    if (modal.kind !== "group-knowledge") return;
+    modal.contextDraft = contextInputEl.value;
+    const countEl = document.querySelector<HTMLElement>("#modal-group-context-count");
+    if (countEl) {
+      countEl.textContent = String(contextInputEl.value.length);
+    }
+    if (modal.error) {
+      modal.error = undefined;
+      document.querySelector("#modal-error-box")?.remove();
+    }
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-add-skill-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "group-knowledge" || modal.saving) return;
+      const idx = Number(btn.dataset.addSkillPreset ?? "-1");
+      const preset = GROUP_SKILL_PRESETS[idx];
+      if (!preset) return;
+      if (modal.skillsDraft.some((s) => s.name === preset.name)) return;
+      if (modal.skillsDraft.length >= 30) {
+        modal.error = t("单个群聊最多支持 30 个共享技能");
+        render();
+        return;
+      }
+      modal.skillsDraft.push({
+        id: `skill_${Date.now()}_${idx}`,
+        name: preset.name,
+        description: preset.description,
+        content: preset.content,
+        enabled: true,
+      });
+      modal.error = undefined;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-toggle-skill-id]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      if (modal.kind !== "group-knowledge" || modal.saving) return;
+      const sid = cb.dataset.toggleSkillId;
+      const target = modal.skillsDraft.find((s) => s.id === sid);
+      if (target) {
+        target.enabled = cb.checked;
+        modal.error = undefined;
+        render();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-edit-skill-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "group-knowledge" || modal.saving) return;
+      const sid = btn.dataset.editSkillId;
+      const target = modal.skillsDraft.find((s) => s.id === sid);
+      if (!target) return;
+      modal.editingSkillId = target.id;
+      modal.skillNameDraft = target.name;
+      modal.skillDescDraft = target.description;
+      modal.skillContentDraft = target.content;
+      modal.error = undefined;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-delete-skill-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "group-knowledge" || modal.saving) return;
+      const sid = btn.dataset.deleteSkillId;
+      modal.skillsDraft = modal.skillsDraft.filter((s) => s.id !== sid);
+      if (modal.editingSkillId === sid) {
+        modal.editingSkillId = null;
+        modal.skillNameDraft = "";
+        modal.skillDescDraft = "";
+        modal.skillContentDraft = "";
+      }
+      modal.error = undefined;
+      render();
+    });
+  });
+
+  document
+    .querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+      "#modal-skill-name-input, #modal-skill-desc-input, #modal-skill-content-input"
+    )
+    .forEach((el) => {
+      el.addEventListener("input", () => {
+        if (modal.kind !== "group-knowledge") return;
+        if (el.id === "modal-skill-name-input") modal.skillNameDraft = el.value;
+        else if (el.id === "modal-skill-desc-input") modal.skillDescDraft = el.value;
+        else modal.skillContentDraft = el.value;
+        if (modal.error) {
+          modal.error = undefined;
+          document.querySelector("#modal-error-box")?.remove();
+        }
+      });
+    });
+
+  document.querySelector("#modal-skill-save-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "group-knowledge" || modal.saving) return;
+    commitKnowledgeSkillDraft(modal);
+    render();
+  });
+
+  document.querySelector("#modal-skill-cancel-edit-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "group-knowledge" || modal.saving) return;
+    modal.editingSkillId = null;
+    modal.skillNameDraft = "";
+    modal.skillDescDraft = "";
+    modal.skillContentDraft = "";
+    modal.error = undefined;
+    render();
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-role-provider]").forEach((input) => {
+    input.addEventListener("input", () => {
+      if (modal.kind !== "group-knowledge") return;
+      const pid = input.dataset.roleProvider;
+      const uuid = input.dataset.roleUuid;
+      if (!pid || !uuid) return;
+      const key: AccountKey = { providerId: pid, uuid };
+      const existing = modal.rolesDraft.find((r) => sameAccountKey(r.member, key));
+      if (existing) {
+        existing.role = input.value;
+      } else {
+        modal.rolesDraft.push({ member: key, role: input.value, cueAgentUid: null });
+      }
+      if (modal.error) {
+        modal.error = undefined;
+        document.querySelector("#modal-error-box")?.remove();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLSelectElement>("[data-role-cue-agent-provider]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      if (modal.kind !== "group-knowledge") return;
+      const pid = sel.dataset.roleCueAgentProvider;
+      const uuid = sel.dataset.roleCueAgentUuid;
+      if (!pid || !uuid) return;
+      const key: AccountKey = { providerId: pid, uuid };
+      const nextUid = sel.value.trim() || null;
+      const existing = modal.rolesDraft.find((r) => sameAccountKey(r.member, key));
+      if (existing) {
+        existing.cueAgentUid = nextUid;
+      } else {
+        modal.rolesDraft.push({ member: key, role: "", cueAgentUid: nextUid });
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLTextAreaElement>("[data-worknote-provider]").forEach((ta) => {
+    ta.addEventListener("input", () => {
+      if (modal.kind !== "group-knowledge") return;
+      const pid = ta.dataset.worknoteProvider;
+      const uuid = ta.dataset.worknoteUuid;
+      if (!pid || !uuid) return;
+      const key: AccountKey = { providerId: pid, uuid };
+      const existing = modal.rolesDraft.find((r) => sameAccountKey(r.member, key));
+      if (existing) {
+        existing.workNote = ta.value;
+      } else {
+        modal.rolesDraft.push({ member: key, role: "", cueAgentUid: null, workNote: ta.value });
+      }
+      if (modal.error) {
+        modal.error = undefined;
+        document.querySelector("#modal-error-box")?.remove();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-reset-thread-provider]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "group-knowledge" || modal.saving) return;
+      const providerId = btn.dataset.resetThreadProvider;
+      const uuid = btn.dataset.resetThreadUuid;
+      if (!providerId || !uuid) return;
+      const currentModal = modal;
+      currentModal.saving = true;
+      currentModal.error = undefined;
+      render();
+      try {
+        await callCommand("reset_group_thread_binding", {
+          groupId: currentModal.group.id,
+          member: { providerId, uuid },
+        });
+      } finally {
+        currentModal.saving = false;
+        render();
+      }
+    });
+  });
+
+  document.querySelector("#modal-confirm-btn")?.addEventListener("click", async () => {
     const currentModal = modal;
     if (currentModal.kind === "add" || currentModal.kind === "rename") {
       if (currentModal.saving) return;
@@ -19592,6 +20098,43 @@ document.querySelector("#modal-confirm-btn")?.addEventListener("click", async ()
             members: currentModal.selectedMembers,
           });
         }
+      } finally {
+        currentModal.saving = false;
+        if (modal === currentModal && !saved) {
+          render();
+          document.querySelector("#modal-error-box")?.scrollIntoView({ block: "nearest" });
+        }
+      }
+      if (saved && modal === currentModal) {
+        await setModal({ kind: "none" });
+      }
+    } else if (currentModal.kind === "group-knowledge") {
+      if (currentModal.saving) return;
+      if (currentModal.skillNameDraft.trim() || currentModal.skillContentDraft.trim()) {
+        if (!commitKnowledgeSkillDraft(currentModal)) {
+          render();
+          return;
+        }
+      }
+      currentModal.saving = true;
+      currentModal.error = undefined;
+      render();
+      let saved = false;
+      try {
+        saved = await callCommand("update_group_knowledge", {
+          groupId: currentModal.group.id,
+          sharedContext: currentModal.contextDraft.trim(),
+          sharedSkills: currentModal.skillsDraft,
+          memberRoles: currentModal.rolesDraft
+            .map((r) => ({
+              member: r.member,
+              role: r.role.trim(),
+              cueAgentUid: r.cueAgentUid || null,
+              workNote: (r.workNote ?? "").trim(),
+              workNoteUpdatedAtMs: r.workNoteUpdatedAtMs ?? 0,
+            }))
+            .filter((r) => r.role.length > 0 || Boolean(r.cueAgentUid) || r.workNote.length > 0),
+        });
       } finally {
         currentModal.saving = false;
         if (modal === currentModal && !saved) {
