@@ -1,0 +1,639 @@
+use diehao_sync_server::{build_router, epay_sign, AppState, RegisterMode, ServerConfig};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+const ADMIN_TOKEN: &str = "test-admin-token";
+
+fn temp_data_dir(tag: &str) -> PathBuf {
+  std::env::temp_dir().join(format!("diehao-commerce-test-{tag}-{}", Uuid::new_v4().simple()))
+}
+
+async fn spawn(mode: RegisterMode, admin_token: Option<&str>) -> (String, PathBuf) {
+  spawn_in(temp_data_dir("srv"), mode, admin_token).await
+}
+
+async fn spawn_in(dir: PathBuf, mode: RegisterMode, admin_token: Option<&str>) -> (String, PathBuf) {
+  let cfg = ServerConfig {
+    data_dir: dir.clone(),
+    allow_register: mode,
+    invite_code: None,
+    max_snapshot_bytes: 2 * 1024 * 1024,
+    max_blob_bytes: 2 * 1024 * 1024,
+    admin_token: admin_token.map(ToString::to_string),
+    public_base_url: Some("https://ai.example.test".to_string()),
+  };
+  let state = AppState::new(cfg).expect("init state");
+  let app = build_router(state);
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+  let addr = listener.local_addr().expect("addr");
+  tokio::spawn(async move {
+    let _ = axum::serve(listener, app).await;
+  });
+  (format!("http://{addr}"), dir)
+}
+
+async fn register(http: &reqwest::Client, base: &str, username: &str) -> (u16, Value) {
+  let resp = http
+    .post(format!("{base}/v1/auth/register"))
+    .json(&json!({ "username": username, "password": "secret123" }))
+    .send()
+    .await
+    .unwrap();
+  let status = resp.status().as_u16();
+  (status, resp.json().await.unwrap())
+}
+
+async fn login(http: &reqwest::Client, base: &str, username: &str) -> (u16, Value) {
+  let resp = http
+    .post(format!("{base}/v1/auth/login"))
+    .json(&json!({ "username": username, "password": "secret123" }))
+    .send()
+    .await
+    .unwrap();
+  let status = resp.status().as_u16();
+  (status, resp.json().await.unwrap())
+}
+
+async fn admin_put_settings(http: &reqwest::Client, base: &str, body: Value) -> (u16, Value) {
+  let resp = http
+    .put(format!("{base}/v1/admin/settings"))
+    .bearer_auth(ADMIN_TOKEN)
+    .json(&body)
+    .send()
+    .await
+    .unwrap();
+  let status = resp.status().as_u16();
+  (status, resp.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn open_register_grants_trial_and_pay_config_defaults() {
+  let (base, dir) = spawn(RegisterMode::True, Some(ADMIN_TOKEN)).await;
+  let http = reqwest::Client::new();
+
+  let (status, reg) = register(&http, &base, "buyer1").await;
+  assert_eq!(status, 200);
+  assert_eq!(reg["plan"], json!("trial"));
+  assert_eq!(reg["entitlementStatus"], json!("trial"));
+  assert_eq!(reg["restricted"], json!(false));
+  assert_eq!(reg["paidAt"], Value::Null);
+  let expires = reg["trialExpiresAt"].as_i64().unwrap();
+  let now = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap()
+    .as_millis() as i64;
+  // Default trial is 1 day.
+  assert!(expires > now + 23 * 3_600_000 && expires < now + 25 * 3_600_000);
+  let tok = reg["accessToken"].as_str().unwrap().to_string();
+
+  // Trial user can sync.
+  let snap = http
+    .put(format!("{base}/v1/snapshot"))
+    .bearer_auth(&tok)
+    .json(&json!({ "payload": "enc-1", "expectedRevision": 0 }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(snap.status().as_u16(), 200);
+
+  // Public pay config: 99 CNY, wxpay/alipay listed, ecny/usdt hidden
+  // (type empty), no pid/key leakage, not pay-ready before epay setup.
+  let cfg_resp = http.get(format!("{base}/v1/pay/config")).send().await.unwrap();
+  let cfg_text = cfg_resp.text().await.unwrap();
+  assert!(!cfg_text.contains("epayKey") && !cfg_text.contains("epayPid"));
+  let cfg: Value = serde_json::from_str(&cfg_text).unwrap();
+  assert_eq!(cfg["priceCents"], json!(9900));
+  assert_eq!(cfg["money"], json!("99.00"));
+  assert_eq!(cfg["trialDays"], json!(1));
+  assert_eq!(cfg["payReady"], json!(false));
+  assert_eq!(cfg["enabledMethods"], json!(["wxpay", "alipay"]));
+
+  // Order before epay is configured -> epay_not_configured.
+  let order = http
+    .post(format!("{base}/v1/pay/orders"))
+    .bearer_auth(&tok)
+    .json(&json!({ "method": "wxpay" }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(order.status().as_u16(), 503);
+  let order_json: Value = order.json().await.unwrap();
+  assert_eq!(order_json["error"], json!("epay_not_configured"));
+
+  // ecny has no type yet -> unavailable even before epay setup checks.
+  let order2 = http
+    .post(format!("{base}/v1/pay/orders"))
+    .bearer_auth(&tok)
+    .json(&json!({ "method": "ecny" }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(order2.status().as_u16(), 400);
+  assert_eq!(
+    order2.json::<Value>().await.unwrap()["error"],
+    json!("pay_method_unavailable")
+  );
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn trial_expired_restricts_sync_but_allows_profile_and_pay() {
+  let (base, dir) = spawn(RegisterMode::True, Some(ADMIN_TOKEN)).await;
+  let http = reqwest::Client::new();
+
+  // Zero-day trial: registration succeeds, entitlement already expired.
+  let (status, _) = admin_put_settings(&http, &base, json!({ "trialDays": 0 })).await;
+  assert_eq!(status, 200);
+  let (status, reg) = register(&http, &base, "expired1").await;
+  assert_eq!(status, 200);
+  assert_eq!(reg["plan"], json!("trial"));
+  assert_eq!(reg["restricted"], json!(true));
+  assert_eq!(reg["entitlementStatus"], json!("trial_expired"));
+  let tok = reg["accessToken"].as_str().unwrap().to_string();
+
+  // Sync endpoints reject with trial_expired + plan info.
+  for (method, path) in [
+    ("GET", "/v1/snapshot"),
+    ("GET", "/v1/events?since=0"),
+    ("GET", "/v1/auth/devices"),
+  ] {
+    let resp = http
+      .request(method.parse().unwrap(), format!("{base}{path}"))
+      .bearer_auth(&tok)
+      .send()
+      .await
+      .unwrap();
+    assert_eq!(resp.status().as_u16(), 403, "{method} {path}");
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], json!("trial_expired"));
+    assert_eq!(body["plan"], json!("trial"));
+    assert!(body["trialExpiresAt"].as_i64().is_some());
+  }
+
+  // Profile and pay config stay usable.
+  let profile = http
+    .get(format!("{base}/v1/auth/profile"))
+    .bearer_auth(&tok)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(profile.status().as_u16(), 200);
+  let profile: Value = profile.json().await.unwrap();
+  assert_eq!(profile["entitlementStatus"], json!("trial_expired"));
+
+  // Login returns restricted 403 but still carries a usable token.
+  let (status, login_body) = login(&http, &base, "expired1").await;
+  assert_eq!(status, 403);
+  assert_eq!(login_body["error"], json!("trial_expired"));
+  let tok2 = login_body["accessToken"].as_str().unwrap().to_string();
+  let profile2 = http
+    .get(format!("{base}/v1/auth/profile"))
+    .bearer_auth(&tok2)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(profile2.status().as_u16(), 200);
+
+  // Admin extends trial -> sync works again.
+  let user_id = reg["userId"].as_str().unwrap().to_string();
+  let ext = http
+    .post(format!("{base}/v1/admin/users/{user_id}/extend-trial"))
+    .bearer_auth(ADMIN_TOKEN)
+    .json(&json!({ "days": 7 }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(ext.status().as_u16(), 200);
+  let (status, login_body) = login(&http, &base, "expired1").await;
+  assert_eq!(status, 200);
+  assert_eq!(login_body["restricted"], json!(false));
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn disabled_user_cannot_login_or_use_token() {
+  let (base, dir) = spawn(RegisterMode::True, Some(ADMIN_TOKEN)).await;
+  let http = reqwest::Client::new();
+  let (_, reg) = register(&http, &base, "victim1").await;
+  let tok = reg["accessToken"].as_str().unwrap().to_string();
+  let user_id = reg["userId"].as_str().unwrap().to_string();
+
+  let resp = http
+    .post(format!("{base}/v1/admin/users/{user_id}/disable"))
+    .bearer_auth(ADMIN_TOKEN)
+    .json(&json!({}))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.status().as_u16(), 200);
+  assert_eq!(
+    resp.json::<Value>().await.unwrap()["user"]["disabled"],
+    json!(true)
+  );
+
+  let (status, body) = login(&http, &base, "victim1").await;
+  assert_eq!(status, 403);
+  assert_eq!(body["error"], json!("account_disabled"));
+  assert!(body.get("accessToken").is_none());
+
+  let profile = http
+    .get(format!("{base}/v1/auth/profile"))
+    .bearer_auth(&tok)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(profile.status().as_u16(), 403);
+  assert_eq!(
+    profile.json::<Value>().await.unwrap()["error"],
+    json!("account_disabled")
+  );
+
+  let resp = http
+    .post(format!("{base}/v1/admin/users/{user_id}/enable"))
+    .bearer_auth(ADMIN_TOKEN)
+    .json(&json!({}))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.status().as_u16(), 200);
+  let (status, _) = login(&http, &base, "victim1").await;
+  assert_eq!(status, 200);
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn first_only_first_user_is_buyout_and_exempt() {
+  let (base, dir) = spawn(RegisterMode::FirstOnly, Some(ADMIN_TOKEN)).await;
+  let http = reqwest::Client::new();
+
+  let (status, reg) = register(&http, &base, "owner").await;
+  assert_eq!(status, 200);
+  assert_eq!(reg["plan"], json!("buyout"));
+  assert_eq!(reg["exempt"], json!(true));
+  assert_eq!(reg["trialExpiresAt"], Value::Null);
+  assert!(reg["paidAt"].as_i64().is_some());
+  let tok = reg["accessToken"].as_str().unwrap().to_string();
+  let user_id = reg["userId"].as_str().unwrap().to_string();
+
+  // Even after an admin revoke, the first_only first user stays exempt:
+  // login and sync keep working (personal instance protection).
+  let resp = http
+    .post(format!("{base}/v1/admin/users/{user_id}/revoke"))
+    .bearer_auth(ADMIN_TOKEN)
+    .json(&json!({}))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.status().as_u16(), 200);
+  let revoked: Value = resp.json().await.unwrap();
+  assert_eq!(revoked["user"]["exempt"], json!(true));
+  assert_eq!(revoked["user"]["restricted"], json!(false));
+
+  let (status, body) = login(&http, &base, "owner").await;
+  assert_eq!(status, 200);
+  assert_eq!(body["effectivePlan"], json!("buyout"));
+
+  let snap = http
+    .put(format!("{base}/v1/snapshot"))
+    .bearer_auth(&tok)
+    .json(&json!({ "payload": "enc-owner", "expectedRevision": 0 }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(snap.status().as_u16(), 200);
+
+  // Buyout/exempt users cannot create payment orders.
+  let order = http
+    .post(format!("{base}/v1/pay/orders"))
+    .bearer_auth(&tok)
+    .json(&json!({ "method": "wxpay" }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(order.status().as_u16(), 409);
+  assert_eq!(
+    order.json::<Value>().await.unwrap()["error"],
+    json!("already_buyout")
+  );
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn epay_order_notify_activates_buyout_idempotently() {
+  let (base, dir) = spawn(RegisterMode::True, Some(ADMIN_TOKEN)).await;
+  let http = reqwest::Client::new();
+  let (_, reg) = register(&http, &base, "payer1").await;
+  let tok = reg["accessToken"].as_str().unwrap().to_string();
+  let (_, reg2) = register(&http, &base, "payer2").await;
+  let tok2 = reg2["accessToken"].as_str().unwrap().to_string();
+
+  // Configure epay + ecny/usdt channel types via admin.
+  let (status, settings) = admin_put_settings(
+    &http,
+    &base,
+    json!({
+      "epayApiUrl": "https://pay.example.test/",
+      "epayPid": "1001",
+      "epayKey": "testkey123",
+      "payMethods": {
+        "wxpay": { "enabled": true, "type": "wxpay" },
+        "alipay": { "enabled": true, "type": "alipay" },
+        "ecny": { "enabled": true, "type": "ecnypay" },
+        "usdt": { "enabled": false, "type": "usdtpay" }
+      }
+    }),
+  )
+  .await;
+  assert_eq!(status, 200);
+  assert_eq!(settings["epayKeySet"], json!(true));
+  assert_eq!(settings["epayKeyMasked"], json!("********"));
+  assert!(!settings.to_string().contains("testkey123"));
+
+  let cfg: Value = http
+    .get(format!("{base}/v1/pay/config"))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(cfg["payReady"], json!(true));
+  assert_eq!(cfg["enabledMethods"], json!(["wxpay", "alipay", "ecny"]));
+
+  // Disabled method rejected.
+  let bad = http
+    .post(format!("{base}/v1/pay/orders"))
+    .bearer_auth(&tok)
+    .json(&json!({ "method": "usdt" }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(bad.status().as_u16(), 400);
+
+  // Create order: submit.php URL with signed params.
+  let order_resp = http
+    .post(format!("{base}/v1/pay/orders"))
+    .bearer_auth(&tok)
+    .json(&json!({ "method": "wxpay" }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(order_resp.status().as_u16(), 200);
+  let order: Value = order_resp.json().await.unwrap();
+  assert_eq!(order["status"], json!("pending"));
+  assert_eq!(order["amountCents"], json!(9900));
+  let order_id = order["orderId"].as_str().unwrap().to_string();
+  let out_trade_no = order["outTradeNo"].as_str().unwrap().to_string();
+  let pay_url = order["payUrl"].as_str().unwrap().to_string();
+  assert!(pay_url.starts_with("https://pay.example.test/submit.php?"), "{pay_url}");
+  assert!(pay_url.contains("money=99.00"), "{pay_url}");
+  assert!(pay_url.contains("sign_type=MD5"), "{pay_url}");
+  assert!(
+    pay_url.contains("notify_url=https%3A%2F%2Fai.example.test%2Fv1%2Fpay%2Fnotify"),
+    "{pay_url}"
+  );
+
+  // Another user cannot see the order.
+  let other = http
+    .get(format!("{base}/v1/pay/orders/{order_id}"))
+    .bearer_auth(&tok2)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(other.status().as_u16(), 404);
+
+  let notify_params = |money: &str, key: &str| -> Vec<(String, String)> {
+    let mut params: Vec<(String, String)> = [
+      ("pid", "1001"),
+      ("trade_no", "EPAY20261220001"),
+      ("out_trade_no", out_trade_no.as_str()),
+      ("type", "wxpay"),
+      ("name", "智能组织引擎买断版"),
+      ("money", money),
+      ("trade_status", "TRADE_SUCCESS"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let sign = epay_sign(&params, key);
+    params.push(("sign".to_string(), sign));
+    params.push(("sign_type".to_string(), "MD5".to_string()));
+    params
+  };
+
+  // Bad signature -> fail, still trial.
+  let resp = http
+    .post(format!("{base}/v1/pay/notify"))
+    .form(&notify_params("99.00", "wrong-key"))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.text().await.unwrap(), "fail");
+
+  // Wrong amount with valid signature -> fail, still pending.
+  let resp = http
+    .post(format!("{base}/v1/pay/notify"))
+    .form(&notify_params("0.01", "testkey123"))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.text().await.unwrap(), "fail");
+  let check: Value = http
+    .get(format!("{base}/v1/pay/orders/{order_id}"))
+    .bearer_auth(&tok)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(check["status"], json!("pending"));
+  assert_eq!(check["plan"], json!("trial"));
+
+  // Correct notify (GET style) -> success + buyout activation.
+  let resp = http
+    .get(format!("{base}/v1/pay/notify"))
+    .query(&notify_params("99.00", "testkey123"))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.text().await.unwrap(), "success");
+  let check: Value = http
+    .get(format!("{base}/v1/pay/orders/{order_id}"))
+    .bearer_auth(&tok)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(check["status"], json!("paid"));
+  assert_eq!(check["plan"], json!("buyout"));
+  assert_eq!(check["entitlementStatus"], json!("buyout"));
+  let paid_at = check["paidAt"].as_i64().unwrap();
+
+  // Repeat notify -> success again, paid_at unchanged (idempotent).
+  let resp = http
+    .post(format!("{base}/v1/pay/notify"))
+    .form(&notify_params("99.00", "testkey123"))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.text().await.unwrap(), "success");
+  let check2: Value = http
+    .get(format!("{base}/v1/pay/orders/{order_id}"))
+    .bearer_auth(&tok)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(check2["paidAt"].as_i64().unwrap(), paid_at);
+
+  // Admin order list + manual mark-paid idempotency.
+  let orders: Value = http
+    .get(format!("{base}/v1/admin/orders?status=paid"))
+    .bearer_auth(ADMIN_TOKEN)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(orders["total"], json!(1));
+  let mark = http
+    .post(format!("{base}/v1/admin/orders/{order_id}/mark-paid"))
+    .bearer_auth(ADMIN_TOKEN)
+    .json(&json!({}))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(mark.status().as_u16(), 200);
+  assert_eq!(mark.json::<Value>().await.unwrap()["alreadyPaid"], json!(true));
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn admin_auth_required_and_admin_disabled_without_token() {
+  let (base, dir) = spawn(RegisterMode::True, Some(ADMIN_TOKEN)).await;
+  let http = reqwest::Client::new();
+
+  let page = http.get(format!("{base}/admin")).send().await.unwrap();
+  assert_eq!(page.status().as_u16(), 200);
+  assert!(page.text().await.unwrap().contains("管理后台"));
+
+  for token in [None, Some("wrong-token")] {
+    let mut req = http.get(format!("{base}/v1/admin/users"));
+    if let Some(t) = token {
+      req = req.bearer_auth(t);
+    }
+    let resp = req.send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+    assert_eq!(
+      resp.json::<Value>().await.unwrap()["error"],
+      json!("admin_unauthorized")
+    );
+  }
+  let ok = http
+    .get(format!("{base}/v1/admin/users"))
+    .bearer_auth(ADMIN_TOKEN)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(ok.status().as_u16(), 200);
+
+  // Settings key never echoes: set then read back masked only.
+  let (status, _) = admin_put_settings(&http, &base, json!({ "epayKey": "super-secret-key" })).await;
+  assert_eq!(status, 200);
+  let resp = http
+    .get(format!("{base}/v1/admin/settings"))
+    .bearer_auth(ADMIN_TOKEN)
+    .send()
+    .await
+    .unwrap();
+  let text = resp.text().await.unwrap();
+  assert!(!text.contains("super-secret-key"), "{text}");
+  let settings: Value = serde_json::from_str(&text).unwrap();
+  assert_eq!(settings["epayKeySet"], json!(true));
+
+  // Empty key on save keeps the stored key.
+  let (status, settings) = admin_put_settings(&http, &base, json!({ "epayKey": "", "trialDays": 3 })).await;
+  assert_eq!(status, 200);
+  assert_eq!(settings["epayKeySet"], json!(true));
+  assert_eq!(settings["trialDays"], json!(3));
+
+  let _ = std::fs::remove_dir_all(&dir);
+
+  // Without ADMIN_TOKEN the panel and API are disabled with a clear error.
+  let (base2, dir2) = spawn(RegisterMode::FirstOnly, None).await;
+  let page = http.get(format!("{base2}/admin")).send().await.unwrap();
+  assert_eq!(page.status().as_u16(), 503);
+  assert!(page.text().await.unwrap().contains("ADMIN_TOKEN"));
+  let resp = http
+    .get(format!("{base2}/v1/admin/users"))
+    .bearer_auth("anything")
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.status().as_u16(), 503);
+  assert_eq!(
+    resp.json::<Value>().await.unwrap()["error"],
+    json!("admin_disabled")
+  );
+  let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[tokio::test]
+async fn legacy_database_users_are_grandfathered_buyout() {
+  // Build a pre-commerce database (old users schema, one existing user),
+  // then boot the new server on it in open mode: the legacy user must be
+  // migrated to buyout, never locked into an expired trial.
+  let dir = temp_data_dir("legacy");
+  std::fs::create_dir_all(&dir).unwrap();
+  {
+    let conn = rusqlite::Connection::open(dir.join("sync.db")).unwrap();
+    conn
+      .execute_batch(
+        "CREATE TABLE users (
+           id TEXT PRIMARY KEY,
+           username TEXT UNIQUE NOT NULL,
+           password_hash TEXT NOT NULL,
+           created_at_ms INTEGER NOT NULL
+         );
+         INSERT INTO users (id, username, password_hash, created_at_ms)
+         VALUES ('legacy-user-1', 'legacy', 'v1$invalid$invalid', 1700000000000);",
+      )
+      .unwrap();
+  }
+  let (base, dir) = spawn_in(dir, RegisterMode::True, Some(ADMIN_TOKEN)).await;
+  let http = reqwest::Client::new();
+  let users: Value = http
+    .get(format!("{base}/v1/admin/users"))
+    .bearer_auth(ADMIN_TOKEN)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(users["total"], json!(1));
+  assert_eq!(users["users"][0]["username"], json!("legacy"));
+  assert_eq!(users["users"][0]["plan"], json!("buyout"));
+  assert_eq!(users["users"][0]["restricted"], json!(false));
+  assert_eq!(users["users"][0]["paidAt"], json!(1700000000000i64));
+
+  // New registrations on the migrated DB still get a normal trial.
+  let (status, reg) = register(&http, &base, "newcomer").await;
+  assert_eq!(status, 200);
+  assert_eq!(reg["plan"], json!("trial"));
+
+  let _ = std::fs::remove_dir_all(&dir);
+}

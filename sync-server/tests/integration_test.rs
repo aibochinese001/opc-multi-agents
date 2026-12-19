@@ -20,6 +20,8 @@ async fn spawn_test_server(mode: RegisterMode, invite: Option<&str>) -> (String,
     invite_code: invite.map(ToString::to_string),
     max_snapshot_bytes: 2 * 1024 * 1024,
     max_blob_bytes: 2 * 1024 * 1024,
+    admin_token: None,
+    public_base_url: None,
   };
   let state = AppState::new(cfg).expect("init state");
   let app = build_router(state);
