@@ -70,6 +70,11 @@
   .btn-disabled{background:var(--surface-2)!important;color:var(--muted)!important;box-shadow:none!important;cursor:not-allowed;pointer-events:none}
   .btn-sm{padding:8px 16px;font-size:14px;border-radius:10px}
   .nav .btn{margin-left:6px}
+  .lang-toggle{margin-left:auto;flex:none;background:var(--surface);border:1px solid var(--border-strong);color:var(--text);
+    border-radius:10px;padding:7px 13px;font-size:13.5px;font-weight:600;cursor:pointer;transition:background .2s}
+  .lang-toggle:hover{background:var(--surface-2)}
+  .nav-links{margin-left:0}
+  @media (max-width:640px){.nav{gap:14px}.lang-toggle{padding:6px 10px}}
 
   /* ---------- hero ---------- */
   .hero{padding:92px 0 70px;text-align:center;position:relative}
@@ -280,7 +285,7 @@
 
 <header>
   <div class="wrap nav">
-    <a class="brand" href="#top" aria-label="智能组织引擎 OPCGROW">
+    <a class="brand" href="#top" data-i18n-aria="brandAria" aria-label="智能组织引擎 OPCGROW">
       <svg class="orbit" width="36" height="36" viewBox="0 0 48 48" fill="none" aria-hidden="true">
         <defs>
           <linearGradient id="lg-nav" x1="0" y1="0" x2="48" y2="48">
@@ -293,15 +298,16 @@
         <circle cx="41.5" cy="15.5" r="3" fill="#34d3b8"/>
         <circle cx="8" cy="33" r="2.4" fill="#5ea8ff"/>
       </svg>
-      <span>智能组织引擎<small>OPCGROW</small></span>
+      <span><span data-i18n="brand">智能组织引擎</span><small>OPCGROW</small></span>
     </a>
-    <nav class="nav-links" aria-label="页面导航">
-      <a href="#features">功能</a>
-      <a href="#pricing">价格</a>
-      <a href="#start">怎么登录</a>
-      <a href="#faq">常见问题</a>
+    <nav class="nav-links" data-i18n-aria="navAria" aria-label="页面导航">
+      <a href="#features" data-i18n="navFeatures">功能</a>
+      <a href="#pricing" data-i18n="navPricing">价格</a>
+      <a href="#start" data-i18n="navStart">怎么登录</a>
+      <a href="#faq" data-i18n="navFaq">常见问题</a>
     </nav>
-    <a class="btn btn-primary btn-sm js-download btn-disabled" href="#" aria-disabled="true" data-label="下载客户端">下载即将开放</a>
+    <button type="button" class="lang-toggle" id="lang-toggle" aria-label="Switch language">EN</button>
+    <a class="btn btn-primary btn-sm js-download btn-disabled" href="#" aria-disabled="true" data-label-key="downloadClient">下载即将开放</a>
   </div>
 </header>
 
@@ -331,27 +337,27 @@
         <circle cx="80" cy="80" r="26" stroke="rgba(94,168,255,.35)" stroke-width="1"/>
       </svg>
     </div>
-    <span class="badge"><span class="dot"></span>注册免费试用 <span class="js-trial">1</span> 天 · <span class="js-price">99</span> 元一次性买断 · 设备不限量</span>
-    <h1>多个智能体，<span class="grad">一个工作台</span></h1>
-    <p class="hero-sub">智能组织引擎把 Muse、豆包、Gemini 等多个智能体账号收进同一个客户端：账号彼此隔离，群聊里协作分工，跨设备同步，登录状态长期保活。不用再在十几个网页和 App 之间来回切换。</p>
+    <span class="badge" data-i18n="heroBadge"><span class="dot"></span>注册免费试用 <span class="js-trial">1</span> 天 · <span class="js-price">99</span> 元一次性买断 · 设备不限量</span>
+    <h1 data-i18n="heroTitle">多个智能体，<span class="grad">一个工作台</span></h1>
+    <p class="hero-sub" data-i18n="heroSub">智能组织引擎把 Muse、豆包、Gemini 等多个智能体账号收进同一个客户端：账号彼此隔离，群聊里协作分工，跨设备同步，登录状态长期保活。不用再在十几个网页和 App 之间来回切换。</p>
     <div class="hero-cta">
-      <a class="btn btn-primary js-download btn-disabled" href="#" aria-disabled="true" data-label="下载客户端">下载即将开放</a>
-      <a class="btn btn-ghost" href="#start">三步开始使用</a>
+      <a class="btn btn-primary js-download btn-disabled" href="#" aria-disabled="true" data-label-key="downloadClient">下载即将开放</a>
+      <a class="btn btn-ghost" href="#start" data-i18n="heroCta">三步开始使用</a>
     </div>
-    <p class="hero-note">支持安卓与 Windows · 服务器地址 https://ai.opcgrow.org</p>
+    <p class="hero-note" data-i18n="heroNote">支持安卓与 Windows · 服务器地址 https://ai.opcgrow.org</p>
   </div>
 
   <!-- providers -->
   <div class="wrap providers reveal">
-    <p>已接入的智能体</p>
+    <p data-i18n="providersTitle">已接入的智能体</p>
     <div class="logo-wall">
       <div class="logo-tile"><img src="logos/muse.png" alt="Muse" loading="lazy"><span>Muse</span></div>
       <div class="logo-tile"><img src="logos/hark.svg" alt="Hark" loading="lazy"><span>Hark</span></div>
       <div class="logo-tile"><img src="logos/cue.png" alt="Cue" loading="lazy"><span>Cue</span></div>
       <div class="logo-tile"><img src="logos/dot.png" alt="Dot" loading="lazy"><span>Dot</span></div>
-      <div class="logo-tile"><img src="logos/xiaodou.png" alt="豆包" loading="lazy"><span>豆包</span></div>
+      <div class="logo-tile"><img src="logos/xiaodou.png" data-i18n-alt="doubao" alt="豆包" loading="lazy"><span data-i18n="doubao">豆包</span></div>
       <div class="logo-tile"><img src="logos/gemini.svg" alt="Gemini" loading="lazy"><span>Gemini</span></div>
-      <div class="logo-tile more"><div class="more-mark">+</div><span>更多支持中</span></div>
+      <div class="logo-tile more"><div class="more-mark">+</div><span data-i18n="more">更多支持中</span></div>
     </div>
   </div>
 
@@ -360,39 +366,39 @@
     <div class="wrap">
       <div class="sec-head reveal">
         <div class="sec-kicker">Features</div>
-        <h2>为多智能体协作而设计</h2>
-        <p>每个智能体一个独立账号空间，群里一起干活，换设备接着用。</p>
+        <h2 data-i18n="featTitle">为多智能体协作而设计</h2>
+        <p data-i18n="featSub">每个智能体一个独立账号空间，群里一起干活，换设备接着用。</p>
       </div>
       <div class="grid">
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="8" height="16" rx="2"/><rect x="13" y="4" width="8" height="16" rx="2"/></svg></div>
-          <h3>多智能体账号隔离</h3>
-          <p>Muse、Hark、Cue、Dot、豆包、Gemini 等各用各的登录空间，更多智能体持续接入中，互不串号，一个客户端全部管起来。</p>
+          <h3 data-i18n="f1t">多智能体账号隔离</h3>
+          <p data-i18n="f1">Muse、Hark、Cue、Dot、豆包、Gemini 等各用各的登录空间，更多智能体持续接入中，互不串号，一个客户端全部管起来。</p>
         </article>
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg></div>
-          <h3>群聊协作与引用定向</h3>
-          <p>把多个智能体拉进同一个群分工协作；引用某条回复再发送，只有被引用的智能体收到并作答，相当于精准点名，消息仍留在群历史里。</p>
+          <h3 data-i18n="f2t">群聊协作与引用定向</h3>
+          <p data-i18n="f2">把多个智能体拉进同一个群分工协作；引用某条回复再发送，只有被引用的智能体收到并作答，相当于精准点名，消息仍留在群历史里。</p>
         </article>
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></div>
-          <h3>跨设备同步</h3>
-          <p>账号、分组与设置经自建服务器在设备间同步，手机上配好的工作台，电脑上登录即恢复，不用逐台重新登录每个智能体。</p>
+          <h3 data-i18n="f3t">跨设备同步</h3>
+          <p data-i18n="f3">账号、分组与设置经自建服务器在设备间同步，手机上配好的工作台，电脑上登录即恢复，不用逐台重新登录每个智能体。</p>
         </article>
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg></div>
-          <h3>登录保活</h3>
-          <p>后台定期探活并刷新登录状态，到期前给出预警，尽量避免智能体账号悄悄掉线、要用时才发现要重新登录。</p>
+          <h3 data-i18n="f4t">登录保活</h3>
+          <p data-i18n="f4">后台定期探活并刷新登录状态，到期前给出预警，尽量避免智能体账号悄悄掉线、要用时才发现要重新登录。</p>
         </article>
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/><path d="M2 8h3M19 8h3" opacity="0"/></svg></div>
-          <h3>安卓 + Windows</h3>
-          <p>手机与电脑都有原生客户端，同一账号登录即可同步。移动端做了前台保活，息屏也不容易掉线。</p>
+          <h3 data-i18n="f5t">安卓 + Windows</h3>
+          <p data-i18n="f5">手机与电脑都有原生客户端，同一账号登录即可同步。移动端做了前台保活，息屏也不容易掉线。</p>
         </article>
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg></div>
-          <h3>备份与快照</h3>
-          <p>工作台状态可备份、生成快照并在设备间拉取恢复，换机或重装后一键回到原来的样子。</p>
+          <h3 data-i18n="f6t">备份与快照</h3>
+          <p data-i18n="f6">工作台状态可备份、生成快照并在设备间拉取恢复，换机或重装后一键回到原来的样子。</p>
         </article>
       </div>
     </div>
@@ -403,28 +409,28 @@
     <div class="wrap">
       <div class="sec-head reveal">
         <div class="sec-kicker">Pricing</div>
-        <h2>一次买断，永久使用</h2>
-        <p>没有订阅，没有续费。先免费试用，满意再付费。</p>
+        <h2 data-i18n="priceTitle">一次买断，永久使用</h2>
+        <p data-i18n="priceSub">没有订阅，没有续费。先免费试用，满意再付费。</p>
       </div>
       <div class="price-card reveal">
         <div class="price-inner">
-          <span class="price-tag">注册免费试用 <span class="js-trial">1</span> 天</span>
-          <div class="price"><span class="cur">¥</span><span class="num js-price">99</span><span class="once">/ 一次性买断</span></div>
-          <p class="price-sub"><strong>永久使用，无续费。</strong>付一次，账号长期有效。</p>
+          <span class="price-tag" data-i18n="priceTag">注册免费试用 <span class="js-trial">1</span> 天</span>
+          <div class="price"><span class="cur">¥</span><span class="num js-price">99</span><span class="once" data-i18n="once">/ 一次性买断</span></div>
+          <p class="price-sub" data-i18n="priceSub2"><strong>永久使用，无续费。</strong>付一次，账号长期有效。</p>
           <ul class="price-list">
-            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>全部功能：多账号隔离、群聊协作、跨设备同步、登录保活</li>
-            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>设备不限量，手机与电脑随便装</li>
-            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>注册即享 <span class="js-trial">1</span> 天免费试用，先用后买</li>
-            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>试用到期付费即恢复，数据与配置保留</li>
+            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="li1">全部功能：多账号隔离、群聊协作、跨设备同步、登录保活</span></li>
+            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="li2">设备不限量，手机与电脑随便装</span></li>
+            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="li3">注册即享 <span class="js-trial">1</span> 天免费试用，先用后买</span></li>
+            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="li4">试用到期付费即恢复，数据与配置保留</span></li>
           </ul>
-          <p class="pay-label">支持的支付方式</p>
+          <p class="pay-label" data-i18n="payLabel">支持的支付方式</p>
           <!-- 静态兜底与服务端默认配置一致（微信/支付宝）；JS 拉取 /v1/pay/config 成功后按后台已启用方式替换 -->
           <div class="pay-methods" id="pay-methods">
             <span class="pay-badge"><img src="logos/pay-wxpay.png" alt="微信支付" title="微信支付"></span>
             <span class="pay-badge"><img src="logos/pay-alipay.png" alt="支付宝" title="支付宝"></span>
           </div>
           <div class="price-cta">
-            <a class="btn btn-primary" href="#start">免费试用 <span class="js-trial">1</span> 天</a>
+            <a class="btn btn-primary" href="#start" data-i18n="trialCta">免费试用 <span class="js-trial">1</span> 天</a>
           </div>
         </div>
       </div>
@@ -436,31 +442,31 @@
     <div class="wrap">
       <div class="sec-head reveal">
         <div class="sec-kicker">Get Started</div>
-        <h2>怎么登录，三步搞定</h2>
-        <p>下载客户端，填服务器地址，注册账号即可开始试用。</p>
+        <h2 data-i18n="startTitle">怎么登录，三步搞定</h2>
+        <p data-i18n="startSub">下载客户端，填服务器地址，注册账号即可开始试用。</p>
       </div>
       <div class="steps">
         <article class="step reveal">
           <div class="step-num">1</div>
-          <h3>下载客户端</h3>
-          <p>下载最新版客户端，安卓与 Windows 均可。</p>
-          <a class="btn btn-primary js-download btn-disabled" href="#" aria-disabled="true" data-label="前往下载">下载即将开放</a>
+          <h3 data-i18n="s1t">下载客户端</h3>
+          <p data-i18n="s1">下载最新版客户端，安卓与 Windows 均可。</p>
+          <a class="btn btn-primary js-download btn-disabled" href="#" aria-disabled="true" data-label-key="goDownload">下载即将开放</a>
         </article>
         <article class="step reveal">
           <div class="step-num">2</div>
-          <h3>填写服务器地址</h3>
-          <p>打开客户端，在登录页的「服务器地址」一栏填入下面这个地址。</p>
+          <h3 data-i18n="s2t">填写服务器地址</h3>
+          <p data-i18n="s2">打开客户端，在登录页的「服务器地址」一栏填入下面这个地址。</p>
           <div class="server-box">
-            <div class="label">服务器地址</div>
+            <div class="label" data-i18n="serverLabel">服务器地址</div>
             <div class="server-addr" id="server-addr">https://ai.opcgrow.org</div>
             <button type="button" class="btn btn-primary copy-btn" id="copy-btn" aria-live="polite">一键复制服务器地址</button>
           </div>
         </article>
         <article class="step reveal">
           <div class="step-num">3</div>
-          <h3>注册账号，开始试用</h3>
-          <p>在客户端内注册你的账号，注册完成即自动获得 <span class="js-trial">1</span> 天免费试用。添加你的第一个智能体，开始协作。</p>
-          <p>试用满意后，在客户端内付费 <span class="js-price">99</span> 元即可买断，永久使用。</p>
+          <h3 data-i18n="s3t">注册账号，开始试用</h3>
+          <p data-i18n="s3">在客户端内注册你的账号，注册完成即自动获得 <span class="js-trial">1</span> 天免费试用。添加你的第一个智能体，开始协作。</p>
+          <p data-i18n="s3b">试用满意后，在客户端内付费 <span class="js-price">99</span> 元即可买断，永久使用。</p>
         </article>
       </div>
     </div>
@@ -471,24 +477,24 @@
     <div class="wrap">
       <div class="sec-head reveal">
         <div class="sec-kicker">FAQ</div>
-        <h2>常见问题</h2>
+        <h2 data-i18n="faqTitle">常见问题</h2>
       </div>
       <div class="faq reveal">
         <details>
-          <summary>免费试用到期了怎么办？<span class="plus">+</span></summary>
-          <p class="answer">试用期为注册后 <span class="js-trial">1</span> 天。到期后账号暂时无法登录，在客户端内完成 <span class="js-price">99</span> 元一次性买断付费即可恢复使用，原有的账号、分组与同步数据都会保留，不需要重新配置。</p>
+          <summary><span data-i18n="q1">免费试用到期了怎么办？</span><span class="plus">+</span></summary>
+          <p class="answer" data-i18n="a1">试用期为注册后 <span class="js-trial">1</span> 天。到期后账号暂时无法登录，在客户端内完成 <span class="js-price">99</span> 元一次性买断付费即可恢复使用，原有的账号、分组与同步数据都会保留，不需要重新配置。</p>
         </details>
         <details>
-          <summary>可以装在几台设备上？<span class="plus">+</span></summary>
-          <p class="answer">设备不限量。安卓手机、Windows 电脑可以同时登录同一账号，数据经服务器自动同步。</p>
+          <summary><span data-i18n="q2">可以装在几台设备上？</span><span class="plus">+</span></summary>
+          <p class="answer" data-i18n="a2">设备不限量。安卓手机、Windows 电脑可以同时登录同一账号，数据经服务器自动同步。</p>
         </details>
         <details>
-          <summary>我的数据存在哪里？<span class="plus">+</span></summary>
-          <p class="answer">同步数据以加密形式存放在 OPCGROW 自建服务器（ai.opcgrow.org）上，包括账号登录态、工作台配置，以及群聊 / 单聊消息与笔记，用于在你的设备之间同步；各智能体平台自身的对话记录仍由各平台自己的服务保存。</p>
+          <summary><span data-i18n="q3">我的数据存在哪里？</span><span class="plus">+</span></summary>
+          <p class="answer" data-i18n="a3">同步数据以加密形式存放在 OPCGROW 自建服务器（ai.opcgrow.org）上，包括账号登录态、工作台配置，以及群聊 / 单聊消息与笔记，用于在你的设备之间同步；各智能体平台自身的对话记录仍由各平台自己的服务保存。</p>
         </details>
         <details>
-          <summary>付费后可以退款吗？<span class="plus">+</span></summary>
-          <p class="answer">建议先用足 <span class="js-trial">1</span> 天免费试用再决定付费。如付费后遇到无法使用的问题，请通过原支付渠道联系我们，并附上注册账号与订单信息，我们会核实处理。</p>
+          <summary><span data-i18n="q4">付费后可以退款吗？</span><span class="plus">+</span></summary>
+          <p class="answer" data-i18n="a4">建议先用足 <span class="js-trial">1</span> 天免费试用再决定付费。如付费后遇到无法使用的问题，请通过原支付渠道联系我们，并附上注册账号与订单信息，我们会核实处理。</p>
         </details>
       </div>
     </div>
@@ -504,18 +510,18 @@
         <ellipse cx="24" cy="24" rx="20" ry="8.5" stroke="#8b7bff" stroke-width="1.8" opacity=".55" transform="rotate(38 24 24)"/>
         <circle cx="41.5" cy="15.5" r="3" fill="#34d3b8"/>
       </svg>
-      <span>智能组织引擎</span>
+      <span data-i18n="brand">智能组织引擎</span>
     </a>
-    <nav class="links" aria-label="页脚导航">
-      <a href="#features">功能</a>
-      <a href="#pricing">价格</a>
-      <a href="#start">怎么登录</a>
-      <a class="js-download btn-disabled" href="#" aria-disabled="true" data-label="下载客户端">下载即将开放</a>
+    <nav class="links" data-i18n-aria="footerNavAria" aria-label="页脚导航">
+      <a href="#features" data-i18n="navFeatures">功能</a>
+      <a href="#pricing" data-i18n="navPricing">价格</a>
+      <a href="#start" data-i18n="navStart">怎么登录</a>
+      <a class="js-download btn-disabled" href="#" aria-disabled="true" data-label-key="downloadClient">下载即将开放</a>
     </nav>
-    <p>© 2026 OPCGROW · 智能组织引擎</p>
+    <p data-i18n="copyright">© 2026 OPCGROW · 智能组织引擎</p>
     <div class="compliance">
-      <p>本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发，原项目采用 Apache License 2.0。本版本在此基础上增加了自托管同步服务、账号与付费体系、更多智能体平台接入及登录保活等功能，并对品牌与界面做了调整。</p>
-      <p>本页及软件中出现的各智能体平台名称与图标，其商标权归各自权利人所有；本软件与这些平台无合作或授权关系，相关名称仅作入口标识使用。</p>
+      <p data-i18n="compliance1">本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发，原项目采用 Apache License 2.0。本版本在此基础上增加了自托管同步服务、账号与付费体系、更多智能体平台接入及登录保活等功能，并对品牌与界面做了调整。</p>
+      <p data-i18n="compliance2">本页及软件中出现的各智能体平台名称与图标，其商标权归各自权利人所有；本软件与这些平台无合作或授权关系，相关名称仅作入口标识使用。</p>
     </div>
   </div>
 </footer>
@@ -523,6 +529,195 @@
 <script>
 (function () {
   "use strict";
+  /* ---------- 中英文切换（默认中文，选择记 localStorage） ---------- */
+  var I18N = {
+    zh: {
+      title: "智能组织引擎 · OPCGROW — 多智能体账号工作台",
+      meta: "智能组织引擎：Muse、Hark、Cue、豆包、Gemini 等多智能体账号隔离，群聊协作与引用定向，跨设备同步与登录保活。{price} 元一次性买断，永久使用，注册免费试用 {trial} 天，设备不限量。",
+      brand: "智能组织引擎", brandAria: "智能组织引擎 OPCGROW", navAria: "页面导航", footerNavAria: "页脚导航",
+      navFeatures: "功能", navPricing: "价格", navStart: "怎么登录", navFaq: "常见问题",
+      downloadClient: "下载客户端", goDownload: "前往下载", downloadSoon: "下载即将开放",
+      heroBadge: '<span class="dot"></span>注册免费试用 <span class="js-trial">{trial}</span> 天 · <span class="js-price">{price}</span> 元一次性买断 · 设备不限量',
+      heroTitle: '多个智能体，<span class="grad">一个工作台</span>',
+      heroSub: "智能组织引擎把 Muse、豆包、Gemini 等多个智能体账号收进同一个客户端：账号彼此隔离，群聊里协作分工，跨设备同步，登录状态长期保活。不用再在十几个网页和 App 之间来回切换。",
+      heroCta: "三步开始使用",
+      heroNote: "支持安卓与 Windows · 服务器地址 https://ai.opcgrow.org",
+      providersTitle: "已接入的智能体", doubao: "豆包", more: "更多支持中",
+      featTitle: "为多智能体协作而设计",
+      featSub: "每个智能体一个独立账号空间，群里一起干活，换设备接着用。",
+      f1t: "多智能体账号隔离",
+      f1: "Muse、Hark、Cue、Dot、豆包、Gemini 等各用各的登录空间，更多智能体持续接入中，互不串号，一个客户端全部管起来。",
+      f2t: "群聊协作与引用定向",
+      f2: "把多个智能体拉进同一个群分工协作；引用某条回复再发送，只有被引用的智能体收到并作答，相当于精准点名，消息仍留在群历史里。",
+      f3t: "跨设备同步",
+      f3: "账号、分组与设置经自建服务器在设备间同步，手机上配好的工作台，电脑上登录即恢复，不用逐台重新登录每个智能体。",
+      f4t: "登录保活",
+      f4: "后台定期探活并刷新登录状态，到期前给出预警，尽量避免智能体账号悄悄掉线、要用时才发现要重新登录。",
+      f5t: "安卓 + Windows",
+      f5: "手机与电脑都有原生客户端，同一账号登录即可同步。移动端做了前台保活，息屏也不容易掉线。",
+      f6t: "备份与快照",
+      f6: "工作台状态可备份、生成快照并在设备间拉取恢复，换机或重装后一键回到原来的样子。",
+      priceTitle: "一次买断，永久使用",
+      priceSub: "没有订阅，没有续费。先免费试用，满意再付费。",
+      priceTag: '注册免费试用 <span class="js-trial">{trial}</span> 天',
+      once: "/ 一次性买断",
+      priceSub2: "<strong>永久使用，无续费。</strong>付一次，账号长期有效。",
+      li1: "全部功能：多账号隔离、群聊协作、跨设备同步、登录保活",
+      li2: "设备不限量，手机与电脑随便装",
+      li3: '注册即享 <span class="js-trial">{trial}</span> 天免费试用，先用后买',
+      li4: "试用到期付费即恢复，数据与配置保留",
+      payLabel: "支持的支付方式",
+      trialCta: '免费试用 <span class="js-trial">{trial}</span> 天',
+      startTitle: "怎么登录，三步搞定",
+      startSub: "下载客户端，填服务器地址，注册账号即可开始试用。",
+      s1t: "下载客户端", s1: "下载最新版客户端，安卓与 Windows 均可。",
+      s2t: "填写服务器地址",
+      s2: "打开客户端，在登录页的「服务器地址」一栏填入下面这个地址。",
+      serverLabel: "服务器地址",
+      copyBtn: "一键复制服务器地址",
+      copied: "已复制 ✓ 去客户端粘贴吧",
+      copyFail: "复制失败，请长按地址手动复制",
+      s3t: "注册账号，开始试用",
+      s3: '在客户端内注册你的账号，注册完成即自动获得 <span class="js-trial">{trial}</span> 天免费试用。添加你的第一个智能体，开始协作。',
+      s3b: '试用满意后，在客户端内付费 <span class="js-price">{price}</span> 元即可买断，永久使用。',
+      faqTitle: "常见问题",
+      q1: "免费试用到期了怎么办？",
+      a1: '试用期为注册后 <span class="js-trial">{trial}</span> 天。到期后账号暂时无法登录，在客户端内完成 <span class="js-price">{price}</span> 元一次性买断付费即可恢复使用，原有的账号、分组与同步数据都会保留，不需要重新配置。',
+      q2: "可以装在几台设备上？",
+      a2: "设备不限量。安卓手机、Windows 电脑可以同时登录同一账号，数据经服务器自动同步。",
+      q3: "我的数据存在哪里？",
+      a3: "同步数据以加密形式存放在 OPCGROW 自建服务器（ai.opcgrow.org）上，包括账号登录态、工作台配置，以及群聊 / 单聊消息与笔记，用于在你的设备之间同步；各智能体平台自身的对话记录仍由各平台自己的服务保存。",
+      q4: "付费后可以退款吗？",
+      a4: '建议先用足 <span class="js-trial">{trial}</span> 天免费试用再决定付费。如付费后遇到无法使用的问题，请通过原支付渠道联系我们，并附上注册账号与订单信息，我们会核实处理。',
+      copyright: "© 2026 OPCGROW · 智能组织引擎",
+      compliance1: "本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发，原项目采用 Apache License 2.0。本版本在此基础上增加了自托管同步服务、账号与付费体系、更多智能体平台接入及登录保活等功能，并对品牌与界面做了调整。",
+      compliance2: "本页及软件中出现的各智能体平台名称与图标，其商标权归各自权利人所有；本软件与这些平台无合作或授权关系，相关名称仅作入口标识使用。",
+      payNone: "支付方式暂未开通，请稍后再试",
+      payNames: { "微信支付": "微信支付", "支付宝": "支付宝", "数字人民币": "数字人民币", "USDT": "USDT" }
+    },
+    en: {
+      title: "Smart Organization Engine · OPCGROW — Multi-Agent Account Workspace",
+      meta: "Smart Organization Engine: isolated accounts for Muse, Hark, Cue, Doubao, Gemini and more, group collaboration with quote-directed replies, cross-device sync and login keepalive. One-time buyout ¥{price}, yours forever. {trial}-day free trial, unlimited devices.",
+      brand: "Smart Organization Engine", brandAria: "Smart Organization Engine OPCGROW", navAria: "Page navigation", footerNavAria: "Footer navigation",
+      navFeatures: "Features", navPricing: "Pricing", navStart: "How to Sign In", navFaq: "FAQ",
+      downloadClient: "Download the App", goDownload: "Go to Download", downloadSoon: "Download Coming Soon",
+      heroBadge: '<span class="dot"></span>{trial}-day free trial · ¥<span class="js-price">{price}</span> one-time buyout · Unlimited devices',
+      heroTitle: 'Many agents, <span class="grad">one workspace</span>',
+      heroSub: "Smart Organization Engine brings your Muse, Doubao, Gemini and other agent accounts into a single client: accounts stay isolated, agents collaborate in group chats, everything syncs across devices, and login sessions are kept alive. No more switching between a dozen websites and apps.",
+      heroCta: "Get Started in 3 Steps",
+      heroNote: "Android & Windows · Server address https://ai.opcgrow.org",
+      providersTitle: "Connected Agents", doubao: "Doubao", more: "More coming",
+      featTitle: "Built for Multi-Agent Collaboration",
+      featSub: "Each agent gets its own isolated account space. Work together in groups, pick up on any device.",
+      f1t: "Isolated Agent Accounts",
+      f1: "Muse, Hark, Cue, Dot, Doubao, Gemini and more each keep their own login space, with more agents being added. No cross-talk between accounts — manage them all in one client.",
+      f2t: "Group Collaboration & Quote-Directed Replies",
+      f2: "Put multiple agents in one group and divide the work. Quote a reply before sending and only that agent receives and answers it — a precise mention, with the message staying in group history.",
+      f3t: "Cross-Device Sync",
+      f3: "Accounts, groups and settings sync through our server. Set up your workspace on your phone, sign in on your computer and it is restored — no re-logging into every agent on each device.",
+      f4t: "Login Keepalive",
+      f4: "Background probes refresh login sessions and warn you before they expire, so agent accounts do not silently sign out right when you need them.",
+      f5t: "Android + Windows",
+      f5: "Native clients for phone and computer, synced under one account. A foreground keepalive service on mobile keeps sessions alive even with the screen off.",
+      f6t: "Backup & Snapshots",
+      f6: "Back up your workspace, snapshot it, and restore it across devices. Switch phones or reinstall and get everything back in one tap.",
+      priceTitle: "Buy Once, Yours Forever",
+      priceSub: "No subscription, no renewal. Try it free first, pay only if you love it.",
+      priceTag: '{trial}-day free trial on sign-up',
+      once: "/ one-time buyout",
+      priceSub2: "<strong>Yours forever, no renewal.</strong> Pay once and your account stays valid.",
+      li1: "Everything included: account isolation, group collaboration, cross-device sync, login keepalive",
+      li2: "Unlimited devices — install on every phone and computer you own",
+      li3: '{trial}-day free trial when you sign up. Try before you buy',
+      li4: "Pay after the trial to restore access; your data and settings are kept",
+      payLabel: "Accepted Payment Methods",
+      trialCta: 'Free {trial}-day trial',
+      startTitle: "How to Sign In, in 3 Steps",
+      startSub: "Download the client, enter the server address, register an account and start your trial.",
+      s1t: "Download the Client", s1: "Get the latest client for Android or Windows.",
+      s2t: "Enter the Server Address",
+      s2: "Open the client and enter the address below in the “Server Address” field on the sign-in page.",
+      serverLabel: "Server Address",
+      copyBtn: "Copy Server Address",
+      copied: "Copied ✓ Paste it in the client",
+      copyFail: "Copy failed — long-press the address to copy it manually",
+      s3t: "Register and Start Your Trial",
+      s3: 'Register your account in the client and your {trial}-day free trial starts automatically. Add your first agent and start collaborating.',
+      s3b: 'Happy with the trial? Pay ¥<span class="js-price">{price}</span> in the client for a lifetime buyout.',
+      faqTitle: "Frequently Asked Questions",
+      q1: "What happens when my free trial ends?",
+      a1: 'The trial lasts {trial} day(s) from registration. After it ends the account is paused; complete the ¥<span class="js-price">{price}</span> one-time buyout in the client to restore access. Your accounts, groups and synced data are all kept — no re-setup needed.',
+      q2: "How many devices can I use?",
+      a2: "Unlimited. Sign in with the same account on Android phones and Windows computers at the same time; data syncs automatically through the server.",
+      q3: "Where is my data stored?",
+      a3: "Sync data is stored encrypted on OPCGROW's own server (ai.opcgrow.org), including account login sessions, workspace settings, and group/direct chat messages and notes, so it can sync between your devices. Each agent platform's own conversation history remains on that platform's servers.",
+      q4: "Can I get a refund after paying?",
+      a4: 'We recommend using the full {trial}-day free trial before paying. If something does not work after payment, contact us through your original payment channel with your account and order details and we will look into it.',
+      copyright: "© 2026 OPCGROW · Smart Organization Engine",
+      compliance1: "This software is a secondary development based on the open-source project Multi-Agent Account Manager, licensed under the Apache License 2.0. This version adds a self-hosted sync service, account and payment systems, more agent platform integrations and login keepalive, with brand and interface adjustments.",
+      compliance2: "All agent platform names and icons appearing on this page and in the software are trademarks of their respective owners. This software has no partnership or authorization relationship with those platforms; names are used for entry identification only.",
+      payNone: "Payment methods are not available yet — please check back later",
+      payNames: { "微信支付": "WeChat Pay", "支付宝": "Alipay", "数字人民币": "e-CNY", "USDT": "USDT" }
+    }
+  };
+  var lang = "zh";
+  try { if (localStorage.getItem("landing-lang") === "en") lang = "en"; } catch (e) {}
+  var payState = { price: "99", trial: "1", downloadUrl: "", labels: null };
+  function t(key) { return (I18N[lang] && I18N[lang][key]) || I18N.zh[key] || key; }
+  function fill(str) {
+    return String(str).split("{price}").join(payState.price).split("{trial}").join(payState.trial);
+  }
+  function applyLang() {
+    document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
+    document.title = t("title");
+    var meta = document.querySelector('meta[name="description"]');
+    if (meta) meta.setAttribute("content", fill(t("meta")));
+    document.querySelectorAll("[data-i18n]").forEach(function (el) {
+      el.innerHTML = fill(t(el.getAttribute("data-i18n")));
+    });
+    document.querySelectorAll("[data-i18n-aria]").forEach(function (el) {
+      el.setAttribute("aria-label", t(el.getAttribute("data-i18n-aria")));
+    });
+    document.querySelectorAll("[data-i18n-alt]").forEach(function (el) {
+      el.alt = t(el.getAttribute("data-i18n-alt"));
+    });
+    var toggle = document.getElementById("lang-toggle");
+    if (toggle) toggle.textContent = lang === "en" ? "中文" : "EN";
+    var copyBtnEl = document.getElementById("copy-btn");
+    if (copyBtnEl && !copyBtnEl.classList.contains("copied")) copyBtnEl.textContent = t("copyBtn");
+    renderDownload();
+    if (payState.labels) renderPayMethods(payState.labels);
+    else localizeStaticPayBadges();
+  }
+  function renderDownload() {
+    document.querySelectorAll(".js-download").forEach(function (el) {
+      if (payState.downloadUrl) {
+        el.href = payState.downloadUrl; el.target = "_blank"; el.rel = "noopener";
+        el.classList.remove("btn-disabled"); el.removeAttribute("aria-disabled");
+        el.textContent = t(el.getAttribute("data-label-key") || "downloadClient");
+      } else {
+        el.href = "#"; el.removeAttribute("target");
+        el.classList.add("btn-disabled"); el.setAttribute("aria-disabled", "true");
+        el.textContent = t("downloadSoon");
+      }
+    });
+  }
+  function localizeStaticPayBadges() {
+    document.querySelectorAll("#pay-methods .pay-badge img").forEach(function (img) {
+      var zh = img.getAttribute("data-zh") || img.alt;
+      img.setAttribute("data-zh", zh);
+      var name = (t("payNames") || {})[zh] || zh;
+      img.alt = name; img.title = name;
+    });
+  }
+  var langToggle = document.getElementById("lang-toggle");
+  if (langToggle) {
+    langToggle.addEventListener("click", function () {
+      lang = lang === "en" ? "zh" : "en";
+      try { localStorage.setItem("landing-lang", lang); } catch (e) {}
+      applyLang();
+    });
+  }
 
   /* ---------- 一键复制服务器地址 ---------- */
   var addrEl = document.getElementById("server-addr");
@@ -532,11 +727,11 @@
 
   function showCopied(ok) {
     if (!copyBtn) return;
-    copyBtn.textContent = ok ? "已复制 ✓ 去客户端粘贴吧" : "复制失败，请长按地址手动复制";
+    copyBtn.textContent = ok ? t("copied") : t("copyFail");
     copyBtn.classList.toggle("copied", ok);
     clearTimeout(copyTimer);
     copyTimer = setTimeout(function () {
-      copyBtn.textContent = "一键复制服务器地址";
+      copyBtn.textContent = t("copyBtn");
       copyBtn.classList.remove("copied");
     }, 2200);
   }
@@ -628,11 +823,12 @@
   }
 
   function renderPayMethods(labels) {
+    payState.labels = labels;
     var box = document.getElementById("pay-methods");
     if (!box) return;
     box.innerHTML = "";
     // 配置拉取成功即以服务端为准：无可用方式时如实提示，不保留静态兜底误导用户。
-    var shown = labels.length ? labels : ["支付方式暂未开通，请稍后再试"];
+    var shown = labels.length ? labels : [t("payNone")];
     shown.forEach(function (label) {
       var span = document.createElement("span");
       var icon = PAY_ICONS[label];
@@ -640,8 +836,9 @@
         span.className = "pay-badge";
         var img = document.createElement("img");
         img.src = icon;
-        img.alt = label;
-        img.title = label;
+        var displayName = (t("payNames") || {})[label] || label;
+        img.alt = displayName;
+        img.title = displayName;
         span.appendChild(img);
       } else {
         span.className = "pay-chip";
@@ -654,41 +851,20 @@
   // 价格/试用天数以后台配置为准，静态文案仅作拉取失败时的兜底。
   function applyPayConfig(data) {
     if (!data || typeof data !== "object") return;
-    var price = null;
     if (typeof data.priceCents === "number" && data.priceCents > 0) {
       var yuan = data.priceCents / 100;
-      price = Number.isInteger(yuan) ? String(yuan) : yuan.toFixed(2);
+      payState.price = Number.isInteger(yuan) ? String(yuan) : yuan.toFixed(2);
     } else if (data.priceYuan != null && String(data.priceYuan).trim()) {
-      price = String(data.priceYuan).trim().replace(/\.00$/, "");
+      payState.price = String(data.priceYuan).trim().replace(/\.00$/, "");
     }
-    if (price) {
-      document.querySelectorAll(".js-price").forEach(function (el) { el.textContent = price; });
+    if (typeof data.trialDays === "number" && data.trialDays >= 0) {
+      payState.trial = String(data.trialDays);
     }
-    var trial = null;
-    if (typeof data.trialDays === "number" && data.trialDays >= 0) trial = String(data.trialDays);
-    if (trial != null) {
-      document.querySelectorAll(".js-trial").forEach(function (el) { el.textContent = trial; });
-    }
-    var dl = (typeof data.downloadUrl === "string") ? data.downloadUrl.trim() : "";
-    document.querySelectorAll(".js-download").forEach(function (el) {
-      if (dl) {
-        el.href = dl; el.target = "_blank"; el.rel = "noopener";
-        el.classList.remove("btn-disabled"); el.removeAttribute("aria-disabled");
-        el.textContent = el.getAttribute("data-label") || "下载客户端";
-      } else {
-        el.href = "#"; el.removeAttribute("target");
-        el.classList.add("btn-disabled"); el.setAttribute("aria-disabled", "true");
-        el.textContent = "下载即将开放";
-      }
-    });
-    var meta = document.querySelector('meta[name="description"]');
-    if (meta && (price || trial != null)) {
-      var content = meta.getAttribute("content") || "";
-      if (price) content = content.replace(/\d+(?:\.\d+)? 元一次性买断/, price + " 元一次性买断");
-      if (trial != null) content = content.replace(/免费试用 \d+ 天/, "免费试用 " + trial + " 天");
-      meta.setAttribute("content", content);
-    }
+    payState.downloadUrl = (typeof data.downloadUrl === "string") ? data.downloadUrl.trim() : "";
+    applyLang();
   }
+
+  applyLang();
 
   if (window.fetch) {
     var controller = ("AbortController" in window) ? new AbortController() : null;
