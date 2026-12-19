@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import licenseText from "../LICENSE?raw";
 import { listen } from "@tauri-apps/api/event";
-import { escapeHtml, getLanguage, t, tBackend, tHtml } from "./i18n";
+import { escapeHtml, getLanguage, getLanguagePreference, setLanguagePreference, t, tBackend, tHtml, type LanguagePreference } from "./i18n";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -317,7 +317,7 @@ function resolveAccountPoolSummary(
 
 
 
-type SettingsTab = "appearance" | "notifications";
+type SettingsTab = "appearance" | "notifications" | "language";
 
 type ModalMode =
   | { kind: "none" }
@@ -8048,8 +8048,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const settingsTabs: Array<{ id: SettingsTab; label: string }> = [
       { id: "appearance", label: t("外观") },
       { id: "notifications", label: t("消息提醒") },
+      { id: "language", label: t("语言") },
     ];
-    const activeTab: SettingsTab = modal.tab === "notifications" ? "notifications" : "appearance";
+    const activeTab: SettingsTab = modal.tab === "notifications" || modal.tab === "language" ? modal.tab : "appearance";
     
 
     
@@ -8131,6 +8132,27 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="modal-hint">${tHtml("主题即时生效并自动保存在本地；消息提醒请点击右下角「保存」。")}</div>
     `;
 
+    const languagePref = getLanguagePreference();
+    const languageTabHtml = `
+      <div class="appearance-section">
+        <div class="appearance-row-head">
+          <div>
+            <div class="appearance-title">${tHtml("界面语言")}</div>
+            <div class="appearance-sub">${tHtml("默认跟随系统语言，可手动切换中文 / English")}</div>
+          </div>
+          <div class="appearance-seg" role="group">
+            ${([["system", t("跟随系统")], ["zh-CN", "中文"], ["en", "English"]] as const)
+              .map(
+                ([pref, label]) =>
+                  `<button class="appearance-seg-btn ${languagePref === pref ? "active" : ""}" data-language-pref="${pref}" type="button">${escapeHtml(label)}</button>`
+              )
+              .join("")}
+          </div>
+        </div>
+      </div>
+      <div class="modal-hint">${tHtml("切换后界面即时生效并保存在本地；选择「跟随系统」将清除手动设置。")}</div>
+    `;
+
     const commerce = commerceStatusOf(state);
     const settingsAccountRowHtml = commerce
       ? `
@@ -8146,7 +8168,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       : "";
 
     const tabBodyHtml =
-      activeTab === "notifications" ? notificationsTabHtml : appearanceTabHtml;
+      activeTab === "notifications"
+        ? notificationsTabHtml
+        : activeTab === "language"
+          ? languageTabHtml
+          : appearanceTabHtml;
 
     const activeTabObj = settingsTabs.find((tb) => tb.id === activeTab) ?? settingsTabs[0];
 
@@ -17130,6 +17156,17 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     if (modal.kind !== "settings") return;
     await setModal({ kind: "none" });
     await openAccountModal({ payView: true });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-language-pref]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "settings" || modal.saving) return;
+      const pref = btn.dataset.languagePref as LanguagePreference | undefined;
+      if (!pref || pref === getLanguagePreference()) return;
+      setLanguagePreference(pref);
+      void syncNativeLanguage();
+      render();
+    });
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-settings-tab]").forEach((btn) => {

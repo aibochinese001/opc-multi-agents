@@ -22,14 +22,45 @@ export function getLanguage(): AppLanguage {
   return language;
 }
 
-export function setLanguage(next: AppLanguage): void {
+export type LanguagePreference = "system" | AppLanguage;
+
+function systemLanguage(): AppLanguage {
+  return /^zh(?:-|$)/i.test(navigator.language) ? "zh-CN" : "en";
+}
+
+function applyLanguage(next: AppLanguage): void {
   language = next;
   document.documentElement.lang = next;
   document.title = next === "en" ? "Smart Organization Engine" : "智能组织引擎";
+}
+
+export function getLanguagePreference(): LanguagePreference {
+  try {
+    const saved = localStorage.getItem(LANGUAGE_STORAGE_KEY);
+    if (saved === "zh-CN" || saved === "en") return saved;
+  } catch {
+  }
+  return "system";
+}
+
+export function setLanguage(next: AppLanguage): void {
+  applyLanguage(next);
   try {
     localStorage.setItem(LANGUAGE_STORAGE_KEY, next);
   } catch {
   }
+}
+
+export function setLanguagePreference(pref: LanguagePreference): void {
+  if (pref === "system") {
+    try {
+      localStorage.removeItem(LANGUAGE_STORAGE_KEY);
+    } catch {
+    }
+    applyLanguage(systemLanguage());
+    return;
+  }
+  setLanguage(pref);
 }
 
 export function escapeHtml(value: string): string {
