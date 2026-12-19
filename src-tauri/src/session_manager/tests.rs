@@ -26,6 +26,10 @@
       lightweight_chat: false,
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
+      last_session_verified_at_ms: 0,
+      last_auth_event: String::new(),
+      keepalive_pinned: false,
+      last_egress_ip: String::new(),
     }
   }
 

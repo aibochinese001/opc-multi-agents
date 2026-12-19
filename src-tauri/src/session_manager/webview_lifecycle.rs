@@ -662,27 +662,18 @@ impl SessionManager {
                 };
                 mgr.apply_logged_out_state(&app_handle, key.clone(), vid).await;
                 if probe.stale_session && was_auth && probe.typed.is_empty() {
-                  if key.provider_id.is_muse() {
-                    if let Ok(u) = Url::parse("https://muse.ai/api/logout") {
-                      let _ = wv.navigate(u);
-                    }
-                  } else if key.provider_id.is_hark() {
-                    if let Ok(u) = Url::parse("https://app.hark.com/login") {
-                      let _ = wv.navigate(u);
-                    }
-                  } else if key.provider_id.is_cue() {
-                    if let Ok(u) = Url::parse("https://cue.im/login?from=desktop&type=signIn&desktopAgents=1&redirectUrl=https%3A%2F%2Fcue.im%2Flogin-success%3FdesktopAgents%3D1%26agentsScheme%3Dcue") {
-                      let _ = wv.navigate(u);
-                    }
-                  } else if key.provider_id.is_xiaodou() {
-                    if let Ok(u) = Url::parse("https://www.doubao.com/") {
-                      let _ = wv.navigate(u);
-                    }
-                  } else if key.provider_id.is_dot() {
-                    if let Ok(u) = Url::parse("https://chatgpt.com/dots") {
-                      let _ = wv.navigate(u);
-                    }
-                  }
+                  // Keepalive fix: a stale-session heuristic must never
+                  // navigate to a logout/login page — a false positive
+                  // would destroy a still-valid session. Mark + log only;
+                  // the user re-logs in from the account page if needed.
+                  let app_data_dir = mgr.inner.lock().await.app_data_dir.clone();
+                  super::keepalive::append_auth_event_log(
+                    &app_data_dir,
+                    key.provider_id.as_str(),
+                    &key.uuid,
+                    "stale_session",
+                    "silent_sync_marked_logged_out_no_navigation",
+                  );
                 }
               } else if !probe.page_error.is_empty() {
                 mgr
@@ -4275,28 +4266,18 @@ impl SessionManager {
               && has_confirmed_auth
               && probe.typed.is_empty()
             {
+              // Keepalive fix: never auto-navigate to logout/login on a
+              // stale-session heuristic (false positives would kill a
+              // valid session). State is already marked above; just log.
               stale_session_reset_done = true;
-              if key.provider_id.is_muse() {
-                if let Ok(u) = Url::parse("https://muse.ai/api/logout") {
-                  let _ = main_wv.navigate(u);
-                }
-              } else if key.provider_id.is_hark() {
-                if let Ok(u) = Url::parse("https://app.hark.com/login") {
-                  let _ = main_wv.navigate(u);
-                }
-              } else if key.provider_id.is_cue() {
-                if let Ok(u) = Url::parse("https://cue.im/login?from=desktop&type=signIn&desktopAgents=1&redirectUrl=https%3A%2F%2Fcue.im%2Flogin-success%3FdesktopAgents%3D1%26agentsScheme%3Dcue") {
-                  let _ = main_wv.navigate(u);
-                }
-              } else if key.provider_id.is_xiaodou() {
-                if let Ok(u) = Url::parse("https://www.doubao.com/") {
-                  let _ = main_wv.navigate(u);
-                }
-              } else if key.provider_id.is_dot() {
-                if let Ok(u) = Url::parse("https://chatgpt.com/dots") {
-                  let _ = main_wv.navigate(u);
-                }
-              }
+              let app_data_dir = mgr.inner.lock().await.app_data_dir.clone();
+              super::keepalive::append_auth_event_log(
+                &app_data_dir,
+                key.provider_id.as_str(),
+                &key.uuid,
+                "stale_session",
+                "identity_watcher_marked_logged_out_no_navigation",
+              );
             }
             has_confirmed_auth = false;
             next_delay_ms = Some(if tick_count < 6 { 950 } else { 6500 });
@@ -4543,6 +4524,7 @@ impl SessionManager {
       .iter_mut()
       .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)?;
 
+    let was_authenticated = target.auth_state == AuthState::Authenticated;
     let revert_placeholder = target.auto_alias && target.alias == "已登录账号";
     let store_changed = revert_placeholder
       || !(target.auth_state == AuthState::LoggedOut
@@ -4566,6 +4548,16 @@ impl SessionManager {
       target.quota_percent = None;
       target.cookie_expires_at_ms = None;
       target.cookie_session_only = false;
+      target.last_auth_event = "logged_out".to_string();
+      if was_authenticated {
+        super::keepalive::append_auth_event_log(
+          &locked.app_data_dir,
+          key.provider_id.as_str(),
+          &key.uuid,
+          "logged_out",
+          "session_invalid",
+        );
+      }
 
       if locked.persist_metadata().is_err() {
         return None;
@@ -4855,6 +4847,25 @@ impl SessionManager {
           changed = true;
         }
       }
+    }
+
+    // Health ledger: verified at most once per 10 minutes per account
+    // (login transitions always record) to avoid persist/log churn from
+    // the identity watcher.
+    let verified_now = now_ms();
+    if became_authenticated
+      || verified_now.saturating_sub(target.last_session_verified_at_ms) > 600_000
+    {
+      target.last_session_verified_at_ms = verified_now;
+      target.last_auth_event = "verified".to_string();
+      changed = true;
+      super::keepalive::append_auth_event_log(
+        &locked.app_data_dir,
+        key.provider_id.as_str(),
+        &key.uuid,
+        "verified",
+        if became_authenticated { "login" } else { "session_probe" },
+      );
     }
 
     let needs_cookie_check = !key.provider_id.is_custom()

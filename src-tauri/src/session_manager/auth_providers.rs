@@ -1647,6 +1647,17 @@ impl SessionManager {
     app: &AppHandle,
     raw_uuid: &str,
   ) -> Result<ManagerSnapshot, String> {
+    self
+      .refresh_cue_account_status_with_notice(app, raw_uuid, true)
+      .await
+  }
+
+  pub(super) async fn refresh_cue_account_status_with_notice(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+    emit_notice: bool,
+  ) -> Result<ManagerSnapshot, String> {
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let key = AccountKey {
       provider_id: ProviderId::cue(),
@@ -1666,11 +1677,30 @@ impl SessionManager {
       Ok(hdr) => hdr,
       Err(_) => return Ok(self.get_snapshot().await),
     };
-    if cookie_header.trim().is_empty()
-      || crate::protocol_cue::extract_cue_token(&cookie_header).is_none()
-    {
+    let cue_token = crate::protocol_cue::extract_cue_token(&cookie_header);
+    if cookie_header.trim().is_empty() || cue_token.is_none() {
       self.apply_logged_out_state(app, key, 0).await;
       return Ok(self.get_snapshot().await);
+    }
+    // If the Cue session token is a JWT, surface its exp as the cookie
+    // expiry so the frontend can warn before it lapses. Parse failure is
+    // silent and does not affect the session check below.
+    if let Some(exp_ms) = cue_token
+      .as_deref()
+      .and_then(super::keepalive::cue_token_exp_ms)
+    {
+      let mut locked = self.inner.lock().await;
+      if let Some(target) = locked
+        .store
+        .accounts
+        .iter_mut()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      {
+        if target.cookie_expires_at_ms != Some(exp_ms) {
+          target.cookie_expires_at_ms = Some(exp_ms);
+          let _ = locked.persist_metadata();
+        }
+      }
     }
 
     match crate::protocol_cue::check_session(proxy_url.as_ref(), &cookie_header).await {
@@ -1711,8 +1741,12 @@ impl SessionManager {
         self.apply_logged_out_state(app, key, 0).await;
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+        // Transient (network/429): never mark logout; notice only when
+        // the caller asked for it (keepalive probes stay silent).
         let mut locked = self.inner.lock().await;
-        locked.notice = Some(err);
+        if emit_notice {
+          locked.notice = Some(err);
+        }
         let snap = Self::snapshot_from_locked(&locked);
         drop(locked);
         self.emit_snapshot(app, &snap);

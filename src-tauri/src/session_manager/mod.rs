@@ -77,6 +77,7 @@ mod direct_chat;
 #[cfg(has_local_extensions)]
 pub(crate) use direct_chat::ResolvedBrainTarget;
 mod group_chat;
+mod keepalive;
 mod group_execution;
 mod media_cache;
 mod notes_desktop_tools;
@@ -557,6 +558,7 @@ pub(crate) struct InnerState {
   #[cfg_attr(not(desktop), allow(dead_code))]
   account_cooldown_until_ms: HashMap<AccountKey, u64>,
   account_page_errors: HashMap<AccountKey, String>,
+  keepalive_last_probe_ms: HashMap<AccountKey, u64>,
   cookie_identity_hints: HashMap<AccountKey, String>,
   recent_synced_cookie_keys: HashMap<AccountKey, u64>,
   cue_browser_waiting_uuid: Option<String>,
@@ -1593,6 +1595,7 @@ impl SessionManager {
         account_last_assigned_ms: HashMap::new(),
         account_cooldown_until_ms: HashMap::new(),
         account_page_errors: HashMap::new(),
+        keepalive_last_probe_ms: HashMap::new(),
         cookie_identity_hints: HashMap::new(),
         recent_synced_cookie_keys: HashMap::new(),
         cue_browser_waiting_uuid: None,
@@ -3393,9 +3396,8 @@ impl SessionManager {
       }
     });
 
-    // Slim build: Gemini keepalive polling removed on desktop; mobile
-    // keeps the previous 9-minute rotation.
-    #[cfg(mobile)]
+    // Gemini keepalive: 9-minute cookie rotation on all platforms
+    // (protocol-level, no WebView; backoff logic lives in protocol_gemini).
     {
       let mgr_gemini = Arc::clone(self);
       let app_gemini = app.clone();
@@ -3405,6 +3407,24 @@ impl SessionManager {
         loop {
           interval.tick().await;
           mgr_gemini.run_gemini_keepalive_tick(&app_gemini).await;
+        }
+      });
+    }
+
+    // Cold-account keepalive probe: every 30 minutes, accounts not
+    // verified for over 8 hours get a protocol-level session check.
+    {
+      let mgr_keepalive = Arc::clone(self);
+      let app_keepalive = app.clone();
+      tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(tokio::time::Duration::from_secs(300)).await;
+        let mut tick_index: u64 = 0;
+        loop {
+          mgr_keepalive
+            .run_keepalive_probe_tick(&app_keepalive, tick_index)
+            .await;
+          tick_index = tick_index.saturating_add(1);
+          tokio::time::sleep(tokio::time::Duration::from_secs(1800)).await;
         }
       });
     }
@@ -3663,6 +3683,7 @@ impl SessionManager {
     max_len: usize,
   ) {
     let needs_auth_members = Self::group_needs_auth_members(locked);
+    let pinned_keys = Self::keepalive_pinned_keys(locked);
 
     while locked.warm_pool.len() > max_len {
       let victim_key = locked
@@ -3674,6 +3695,7 @@ impl SessionManager {
             && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
             && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
             && !needs_auth_members.contains(*k)
+            && !pinned_keys.contains(*k)
         })
         .min_by_key(|(_, entry)| (entry.last_used_ms, entry.view_instance_id))
         .map(|(k, _)| k.clone());
@@ -3697,6 +3719,7 @@ impl SessionManager {
     let snap_opt = {
       let mut locked = self.inner.lock().await;
       let needs_auth_members = Self::group_needs_auth_members(&locked);
+      let pinned_keys = Self::keepalive_pinned_keys(&locked);
       let idle_reclaim_mins = locked.store.settings.idle_reclaim_mins;
       let max_warm = Self::effective_max_warm_views(&locked.store.settings);
       let isolate_same_proxy = locked.store.settings.isolate_same_proxy_keep_alive;
@@ -3712,6 +3735,7 @@ impl SessionManager {
               && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
               && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
               && !needs_auth_members.contains(*k)
+              && !pinned_keys.contains(*k)
           })
           .map(|(k, entry)| (k.clone(), entry.last_used_ms))
           .collect();
@@ -3760,6 +3784,7 @@ impl SessionManager {
               && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
               && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
               && !needs_auth_members.contains(*k)
+              && !pinned_keys.contains(*k)
           })
           .map(|(k, entry)| (k.clone(), entry.last_used_ms))
           .collect();
@@ -3794,6 +3819,7 @@ impl SessionManager {
       let suspend_candidates: Vec<(AccountKey, String, u64, Arc<AtomicBool>)> = {
         let locked = self.inner.lock().await;
         let needs_auth_members = Self::group_needs_auth_members(&locked);
+        let pinned_keys = Self::keepalive_pinned_keys(&locked);
         locked
           .warm_pool
           .iter()
@@ -3807,6 +3833,7 @@ impl SessionManager {
               && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
               && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
               && !needs_auth_members.contains(*k)
+              && !pinned_keys.contains(*k)
           })
           .map(|(k, entry)| {
             (
@@ -3902,7 +3929,8 @@ impl SessionManager {
             && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(key)
             && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == key)
             && locked.in_flight_group_members.get(key).copied().unwrap_or(0) == 0
-            && !needs_auth_members.contains(key);
+            && !needs_auth_members.contains(key)
+            && !Self::is_keepalive_pinned(&locked, key);
           eligible.then(|| {
             (
               entry.webview_label.clone(),

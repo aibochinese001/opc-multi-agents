@@ -831,6 +831,19 @@ impl SessionManager {
           {
             existing.custom_avatar_url = Some(custom);
           }
+          // Keepalive health fields: last verified takes the max (with
+          // its event label), pinned is OR-merged so a pin set on either
+          // device survives, egress IP stays local-first.
+          if incoming.last_session_verified_at_ms > existing.last_session_verified_at_ms {
+            existing.last_session_verified_at_ms = incoming.last_session_verified_at_ms;
+            if !incoming.last_auth_event.is_empty() {
+              existing.last_auth_event = incoming.last_auth_event.clone();
+            }
+          }
+          existing.keepalive_pinned = existing.keepalive_pinned || incoming.keepalive_pinned;
+          if existing.last_egress_ip.is_empty() && !incoming.last_egress_ip.is_empty() {
+            existing.last_egress_ip = incoming.last_egress_ip.clone();
+          }
           if incoming.lightweight_chat
             && !existing.provider_id.is_dot()
             && !existing.provider_id.is_gemini()
