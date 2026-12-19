@@ -64,6 +64,21 @@ const CJK_RE = /[\u4e00-\u9fff]/;
 
 const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "请先填写服务器地址": "Please enter the server address first",
+  "仅智能组织引擎主界面可以手动确认登录": "Only the Smart Organization Engine main window can manually confirm sign-in",
+  "仅智能组织引擎主界面可以修改账号头像": "Only the Smart Organization Engine main window can change the account avatar",
+  "当前账号操作未获授权（HTTP 403）": "This account is not authorized for this action (HTTP 403)",
+  "头像图片无效或过大（上限 256KB）": "Avatar image is invalid or too large (max 256 KB)",
+  "头像数据为空": "Avatar data is empty",
+  "头像图片过大（上限 256KB）": "Avatar image is too large (max 256 KB)",
+  "头像仅支持 PNG / JPG / WebP 图片": "Avatar must be a PNG / JPG / WebP image",
+  "账号已是买断版，无需重复支付": "This account already has the lifetime edition; no need to pay again",
+  "支付方式无效（wxpay/alipay/ecny/usdt）": "Invalid payment method (wxpay/alipay/ecny/usdt)",
+  "该支付方式未启用": "This payment method is not enabled",
+  "支付通道尚未配置，请联系管理员": "Payment channel is not configured yet. Please contact the administrator.",
+  "创建订单失败": "Failed to create order",
+  "订单不存在": "Order not found",
+  "账号不存在": "Account not found",
+  "试用已到期，买断后可继续同步；当前仅可查看账号与完成支付": "Trial expired. Buy the lifetime edition to keep syncing; for now you can only view your account and complete payment.",
   "请先登录账号后再购买": "Please sign in before purchasing",
   "支付方式无效": "Invalid payment method",
   "订单号无效": "Invalid order ID",
@@ -504,6 +519,17 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
   }],
   [/^(?:ChatGPT|Cue) 登录已失效 \(HTTP (\d+)\)$/, (_, code) => `Sign-in expired (HTTP ${code})`],
   [/^小豆(?:会话|登录态)已失效\s*\(([^)]+)\)$/, (_, code) => `Xiaodou session expired (${code})`],
+  [/^(获取设备列表失败|获取账号状态失败|获取支付配置失败|创建支付订单失败|查询支付状态失败|上传头像失败)（HTTP (\d+)）$/, (_, what, code) => {
+    const map: Record<string, string> = {
+      "获取设备列表失败": "Failed to load devices",
+      "获取账号状态失败": "Failed to load account status",
+      "获取支付配置失败": "Failed to load payment config",
+      "创建支付订单失败": "Failed to create payment order",
+      "查询支付状态失败": "Failed to check payment status",
+      "上传头像失败": "Failed to upload avatar",
+    };
+    return `${map[what] ?? "Request failed"} (HTTP ${code})`;
+  }],
   [/^(.+?)（HTTP\s*(\d+)）$/, (_, msg, code) => `${tBackend(msg)} (HTTP ${code})`],
   [/^(.+?)\s*\(HTTP\s*(\d+)\)$/, (_, msg, code) => `${tBackend(msg)} (HTTP ${code})`],
   [/^解析上传附件「(.+?)」失败[:：]\s*(.*)$/, (_, name, err) => `Failed to parse attachment "${name}": ${tBackend(err)}`],

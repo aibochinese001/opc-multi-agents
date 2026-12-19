@@ -256,7 +256,7 @@
         <circle cx="80" cy="80" r="26" stroke="rgba(94,168,255,.35)" stroke-width="1"/>
       </svg>
     </div>
-    <span class="badge"><span class="dot"></span>注册免费试用 1 天 · 99 元一次性买断 · 设备不限量</span>
+    <span class="badge"><span class="dot"></span>注册免费试用 <span class="js-trial">1</span> 天 · <span class="js-price">99</span> 元一次性买断 · 设备不限量</span>
     <h1>多个智能体，<span class="grad">一个工作台</span></h1>
     <p class="hero-sub">智能组织引擎把 Muse、豆包、Gemini 等多个智能体账号收进同一个客户端：账号彼此隔离，群聊里协作分工，跨设备同步，登录状态长期保活。不用再在十几个网页和 App 之间来回切换。</p>
     <div class="hero-cta">
@@ -339,25 +339,23 @@
       </div>
       <div class="price-card reveal">
         <div class="price-inner">
-          <span class="price-tag">注册免费试用 1 天</span>
-          <div class="price"><span class="cur">¥</span><span class="num">99</span><span class="once">/ 一次性买断</span></div>
+          <span class="price-tag">注册免费试用 <span class="js-trial">1</span> 天</span>
+          <div class="price"><span class="cur">¥</span><span class="num js-price">99</span><span class="once">/ 一次性买断</span></div>
           <p class="price-sub"><strong>永久使用，无续费。</strong>付一次，账号长期有效。</p>
           <ul class="price-list">
             <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>全部功能：多账号隔离、群聊协作、跨设备同步、登录保活</li>
             <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>设备不限量，手机与电脑随便装</li>
-            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>注册即享 1 天免费试用，先用后买</li>
+            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>注册即享 <span class="js-trial">1</span> 天免费试用，先用后买</li>
             <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>试用到期付费即恢复，数据与配置保留</li>
           </ul>
           <p class="pay-label">支持的支付方式</p>
-          <!-- 静态兜底：JS 拉取 /v1/pay/config 成功后按已启用方式替换 -->
+          <!-- 静态兜底与服务端默认配置一致（微信/支付宝）；JS 拉取 /v1/pay/config 成功后按后台已启用方式替换 -->
           <div class="pay-methods" id="pay-methods">
             <span class="pay-chip">微信支付</span>
             <span class="pay-chip">支付宝</span>
-            <span class="pay-chip">数字人民币</span>
-            <span class="pay-chip">USDT</span>
           </div>
           <div class="price-cta">
-            <a class="btn btn-primary" href="#start">免费试用 1 天</a>
+            <a class="btn btn-primary" href="#start">免费试用 <span class="js-trial">1</span> 天</a>
           </div>
         </div>
       </div>
@@ -392,8 +390,8 @@
         <article class="step reveal">
           <div class="step-num">3</div>
           <h3>注册账号，开始试用</h3>
-          <p>在客户端内注册你的账号，注册完成即自动获得 1 天免费试用。添加你的第一个智能体，开始协作。</p>
-          <p>试用满意后，在客户端内付费 99 元即可买断，永久使用。</p>
+          <p>在客户端内注册你的账号，注册完成即自动获得 <span class="js-trial">1</span> 天免费试用。添加你的第一个智能体，开始协作。</p>
+          <p>试用满意后，在客户端内付费 <span class="js-price">99</span> 元即可买断，永久使用。</p>
         </article>
       </div>
     </div>
@@ -409,7 +407,7 @@
       <div class="faq reveal">
         <details>
           <summary>免费试用到期了怎么办？<span class="plus">+</span></summary>
-          <p class="answer">试用期为注册后 1 天。到期后账号暂时无法登录，在客户端内完成 99 元一次性买断付费即可恢复使用，原有的账号、分组与同步数据都会保留，不需要重新配置。</p>
+          <p class="answer">试用期为注册后 <span class="js-trial">1</span> 天。到期后账号暂时无法登录，在客户端内完成 <span class="js-price">99</span> 元一次性买断付费即可恢复使用，原有的账号、分组与同步数据都会保留，不需要重新配置。</p>
         </details>
         <details>
           <summary>可以装在几台设备上？<span class="plus">+</span></summary>
@@ -417,11 +415,11 @@
         </details>
         <details>
           <summary>我的数据存在哪里？<span class="plus">+</span></summary>
-          <p class="answer">同步数据存放在 OPCGROW 自建服务器（ai.opcgrow.org）上，用于在你的设备之间同步账号状态与工作台配置；各智能体本身的对话内容仍在各智能体自己的服务中。</p>
+          <p class="answer">同步数据以加密形式存放在 OPCGROW 自建服务器（ai.opcgrow.org）上，包括账号登录态、工作台配置，以及群聊 / 单聊消息与笔记，用于在你的设备之间同步；各智能体平台自身的对话记录仍由各平台自己的服务保存。</p>
         </details>
         <details>
           <summary>付费后可以退款吗？<span class="plus">+</span></summary>
-          <p class="answer">建议先用足 1 天免费试用再决定付费。如付费后遇到无法使用的问题，请通过原支付渠道联系我们，并附上注册账号与订单信息，我们会核实处理。</p>
+          <p class="answer">建议先用足 <span class="js-trial">1</span> 天免费试用再决定付费。如付费后遇到无法使用的问题，请通过原支付渠道联系我们，并附上注册账号与订单信息，我们会核实处理。</p>
         </details>
       </div>
     </div>
@@ -458,7 +456,8 @@
   "use strict";
 
   /* ---------- 一键复制服务器地址 ---------- */
-  var SERVER_ADDR = "https://ai.opcgrow.org";
+  var addrEl = document.getElementById("server-addr");
+  var SERVER_ADDR = (addrEl && addrEl.textContent.trim()) || "https://ai.opcgrow.org";
   var copyBtn = document.getElementById("copy-btn");
   var copyTimer = null;
 
@@ -555,14 +554,43 @@
 
   function renderPayMethods(labels) {
     var box = document.getElementById("pay-methods");
-    if (!box || !labels.length) return; // 拉取失败或为空：保留静态兜底四种
+    if (!box) return;
     box.innerHTML = "";
-    labels.forEach(function (label) {
+    // 配置拉取成功即以服务端为准：无可用方式时如实提示，不保留静态兜底误导用户。
+    var shown = labels.length ? labels : ["支付方式暂未开通，请稍后再试"];
+    shown.forEach(function (label) {
       var span = document.createElement("span");
       span.className = "pay-chip";
       span.textContent = label;
       box.appendChild(span);
     });
+  }
+
+  // 价格/试用天数以后台配置为准，静态文案仅作拉取失败时的兜底。
+  function applyPayConfig(data) {
+    if (!data || typeof data !== "object") return;
+    var price = null;
+    if (typeof data.priceCents === "number" && data.priceCents > 0) {
+      var yuan = data.priceCents / 100;
+      price = Number.isInteger(yuan) ? String(yuan) : yuan.toFixed(2);
+    } else if (data.priceYuan != null && String(data.priceYuan).trim()) {
+      price = String(data.priceYuan).trim().replace(/\.00$/, "");
+    }
+    if (price) {
+      document.querySelectorAll(".js-price").forEach(function (el) { el.textContent = price; });
+    }
+    var trial = null;
+    if (typeof data.trialDays === "number" && data.trialDays >= 0) trial = String(data.trialDays);
+    if (trial != null) {
+      document.querySelectorAll(".js-trial").forEach(function (el) { el.textContent = trial; });
+    }
+    var meta = document.querySelector('meta[name="description"]');
+    if (meta && (price || trial != null)) {
+      var content = meta.getAttribute("content") || "";
+      if (price) content = content.replace(/\d+(?:\.\d+)? 元一次性买断/, price + " 元一次性买断");
+      if (trial != null) content = content.replace(/免费试用 \d+ 天/, "免费试用 " + trial + " 天");
+      meta.setAttribute("content", content);
+    }
   }
 
   if (window.fetch) {
@@ -573,7 +601,7 @@
         if (!res.ok) throw new Error("pay config " + res.status);
         return res.json();
       })
-      .then(function (data) { renderPayMethods(parsePayConfig(data)); })
+      .then(function (data) { applyPayConfig(data); renderPayMethods(parsePayConfig(data)); })
       .catch(function () { /* 静态兜底已在 HTML 中，不做任何改动 */ })
       .then(function () { if (timeout) clearTimeout(timeout); });
   }
