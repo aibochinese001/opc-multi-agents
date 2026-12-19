@@ -533,6 +533,23 @@ async fn prewarm_account(
 }
 
 #[tauri::command]
+async fn set_account_keepalive_pinned(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+  enabled: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以设置保活钉住".to_string());
+  }
+  mgr
+    .set_account_keepalive_pinned(&app, &provider_id, &uuid, enabled)
+    .await
+}
+
+#[tauri::command]
 async fn batch_set_lightweight_chat(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3405,6 +3422,7 @@ pub fn run() {
       clear_cue_direct_chat,
       set_account_lightweight_chat,
       prewarm_account,
+      set_account_keepalive_pinned,
       batch_set_lightweight_chat,
       send_direct_message,
       resolve_direct_approval,

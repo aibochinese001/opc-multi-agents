@@ -3844,6 +3844,10 @@ default            192.168.1.1        UGScIg                en0
       lightweight_chat: false,
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
+      last_session_verified_at_ms: 0,
+      last_auth_event: String::new(),
+      keepalive_pinned: false,
+      last_egress_ip: String::new(),
     };
     let picked = super::collect_active_pool_nodes_for_accounts(&pool, &[acc]);
     assert_eq!(picked.len(), 8);

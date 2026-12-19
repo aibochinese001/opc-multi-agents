@@ -1092,6 +1092,15 @@ pub struct AccountRecord {
   pub cue_agents: Vec<CueAgentProfile>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub active_cue_agent_uid: Option<String>,
+  /// Keepalive health ledger (serde default: old stores load as 0/""/false).
+  #[serde(default)]
+  pub last_session_verified_at_ms: u64,
+  #[serde(default)]
+  pub last_auth_event: String,
+  #[serde(default)]
+  pub keepalive_pinned: bool,
+  #[serde(default)]
+  pub last_egress_ip: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2283,6 +2292,28 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("auth_updated_at_ms"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+      let last_session_verified_at_ms = item_obj
+        .get("lastSessionVerifiedAtMs")
+        .or_else(|| item_obj.get("last_session_verified_at_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+      let last_auth_event = item_obj
+        .get("lastAuthEvent")
+        .or_else(|| item_obj.get("last_auth_event"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+      let keepalive_pinned = item_obj
+        .get("keepalivePinned")
+        .or_else(|| item_obj.get("keepalive_pinned"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let last_egress_ip = item_obj
+        .get("lastEgressIp")
+        .or_else(|| item_obj.get("last_egress_ip"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
 
       accounts.push(AccountRecord {
         provider_id,
@@ -2308,6 +2339,10 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         lightweight_chat,
         cue_agents,
         active_cue_agent_uid,
+        last_session_verified_at_ms,
+        last_auth_event,
+        keepalive_pinned,
+        last_egress_ip,
       });
     }
   }

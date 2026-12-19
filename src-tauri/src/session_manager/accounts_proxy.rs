@@ -233,6 +233,10 @@ impl SessionManager {
         lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot(),
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
+        last_session_verified_at_ms: 0,
+        last_auth_event: String::new(),
+        keepalive_pinned: false,
+        last_egress_ip: String::new(),
       };
       if new_record.proxy_pool_id.is_some() {
         if let Ok(Some(eff)) = Self::resolve_account_effective_proxy(&locked.store, &new_record) {
