@@ -9077,6 +9077,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <span class="pay-price">${priceLabel ? `¥${escapeHtml(priceLabel)}` : "—"}</span>
               <span class="account-section-meta">${tHtml("买断价（一次性）")}</span>
             </div>
+            <div class="modal-hint">${tHtml("感谢您的支持，我们将持续完善软件和维护服务器。")}</div>
             ${
               aModal.payConfigBusy
                 ? `<div class="modal-hint">${tHtml("正在加载支付方式…")}</div>`

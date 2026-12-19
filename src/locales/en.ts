@@ -1722,6 +1722,7 @@ export const english = {
   "购买买断版": "Buy Lifetime Edition",
   "一次买断，永久使用；支付成功后账号自动恢复": "One-time payment, yours forever. Your account is restored automatically after payment.",
   "买断价（一次性）": "Lifetime price (one-time)",
+  "感谢您的支持，我们将持续完善软件和维护服务器。": "Thank you for your support. We will keep improving the software and maintaining the server.",
   "正在加载支付方式…": "Loading payment methods…",
   "暂无可用支付方式，请联系管理员": "No payment methods available. Please contact the administrator.",
   "选择支付方式": "Choose a payment method",
