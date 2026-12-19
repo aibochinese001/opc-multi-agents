@@ -16199,3 +16199,16 @@ body.wx-split-dragging {
   display: block;
   border-radius: inherit;
 }
+
+.app-update-changelog {
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 40vh;
+  overflow-y: auto;
+  font-size: 13.5px;
+  line-height: 1.65;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--wx-panel-bg, rgba(127, 127, 127, 0.08));
+  margin: 10px 0;
+}

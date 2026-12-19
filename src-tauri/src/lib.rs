@@ -2494,6 +2494,19 @@ async fn pay_config(
 }
 
 #[tauri::command]
+async fn check_app_update(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  server_url: Option<String>,
+) -> Result<self_hosted_sync::AppVersionInfo, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以检查更新".to_string());
+  }
+  mgr.check_app_update(&app, server_url).await
+}
+
+#[tauri::command]
 async fn pay_create_order(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3647,6 +3660,7 @@ pub fn run() {
       account_revoke_device,
       account_logout,
       pay_config,
+      check_app_update,
       pay_create_order,
       pay_order_status,
       get_browser_bridge_status,

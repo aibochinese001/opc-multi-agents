@@ -1962,4 +1962,9 @@ export const english = {
   "提交太频繁，请稍后再试": "Too many submissions. Please try again later.",
   "提交意见反馈失败": "Failed to submit feedback",
   "仅智能组织引擎主界面可以提交意见反馈": "Feedback can only be submitted from the main Smart Organization Engine interface.",
+  "立即下载": "Download now",
+  "稍后": "Later",
+  "本次为强制更新，请下载新版本后继续使用。": "This is a required update. Please download the new version to continue.",
+  "检查更新失败，请稍后重试。": "Update check failed. Please try again later.",
+  "打开下载链接失败，请稍后重试。": "Could not open the download link. Please try again later.",
 } as const;

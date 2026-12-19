@@ -411,6 +411,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
       get(get_blob_handler).put(put_blob_handler).head(head_blob_handler),
     )
     .route("/v1/pay/config", get(pay_config_handler))
+    .route("/v1/app/version", get(app_version_handler))
     .route("/v1/pay/orders", post(create_order_handler))
     .route("/v1/pay/orders/:id", get(get_order_handler))
     .route("/v1/pay/notify", get(pay_notify_handler).post(pay_notify_handler))
@@ -2016,6 +2017,9 @@ fn seed_default_settings(conn: &Connection) -> Result<(), rusqlite::Error> {
     ("pay_methods", default_pay_methods().to_string()),
     ("download_url", String::new()),
     ("admin_password_hash", String::new()),
+    ("latest_version", String::new()),
+    ("update_changelog", String::new()),
+    ("force_update", "0".to_string()),
   ] {
     conn.execute(
       "INSERT OR IGNORE INTO settings (key, value, updated_at_ms) VALUES (?1, ?2, ?3)",
@@ -2056,6 +2060,9 @@ struct CommerceSettings {
   epay_key: String,
   pay_methods: Value,
   download_url: String,
+  latest_version: String,
+  update_changelog: String,
+  force_update: bool,
 }
 
 impl CommerceSettings {
@@ -2123,6 +2130,12 @@ fn load_settings(conn: &Connection) -> CommerceSettings {
     epay_key: get_setting(conn, "epay_key").unwrap_or_default(),
     pay_methods,
     download_url: get_setting(conn, "download_url").unwrap_or_default(),
+    latest_version: get_setting(conn, "latest_version").unwrap_or_default(),
+    update_changelog: get_setting(conn, "update_changelog").unwrap_or_default(),
+    force_update: matches!(
+      get_setting(conn, "force_update").as_deref().map(str::trim),
+      Some("1") | Some("true")
+    ),
   }
 }
 
@@ -2514,6 +2527,25 @@ async fn pay_config_handler(State(state): State<Arc<AppState>>) -> Response {
     "methods": methods,
     "enabledMethods": enabled_methods,
     "displayMethods": settings.display_methods(),
+  }))
+  .into_response()
+}
+
+/// Public app-update info for the client update check and the landing
+/// page. Empty latest_version/download_url means "no update published".
+async fn app_version_handler(State(state): State<Arc<AppState>>) -> Response {
+  let settings = match state.db.lock() {
+    Ok(conn) => load_settings(&conn),
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  Json(json!({
+    "latest_version": settings.latest_version.trim(),
+    "latestVersion": settings.latest_version.trim(),
+    "download_url": settings.download_url.trim(),
+    "downloadUrl": settings.download_url.trim(),
+    "changelog": settings.update_changelog.trim(),
+    "force_update": settings.force_update,
+    "forceUpdate": settings.force_update,
   }))
   .into_response()
 }
@@ -3021,6 +3053,9 @@ fn admin_settings_json(settings: &CommerceSettings) -> Value {
     "epayKeyMasked": if settings.epay_key.trim().is_empty() { "" } else { "********" },
     "epayConfigured": settings.epay_configured(),
     "downloadUrl": settings.download_url,
+    "latestVersion": settings.latest_version,
+    "changelog": settings.update_changelog,
+    "forceUpdate": settings.force_update,
     "payMethods": methods,
   })
 }
@@ -3066,6 +3101,22 @@ fn valid_download_url(raw: &str) -> bool {
   };
   let host = rest.split(['/', '?', '#']).next().unwrap_or("");
   !host.is_empty() && host.contains('.')
+}
+
+fn valid_latest_version(raw: &str) -> bool {
+  let v = raw.trim();
+  if v.is_empty() {
+    return true;
+  }
+  if v.len() > 32 || v.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    return false;
+  }
+  let core = v.split(['-', '+']).next().unwrap_or("");
+  let parts: Vec<&str> = core.split('.').collect();
+  (1..=4).contains(&parts.len())
+    && parts
+      .iter()
+      .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 async fn admin_put_settings_handler(
@@ -3172,6 +3223,58 @@ async fn admin_put_settings_handler(
     }
     download_url = Some(clean);
   }
+  let mut latest_version: Option<String> = None;
+  if body.get("latestVersion").is_some() || body.get("latest_version").is_some() {
+    let Some(raw) = body_string(&body, &["latestVersion", "latest_version"]) else {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_latest_version",
+        "最新版本号需形如 0.9.15，留空表示不推送更新",
+      );
+    };
+    let clean = raw.trim().trim_start_matches(['v', 'V']).to_string();
+    if !valid_latest_version(&clean) {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_latest_version",
+        "最新版本号需形如 0.9.15，留空表示不推送更新",
+      );
+    }
+    latest_version = Some(clean);
+  }
+  let mut update_changelog: Option<String> = None;
+  if body.get("changelog").is_some() || body.get("updateChangelog").is_some() {
+    let Some(raw) = body_string(&body, &["changelog", "updateChangelog"]) else {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_changelog",
+        "更新日志不能超过 4000 字",
+      );
+    };
+    let clean = raw.trim().to_string();
+    if clean.chars().count() > 4000 {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_changelog",
+        "更新日志不能超过 4000 字",
+      );
+    }
+    update_changelog = Some(clean);
+  }
+  let mut force_update: Option<bool> = None;
+  if body.get("forceUpdate").is_some() || body.get("force_update").is_some() {
+    let raw = body.get("forceUpdate").or_else(|| body.get("force_update"));
+    match raw.and_then(|v| v.as_bool()) {
+      Some(v) => force_update = Some(v),
+      None => {
+        return json_error(
+          StatusCode::BAD_REQUEST,
+          "invalid_force_update",
+          "强制更新需为布尔值",
+        )
+      }
+    }
+  }
   let pay_methods = body.get("payMethods").or_else(|| body.get("pay_methods"));
   if let Some(methods) = pay_methods {
     if !methods.is_object() {
@@ -3204,6 +3307,15 @@ async fn admin_put_settings_handler(
   }
   if let Some(url) = download_url {
     let _ = set_setting(&conn, "download_url", &url);
+  }
+  if let Some(version) = latest_version {
+    let _ = set_setting(&conn, "latest_version", &version);
+  }
+  if let Some(changelog) = update_changelog {
+    let _ = set_setting(&conn, "update_changelog", &changelog);
+  }
+  if let Some(force) = force_update {
+    let _ = set_setting(&conn, "force_update", if force { "1" } else { "0" });
   }
   if let Some(methods) = pay_methods {
     let current = load_settings(&conn).pay_methods;
@@ -3808,7 +3920,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   .card{background:#121722;border:1px solid #1e2533;border-radius:12px;padding:18px;margin-bottom:18px}
   .card h2{font-size:15px;margin:0 0 14px}
   label{display:block;font-size:13px;color:#9aa3b2;margin:10px 0 5px}
-  input[type=text],input[type=password],input[type=number]{width:100%;background:#0b0e14;border:1px solid #2a3347;border-radius:8px;color:#e6e9f0;padding:9px 11px;font-size:14px}
+  input[type=text],input[type=password],input[type=number],input[type=url],textarea{width:100%;background:#0b0e14;border:1px solid #2a3347;border-radius:8px;color:#e6e9f0;padding:9px 11px;font-size:14px;box-sizing:border-box;font-family:inherit}
   .row{display:grid;grid-template-columns:1fr 1fr;gap:14px}
   @media(max-width:640px){.row{grid-template-columns:1fr}}
   button{background:#2f6fed;border:0;color:#fff;border-radius:8px;padding:8px 14px;font-size:13px;cursor:pointer}
@@ -3860,6 +3972,12 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       </div>
       <label>客户端下载链接（download_url，公开下载地址；留空时落地页显示「下载即将开放」）</label>
       <input type="url" id="downloadUrl" placeholder="https://...">
+      <div class="row">
+        <div><label>最新版本号（latest_version，如 0.9.15；留空不推送更新）</label><input type="text" id="latestVersion" placeholder="0.9.15"></div>
+        <div><label>强制更新（勾选后旧版客户端弹窗不可关闭）</label><label style="display:flex;gap:8px;align-items:center;color:#e6e9f0;font-size:14px;margin:0"><input type="checkbox" id="forceUpdate"> 强制更新</label></div>
+      </div>
+      <label>更新日志（changelog，客户端更新弹窗显示）</label>
+      <textarea id="changelog" rows="4" maxlength="4000" placeholder="本次更新内容，每行一条"></textarea>
       <label>支付方式（勾选启用；type 为易支付通道类型，数字人民币/USDT 按商户后台实际值填写）</label>
       <div id="methods"></div>
       <div style="margin-top:14px;display:flex;gap:10px">
@@ -3926,6 +4044,9 @@ async function loadSettings(){
   $("trialDays").value=s.trialDays;$("priceYuan").value=(s.priceCents/100).toFixed(2);
   $("epayApiUrl").value=s.epayApiUrl||"";$("epayPid").value=s.epayPid||"";
   $("downloadUrl").value=s.downloadUrl||"";
+  $("latestVersion").value=s.latestVersion||"";
+  $("changelog").value=s.changelog||"";
+  $("forceUpdate").checked=!!s.forceUpdate;
   $("epayKey").value="";$("epayKey").placeholder=s.epayKeySet?"已设置（********），留空不修改":"尚未设置";
   $("methods").innerHTML=METHODS.map(([m,label])=>{
     const cfg=(s.payMethods||{})[m]||{};
@@ -3940,7 +4061,10 @@ async function saveSettings(){
   for(const [m] of METHODS)payMethods[m]={enabled:$("m_"+m+"_enabled").checked,type:$("m_"+m+"_type").value.trim()};
   const body={trialDays:parseInt($("trialDays").value,10),priceCents:Math.round(parseFloat($("priceYuan").value)*100),
     epayApiUrl:$("epayApiUrl").value.trim(),epayPid:$("epayPid").value.trim(),
-    downloadUrl:$("downloadUrl").value.trim(),payMethods};
+    downloadUrl:$("downloadUrl").value.trim(),
+    latestVersion:$("latestVersion").value.trim(),
+    changelog:$("changelog").value.trim(),
+    forceUpdate:$("forceUpdate").checked,payMethods};
   const key=$("epayKey").value.trim();if(key)body.epayKey=key;
   try{await api("/v1/admin/settings",{method:"PUT",body:JSON.stringify(body)});msg("设置已保存");loadSettings();}
   catch(e){msg("保存失败："+e.message)}

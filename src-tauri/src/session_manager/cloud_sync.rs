@@ -4943,6 +4943,15 @@ impl SessionManager {
     crate::self_hosted_sync::pay_config(app, &url, &token).await
   }
 
+  pub async fn check_app_update(
+    &self,
+    app: &AppHandle,
+    server_url: Option<String>,
+  ) -> Result<crate::self_hosted_sync::AppVersionInfo, String> {
+    let (url, token) = self.resolve_pay_credentials(server_url).await?;
+    crate::self_hosted_sync::app_version(app, &url, &token).await
+  }
+
   pub async fn pay_create_order(
     &self,
     app: &AppHandle,
