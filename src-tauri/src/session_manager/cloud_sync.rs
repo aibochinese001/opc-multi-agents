@@ -1,5 +1,89 @@
 use super::*;
 
+/// Pending session-cookie snapshots are stored locally only as an encrypted
+/// envelope (sync passphrase). Without a usable passphrase they live in
+/// memory for this run only and are never written in plaintext.
+pub(super) fn pending_cookie_snapshots_path(app_data_dir: &Path) -> PathBuf {
+  app_data_dir.join("pending-cookie-snapshots.enc")
+}
+
+pub(super) fn load_pending_cookie_snapshots(
+  app_data_dir: &Path,
+  passphrase: &str,
+) -> Vec<crate::sync_bundle::SessionCookieSnapshot> {
+  if passphrase.trim().chars().count() < 4 {
+    return Vec::new();
+  }
+  let Ok(raw) = std::fs::read_to_string(pending_cookie_snapshots_path(app_data_dir)) else {
+    return Vec::new();
+  };
+  let Ok(plain) = crate::sync_bundle::decrypt_secret_text(&raw, passphrase) else {
+    return Vec::new();
+  };
+  serde_json::from_str(&plain).unwrap_or_default()
+}
+
+/// Returns false when snapshots could only be kept in memory (no usable
+/// passphrase or write failure); callers log that without cookie values.
+pub(super) fn save_pending_cookie_snapshots(
+  app_data_dir: &Path,
+  passphrase: &str,
+  snapshots: &[crate::sync_bundle::SessionCookieSnapshot],
+) -> bool {
+  let path = pending_cookie_snapshots_path(app_data_dir);
+  if snapshots.is_empty() {
+    let _ = std::fs::remove_file(&path);
+    return true;
+  }
+  if passphrase.trim().chars().count() < 4 {
+    return false;
+  }
+  let Ok(plain) = serde_json::to_string(snapshots) else {
+    return false;
+  };
+  let Ok(encrypted) = crate::sync_bundle::encrypt_secret_text(&plain, passphrase) else {
+    return false;
+  };
+  std::fs::write(&path, encrypted).is_ok()
+}
+
+/// Merge incoming snapshots into the pending list, keeping only the newest
+/// exported_at_ms per account. Returns how many accounts were updated.
+pub(super) fn merge_pending_cookie_snapshots(
+  pending: &mut Vec<crate::sync_bundle::SessionCookieSnapshot>,
+  incoming: Vec<crate::sync_bundle::SessionCookieSnapshot>,
+) -> usize {
+  let mut updated = 0usize;
+  for snap in incoming {
+    if snap.cookies_json.trim().is_empty() && snap.dot_oauth_credentials.is_none() {
+      continue;
+    }
+    if let Some(existing) = pending
+      .iter_mut()
+      .find(|e| e.provider_id == snap.provider_id && e.uuid == snap.uuid)
+    {
+      if snap.exported_at_ms >= existing.exported_at_ms {
+        *existing = snap;
+        updated += 1;
+      }
+    } else {
+      pending.push(snap);
+      updated += 1;
+    }
+  }
+  updated
+}
+
+/// Cookie backup requires a stronger passphrase than plain sync (>= 8).
+pub(super) fn ensure_cookie_sync_passphrase(passphrase: &str) -> Result<(), String> {
+  if passphrase.trim().chars().count() < 8 {
+    return Err(
+      "开启加密备份登录态需要同步口令至少 8 位，请先设置更强的同步口令".to_string(),
+    );
+  }
+  Ok(())
+}
+
 impl SessionManager {
   #[allow(dead_code)]
   pub(super) fn collect_provider_cookie_urls(spec: &ProviderSpec) -> Vec<Url> {
@@ -42,6 +126,7 @@ impl SessionManager {
     account_keys: Option<&[String]>,
     include_history: bool,
     include_full_config: bool,
+    allow_session_cookies: bool,
   ) -> Result<(crate::sync_bundle::SyncBundlePayload, usize), String> {
     let effective_include_proxy = include_proxy || include_full_config;
     let (
@@ -234,106 +319,144 @@ impl SessionManager {
       )
     };
 
-    let mut account_cookies: std::collections::BTreeMap<String, Vec<platform::ImportedCookieSpec>> =
+    // Session-cookie backup is opt-in (sync_session_cookies, default off).
+    // When off, no cookie values or Dot credentials enter the payload at
+    // all. When on, snapshots go into session_cookies only: the legacy
+    // account_cookies/dot_oauth_credentials maps stay empty so older
+    // clients cannot auto-apply them on pull (rotation kick risk).
+    let (sync_session_cookies, app_data_dir) = {
+      let locked = self.inner.lock().await;
+      (
+        allow_session_cookies && locked.store.settings.webdav.sync_session_cookies,
+        locked.app_data_dir.clone(),
+      )
+    };
+    let account_cookies: std::collections::BTreeMap<String, Vec<platform::ImportedCookieSpec>> =
       std::collections::BTreeMap::new();
-    let mut dot_oauth_credentials: std::collections::BTreeMap<
+    let dot_oauth_credentials: std::collections::BTreeMap<
       String,
       crate::protocol_dot::DotOAuthCredentials,
     > = std::collections::BTreeMap::new();
+    let mut session_cookies: Vec<crate::sync_bundle::SessionCookieSnapshot> = Vec::new();
     let mut cookie_account_count = 0usize;
-    let profiles_root = {
-      let locked = self.inner.lock().await;
-      locked.app_data_dir.join("profiles")
-    };
+    let profiles_root = app_data_dir.join("profiles");
 
-    for acc in &accounts {
-      let Some(spec) = resolve_provider(&acc.provider_id) else {
-        continue;
-      };
-      if !spec.info.enabled {
-        continue;
-      }
-      let key_str = format!("{}:{}", acc.provider_id.as_str(), acc.uuid);
-      let mut cookie_specs: Vec<platform::ImportedCookieSpec> = Vec::new();
+    if sync_session_cookies {
+      for acc in &accounts {
+        if acc.auth_state != AuthState::Authenticated {
+          continue;
+        }
+        let Some(spec) = resolve_provider(&acc.provider_id) else {
+          continue;
+        };
+        if !spec.info.enabled {
+          continue;
+        }
+        let mut cookie_specs: Vec<platform::ImportedCookieSpec> = Vec::new();
+        let mut export_err: Option<String> = None;
 
-      #[cfg(target_os = "macos")]
-      {
-        let _ = app;
-        if let Ok(parsed_uuid) = Uuid::parse_str(&acc.uuid) {
-          if let Ok(list) = platform::read_macos_cookie_specs_for_hosts(
+        #[cfg(target_os = "macos")]
+        {
+          match Uuid::parse_str(&acc.uuid) {
+            Ok(parsed_uuid) => {
+              match platform::read_macos_cookie_specs_for_hosts(
+                app,
+                parsed_uuid,
+                spec.cookie_hosts(),
+              )
+              .await
+              {
+                Ok(list) => cookie_specs = list,
+                Err(err) => export_err = Some(err),
+              }
+            }
+            Err(_) => export_err = Some("invalid uuid".to_string()),
+          }
+        }
+
+        #[cfg(windows)]
+        {
+          let key = AccountKey {
+            provider_id: acc.provider_id.clone(),
+            uuid: acc.uuid.clone(),
+          };
+          match self
+            .read_windows_cookie_specs_for_hosts(app, &key, spec.cookie_hosts())
+            .await
+          {
+            Ok(list) => cookie_specs = list,
+            Err(err) => export_err = Some(err),
+          }
+        }
+
+        #[cfg(mobile)]
+        {
+          let urls = Self::collect_provider_cookie_urls(&spec)
+            .into_iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>();
+          match platform::mobile::export_profile_cookies(
             app,
-            parsed_uuid,
+            &acc.uuid,
             spec.cookie_hosts(),
+            urls,
           )
           .await
           {
-            cookie_specs = list;
+            Ok(list) => {
+              cookie_specs = list
+                .into_iter()
+                .map(|c| platform::ImportedCookieSpec {
+                  name: c.name,
+                  value: c.value,
+                  domain: c.domain,
+                  path: c.path,
+                  secure: c.secure,
+                  http_only: c.http_only,
+                  same_site: c.same_site,
+                  max_age_secs: c.max_age_secs,
+                })
+                .collect();
+            }
+            Err(err) => export_err = Some(err),
           }
         }
-      }
 
-      #[cfg(windows)]
-      {
-        let key = AccountKey {
-          provider_id: acc.provider_id.clone(),
-          uuid: acc.uuid.clone(),
+        #[cfg(not(any(target_os = "macos", windows, mobile)))]
+        {
+          let _ = (app, &spec);
+          export_err = Some("unsupported platform".to_string());
+        }
+
+        let dot_creds = if acc.provider_id.is_dot() {
+          crate::protocol_dot::load_oauth_credentials(&profiles_root.join(&acc.uuid))
+        } else {
+          None
         };
-        if let Ok(list) = self
-          .read_windows_cookie_specs_for_hosts(app, &key, spec.cookie_hosts())
-          .await
-        {
-          cookie_specs = list;
+        if cookie_specs.is_empty() && dot_creds.is_none() {
+          // Single-account export failure skips that account only; the
+          // reason is logged without any cookie values.
+          super::keepalive::append_auth_event_log(
+            &app_data_dir,
+            acc.provider_id.as_str(),
+            &acc.uuid,
+            "cookie_backup_skipped",
+            export_err.as_deref().unwrap_or("no cookies exported"),
+          );
+          continue;
         }
-      }
-
-      #[cfg(mobile)]
-      {
-        let urls = Self::collect_provider_cookie_urls(&spec)
-          .into_iter()
-          .map(|u| u.to_string())
-          .collect::<Vec<_>>();
-        if let Ok(list) = platform::mobile::export_profile_cookies(
-          app,
-          &acc.uuid,
-          spec.cookie_hosts(),
-          urls,
-        )
-        .await
-        {
-          cookie_specs = list
-            .into_iter()
-            .map(|c| platform::ImportedCookieSpec {
-              name: c.name,
-              value: c.value,
-              domain: c.domain,
-              path: c.path,
-              secure: c.secure,
-              http_only: c.http_only,
-              same_site: c.same_site,
-              max_age_secs: c.max_age_secs,
-            })
-            .collect();
-        }
-      }
-
-      #[cfg(not(any(target_os = "macos", windows, mobile)))]
-      {
-        let _ = (app, &spec);
-      }
-
-      let mut has_account_auth = false;
-      if !cookie_specs.is_empty() {
-        account_cookies.insert(key_str.clone(), cookie_specs);
-        has_account_auth = true;
-      }
-      if acc.provider_id.is_dot() {
-        let dot_profile_dir = profiles_root.join(&acc.uuid);
-        if let Some(creds) = crate::protocol_dot::load_oauth_credentials(&dot_profile_dir) {
-          dot_oauth_credentials.insert(key_str, creds);
-          has_account_auth = true;
-        }
-      }
-      if has_account_auth {
+        let cookies_json = if cookie_specs.is_empty() {
+          String::new()
+        } else {
+          platform::format_exported_cookies_json(&cookie_specs, (now_ms() / 1000) as i64)
+        };
+        session_cookies.push(crate::sync_bundle::SessionCookieSnapshot {
+          provider_id: acc.provider_id.as_str().to_string(),
+          uuid: acc.uuid.clone(),
+          exported_at_ms: now_ms(),
+          cookies_json,
+          dot_oauth_credentials: dot_creds,
+        });
         cookie_account_count += 1;
       }
     }
@@ -355,6 +478,7 @@ impl SessionManager {
       proxy_pools,
       provider_order,
       app_config,
+      session_cookies,
     };
     Ok((payload, cookie_account_count))
   }
@@ -515,19 +639,7 @@ impl SessionManager {
     let mut merged_mcp_servers = 0usize;
     let mut restored_app_config = false;
     let mut proxy_changed_keys: Vec<AccountKey> = Vec::new();
-    let mut pending_cookie_writes: Vec<(
-      AccountKey,
-      ProviderSpec,
-      String,
-      PathBuf,
-      Vec<platform::ImportedCookieSpec>,
-    )> = Vec::new();
-    let mut pending_dot_writes: Vec<(
-      AccountKey,
-      PathBuf,
-      crate::protocol_dot::DotOAuthCredentials,
-    )> = Vec::new();
-    let mut accepted_cookie_ts: HashMap<(ProviderId, String), u64> = HashMap::new();
+    let mut pending_cookie_received = 0usize;
 
     {
       let mut locked = self.inner.lock().await;
@@ -768,12 +880,7 @@ impl SessionManager {
           let accept_cookie = existing.auth_state != AuthState::Authenticated
             || incoming.auth_updated_at_ms > existing.auth_updated_at_ms
             || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0);
-          if accept_cookie {
-            accepted_cookie_ts.insert(
-              (incoming.provider_id.clone(), incoming.uuid.clone()),
-              incoming.auth_updated_at_ms,
-            );
-          }
+          let _ = accept_cookie;
           if !incoming.alias.trim().is_empty() {
             existing.alias = incoming.alias.clone();
             existing.auto_alias = incoming.auto_alias;
@@ -864,10 +971,6 @@ impl SessionManager {
           updated_accounts += 1;
         } else {
           let mut rec = incoming;
-          accepted_cookie_ts.insert(
-            (rec.provider_id.clone(), rec.uuid.clone()),
-            rec.auth_updated_at_ms,
-          );
           if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
             if pool_id_valid.is_some() {
               rec.proxy_pool_id = pool_id_valid;
@@ -1451,79 +1554,74 @@ impl SessionManager {
         }
       }
 
-      let app_data_dir = locked.app_data_dir.clone();
-      for acc in &locked.store.accounts {
-        if !accepted_cookie_ts.contains_key(&(acc.provider_id.clone(), acc.uuid.clone())) {
-          continue;
-        }
-        let key_str = format!("{}:{}", acc.provider_id.as_str(), acc.uuid);
-        if acc.provider_id.is_dot() {
-          if let Some(creds) = payload.dot_oauth_credentials.get(&key_str) {
-            pending_dot_writes.push((
-              AccountKey {
-                provider_id: acc.provider_id.clone(),
-                uuid: acc.uuid.clone(),
-              },
-              app_data_dir.join("profiles").join(&acc.uuid),
-              creds.clone(),
-            ));
+      // Session-cookie snapshots are never auto-applied on pull (cookie
+      // rotation on two devices kicks each other). Park them as pending
+      // restores for manual confirmation in account settings. Legacy
+      // account_cookies / dot_oauth_credentials from older bundles are
+      // converted to the same pending form.
+      {
+        let mut incoming_snapshots: Vec<crate::sync_bundle::SessionCookieSnapshot> =
+          payload.session_cookies.clone();
+        for (key_str, specs) in &payload.account_cookies {
+          if specs.is_empty() {
+            continue;
           }
+          let Some((pid, uuid)) = key_str.split_once(':') else {
+            continue;
+          };
+          incoming_snapshots.push(crate::sync_bundle::SessionCookieSnapshot {
+            provider_id: pid.to_string(),
+            uuid: uuid.to_string(),
+            exported_at_ms: payload.exported_at_ms,
+            cookies_json: platform::format_exported_cookies_json(
+              specs,
+              (payload.exported_at_ms / 1000) as i64,
+            ),
+            dot_oauth_credentials: payload.dot_oauth_credentials.get(key_str).cloned(),
+          });
         }
-        let Some(specs) = payload.account_cookies.get(&key_str) else {
-          continue;
-        };
-        if specs.is_empty() {
-          continue;
+        for (key_str, creds) in &payload.dot_oauth_credentials {
+          if payload.account_cookies.contains_key(key_str) {
+            continue;
+          }
+          let Some((pid, uuid)) = key_str.split_once(':') else {
+            continue;
+          };
+          incoming_snapshots.push(crate::sync_bundle::SessionCookieSnapshot {
+            provider_id: pid.to_string(),
+            uuid: uuid.to_string(),
+            exported_at_ms: payload.exported_at_ms,
+            cookies_json: String::new(),
+            dot_oauth_credentials: Some(creds.clone()),
+          });
         }
-        let Some(spec) = resolve_provider(&acc.provider_id) else {
-          continue;
-        };
-        if !spec.info.enabled {
-          continue;
-        }
-        let mut merged_specs = specs.clone();
-        if acc.provider_id.is_cue() {
-          let extracted_tok = specs
+        incoming_snapshots.retain(|snap| {
+          locked
+            .store
+            .accounts
             .iter()
-            .find(|c| {
-              c.name.trim().eq_ignore_ascii_case("cue_session_id") && !c.value.trim().is_empty()
-            })
-            .or_else(|| {
-              specs.iter().find(|c| {
-                c.name.trim().eq_ignore_ascii_case("session_id") && !c.value.trim().is_empty()
-              })
-            })
-            .map(|c| c.value.trim().to_string());
-          if let Some(tok) = extracted_tok {
-            for extra in crate::protocol_cue::build_cue_cookie_specs(&tok) {
-              let already_has = merged_specs.iter().any(|existing| {
-                existing.name == extra.name
-                  && existing.domain.eq_ignore_ascii_case(&extra.domain)
-                  && existing.path == extra.path
-              });
-              if !already_has {
-                merged_specs.push(extra);
-              }
-            }
+            .any(|a| a.provider_id.as_str() == snap.provider_id && a.uuid == snap.uuid)
+        });
+        if !incoming_snapshots.is_empty() {
+          pending_cookie_received = merge_pending_cookie_snapshots(
+            &mut locked.pending_cookie_snapshots,
+            incoming_snapshots,
+          );
+          let saved = save_pending_cookie_snapshots(
+            &locked.app_data_dir.clone(),
+            &locked.store.settings.webdav.sync_passphrase.clone(),
+            &locked.pending_cookie_snapshots.clone(),
+          );
+          if !saved {
+            super::keepalive::append_auth_event_log(
+              &locked.app_data_dir.clone(),
+              "sync",
+              "-",
+              "cookie_snapshot_memory_only",
+              "no usable sync passphrase; pending snapshots kept in memory only",
+            );
           }
         }
-        let key = AccountKey {
-          provider_id: acc.provider_id.clone(),
-          uuid: acc.uuid.clone(),
-        };
-        let effective_proxy_raw = Self::resolve_account_effective_proxy(&locked.store, &acc)
-          .ok()
-          .flatten()
-          .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy(&u).ok().or(Some(u)))
-          .map(|u| u.to_string())
-          .unwrap_or_default();
-        pending_cookie_writes.push((
-          key,
-          spec,
-          effective_proxy_raw,
-          app_data_dir.join("profiles").join(&acc.uuid),
-          merged_specs,
-        ));
       }
 
       for key in &proxy_changed_keys {
@@ -1560,61 +1658,11 @@ impl SessionManager {
       None
     };
 
-    let mut skipped_cookie_accounts = 0usize;
-    let mut first_cookie_err: Option<String> = None;
-    let mut refreshed_keys: Vec<AccountKey> = Vec::new();
-
-    let mut cookie_ok_keys: HashSet<AccountKey> = HashSet::new();
-
-    for (key, spec, proxy_raw, profile_dir, specs) in pending_cookie_writes {
-      let Ok(url) = Url::parse(&spec.info.entry_url) else {
-        skipped_cookie_accounts += 1;
-        continue;
-      };
-      let clear_hosts = spec.cookie_hosts();
-      match self
-        .write_imported_cookies_to_store(app, &key, &url, &proxy_raw, &profile_dir, &specs, &clear_hosts)
-        .await
-      {
-        Ok(_) => {
-          cookie_ok_keys.insert(key.clone());
-          if !refreshed_keys.contains(&key) {
-            refreshed_keys.push(key);
-          }
-        }
-        Err(err) => {
-          eprintln!(
-            "[sync-cookie-import] failed {:?} {}: {}",
-            key.provider_id, key.uuid, err
-          );
-          if first_cookie_err.is_none() {
-            first_cookie_err = Some(err);
-          }
-          skipped_cookie_accounts += 1;
-        }
-      }
-    }
-
-    for (key, profile_dir, creds) in pending_dot_writes {
-      match crate::protocol_dot::save_oauth_credentials(&profile_dir, &creds) {
-        Ok(_) => {
-          cookie_ok_keys.insert(key.clone());
-          if !refreshed_keys.contains(&key) {
-            refreshed_keys.push(key);
-          }
-        }
-        Err(err) => {
-          eprintln!("[sync-dot-oauth-import] failed {}: {}", key.uuid, err);
-          if first_cookie_err.is_none() {
-            first_cookie_err = Some(err);
-          }
-          if !cookie_ok_keys.contains(&key) {
-            skipped_cookie_accounts += 1;
-          }
-        }
-      }
-    }
-    let imported_cookie_accounts = cookie_ok_keys.len();
+    // No cookie writes happen here anymore: received snapshots wait for
+    // manual restore (apply_account_cookie_snapshot).
+    let imported_cookie_accounts = 0usize;
+    let skipped_cookie_accounts = 0usize;
+    let refreshed_keys: Vec<AccountKey> = Vec::new();
 
     let snap = {
       let mut locked = self.inner.lock().await;
@@ -1643,11 +1691,6 @@ impl SessionManager {
           } else {
             AuthState::Unknown
           };
-          if let Some(&ts) = accepted_cookie_ts.get(&(key.provider_id.clone(), key.uuid.clone())) {
-            if ts > target.auth_updated_at_ms {
-              target.auth_updated_at_ms = ts;
-            }
-          }
           target.cookie_expires_at_ms = None;
           target.cookie_session_only = false;
         }
@@ -1667,9 +1710,15 @@ impl SessionManager {
       }
       locked.persist_metadata()?;
       let mut notice = format!(
-        "同步完成：新增 {} 个账号，更新 {} 个账号，写入 {} 个账号登录态",
-        added_accounts, updated_accounts, imported_cookie_accounts
+        "同步完成：新增 {} 个账号，更新 {} 个账号",
+        added_accounts, updated_accounts
       );
+      if pending_cookie_received > 0 {
+        notice.push_str(&format!(
+          "，收到 {} 个登录态备份（需在账号设置中手动恢复）",
+          pending_cookie_received
+        ));
+      }
       if restored_app_config {
         notice.push_str("，已恢复全量配置（大脑 / MCP / 网关 / 偏好）");
       }
@@ -1678,13 +1727,6 @@ impl SessionManager {
       }
       if let Some(error) = proxy_sync_error {
         notice.push_str(&format!("，代理池启动失败（{error}）"));
-      }
-      if skipped_cookie_accounts > 0 {
-        let reason = first_cookie_err.unwrap_or_else(|| "未知错误".to_string());
-        notice.push_str(&format!(
-          "，{} 个账号登录态写入失败（{}）",
-          skipped_cookie_accounts, reason
-        ));
       }
       locked.notice = Some(notice);
       Self::snapshot_from_locked(&locked)
@@ -1780,8 +1822,155 @@ impl SessionManager {
         merged_proxy_pools,
         merged_mcp_servers,
         restored_app_config,
+        pending_cookie_snapshots: pending_cookie_received,
       },
     })
+  }
+
+  async fn ensure_cookie_backup_passphrase_if_enabled(
+    &self,
+    passphrase: &str,
+  ) -> Result<(), String> {
+    let enabled = {
+      let locked = self.inner.lock().await;
+      locked.store.settings.webdav.sync_session_cookies
+    };
+    if enabled {
+      ensure_cookie_sync_passphrase(passphrase)?;
+    }
+    Ok(())
+  }
+
+  /// Manually restore a parked session-cookie snapshot for one account.
+  /// Imports cookies, saves Dot credentials if present, then probes the
+  /// account status to verify. Success removes the pending snapshot.
+  pub async fn apply_account_cookie_snapshot(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let (snapshot, app_data_dir) = {
+      let locked = self.inner.lock().await;
+      let snap = locked
+        .pending_cookie_snapshots
+        .iter()
+        .find(|s| s.provider_id == provider_id.as_str() && s.uuid == uuid)
+        .cloned()
+        .ok_or_else(|| "没有待恢复的登录态备份".to_string())?;
+      (snap, locked.app_data_dir.clone())
+    };
+
+    let mut restore_result: Result<(), String> = Ok(());
+    if !snapshot.cookies_json.trim().is_empty() {
+      if let Err(err) = self
+        .import_account_cookies(app, provider_id.as_str(), &uuid, &snapshot.cookies_json)
+        .await
+      {
+        restore_result = Err(err);
+      }
+    }
+    if restore_result.is_ok() {
+      if let Some(creds) = &snapshot.dot_oauth_credentials {
+        let profile_dir = app_data_dir.join("profiles").join(&uuid);
+        if let Err(err) = crate::protocol_dot::save_oauth_credentials(&profile_dir, creds) {
+          restore_result = Err(err);
+        }
+      }
+    }
+
+    match restore_result {
+      Ok(()) => {
+        super::keepalive::append_auth_event_log(
+          &app_data_dir,
+          provider_id.as_str(),
+          &uuid,
+          "cookie_restored",
+          "manual restore from sync backup",
+        );
+        {
+          let mut locked = self.inner.lock().await;
+          locked
+            .pending_cookie_snapshots
+            .retain(|s| !(s.provider_id == provider_id.as_str() && s.uuid == uuid));
+          let _ = save_pending_cookie_snapshots(
+            &locked.app_data_dir.clone(),
+            &locked.store.settings.webdav.sync_passphrase.clone(),
+            &locked.pending_cookie_snapshots.clone(),
+          );
+          if let Some(acc) = locked
+            .store
+            .accounts
+            .iter_mut()
+            .find(|a| a.provider_id == provider_id && a.uuid == uuid)
+          {
+            acc.last_auth_event = "cookie_restored".to_string();
+          }
+          locked.notice = Some("已恢复同步备份的登录态，正在验证".to_string());
+        }
+        // Probe to verify the restored session actually works.
+        let key = AccountKey {
+          provider_id: provider_id.clone(),
+          uuid: uuid.clone(),
+        };
+        if provider_id.is_cue() {
+          let _ = self.refresh_cue_account_status(app, &uuid).await;
+        } else if provider_id.is_xiaodou()
+          || provider_id.is_dot()
+          || provider_id.is_gemini()
+          || provider_id.is_hark()
+          || provider_id.is_muse()
+        {
+          let _ = self
+            .refresh_lightweight_account_status(app, key, false)
+            .await;
+        }
+        let snap = self.get_snapshot().await;
+        self.emit_snapshot(app, &snap);
+        Ok(snap)
+      }
+      Err(err) => {
+        super::keepalive::append_auth_event_log(
+          &app_data_dir,
+          provider_id.as_str(),
+          &uuid,
+          "cookie_restore_failed",
+          &err,
+        );
+        Err(format!("恢复登录态备份失败：{err}"))
+      }
+    }
+  }
+
+  pub async fn discard_account_cookie_snapshot(
+    &self,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let before = locked.pending_cookie_snapshots.len();
+      locked
+        .pending_cookie_snapshots
+        .retain(|s| !(s.provider_id == provider_id.as_str() && s.uuid == uuid));
+      if locked.pending_cookie_snapshots.len() == before {
+        return Err("没有待恢复的登录态备份".to_string());
+      }
+      let _ = save_pending_cookie_snapshots(
+        &locked.app_data_dir.clone(),
+        &locked.store.settings.webdav.sync_passphrase.clone(),
+        &locked.pending_cookie_snapshots.clone(),
+      );
+      locked.notice = Some("已丢弃该账号的登录态备份".to_string());
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
   }
 
   pub async fn export_sync_bundle(
@@ -1792,6 +1981,9 @@ impl SessionManager {
     account_keys: Option<Vec<String>>,
     include_full_config: bool,
   ) -> Result<crate::sync_bundle::ExportSyncBundleResponse, String> {
+    self
+      .ensure_cookie_backup_passphrase_if_enabled(&passphrase)
+      .await?;
     let (payload, cookie_account_count) = self
       .build_sync_bundle_payload(
         app,
@@ -1799,6 +1991,7 @@ impl SessionManager {
         account_keys.as_deref(),
         true,
         include_full_config,
+        true,
       )
       .await?;
     let account_count = payload.accounts.len();
@@ -1887,6 +2080,7 @@ impl SessionManager {
         account_keys.as_deref(),
         false,
         include_full_config,
+        false,
       )
       .await?;
     let account_count = payload.accounts.len();
@@ -1934,6 +2128,7 @@ impl SessionManager {
         account_keys.as_deref(),
         false,
         include_full_config,
+        false,
       )
       .await?;
     let account_count = payload.accounts.len();
@@ -2111,6 +2306,9 @@ impl SessionManager {
   ) -> Result<crate::sync_bundle::CloudSyncPushResult, String> {
     crate::sync_bundle::validate_cloud_sync_request_config(&cfg, false)?;
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
+    self
+      .ensure_cookie_backup_passphrase_if_enabled(&passphrase)
+      .await?;
     let _guard = self.webdav_sync_lock.lock().await;
     if cfg.provider == CloudSyncProvider::SelfHosted {
       self
@@ -2125,6 +2323,7 @@ impl SessionManager {
         account_keys.as_deref(),
         false,
         include_full_config,
+        true,
       )
       .await?;
     let exported_at = payload.exported_at_ms;
@@ -2197,7 +2396,11 @@ impl SessionManager {
     auto_push_interval_mins: u16,
     auto_include_proxy: bool,
     auto_include_full_config: Option<bool>,
+    sync_session_cookies: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
+    if sync_session_cookies == Some(true) {
+      ensure_cookie_sync_passphrase(sync_passphrase)?;
+    }
     let official_acct = {
       let locked = self.inner.lock().await;
       let acct = &locked.store.cloud_account;
@@ -2255,6 +2458,15 @@ impl SessionManager {
       if let Some(full) = auto_include_full_config {
         next.auto_include_full_config = full;
       }
+      if let Some(enabled) = sync_session_cookies {
+        next.sync_session_cookies = enabled;
+      }
+      if next.sync_session_cookies {
+        // Guard against later passphrase shortening via other paths.
+        if ensure_cookie_sync_passphrase(&next.sync_passphrase).is_err() {
+          next.sync_session_cookies = false;
+        }
+      }
       next.sync_realtime_enabled = cfg.sync_realtime_enabled;
       if (previous.provider == CloudSyncProvider::SelfHosted
         && next.provider != CloudSyncProvider::SelfHosted)
@@ -2270,6 +2482,13 @@ impl SessionManager {
         "自动同步已关闭".to_string()
       };
       locked.store.settings.webdav = next.clone();
+      if !locked.pending_cookie_snapshots.is_empty() {
+        let _ = save_pending_cookie_snapshots(
+          &locked.app_data_dir.clone(),
+          &next.sync_passphrase.clone(),
+          &locked.pending_cookie_snapshots.clone(),
+        );
+      }
       if let Err(err) = locked.persist_metadata() {
         locked.store.settings.webdav = previous;
         return Err(err);
@@ -2350,6 +2569,7 @@ impl SessionManager {
         payload.auto_pull_on_resume,
         payload.auto_push_interval_mins,
         payload.auto_include_proxy,
+        None,
         None,
       )
       .await?;
@@ -2524,6 +2744,7 @@ impl SessionManager {
         auto_push_interval_mins,
         auto_include_proxy,
         auto_include_full_config,
+        None,
       )
       .await
   }
@@ -2709,10 +2930,10 @@ impl SessionManager {
             Some(now_ms()),
             Some(remote_ts),
             format!(
-              "{prefix}已自动合并（新增 {} / 更新 {} 账号 / 同步 {} 登录态）",
+              "{prefix}已自动合并（新增 {} / 更新 {} 账号 / 待恢复登录态备份 {}）",
               res.summary.added_accounts,
               res.summary.updated_accounts,
-              res.summary.imported_cookie_accounts
+              res.summary.pending_cookie_snapshots
             ),
             None,
           )
@@ -2895,6 +3116,7 @@ impl SessionManager {
         None,
         false,
         cfg.auto_include_full_config,
+        cfg.sync_session_cookies && cfg.sync_passphrase.trim().chars().count() >= 8,
       )
       .await
     {
