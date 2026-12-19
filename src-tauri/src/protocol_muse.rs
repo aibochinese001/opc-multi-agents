@@ -221,6 +221,7 @@ pub struct MuseAccountStatus {
 #[derive(Debug, Clone)]
 pub struct MuseGatewayCreds {
   pub vm_id: String,
+  pub vm_name: String,
   pub gateway_url: String,
   pub auth_token: String,
   pub notary_token: Option<String>,
@@ -992,8 +993,17 @@ pub async fn fetch_gateway_creds(
       diag.status = status.to_string();
       let gw = lease_field(payload, &["gatewayUrl", "gateway_url", "gateway", "gatewayAddress"]);
       let vm_name = lease_field(payload, &["vmName", "vm_name"]);
-      let vm_id = lease_field(payload, &["vmId", "vm_id", "id"]);
-      let vm_id = if vm_id.is_empty() { vm_name } else { vm_id };
+      // Prefer the explicit VM id, then the VM name; a generic "id" field
+      // may be a lease-record id the gateway does not recognise as vm_id
+      // (WS handshake then fails 401), so it is only a last resort.
+      let vm_id = lease_field(payload, &["vmId", "vm_id"]);
+      let vm_id = if !vm_id.is_empty() {
+        vm_id
+      } else if !vm_name.is_empty() {
+        vm_name
+      } else {
+        lease_field(payload, &["id"])
+      };
       let kind = lease_status_kind(&status.to_ascii_lowercase());
       // Never treat as assigned without a gateway address and an identity.
       if kind == "ready" && !gw.is_empty() && !vm_id.is_empty() {
@@ -1116,6 +1126,7 @@ pub async fn fetch_gateway_creds(
 
   ProtocolOutcome::Ok(MuseGatewayCreds {
     vm_id,
+    vm_name,
     gateway_url,
     auth_token,
     notary_token,
@@ -2553,6 +2564,25 @@ async fn upload_muse_attachments(
   Ok(items)
 }
 
+/// Drop the cached gateway creds for this account only (e.g. after the
+/// gateway rejected the token with 401), so the next attempt re-leases
+/// instead of reusing a bad token.
+fn evict_cached_muse_creds(cookie_header: &str, proxy_url: Option<&url::Url>) {
+  let key = muse_creds_cache_key(cookie_header, proxy_url);
+  if let Some(cache) = MUSE_CREDS_CACHE.get() {
+    if let Ok(mut guard) = cache.lock() {
+      guard.remove(&key);
+    }
+  }
+}
+
+fn muse_ws_http_status(err: &tokio_tungstenite::tungstenite::Error) -> Option<u16> {
+  match err {
+    tokio_tungstenite::tungstenite::Error::Http(resp) => Some(resp.status().as_u16()),
+    _ => None,
+  }
+}
+
 async fn connect_muse_noise(
   client: &reqwest::Client,
   proxy_url: Option<&url::Url>,
@@ -2560,6 +2590,10 @@ async fn connect_muse_noise(
 ) -> ProtocolOutcome<MuseNoiseConn> {
   let mut connected_ws = None;
   let mut last_ws_err = None;
+  // Set when a freshly leased token (attempt > 0 forces a refresh) is
+  // still rejected with 401/403: the account authorisation itself is
+  // stale, so surface NeedsAuth instead of a generic failure.
+  let mut fresh_auth_rejected: Option<(u16, String, bool)> = None;
   for attempt in 0..3 {
     if attempt > 0 {
       tokio::time::sleep(Duration::from_millis(800)).await;
@@ -2572,11 +2606,12 @@ async fn connect_muse_noise(
     };
 
     let request_id = Uuid::new_v4().hyphenated().to_string();
-    let mut ws_url = if attempt == 0 {
-      resolve_noise_ws_url(&creds.gateway_url)
-    } else {
-      url::Url::parse(DEFAULT_MUSE_NOISE_WS).unwrap()
-    };
+    // Always connect to this account's own gateway: the auth token is
+    // bound to its VM/gateway, so retrying against the default gateway
+    // (the old behaviour) is guaranteed to fail 401 for accounts whose
+    // VM lives elsewhere. resolve_noise_ws_url already falls back to
+    // the default when gateway_url is not a public gateway host.
+    let mut ws_url = resolve_noise_ws_url(&creds.gateway_url);
     let Some(ws_host) = ws_url.host_str().map(ToString::to_string) else {
       last_ws_err = Some("Muse 网关地址缺少主机名".to_string());
       continue;
@@ -2612,15 +2647,40 @@ async fn connect_muse_noise(
         break;
       }
       Ok(Err(e)) => {
-        last_ws_err = Some(format!("Muse Noise WS 连接失败: {e}"));
+        let code = muse_ws_http_status(&e);
+        if matches!(code, Some(401) | Some(403)) {
+          // Bad/stale token: never reuse these creds again.
+          evict_cached_muse_creds(cookie_header, proxy_url);
+          if attempt > 0 {
+            fresh_auth_rejected = Some((
+              code.unwrap_or(401),
+              ws_host.clone(),
+              creds.notary_token.is_none(),
+            ));
+          }
+        }
+        last_ws_err = Some(format!(
+          "Muse Noise WS 连接失败（网关 {ws_host}，第 {} 次尝试{}）: {e}",
+          attempt + 1,
+          code.map(|c| format!("，HTTP {c}")).unwrap_or_default()
+        ));
       }
       Err(_) => {
-        last_ws_err = Some("Muse Noise WS 连接超时".to_string());
+        last_ws_err = Some(format!(
+          "Muse Noise WS 连接超时（网关 {ws_host}，第 {} 次尝试）",
+          attempt + 1
+        ));
       }
     }
   }
 
   let Some(mut ws) = connected_ws else {
+    if let Some((code, host, notary_missing)) = fresh_auth_rejected {
+      return ProtocolOutcome::NeedsAuth(format!(
+        "Muse 网关授权失效（HTTP {code}，网关 {host}{}），请重新登录该账号",
+        if notary_missing { "，notary 令牌缺失" } else { "" }
+      ));
+    }
     return ProtocolOutcome::FallbackWebView(
       last_ws_err.unwrap_or_else(|| "Muse Noise WS 连接失败".to_string()),
     );
