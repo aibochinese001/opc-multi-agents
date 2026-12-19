@@ -17,6 +17,9 @@ abstract class BuildSingBox @Inject constructor(
     @get:Input
     abstract val ndkHome: Property<String>
 
+    @get:Input
+    abstract val androidAbis: Property<String>
+
     @get:OutputDirectory
     abstract val outputDirectory: DirectoryProperty
 
@@ -25,6 +28,7 @@ abstract class BuildSingBox @Inject constructor(
         execOperations.exec {
             commandLine("bash", sourceDirectory.file("build.sh").get().asFile, "android", outputDirectory.get().asFile)
             if (ndkHome.get().isNotEmpty()) environment("NDK_HOME", ndkHome.get())
+            if (androidAbis.get().isNotEmpty()) environment("SINGBOX_ANDROID_ABIS", androidAbis.get())
         }
     }
 }
@@ -35,6 +39,7 @@ android {
 
     defaultConfig {
         minSdk = 24
+        consumerProguardFiles("consumer-rules.pro")
     }
 
     compileOptions {
@@ -50,6 +55,7 @@ androidComponents.onVariants { variant ->
         ndkHome.set(providers.environmentVariable("NDK_HOME").orElse(
             providers.environmentVariable("ANDROID_NDK_HOME"),
         ).orElse(providers.environmentVariable("ANDROID_NDK_ROOT")).orElse(""))
+        androidAbis.set(providers.environmentVariable("SINGBOX_ANDROID_ABIS").orElse(""))
     }
     variant.sources.jniLibs?.addGeneratedSourceDirectory(task, BuildSingBox::outputDirectory)
 }

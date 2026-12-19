@@ -1,0 +1,3 @@
+-keep class org.chromium.support_lib_boundary.** { *; }
+-keep class androidx.webkit.** { *; }
+-keep class com.ldjx.accountmanager.** { *; }
