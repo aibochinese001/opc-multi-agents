@@ -443,6 +443,11 @@ export interface AccountRecord {
   cookieExpiresAtMs: number | null;
   cookieSessionOnly: boolean;
   lightweightChat?: boolean;
+  /** Keepalive health ledger (backend-maintained, may be absent on old snapshots). */
+  lastSessionVerifiedAtMs?: number;
+  lastAuthEvent?: string;
+  keepalivePinned?: boolean;
+  lastEgressIp?: string;
   cueAgents?: CueAgentProfile[];
   activeCueAgentUid?: string | null;
 }

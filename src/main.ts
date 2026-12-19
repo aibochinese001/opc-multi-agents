@@ -258,6 +258,7 @@ type AccountDraft = {
   proxyTestResult?: ProxyTestResult | null;
   confirmClear?: boolean;
   lightweightChat?: boolean;
+  keepalivePinned?: boolean;
   /** 自定义头像草稿：undefined=不变，""=清除，data URL=新头像（保存才落库） */
   customAvatarDraft?: string;
 };
@@ -4620,6 +4621,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
             <div class="wx-chat-top">
               <span class="wx-chat-name" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
+              ${renderSessionExpiryBadgeHtml(acc)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
@@ -4853,6 +4855,7 @@ function renderDesktopContactsTab(
                                 <div class="wx-contact-meta">
                                   <div class="wx-contact-name-row">
                                     <span class="wx-contact-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                                    ${renderSessionExpiryBadgeHtml(acc)}
                                   </div>
                                   <div class="wx-contact-sub ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(subParts.join(" · ") || t("点击打开会话"))}</div>
                                   ${renderSidebarQuotaStrip(acc, sidebarQuota)}
@@ -5298,6 +5301,9 @@ function renderDesktopDetailDrawer(
           <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
           <div class="wx-drawer-kv"><span>${tHtml("账号状态")}</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}" title="${escapeHtml(`${presence.label}${presence.resetText ? ` (${presence.resetText})` : ""}`)}">${escapeHtml(presence.label)}${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}</strong></div>
           ${cookieExp ? `<div class="wx-drawer-kv"><span>Cookie</span><strong class="${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "text-warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">${escapeHtml(cookieExp.shortText)}</strong></div>` : ""}
+          <div class="wx-drawer-kv"><span>${tHtml("上次验证")}</span><strong>${escapeHtml(acc.lastSessionVerifiedAtMs && acc.lastSessionVerifiedAtMs > 0 ? formatLocalDateTime(acc.lastSessionVerifiedAtMs) : t("未验证"))}</strong></div>
+          <div class="wx-drawer-kv"><span>${tHtml("最近事件")}</span><strong>${escapeHtml(authEventLabel(acc.lastAuthEvent))}</strong></div>
+          ${acc.lastEgressIp ? `<div class="wx-drawer-kv"><span>${tHtml("出口 IP")}</span><strong>${escapeHtml(acc.lastEgressIp)}</strong></div>` : ""}
         </div>
 
         ${
@@ -6482,6 +6488,55 @@ function formatCookieExpiry(acc: AccountRecord): CookieExpiryDisplay | null {
   }
 
   return null;
+}
+
+/** Expiry warning badge for account rows: amber within 7 days, red within
+ * 1 day or already expired. Clicking bubbles to the row handler, which
+ * opens the account page so the provider can rotate/renew the session. */
+function renderSessionExpiryBadgeHtml(acc: AccountRecord): string {
+  const info = formatCookieExpiry(acc);
+  if (!info || (info.tone !== "warn" && info.tone !== "critical" && info.tone !== "expired")) {
+    return "";
+  }
+  const label = info.tone === "expired" ? t("登录已过期") : t("登录即将到期");
+  return `<button class="session-expiry-badge ${info.tone}" data-provider-id="${escapeHtml(acc.providerId)}" data-session-expiry-uuid="${escapeHtml(acc.uuid)}" title="${escapeHtml(info.detailText)} · ${tHtml("点击打开账号页续期")}" type="button">${escapeHtml(label)}</button>`;
+}
+
+function authEventLabel(event: string | undefined): string {
+  const raw = (event ?? "").trim();
+  switch (raw) {
+    case "":
+      return t("暂无记录");
+    case "verified":
+      return t("已验证");
+    case "logged_out":
+      return t("已掉线");
+    case "egress_ip_changed":
+      return t("出口 IP 变化");
+    default:
+      return raw;
+  }
+}
+
+function renderAccountHealthHtml(acc: AccountRecord): string {
+  const verifiedText =
+    acc.lastSessionVerifiedAtMs && acc.lastSessionVerifiedAtMs > 0
+      ? formatLocalDateTime(acc.lastSessionVerifiedAtMs)
+      : t("未验证");
+  const cookieInfo = formatCookieExpiry(acc);
+  const cookieText = cookieInfo
+    ? cookieInfo.detailText
+    : typeof acc.cookieExpiresAtMs === "number"
+      ? formatLocalDateTime(acc.cookieExpiresAtMs)
+      : t("未知");
+  return `<div class="account-health-box">
+    <div class="account-health-title">${tHtml("登录健康")}</div>
+    <div class="account-health-row"><span>${tHtml("上次验证")}</span><strong>${escapeHtml(verifiedText)}</strong></div>
+    <div class="account-health-row"><span>${tHtml("Cookie 到期")}</span><strong>${escapeHtml(cookieText)}</strong></div>
+    <div class="account-health-row"><span>${tHtml("最近事件")}</span><strong>${escapeHtml(authEventLabel(acc.lastAuthEvent))}</strong></div>
+    ${acc.lastEgressIp ? `<div class="account-health-row"><span>${tHtml("出口 IP")}</span><strong>${escapeHtml(acc.lastEgressIp)}</strong></div>` : ""}
+    ${acc.keepalivePinned ? `<div class="account-health-row"><span>${tHtml("保活优先")}</span><strong>${tHtml("已开启")}</strong></div>` : ""}
+  </div>`;
 }
 
 function renderQuotaDetailPanel(
@@ -7989,6 +8044,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <span>${tHtml("原生轻量单聊模式（直接用协议卡片对话并释放右侧 WebView 内存；遇到授权确认或复杂网页操作时可随时切回网页端）")}</span>
             </label>
           ` : ""}
+          ${!creating && currentAcc ? `
+            <label class="modal-check-row">
+              <input id="modal-keepalive-toggle" class="setting-checkbox" type="checkbox" ${modal.keepalivePinned ? "checked" : ""} ${saving ? "disabled" : ""} />
+              <span>${tHtml("保活优先（钉住后不被空闲回收/冻结，适合重要账号）")}</span>
+            </label>
+            ${renderAccountHealthHtml(currentAcc)}
+          ` : ""}
           ${cookieInfo ? `<div class="cookie-detail-box ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.detailText)}</span></div>` : ""}
           ${isBatch ? `
             <div class="cookie-import-section">
@@ -9113,6 +9175,8 @@ function renderAccountRowHtml(
             ${shortcutHint}
             ${timezoneBadgeHtml}
             ${alertBadgeHtml}
+            ${acc.keepalivePinned ? `<span class="proxy-badge keepalive-pill" title="${tHtml("已开启保活优先（不被空闲回收/冻结）")}">${tHtml("保活")}</span>` : ""}
+            ${renderSessionExpiryBadgeHtml(acc)}
           </div>
           ${showManualAliasHint ? `<div class="alias-manual-hint"><span>${tHtml("未获取到邮箱")}</span><button class="inline-rename-link" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("手动改名")}</button></div>` : ""}
           ${compactSubHtml}
@@ -9348,6 +9412,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             <div class="wx-chat-top">
               <span class="wx-chat-name" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
+              ${renderSessionExpiryBadgeHtml(acc)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
@@ -19005,6 +19070,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           timezoneDraft: acc.timezone ?? "",
           cookieDraft: "",
           lightweightChat: Boolean(acc.lightweightChat),
+          keepalivePinned: Boolean(acc.keepalivePinned),
         });
       }
     });
@@ -20073,6 +20139,13 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       modal.lightweightChat = (ev.target as HTMLInputElement).checked;
     });
 
+  document
+    .querySelector<HTMLInputElement>("#modal-keepalive-toggle")
+    ?.addEventListener("change", (ev) => {
+      if (modal.kind !== "rename") return;
+      modal.keepalivePinned = (ev.target as HTMLInputElement).checked;
+    });
+
   
 
   
@@ -20499,6 +20572,17 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
             enabled: Boolean(currentModal.lightweightChat),
           });
         }
+        if (
+          saved &&
+          currentModal.kind === "rename" &&
+          Boolean(currentModal.keepalivePinned) !== Boolean(currentModal.account.keepalivePinned)
+        ) {
+          saved = await callCommand("set_account_keepalive_pinned", {
+            providerId: currentModal.account.providerId,
+            uuid: currentModal.account.uuid,
+            enabled: Boolean(currentModal.keepalivePinned),
+          });
+        }
         if (saved && currentModal.kind === "rename" && rawCookies) {
           saved = await callCommand("import_account_cookies", {
             providerId: currentModal.account.providerId,
@@ -20890,6 +20974,9 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
       a.customAvatarUrl,
       a.cookieExpiresAtMs,
       a.cookieSessionOnly,
+      a.keepalivePinned,
+      a.lastSessionVerifiedAtMs,
+      a.lastAuthEvent,
     ]),
     accountErrors: s.accountErrors,
     externalAgents: (s.externalAgents ?? []).map((e) => [
