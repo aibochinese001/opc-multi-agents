@@ -1409,14 +1409,13 @@ impl SessionManager {
     }
 
     let mut tasks = Vec::with_capacity(unique_proxies.len());
-    #[cfg(mobile)]
+    // Perf: cap concurrent proxy health probes on desktop too (was mobile-only);
+    // each probe is a fresh TLS handshake, unbounded fan-out stalls startup.
     let health_limit = Arc::new(tokio::sync::Semaphore::new(8));
     for proxy in unique_proxies {
       let target = entry_url.clone();
-      #[cfg(mobile)]
       let health_limit = Arc::clone(&health_limit);
       tasks.push(tokio::spawn(async move {
-        #[cfg(mobile)]
         let _permit = health_limit.acquire_owned().await;
         let res = match platform::test_account_proxy(&target, &proxy).await {
           Ok(r) => (r.ok, Some(r.latency_ms), r.message),

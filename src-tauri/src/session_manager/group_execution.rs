@@ -323,14 +323,86 @@ impl SessionManager {
     let gid_prog = group_id.to_string();
     let mid_prog = msg_id.to_string();
     let fwd_handle = tauri::async_runtime::spawn(async move {
-      while let Some(partial) = prog_rx.recv().await {
+      // Perf (desktop only; mobile forwards every partial immediately,
+      // exactly as before): coalesce streaming partials to one state
+      // update per 120ms (same throttle direct chat already had). Each
+      // member runs its own forwarder, so members throttle independently.
+      // The latest text is always flushed on the timer and once more when
+      // the channel closes, before the caller writes the final state, so
+      // nothing is lost or reordered.
+      const THROTTLE_STREAMING: bool = cfg!(desktop);
+      let mut last_emit = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+      let mut latest_text: Option<String> = None;
+      loop {
+        let throttle_wait = std::time::Duration::from_millis(120)
+          .saturating_sub(last_emit.elapsed());
+        tokio::select! {
+          partial = prog_rx.recv() => {
+            match partial {
+              Some(partial) => {
+                if !THROTTLE_STREAMING {
+                  let _ = mgr_prog
+                    .update_group_message_state(
+                      &app_prog,
+                      &gid_prog,
+                      &mid_prog,
+                      GroupReplyStatus::Streaming,
+                      Some(partial),
+                      None,
+                      false,
+                    )
+                    .await;
+                  continue;
+                }
+                latest_text = Some(partial);
+                if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                  if let Some(txt) = latest_text.take() {
+                    last_emit = std::time::Instant::now();
+                    let _ = mgr_prog
+                      .update_group_message_state(
+                        &app_prog,
+                        &gid_prog,
+                        &mid_prog,
+                        GroupReplyStatus::Streaming,
+                        Some(txt),
+                        None,
+                        false,
+                      )
+                      .await;
+                  }
+                }
+              }
+              None => break,
+            }
+          }
+          _ = tokio::time::sleep(throttle_wait), if latest_text.is_some() => {
+            if let Some(txt) = latest_text.take() {
+              last_emit = std::time::Instant::now();
+              let _ = mgr_prog
+                .update_group_message_state(
+                  &app_prog,
+                  &gid_prog,
+                  &mid_prog,
+                  GroupReplyStatus::Streaming,
+                  Some(txt),
+                  None,
+                  false,
+                )
+                .await;
+            }
+          }
+        }
+      }
+      if let Some(txt) = latest_text {
         let _ = mgr_prog
           .update_group_message_state(
             &app_prog,
             &gid_prog,
             &mid_prog,
             GroupReplyStatus::Streaming,
-            Some(partial),
+            Some(txt),
             None,
             false,
           )
@@ -1315,14 +1387,86 @@ impl SessionManager {
     let gid_prog = group_id.to_string();
     let mid_prog = msg_id.to_string();
     let fwd_handle = tauri::async_runtime::spawn(async move {
-      while let Some(partial) = prog_rx.recv().await {
+      // Perf (desktop only; mobile forwards every partial immediately,
+      // exactly as before): coalesce streaming partials to one state
+      // update per 120ms (same throttle direct chat already had). Each
+      // member runs its own forwarder, so members throttle independently.
+      // The latest text is always flushed on the timer and once more when
+      // the channel closes, before the caller writes the final state, so
+      // nothing is lost or reordered.
+      const THROTTLE_STREAMING: bool = cfg!(desktop);
+      let mut last_emit = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+      let mut latest_text: Option<String> = None;
+      loop {
+        let throttle_wait = std::time::Duration::from_millis(120)
+          .saturating_sub(last_emit.elapsed());
+        tokio::select! {
+          partial = prog_rx.recv() => {
+            match partial {
+              Some(partial) => {
+                if !THROTTLE_STREAMING {
+                  let _ = mgr_prog
+                    .update_group_message_state(
+                      &app_prog,
+                      &gid_prog,
+                      &mid_prog,
+                      GroupReplyStatus::Streaming,
+                      Some(partial),
+                      None,
+                      false,
+                    )
+                    .await;
+                  continue;
+                }
+                latest_text = Some(partial);
+                if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                  if let Some(txt) = latest_text.take() {
+                    last_emit = std::time::Instant::now();
+                    let _ = mgr_prog
+                      .update_group_message_state(
+                        &app_prog,
+                        &gid_prog,
+                        &mid_prog,
+                        GroupReplyStatus::Streaming,
+                        Some(txt),
+                        None,
+                        false,
+                      )
+                      .await;
+                  }
+                }
+              }
+              None => break,
+            }
+          }
+          _ = tokio::time::sleep(throttle_wait), if latest_text.is_some() => {
+            if let Some(txt) = latest_text.take() {
+              last_emit = std::time::Instant::now();
+              let _ = mgr_prog
+                .update_group_message_state(
+                  &app_prog,
+                  &gid_prog,
+                  &mid_prog,
+                  GroupReplyStatus::Streaming,
+                  Some(txt),
+                  None,
+                  false,
+                )
+                .await;
+            }
+          }
+        }
+      }
+      if let Some(txt) = latest_text {
         let _ = mgr_prog
           .update_group_message_state(
             &app_prog,
             &gid_prog,
             &mid_prog,
             GroupReplyStatus::Streaming,
-            Some(partial),
+            Some(txt),
             None,
             false,
           )
