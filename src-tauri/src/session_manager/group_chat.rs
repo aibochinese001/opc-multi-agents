@@ -831,8 +831,19 @@ impl SessionManager {
         .position(|g| g.id == group_id)
         .ok_or_else(|| "未找到对应的群聊".to_string())?;
       let removed = locked.store.group_chats.remove(idx);
+      // Tombstone so sync bundles from other devices cannot resurrect
+      // this group; the realtime GroupDelete event alone is not enough
+      // for devices that only sync via snapshot bundles.
+      let deleted_at_ms = now_ms();
+      let previous_tombstones = locked.store.deleted_group_chats.clone();
+      Self::record_group_tombstone(
+        &mut locked.store.deleted_group_chats,
+        &group_id,
+        deleted_at_ms,
+      );
       if let Err(err) = locked.persist_metadata() {
         locked.store.group_chats.insert(idx, removed);
+        locked.store.deleted_group_chats = previous_tombstones;
         return Err(err);
       }
       let removed_msgs = removed.messages;
@@ -845,7 +856,7 @@ impl SessionManager {
         group_id.clone(),
         crate::self_hosted_sync::SyncEventPayload::GroupDelete {
           group_id: group_id.clone(),
-          deleted_at_ms: now_ms(),
+          deleted_at_ms,
         },
       );
       #[cfg(desktop)]

@@ -315,6 +315,8 @@ impl Writer<'_> {
     let prev_session = prev.map(|p| (p.version, &p.last_committed, &p.pending_cleanup));
     self.put_eq("state", "", "session", 1, &session, prev_session.as_ref())?;
     self.put_eq("state", "", "cloud_account", 2, &store.cloud_account, prev.map(|p| &p.cloud_account))?;
+    self.put_eq("state", "", "deleted_groups", 3, &store.deleted_group_chats,
+      prev.map(|p| &p.deleted_group_chats))?;
     self.collection_eq("accounts", "", &store.accounts,
       prev.map(|p| p.accounts.as_slice()).unwrap_or(&[]),
       |account| account_id(&account.provider_id, &account.uuid))?;
@@ -471,9 +473,14 @@ impl Reader<'_> {
     reader.index.starts = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
       .collect::<rusqlite::Result<_>>()?;
     let mut state: Vec<Value> = reader.collection("state", "")?;
-    if state.len() < 2 || state.len() > 3 {
+    if state.len() < 2 || state.len() > 4 {
       return Err("数据库缺少应用配置".into());
     }
+    let deleted_group_chats: Vec<GroupChatTombstone> = if state.len() == 4 {
+      serde_json::from_value(state.remove(3))?
+    } else {
+      Vec::new()
+    };
     let cloud_account: CloudAccountSession = if state.len() == 3 {
       serde_json::from_value(state.remove(2))?
     } else {
@@ -487,6 +494,7 @@ impl Reader<'_> {
       version, last_committed, pending_cleanup, settings: serde_json::from_value(state.remove(0))?,
       accounts: reader.collection("accounts", "")?,
       group_chats: reader.collection("groups", "")?,
+      deleted_group_chats,
       cue_direct_chats: reader.collection("conversations", "")?,
       external_agents: reader.collection("external_agents", "")?,
       proxy_pools: reader.collection("proxy_pools", "")?,
@@ -724,6 +732,9 @@ impl Database {
     }
     if saved.notes != store.notes {
       saved.notes = store.notes.clone();
+    }
+    if saved.deleted_group_chats != store.deleted_group_chats {
+      saved.deleted_group_chats = store.deleted_group_chats.clone();
     }
     if saved.proxy_pools != store.proxy_pools {
       saved.proxy_pools = store.proxy_pools.clone();
