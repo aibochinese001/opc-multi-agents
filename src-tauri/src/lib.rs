@@ -550,7 +550,6 @@ async fn set_account_keepalive_pinned(
 }
 
 #[tauri::command]
-#[tauri::command]
 async fn set_android_keepalive_service(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
