@@ -239,6 +239,20 @@ impl AppState {
 
         CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, created_at_ms);
         CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at_ms);
+
+        CREATE TABLE IF NOT EXISTS feedback (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          username TEXT NOT NULL,
+          contact TEXT,
+          content TEXT NOT NULL,
+          client_version TEXT,
+          created_at_ms INTEGER NOT NULL,
+          read_at_ms INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_feedback_created ON feedback(created_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_feedback_user_created ON feedback(user_id, created_at_ms);
         "#,
       )
       .map_err(|e| format!("failed to initialize sqlite schema: {e}"))?;
@@ -396,6 +410,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route("/v1/pay/orders/:id", get(get_order_handler))
     .route("/v1/pay/notify", get(pay_notify_handler).post(pay_notify_handler))
     .route("/v1/pay/return", get(pay_return_handler))
+    .route("/v1/feedback", post(submit_feedback_handler))
     .route("/admin", get(admin_page_handler))
     .route(
       "/v1/admin/settings",
@@ -418,6 +433,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
       "/v1/admin/orders/:id/mark-paid",
       post(admin_mark_paid_handler),
     )
+    .route("/v1/admin/feedback", get(admin_list_feedback_handler))
+    .route(
+      "/v1/admin/feedback/:id/read",
+      post(admin_mark_feedback_read_handler),
+    )
+    .route("/v1/admin/feedback/:id", delete(admin_delete_feedback_handler))
     .layer(DefaultBodyLimit::max(max_body))
     .layer(cors)
     .with_state(state)
@@ -3393,6 +3414,266 @@ async fn admin_mark_paid_handler(
   }
 }
 
+// ----- feedback (意见反馈) -----
+
+fn optional_trimmed_field(
+  body: &Value,
+  key: &str,
+  max_chars: usize,
+  label: &str,
+) -> Result<String, Response> {
+  match body.get(key) {
+    None | Some(Value::Null) => Ok(String::new()),
+    Some(v) => match v.as_str() {
+      Some(raw) => {
+        let clean = raw.trim().to_string();
+        if clean.chars().count() > max_chars {
+          Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_feedback",
+            format!("{label}不能超过 {max_chars} 个字符"),
+          ))
+        } else {
+          Ok(clean)
+        }
+      }
+      None => Err(json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_feedback",
+        format!("{label}格式无效"),
+      )),
+    },
+  }
+}
+
+async fn submit_feedback_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(body): Json<Value>,
+) -> Response {
+  // Login required; no require_entitlement, so trial-expired users can
+  // still send feedback (disabled accounts are rejected in
+  // authenticate_request).
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  let Some(content_raw) = body.get("content").and_then(|v| v.as_str()) else {
+    return json_error(
+      StatusCode::BAD_REQUEST,
+      "invalid_feedback",
+      "反馈内容不能为空",
+    );
+  };
+  let content = content_raw.trim();
+  if content.is_empty() || content.chars().count() > 2000 {
+    return json_error(
+      StatusCode::BAD_REQUEST,
+      "invalid_feedback",
+      "反馈内容需为 1~2000 个字符",
+    );
+  }
+  let contact = match optional_trimmed_field(&body, "contact", 200, "联系方式") {
+    Ok(v) => v,
+    Err(resp) => return resp,
+  };
+  let client_version = match optional_trimmed_field(&body, "clientVersion", 64, "客户端版本") {
+    Ok(v) => v,
+    Err(resp) => return resp,
+  };
+
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  // Rate limit, counted and inserted under the same lock so concurrent
+  // submissions cannot slip past the limit together.
+  let now = now_ms() as i64;
+  let count_since = |since_ms: i64| -> Option<i64> {
+    conn
+      .query_row(
+        "SELECT COUNT(*) FROM feedback WHERE user_id = ?1 AND created_at_ms > ?2",
+        params![authed.user_id, since_ms],
+        |r| r.get(0),
+      )
+      .ok()
+  };
+  let last_minute = count_since(now - 60_000);
+  let last_hour = count_since(now - 3_600_000);
+  if last_minute.map(|n| n >= 2).unwrap_or(false)
+    || last_hour.map(|n| n >= 5).unwrap_or(false)
+  {
+    return json_error(
+      StatusCode::TOO_MANY_REQUESTS,
+      "feedback_rate_limited",
+      "反馈提交太频繁，请稍后再试",
+    );
+  }
+  let id = Uuid::new_v4().to_string();
+  let inserted = conn.execute(
+    "INSERT INTO feedback (id, user_id, username, contact, content, client_version, created_at_ms, read_at_ms)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+    params![
+      id,
+      authed.user_id,
+      authed.username,
+      if contact.is_empty() { None } else { Some(contact) },
+      content,
+      if client_version.is_empty() {
+        None
+      } else {
+        Some(client_version)
+      },
+      now
+    ],
+  );
+  match inserted {
+    Ok(_) => Json(json!({ "ok": true, "id": id })).into_response(),
+    Err(_) => json_error(
+      StatusCode::INTERNAL_SERVER_ERROR,
+      "db_write",
+      "反馈保存失败，请稍后再试",
+    ),
+  }
+}
+
+#[derive(Deserialize)]
+struct FeedbackListQuery {
+  limit: Option<i64>,
+  unread: Option<String>,
+}
+
+async fn admin_list_feedback_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Query(query): Query<FeedbackListQuery>,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let limit = query.limit.unwrap_or(200).clamp(1, 2000);
+  let unread_only = matches!(
+    query.unread.as_deref().map(str::trim),
+    Some("1") | Some("true") | Some("yes")
+  );
+  let unread_count: i64 = conn
+    .query_row(
+      "SELECT COUNT(*) FROM feedback WHERE read_at_ms IS NULL",
+      [],
+      |r| r.get(0),
+    )
+    .unwrap_or(0);
+  let sql = if unread_only {
+    "SELECT id, user_id, username, contact, content, client_version, created_at_ms, read_at_ms
+     FROM feedback WHERE read_at_ms IS NULL
+     ORDER BY created_at_ms DESC, rowid DESC LIMIT ?1"
+  } else {
+    "SELECT id, user_id, username, contact, content, client_version, created_at_ms, read_at_ms
+     FROM feedback ORDER BY created_at_ms DESC, rowid DESC LIMIT ?1"
+  };
+  let mut stmt = match conn.prepare(sql) {
+    Ok(s) => s,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
+  };
+  let rows = stmt.query_map(params![limit], |r| {
+    Ok((
+      r.get::<_, String>(0)?,
+      r.get::<_, String>(1)?,
+      r.get::<_, String>(2)?,
+      r.get::<_, Option<String>>(3)?,
+      r.get::<_, String>(4)?,
+      r.get::<_, Option<String>>(5)?,
+      r.get::<_, i64>(6)?,
+      r.get::<_, Option<i64>>(7)?,
+    ))
+  });
+  let items: Vec<Value> = match rows {
+    Ok(mapped) => mapped
+      .flatten()
+      .map(
+        |(id, user_id, username, contact, content, client_version, created_at_ms, read_at_ms)| {
+          json!({
+            "id": id,
+            "userId": user_id,
+            "username": username,
+            "contact": contact.unwrap_or_default(),
+            "content": content,
+            "clientVersion": client_version.unwrap_or_default(),
+            "createdAtMs": created_at_ms,
+            "readAtMs": read_at_ms,
+            "read": read_at_ms.is_some(),
+          })
+        },
+      )
+      .collect(),
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
+  };
+  Json(json!({
+    "items": items,
+    "total": items.len(),
+    "unreadCount": unread_count,
+  }))
+  .into_response()
+}
+
+async fn admin_mark_feedback_read_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(id): Path<String>,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  // COALESCE keeps the first read time: marking read is idempotent.
+  match conn.execute(
+    "UPDATE feedback SET read_at_ms = COALESCE(read_at_ms, ?1) WHERE id = ?2",
+    params![now_ms() as i64, id.trim()],
+  ) {
+    Ok(0) => json_error(StatusCode::NOT_FOUND, "feedback_not_found", "反馈不存在"),
+    Ok(_) => {
+      let read_at_ms: Option<i64> = conn
+        .query_row(
+          "SELECT read_at_ms FROM feedback WHERE id = ?1",
+          params![id.trim()],
+          |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+      Json(json!({ "ok": true, "id": id.trim(), "readAtMs": read_at_ms })).into_response()
+    }
+    Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "操作失败"),
+  }
+}
+
+async fn admin_delete_feedback_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(id): Path<String>,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  match conn.execute("DELETE FROM feedback WHERE id = ?1", params![id.trim()]) {
+    Ok(0) => json_error(StatusCode::NOT_FOUND, "feedback_not_found", "反馈不存在"),
+    Ok(_) => Json(json!({ "ok": true, "id": id.trim() })).into_response(),
+    Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "操作失败"),
+  }
+}
+
 const ADMIN_HTML: &str = r##"<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -3430,6 +3711,9 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   .method label{margin:0;color:#e6e9f0;font-size:14px;display:flex;gap:8px;align-items:center}
   #msg{min-height:20px;font-size:13px;color:#8ec1ff;margin:4px 0 12px}
   .hidden{display:none}
+  tr.unread td{background:#1a2233}
+  .tag.unread{background:#4a1f28;color:#ffb3bc}
+  .fb-content{white-space:pre-wrap;word-break:break-word;min-width:220px}
 </style>
 </head>
 <body>
@@ -3481,6 +3765,13 @@ const ADMIN_HTML: &str = r##"<!doctype html>
         <tbody id="ordersBody"></tbody>
       </table></div>
     </section>
+    <section class="card">
+      <h2>意见反馈 <span id="feedbackUnread" style="color:#ffb3bc;font-size:13px"></span></h2>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>时间</th><th>账号</th><th>联系方式</th><th>内容</th><th>版本</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody id="feedbackBody"></tbody>
+      </table></div>
+    </section>
   </div>
 </main>
 <script>
@@ -3503,7 +3794,7 @@ async function login(){
 }
 function logout(){token="";sessionStorage.removeItem("adminToken");location.reload()}
 function show(){$("loginCard").classList.add("hidden");$("panel").classList.remove("hidden");$("logoutBtn").classList.remove("hidden")}
-async function loadAll(){try{await Promise.all([loadSettings(),loadUsers(),loadOrders()]);msg("已刷新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false}))}catch(e){msg("加载失败："+e.message)}}
+async function loadAll(){try{await Promise.all([loadSettings(),loadUsers(),loadOrders(),loadFeedback()]);msg("已刷新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false}))}catch(e){msg("加载失败："+e.message)}}
 async function loadSettings(){
   const s=await api("/v1/admin/settings");
   $("trialDays").value=s.trialDays;$("priceYuan").value=(s.priceCents/100).toFixed(2);
@@ -3571,6 +3862,27 @@ async function markPaid(id){
   if(!confirm("确认手动补单并为该用户开通买断？"))return;
   try{await api("/v1/admin/orders/"+id+"/mark-paid",{method:"POST",body:"{}"});msg("补单成功");loadAll();}
   catch(e){msg("补单失败："+e.message)}
+}
+async function loadFeedback(){
+  const d=await api("/v1/admin/feedback?limit=200");
+  const unread=d.unreadCount||0;
+  $("feedbackUnread").textContent=unread?("（未读 "+unread+"）"):"";
+  $("feedbackBody").innerHTML=(d.items||[]).map(f=>{
+    const read=!!f.readAtMs;
+    return '<tr class="'+(read?"":"unread")+'"><td>'+fmt(f.createdAtMs)+"</td><td>"+esc(f.username)+"</td><td>"+esc(f.contact||"—")+'</td><td class="fb-content">'+esc(f.content)+"</td><td>"+esc(f.clientVersion||"—")+"</td>"+
+      '<td><span class="tag '+(read?"paid":"unread")+'">'+(read?"已读":"未读")+"</span></td>"+
+      '<td><div class="actions">'+(read?"":'<button class="ghost" onclick="feedbackRead(\''+esc(f.id)+'\')">标记已读</button>')+
+      '<button class="danger" onclick="feedbackDelete(\''+esc(f.id)+'\')">删除</button></div></td></tr>';
+  }).join("")||'<tr><td colspan="7">暂无反馈</td></tr>';
+}
+async function feedbackRead(id){
+  try{await api("/v1/admin/feedback/"+id+"/read",{method:"POST",body:"{}"});msg("已标记已读");loadFeedback();}
+  catch(e){msg("操作失败："+e.message)}
+}
+async function feedbackDelete(id){
+  if(!confirm("删除这条反馈？"))return;
+  try{await api("/v1/admin/feedback/"+id,{method:"DELETE"});msg("已删除");loadFeedback();}
+  catch(e){msg("操作失败："+e.message)}
 }
 if(token){api("/v1/admin/settings").then(()=>{show();loadAll()}).catch(()=>{token="";sessionStorage.removeItem("adminToken")})}
 </script>
