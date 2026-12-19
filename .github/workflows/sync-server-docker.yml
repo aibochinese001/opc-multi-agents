@@ -1,8 +1,6 @@
 name: Build Sync Server Docker
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version_tag:

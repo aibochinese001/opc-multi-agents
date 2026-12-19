@@ -29,14 +29,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS
-            runner: macos-15
-            targets: aarch64-apple-darwin,x86_64-apple-darwin
-            build: --target universal-apple-darwin --bundles app
-            artifact: macos-universal-dmg
-            path: |
-              src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
-              src-tauri/target/universal-apple-darwin/release/bundle/macos/account-manager-macos-universal.app.tar.gz
           - name: Windows
             runner: windows-2025
             targets: x86_64-pc-windows-msvc
@@ -112,40 +104,6 @@ jobs:
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
         run: npm run tauri -- build ${{ matrix.build }} --config ${{ steps.pro_overlay.outputs.enabled == 'true' && 'src-tauri/tauri.desktop.pro.conf.json' || 'src-tauri/tauri.desktop.conf.json' }} --ci
-      - name: Pack macOS DMG and update archive
-        if: matrix.name == 'macOS'
-        run: |
-          macos_dir="src-tauri/target/universal-apple-darwin/release/bundle/macos"
-          dmg_dir="src-tauri/target/universal-apple-darwin/release/bundle/dmg"
-          app_path=$(find "$macos_dir" -maxdepth 1 -name '*.app' -type d | head -n 1)
-          if [ -z "$app_path" ]; then
-            echo "macOS .app bundle not found" >&2
-            exit 1
-          fi
-          app_name=$(basename "$app_path")
-          COPYFILE_DISABLE=1 tar -czf "$macos_dir/account-manager-macos-universal.app.tar.gz" -C "$macos_dir" "$app_name"
-
-          dmg_stage="$RUNNER_TEMP/dmg-stage"
-          rm -rf "$dmg_stage" "$dmg_dir"
-          mkdir -p "$dmg_stage" "$dmg_dir"
-          cp -R "$app_path" "$dmg_stage/$app_name"
-          ln -s /Applications "$dmg_stage/Applications"
-          touch "$dmg_stage/.metadata_never_index"
-
-          dmg_out="$dmg_dir/account-manager-macos-universal.dmg"
-          ok=0
-          for attempt in 1 2 3 4 5; do
-            if hdiutil create -volname "叠号" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
-              ok=1
-              break
-            fi
-            echo "hdiutil create failed on attempt $attempt, retrying..." >&2
-            sleep 5
-          done
-          if [ "$ok" -ne 1 ]; then
-            echo "Failed to create macOS DMG after 5 attempts" >&2
-            exit 1
-          fi
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
@@ -359,90 +317,9 @@ jobs:
           path: ${{ runner.temp }}/account-manager-*.apk
           if-no-files-found: error
 
-  ios:
-    name: iOS (Unsigned IPA)
-    runs-on: macos-15
-    timeout-minutes: 60
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
-      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Check optional private extension overlay
-        id: pro_overlay
-        env:
-          PRO_REPO_DEPLOY_KEY: ${{ secrets.PRO_REPO_DEPLOY_KEY }}
-          PRO_REPO_TOKEN: ${{ secrets.PRO_REPO_TOKEN }}
-          PRO_REPO: ${{ secrets.PRO_REPO }}
-        shell: bash
-        run: |
-          if [ -n "$PRO_REPO" ] && [ -n "$PRO_REPO_DEPLOY_KEY" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            echo "auth=ssh" >> "$GITHUB_OUTPUT"
-          elif [ -n "$PRO_REPO" ] && [ -n "$PRO_REPO_TOKEN" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            echo "auth=token" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "auth=none" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Checkout private extension overlay (SSH)
-        if: steps.pro_overlay.outputs.auth == 'ssh'
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ secrets.PRO_REPO }}
-          ssh-key: ${{ secrets.PRO_REPO_DEPLOY_KEY }}
-          path: .pro-overlay
-          persist-credentials: false
-      - name: Checkout private extension overlay (Token)
-        if: steps.pro_overlay.outputs.auth == 'token'
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ secrets.PRO_REPO }}
-          token: ${{ secrets.PRO_REPO_TOKEN }}
-          path: .pro-overlay
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 22
-          cache: npm
-      - name: Apply private extension overlay
-        if: steps.pro_overlay.outputs.enabled == 'true'
-        shell: bash
-        run: node .pro-overlay/scripts/apply-pro.mjs
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.25.x'
-          cache-dependency-path: src-tauri/mobile-sing-box/go.sum
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ./src-tauri -> target
-      - name: Ensure iOS CLI dependencies
-        run: |
-          for pkg in xcodegen libimobiledevice cocoapods; do
-            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
-          done
-      - run: npm ci
-      - name: Build unsigned iOS IPA
-        env:
-          DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
-          DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
-          MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
-        run: bash scripts/build-ios-ipa.sh
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ios-unsigned-ipa
-          path: src-tauri/target/ios/account-manager-ios-unsigned.ipa
-          if-no-files-found: error
-
   publish:
     name: Publish Release
-    needs: [desktop, android, ios]
+    needs: [desktop, android]
     if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.android_variant == 'release')
     runs-on: ubuntu-24.04
     permissions:
@@ -454,48 +331,27 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v7
         with:
-          name: macos-universal-dmg
-          path: ${{ runner.temp }}/artifacts/macos
-      - uses: actions/download-artifact@v7
-        with:
           name: windows-x64-nsis
           path: ${{ runner.temp }}/artifacts/windows
       - uses: actions/download-artifact@v7
         with:
           name: android-universal-release
           path: ${{ runner.temp }}/artifacts/android
-      - uses: actions/download-artifact@v7
-        with:
-          name: ios-unsigned-ipa
-          path: ${{ runner.temp }}/artifacts/ios
       - name: Prepare release assets and latest.json
         run: |
           pub_dir="$RUNNER_TEMP/publish"
           mkdir -p "$pub_dir"
 
-          mac_tar=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.app.tar.gz' -type f | head -n 1)
-          mac_dmg=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.dmg' -type f | head -n 1)
           win_exe=$(find "$RUNNER_TEMP/artifacts/windows" -name '*-setup.exe' -type f | head -n 1)
           android_apk=$(find "$RUNNER_TEMP/artifacts/android" -name '*-release.apk' -type f | head -n 1)
-          ios_ipa=$(find "$RUNNER_TEMP/artifacts/ios" -name '*.ipa' -type f | head -n 1)
 
-          if [ -z "$mac_tar" ] || [ -z "$mac_dmg" ] || [ -z "$win_exe" ] || [ -z "$android_apk" ] || [ -z "$ios_ipa" ]; then
+          if [ -z "$win_exe" ] || [ -z "$android_apk" ]; then
             echo "Missing required build artifact(s)" >&2
             exit 1
           fi
 
-          cp "$mac_tar" "$pub_dir/account-manager-macos-universal.app.tar.gz"
-          cp "$mac_dmg" "$pub_dir/account-manager-macos-universal.dmg"
           cp "$win_exe" "$pub_dir/account-manager-windows-x64-setup.exe"
           cp "$android_apk" "$pub_dir/account-manager-android-universal-release.apk"
-          cp "$ios_ipa" "$pub_dir/account-manager-ios-unsigned.ipa"
-
-          if [ ! -f browser-extension/manifest.json ]; then
-            echo "Missing browser-extension/manifest.json" >&2
-            exit 1
-          fi
-          zip -r "$pub_dir/account-manager-browser-extension.zip" browser-extension \
-            -x '*.DS_Store' '*__MACOSX*' '*.map'
 
           cfg_version=$(jq -r '.version' src-tauri/tauri.conf.json)
           if [ "${{ github.ref_type }}" = "tag" ]; then
@@ -506,14 +362,10 @@ jobs:
             tag="v${version}"
           fi
 
-          mac_sha=$(sha256sum "$pub_dir/account-manager-macos-universal.app.tar.gz" | awk '{print $1}')
-          mac_size=$(stat -c%s "$pub_dir/account-manager-macos-universal.app.tar.gz")
           win_sha=$(sha256sum "$pub_dir/account-manager-windows-x64-setup.exe" | awk '{print $1}')
           win_size=$(stat -c%s "$pub_dir/account-manager-windows-x64-setup.exe")
           apk_sha=$(sha256sum "$pub_dir/account-manager-android-universal-release.apk" | awk '{print $1}')
           apk_size=$(stat -c%s "$pub_dir/account-manager-android-universal-release.apk")
-          ipa_sha=$(sha256sum "$pub_dir/account-manager-ios-unsigned.ipa" | awk '{print $1}')
-          ipa_size=$(stat -c%s "$pub_dir/account-manager-ios-unsigned.ipa")
 
           base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
           pub_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -530,30 +382,18 @@ jobs:
             --arg notes "$notes" \
             --arg pub_date "$pub_date" \
             --arg release_page_url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}" \
-            --arg mac_url "${base_url}/account-manager-macos-universal.app.tar.gz" \
-            --arg mac_sha "$mac_sha" \
-            --argjson mac_size "$mac_size" \
             --arg win_url "${base_url}/account-manager-windows-x64-setup.exe" \
             --arg win_sha "$win_sha" \
             --argjson win_size "$win_size" \
             --arg apk_url "${base_url}/account-manager-android-universal-release.apk" \
             --arg apk_sha "$apk_sha" \
             --argjson apk_size "$apk_size" \
-            --arg ipa_url "${base_url}/account-manager-ios-unsigned.ipa" \
-            --arg ipa_sha "$ipa_sha" \
-            --argjson ipa_size "$ipa_size" \
             '{
               version: $version,
               notes: $notes,
               pub_date: $pub_date,
               release_page_url: $release_page_url,
               platforms: {
-                macos: {
-                  url: $mac_url,
-                  sha256: $mac_sha,
-                  filename: "account-manager-macos-universal.app.tar.gz",
-                  size: $mac_size
-                },
                 windows: {
                   url: $win_url,
                   sha256: $win_sha,
@@ -565,12 +405,7 @@ jobs:
                   sha256: $apk_sha,
                   filename: "account-manager-android-universal-release.apk",
                   size: $apk_size
-                },
-                ios: {
-                  url: $ipa_url,
-                  sha256: $ipa_sha,
-                  filename: "account-manager-ios-unsigned.ipa",
-                  size: $ipa_size
+
                 }
               }
             }' > "$pub_dir/latest.json"
@@ -583,12 +418,8 @@ jobs:
         run: |
           pub_dir="$RUNNER_TEMP/publish"
           files=(
-            "$pub_dir/account-manager-macos-universal.app.tar.gz"
-            "$pub_dir/account-manager-macos-universal.dmg"
             "$pub_dir/account-manager-windows-x64-setup.exe"
             "$pub_dir/account-manager-android-universal-release.apk"
-            "$pub_dir/account-manager-ios-unsigned.ipa"
-            "$pub_dir/account-manager-browser-extension.zip"
             "$pub_dir/latest.json"
           )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
