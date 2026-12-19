@@ -138,6 +138,9 @@
   .pay-methods{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;margin-top:14px;min-height:38px}
   .pay-chip{padding:8px 18px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border-strong);
     font-size:14.5px;font-weight:600}
+  .pay-badge{display:inline-flex;align-items:center;justify-content:center;background:#fff;border-radius:12px;
+    padding:8px 16px;min-width:76px;height:44px;box-shadow:0 4px 16px rgba(0,0,0,.25)}
+  .pay-badge img{height:28px;width:auto;max-width:110px;object-fit:contain;display:block}
   .price-cta{margin-top:32px}
   .price-cta .btn{padding:14px 34px;font-size:16px;border-radius:14px}
 
@@ -417,8 +420,8 @@
           <p class="pay-label">支持的支付方式</p>
           <!-- 静态兜底与服务端默认配置一致（微信/支付宝）；JS 拉取 /v1/pay/config 成功后按后台已启用方式替换 -->
           <div class="pay-methods" id="pay-methods">
-            <span class="pay-chip">微信支付</span>
-            <span class="pay-chip">支付宝</span>
+            <span class="pay-badge"><img src="logos/pay-wxpay.png" alt="微信支付" title="微信支付"></span>
+            <span class="pay-badge"><img src="logos/pay-alipay.png" alt="支付宝" title="支付宝"></span>
           </div>
           <div class="price-cta">
             <a class="btn btn-primary" href="#start">免费试用 <span class="js-trial">1</span> 天</a>
@@ -574,6 +577,12 @@
     usdt: "USDT", "USDT": "USDT"
   };
   var PAY_ORDER = ["微信支付", "支付宝", "数字人民币", "USDT"];
+  var PAY_ICONS = {
+    "微信支付": "logos/pay-wxpay.png",
+    "支付宝": "logos/pay-alipay.png",
+    "数字人民币": "logos/pay-ecny.svg",
+    "USDT": "logos/pay-usdt.png"
+  };
 
   function labelFor(raw) {
     if (raw == null) return null;
@@ -626,8 +635,18 @@
     var shown = labels.length ? labels : ["支付方式暂未开通，请稍后再试"];
     shown.forEach(function (label) {
       var span = document.createElement("span");
-      span.className = "pay-chip";
-      span.textContent = label;
+      var icon = PAY_ICONS[label];
+      if (icon) {
+        span.className = "pay-badge";
+        var img = document.createElement("img");
+        img.src = icon;
+        img.alt = label;
+        img.title = label;
+        span.appendChild(img);
+      } else {
+        span.className = "pay-chip";
+        span.textContent = label;
+      }
       box.appendChild(span);
     });
   }
