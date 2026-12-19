@@ -1534,6 +1534,7 @@ const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   dot: { src: "/logos/dot.png", fullBleed: false },
   gemini: { src: "/logos/gemini.svg", fullBleed: true },
   lightvela: { src: "/logos/lightvela.png", fullBleed: true },
+  instinct: { src: "/logos/instinct.svg", fullBleed: true },
 };
 
 const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set(["grok"]);
@@ -2102,15 +2103,30 @@ let mobileTab: MobileTab = "messages";
 // back up or stopping (idle timer) shows it again. State lives outside the
 // DOM because render() rebuilds the nav on every snapshot update.
 let mobileBottomNavHidden = false;
+let mobileBottomNavKeyboardHidden = false;
 let mobileBottomNavLastScrollTop = 0;
 let mobileBottomNavScrollAccum = 0;
 let mobileBottomNavIdleTimer: number | null = null;
-let mobileBottomNavBoundAtMs = 0;
-function setMobileBottomNavHidden(hidden: boolean): void {
-  mobileBottomNavHidden = hidden;
+// Target scrollTop of the next programmatic restore; only that one scroll
+// event is ignored, real user scrolling is never swallowed by a time window.
+let mobileBottomNavProgrammaticScrollTop: number | null = null;
+let mobileBottomNavLastUnreadSignal = -1;
+function applyMobileBottomNavVisibility(): void {
   document
     .querySelector<HTMLElement>(".mobile-bottom-nav")
-    ?.classList.toggle("is-scroll-hidden", hidden);
+    ?.classList.toggle(
+      "is-scroll-hidden",
+      mobileBottomNavHidden || mobileBottomNavKeyboardHidden
+    );
+}
+function setMobileBottomNavHidden(hidden: boolean): void {
+  mobileBottomNavHidden = hidden;
+  applyMobileBottomNavVisibility();
+}
+function setMobileBottomNavKeyboardHidden(hidden: boolean): void {
+  if (mobileBottomNavKeyboardHidden === hidden) return;
+  mobileBottomNavKeyboardHidden = hidden;
+  applyMobileBottomNavVisibility();
 }
 function resetMobileBottomNav(): void {
   if (mobileBottomNavIdleTimer !== null) {
@@ -2119,6 +2135,7 @@ function resetMobileBottomNav(): void {
   }
   mobileBottomNavScrollAccum = 0;
   mobileBottomNavLastScrollTop = 0;
+  mobileBottomNavProgrammaticScrollTop = null;
   setMobileBottomNavHidden(false);
 }
 let mobileQuickMenuOpen = false;
@@ -3242,6 +3259,12 @@ function scheduleSearchRender(key: string): void {
     key,
     window.setTimeout(() => {
       searchRenderTimers.delete(key);
+      // Never rebuild the DOM mid-IME-composition: it kills the composing
+      // session. Re-check shortly; compositionend input will also reschedule.
+      if (imeComposing) {
+        scheduleSearchRender(key);
+        return;
+      }
       rerenderPreservingScroll();
     }, 150)
   );
@@ -6689,7 +6712,12 @@ function restoreScrollPosition(): void {
   }
   const mobileScrollEl = document.querySelector<HTMLElement>(".mobile-im-scroll");
   if (mobileScrollEl) {
-    mobileScrollEl.scrollTop = scrollOffsets[`mobile:${mobileTab}`] ?? 0;
+    const targetTop = scrollOffsets[`mobile:${mobileTab}`] ?? 0;
+    if (Math.abs(mobileScrollEl.scrollTop - targetTop) >= 1) {
+      mobileBottomNavProgrammaticScrollTop = targetTop;
+    }
+    mobileScrollEl.scrollTop = targetTop;
+    mobileBottomNavLastScrollTop = targetTop;
   }
   const desktopScrollEl = document.querySelector<HTMLElement>(".wx-list-scroll");
   if (desktopScrollEl) {
@@ -6800,6 +6828,104 @@ if (typeof document !== "undefined") {
     },
     true
   );
+}
+
+function modalHasUnsavedDraft(m: ModalMode): boolean {
+  if (m.kind === "group-knowledge") {
+    const rolesBaseline = (m.group.memberRoles ?? []).map((r) => ({
+      member: { ...r.member },
+      role: r.role,
+      cueAgentUid: r.cueAgentUid ?? null,
+      workNote: r.workNote ?? "",
+      workNoteUpdatedAtMs: r.workNoteUpdatedAtMs ?? 0,
+    }));
+    return (
+      m.contextDraft !== (m.group.sharedContext ?? "") ||
+      JSON.stringify(m.skillsDraft) !== JSON.stringify(m.group.sharedSkills ?? []) ||
+      JSON.stringify(m.rolesDraft) !== JSON.stringify(rolesBaseline) ||
+      Boolean(m.skillNameDraft.trim() || m.skillDescDraft.trim() || m.skillContentDraft.trim())
+    );
+  }
+  if (m.kind === "settings") {
+    const cur = snapshot?.settings;
+    if (!cur) return false;
+    return (
+      m.replyNotificationEnabled !== (cur.replyNotificationEnabled ?? true) ||
+      m.replySoundEnabled !== (cur.replySoundEnabled ?? true)
+    );
+  }
+  if (m.kind === "sync") {
+    const w = snapshot?.settings.webdav;
+    return Boolean(
+      m.lanSharePassDraft ||
+        m.lanPullAddrDraft.trim() ||
+        m.lanPullPassDraft ||
+        m.selfHostedPassDraft ||
+        m.selfHostedInviteDraft ||
+        m.cloudConfigImportDraft.trim() ||
+        m.fileExportPassDraft ||
+        m.fileImportJsonDraft.trim() ||
+        m.fileImportPassDraft ||
+        (m.webdavUrlDraft !== (w?.url || snapshot?.officialServerUrl || "") &&
+          m.webdavUrlDraft !== (snapshot?.cloudAccount?.serverUrl ?? "")) ||
+        (m.webdavUserDraft !== (w?.username ?? "") &&
+          m.webdavUserDraft !== (snapshot?.cloudAccount?.username ?? "")) ||
+        m.webdavPassDraft !== (w?.password ?? "") ||
+        m.webdavSyncPassDraft !== (w?.syncPassphrase ?? "") ||
+        m.webdavFilenameDraft !== (w?.filename || "maam-sync.maam") ||
+        m.webdavAutoEnabled !== Boolean(w?.autoSyncEnabled)
+    );
+  }
+  if (m.kind === "group") {
+    const baselineName = m.group?.name ?? "";
+    const baselineMembers = (m.group?.members ?? []).map(
+      (mem) => `${mem.providerId}:${mem.uuid}`
+    );
+    const draftMembers = m.selectedMembers.map((mem) => `${mem.providerId}:${mem.uuid}`);
+    return (
+      m.nameDraft !== baselineName ||
+      JSON.stringify(draftMembers) !== JSON.stringify(baselineMembers)
+    );
+  }
+  if (m.kind === "custom-provider") {
+    return Boolean(
+      m.nameDraft.trim() || m.shortNameDraft.trim() || m.entryUrlDraft.trim() || m.allowedHostsDraft.trim()
+    );
+  }
+  if (m.kind === "brain") {
+    return Boolean(
+      m.mcpNameDraft.trim() ||
+        m.mcpCommandDraft.trim() ||
+        m.mcpUrlDraft.trim() ||
+        m.mcpTokenDraft.trim() ||
+        m.gwPoolNameDraft.trim() ||
+        m.gwPoolAliasDraft.trim()
+    );
+  }
+  return false;
+}
+
+let discardConfirmArmedModal: ModalMode | null = null;
+let discardConfirmArmedAtMs = 0;
+
+// Single close path for cancel button / backdrop / Android back / Esc:
+// blocked while saving; dirty drafts need a second close attempt within 4s.
+async function requestCloseCurrentModal(): Promise<void> {
+  if (modal.kind === "none" || isModalCloseBlocked(modal)) return;
+  if (
+    modalHasUnsavedDraft(modal) &&
+    !(
+      discardConfirmArmedModal === modal &&
+      Date.now() - discardConfirmArmedAtMs < 4000
+    )
+  ) {
+    discardConfirmArmedModal = modal;
+    discardConfirmArmedAtMs = Date.now();
+    showInlineNotice(t("有未保存的修改，再次关闭将放弃"));
+    return;
+  }
+  discardConfirmArmedModal = null;
+  await closeCurrentModal();
 }
 
 async function closeCurrentModal(): Promise<void> {
@@ -9506,7 +9632,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
               : `<div class="qq-section-body">
                   ${
                     filteredExts.length === 0
-                      ? `<div class="qq-empty-hint">${tHtml("暂无外部成员，点击「管理」添加 OpenAI API")}</div>`
+                      ? `<div class="qq-empty-hint">${tHtml("暂无外部成员，可在「我 → 本机内置大脑」中添加")} <button class="qq-empty-action-btn" data-open-brain-mobile="1" type="button">${tHtml("去添加")}</button></div>`
                       : filteredExts
                           .map(
                             (ext) => `
@@ -10255,7 +10381,6 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderHistory(page)}${msgsHtml}</div>
       <div class="group-composer cue-direct-composer">
         <input id="direct-file-input" type="file" multiple hidden />
-        <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
         <div class="group-input-row">
           <button id="direct-attach-btn" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
           
@@ -12644,7 +12769,6 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         }
         <div class="group-input-wrap">
           <div id="group-mention-menu" class="group-mention-menu" hidden></div>
-          <div id="group-slash-menu" class="group-mention-menu slash-menu" hidden></div>
           <input id="group-file-input" type="file" multiple hidden />
           <div class="group-input-row">
             <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
@@ -12776,6 +12900,19 @@ function render(): void {
   const isGroupsView = viewMode === "groups";
   const anyGroupNeedsAuth = snapshot.groupChats.some(groupHasNeedsAuth);
   const unreadTotal = totalUnreadCount();
+  if (isMobile) {
+    const unreadSignal = unreadTotal + (anyGroupNeedsAuth ? 100000 : 0);
+    if (
+      mobileBottomNavHidden &&
+      mobileBottomNavLastUnreadSignal >= 0 &&
+      unreadSignal > mobileBottomNavLastUnreadSignal
+    ) {
+      // New unread / auth warning while the nav is scroll-hidden: surface it
+      // so the badge is not missed.
+      mobileBottomNavHidden = false;
+    }
+    mobileBottomNavLastUnreadSignal = unreadSignal;
+  }
   
   const showMobileGroupStage =
     isMobile &&
@@ -12814,7 +12951,7 @@ function render(): void {
             <div class="lg-blob lg-blob-3"></div>
           </div>
           <div class="mobile-im-body">${mobileBodyHtml}</div>
-          <nav class="mobile-bottom-nav ${mobileBottomNavHidden ? "is-scroll-hidden" : ""}" data-lg-lens-axis="x" aria-label="${tHtml("主导航")}">
+          <nav class="mobile-bottom-nav ${mobileBottomNavHidden || mobileBottomNavKeyboardHidden ? "is-scroll-hidden" : ""}" data-lg-lens-axis="x" aria-label="${tHtml("主导航")}">
             <button class="mobile-nav-item ${mobileTab === "messages" ? "active" : ""}" data-mobile-tab="messages" type="button">
               <span class="mobile-nav-icon">${ICON_CHAT_BUBBLE}${unreadTotal > 0 ? renderUnreadBadgeHtml(unreadTotal, "wx-unread-badge mobile-nav-badge") : anyGroupNeedsAuth ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}</span>
               <span class="mobile-nav-label">${tHtml("消息")}</span>
@@ -13680,16 +13817,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // scrolling, so streaming updates cannot fight the gesture.
   const mobileNavScrollEl = document.querySelector<HTMLElement>(".mobile-im-scroll");
   if (mobileNavScrollEl && document.querySelector(".mobile-bottom-nav")) {
-    mobileBottomNavBoundAtMs = performance.now();
     mobileBottomNavLastScrollTop = mobileNavScrollEl.scrollTop;
     mobileNavScrollEl.addEventListener(
       "scroll",
       () => {
         const top = mobileNavScrollEl.scrollTop;
-        // Ignore the programmatic scroll restore right after a rerender.
-        if (performance.now() - mobileBottomNavBoundAtMs < 300) {
-          mobileBottomNavLastScrollTop = top;
-          return;
+        // Ignore only the one programmatic scroll-restore event (matched by
+        // target position); user scrolling right after a rerender counts.
+        if (mobileBottomNavProgrammaticScrollTop !== null) {
+          const target = mobileBottomNavProgrammaticScrollTop;
+          mobileBottomNavProgrammaticScrollTop = null;
+          if (Math.abs(top - target) < 1) {
+            mobileBottomNavLastScrollTop = top;
+            return;
+          }
         }
         const delta = top - mobileBottomNavLastScrollTop;
         mobileBottomNavLastScrollTop = top;
@@ -13766,10 +13907,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const mobileMsgSearchInput = document.querySelector<HTMLInputElement>("#mobile-messages-search");
   mobileMsgSearchInput?.addEventListener("input", () => {
     mobileMessagesQuery = mobileMsgSearchInput.value;
-    rerenderPreservingScroll();
+    scheduleSearchRender("mobile-messages-search");
   });
 
   document.querySelector("#mobile-messages-search-clear")?.addEventListener("click", () => {
+    cancelSearchRender("mobile-messages-search");
     mobileMessagesQuery = "";
     rerenderPreservingScroll();
   });
@@ -13777,13 +13919,31 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const mobileSearchInput = document.querySelector<HTMLInputElement>("#mobile-contact-search");
   mobileSearchInput?.addEventListener("input", () => {
     mobileContactQuery = mobileSearchInput.value;
-    rerenderPreservingScroll();
+    scheduleSearchRender("mobile-contact-search");
   });
 
   document.querySelector("#mobile-contact-search-clear")?.addEventListener("click", () => {
+    cancelSearchRender("mobile-contact-search");
     mobileContactQuery = "";
     rerenderPreservingScroll();
   });
+
+  // Soft keyboard open -> hide the floating bottom nav so it does not sit on
+  // top of the keyboard covering results. Keyboard state is separate from
+  // scroll-hide state; either one hides, both must clear to show.
+  for (const searchInput of [mobileMsgSearchInput, mobileSearchInput]) {
+    searchInput?.addEventListener("focus", () => {
+      setMobileBottomNavKeyboardHidden(true);
+    });
+    searchInput?.addEventListener("blur", () => {
+      window.setTimeout(() => {
+        const activeId = document.activeElement?.id;
+        if (activeId !== "mobile-messages-search" && activeId !== "mobile-contact-search") {
+          setMobileBottomNavKeyboardHidden(false);
+        }
+      }, 120);
+    });
+  }
 
   document.querySelector("#mobile-goto-contacts-btn")?.addEventListener("click", () => {
     mobileTab = "contacts";
@@ -14836,6 +14996,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#open-brain-mobile-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     void openBrainModal("model");
+  });
+  document.querySelectorAll<HTMLElement>("[data-open-brain-mobile]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void openBrainModal("model");
+    });
   });
   
 
@@ -19847,8 +20013,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   });
 
   document.querySelector("#modal-cancel-btn")?.addEventListener("click", async () => {
-    if (isModalCloseBlocked(modal)) return;
-    await closeCurrentModal();
+    await requestCloseCurrentModal();
   });
 
   
@@ -20264,13 +20429,13 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         saved = await callCommand("update_app_settings", {
           minimizeToTray: currentModal.minimizeToTray,
           globalShortcut: currentModal.globalShortcut,
-          autoApprove: false,
-          isolateSameProxyKeepAlive: false,
-          maxWarmDesktopViews: 2,
-          idleReclaimMins: 30,
-          silentSyncIntervalMins: 60,
-          enableProtocolTransport: true,
-          uiZoomPercent: 100,
+          autoApprove: currentModal.autoApprove,
+          isolateSameProxyKeepAlive: currentModal.isolateSameProxyKeepAlive,
+          maxWarmDesktopViews: currentModal.maxWarmDesktopViews,
+          idleReclaimMins: currentModal.idleReclaimMins,
+          silentSyncIntervalMins: currentModal.silentSyncIntervalMins,
+          enableProtocolTransport: currentModal.enableProtocolTransport,
+          uiZoomPercent: currentModal.uiZoomPercent,
           replyNotificationEnabled: currentModal.replyNotificationEnabled,
           replySoundEnabled: currentModal.replySoundEnabled,
         });
@@ -20797,6 +20962,31 @@ async function bootstrap(): Promise<void> {
   document.addEventListener("compositionend", finishComposition, true);
   document.addEventListener("focusout", finishComposition, true);
 
+  // Keyboard detection fallback for inputs other than search: a large
+  // visualViewport shrink means the soft keyboard is up.
+  if (window.visualViewport) {
+    let maxViewportHeight = window.visualViewport.height;
+    window.visualViewport.addEventListener("resize", () => {
+      const h = window.visualViewport?.height ?? maxViewportHeight;
+      const w = window.visualViewport?.width ?? 0;
+      if (w > h) {
+        // Landscape: height baseline changes; do not treat as keyboard.
+        maxViewportHeight = h;
+        return;
+      }
+      maxViewportHeight = Math.max(maxViewportHeight, h);
+      if (!document.querySelector(".mobile-bottom-nav")) return;
+      if (h < maxViewportHeight * 0.78) {
+        setMobileBottomNavKeyboardHidden(true);
+      } else if (h > maxViewportHeight * 0.92) {
+        const activeId = document.activeElement?.id;
+        if (activeId !== "mobile-messages-search" && activeId !== "mobile-contact-search") {
+          setMobileBottomNavKeyboardHidden(false);
+        }
+      }
+    });
+  }
+
   await listen<[string, string, string]>("manager-stream-text", ({ payload: [key, id, content] }) => {
     if (!snapshot) return;
     const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
@@ -21206,7 +21396,7 @@ async function bootstrap(): Promise<void> {
     const cancelBtn =
       document.querySelector<HTMLButtonElement>("#modal-cancel-btn");
     if (cancelBtn?.disabled) return;
-    void closeCurrentModal();
+    void requestCloseCurrentModal();
   });
 
   document.addEventListener("click", (ev) => {
@@ -21268,7 +21458,7 @@ async function bootstrap(): Promise<void> {
         )
       ) {
         ev.preventDefault();
-        await closeCurrentModal();
+        await requestCloseCurrentModal();
       }
       return;
     }
@@ -21640,7 +21830,7 @@ function stopImStatusPolling(): void {
       if (isModalCloseBlocked(modal)) {
         return true;
       }
-      void closeCurrentModal();
+      void requestCloseCurrentModal();
       return true;
     }
     if (snapshot && isMobilePlatform(snapshot.platform)) {

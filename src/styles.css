@@ -15766,3 +15766,50 @@ body.wx-split-dragging {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Mobile touch targets: >=36px hot areas on contacts rows (visuals stay
+   compact), danger action spaced away from add/edit to avoid mis-taps. */
+.mobile-shell .reorder-stack {
+  width: 36px;
+}
+.mobile-shell .reorder-btn {
+  width: 36px;
+  height: 20px;
+  font-size: 10px;
+}
+.mobile-shell .qq-section-head .section-reorder-stack .reorder-btn {
+  height: 18px;
+}
+.mobile-shell .action-icon-btn {
+  width: 36px;
+  height: 36px;
+}
+.mobile-shell .qq-head-add-btn {
+  width: 36px;
+  height: 36px;
+}
+.mobile-shell .mob-drag-handle {
+  width: 36px;
+  min-height: 36px;
+}
+.mobile-shell .row-ops {
+  gap: 8px;
+}
+.mobile-shell .row-ops .action-icon-btn.danger {
+  margin-left: 8px;
+}
+.qq-empty-action-btn {
+  border: none;
+  background: transparent;
+  color: var(--primary);
+  font-size: 12.5px;
+  font-weight: 650;
+  padding: 8px 6px;
+  cursor: pointer;
+}
+/* English brand name in Android header: shrink instead of ellipsis. */
+.mobile-brand-title > span {
+  font-size: clamp(13px, 4.4vw, 17px);
+  letter-spacing: -0.02em;
+  text-overflow: clip;
+}
