@@ -1736,6 +1736,8 @@ export const english = {
   "重新加载": "Reload",
   "下单中...": "Creating order...",
   "立即支付 ¥{0}": "Pay ¥{0}",
+  "立即支付": "Pay now",
+  "头像已更新": "Avatar updated",
   "已买断": "Lifetime",
   "买断日期：{0}": "Purchased: {0}",
   "试用剩余 {0}": "Trial: {0} left",

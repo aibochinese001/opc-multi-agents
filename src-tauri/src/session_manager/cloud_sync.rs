@@ -4271,7 +4271,9 @@ impl SessionManager {
         username: auth.username.clone(),
         access_token: auth.access_token.clone(),
         device_id: auth.device_id.clone(),
-        plan: if auth.plan.trim().is_empty() {
+        plan: if !auth.effective_plan.trim().is_empty() {
+          auth.effective_plan.clone()
+        } else if auth.plan.trim().is_empty() {
           "trial".to_string()
         } else {
           auth.plan.clone()
@@ -4282,6 +4284,7 @@ impl SessionManager {
         max_devices: 0,
         logged_in_at_ms: now_ms(),
         avatar_url: auth.avatar_url.clone().unwrap_or_default(),
+        exempt: auth.exempt.unwrap_or(false),
       };
       let _ = locked.persist_metadata();
       let snap = Self::snapshot_from_locked(&locked);
@@ -4292,6 +4295,8 @@ impl SessionManager {
         &serde_json::json!({
           "code": "trial_expired",
           "plan": auth.plan,
+          "effectivePlan": auth.effective_plan,
+          "exempt": auth.exempt.unwrap_or(false),
           "trialExpiresAt": auth.trial_expires_at_ms,
         })
         .to_string(),
@@ -4337,10 +4342,12 @@ impl SessionManager {
         username: auth.username,
         access_token: auth.access_token,
         device_id: auth.device_id,
-        plan: if auth.plan.trim().is_empty() {
+        plan: if !auth.effective_plan.trim().is_empty() {
+          auth.effective_plan.clone()
+        } else if auth.plan.trim().is_empty() {
           "free".to_string()
         } else {
-          auth.plan
+          auth.plan.clone()
         },
         plan_expires_at_ms: auth.plan_expires_at_ms,
         trial_expires_at_ms: auth.trial_expires_at_ms,
@@ -4348,6 +4355,7 @@ impl SessionManager {
         max_devices: 0,
         logged_in_at_ms: now_ms(),
         avatar_url: auth.avatar_url.clone().unwrap_or_default(),
+        exempt: auth.exempt.unwrap_or(false),
       };
       locked.store.settings.webdav = next.clone();
       if let Err(err) = locked.persist_metadata() {
@@ -4578,10 +4586,12 @@ impl SessionManager {
           username: auth.username.clone(),
           access_token: auth.access_token,
           device_id: auth.device_id.clone(),
-          plan: if auth.plan.trim().is_empty() {
+          plan: if !auth.effective_plan.trim().is_empty() {
+            auth.effective_plan.clone()
+          } else if auth.plan.trim().is_empty() {
             "trial".to_string()
           } else {
-            auth.plan
+            auth.plan.clone()
           },
           plan_expires_at_ms: auth.plan_expires_at_ms,
           trial_expires_at_ms: auth.trial_expires_at_ms,
@@ -4589,6 +4599,7 @@ impl SessionManager {
           max_devices: 0,
           logged_in_at_ms: now_ms(),
           avatar_url: auth.avatar_url.clone().unwrap_or_default(),
+          exempt: auth.exempt.unwrap_or(false),
         };
         locked.persist_metadata()?;
         Self::snapshot_from_locked(&locked)
@@ -4607,10 +4618,12 @@ impl SessionManager {
         username: auth.username.clone(),
         access_token: auth.access_token.clone(),
         device_id: auth.device_id.clone(),
-        plan: if auth.plan.trim().is_empty() {
+        plan: if !auth.effective_plan.trim().is_empty() {
+          auth.effective_plan.clone()
+        } else if auth.plan.trim().is_empty() {
           "free".to_string()
         } else {
-          auth.plan
+          auth.plan.clone()
         },
         plan_expires_at_ms: auth.plan_expires_at_ms,
         trial_expires_at_ms: auth.trial_expires_at_ms,
@@ -4618,6 +4631,7 @@ impl SessionManager {
         max_devices: 0,
         logged_in_at_ms: now_ms(),
         avatar_url: auth.avatar_url.clone().unwrap_or_default(),
+        exempt: auth.exempt.unwrap_or(false),
       };
 
       let (can_link_webdav, identity_changed) = {
@@ -4693,7 +4707,7 @@ impl SessionManager {
     app: &AppHandle,
   ) -> Result<crate::self_hosted_sync::SelfHostedDevicesResponse, String> {
     let (url, token, dev_id) = self.resolve_logged_account_credentials().await?;
-    let resp = match crate::self_hosted_sync::list_devices_with_profile(app, &url, &token).await {
+    let mut resp = match crate::self_hosted_sync::list_devices_with_profile(app, &url, &token).await {
       Ok(r) => r,
       Err(err) => {
         if err.starts_with(crate::self_hosted_sync::COMMERCE_ERROR_PREFIX) {
@@ -4706,12 +4720,18 @@ impl SessionManager {
             .to_string();
           let mut locked = self.inner.lock().await;
           if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-            let plan = val
-              .get("plan")
-              .and_then(|v| v.as_str())
-              .map(str::trim)
-              .filter(|p| !p.is_empty())
-              .map(ToString::to_string);
+            let plan = ["effectivePlan", "plan"]
+              .iter()
+              .find_map(|k| {
+                val.get(*k)
+                  .and_then(|v| v.as_str())
+                  .map(str::trim)
+                  .filter(|p| !p.is_empty())
+                  .map(ToString::to_string)
+              });
+            if let Some(exempt) = val.get("exempt").and_then(|v| v.as_bool()) {
+              locked.store.cloud_account.exempt = exempt;
+            }
             if let Some(plan) = plan {
               locked.store.cloud_account.plan = plan;
             } else if err.contains(":trial_expired:") {
@@ -4753,17 +4773,36 @@ impl SessionManager {
       if !resp.username.trim().is_empty() {
         locked.store.cloud_account.username = resp.username.clone();
       }
-      if !resp.plan.trim().is_empty() {
-        locked.store.cloud_account.plan = resp.plan.clone();
+      // Devices response may omit entitlement fields entirely; only
+      // overwrite stored values the server actually sent.
+      let resp_plan = if !resp.effective_plan.trim().is_empty() {
+        resp.effective_plan.clone()
+      } else {
+        resp.plan.clone()
+      };
+      if !resp_plan.trim().is_empty() {
+        locked.store.cloud_account.plan = resp_plan.clone();
       }
-      locked.store.cloud_account.plan_expires_at_ms = resp.plan_expires_at_ms;
-      if resp.trial_expires_at_ms > 0 || resp.plan.trim().eq_ignore_ascii_case("buyout") {
+      if let Some(exempt) = resp.exempt {
+        locked.store.cloud_account.exempt = exempt;
+      }
+      if resp.plan_expires_at_ms > 0 {
+        locked.store.cloud_account.plan_expires_at_ms = resp.plan_expires_at_ms;
+      }
+      if resp.trial_expires_at_ms > 0
+        || resp_plan.trim().eq_ignore_ascii_case("buyout")
+        || resp.exempt == Some(true)
+      {
         locked.store.cloud_account.trial_expires_at_ms = resp.trial_expires_at_ms;
       }
       if resp.paid_at_ms > 0 {
         locked.store.cloud_account.paid_at_ms = resp.paid_at_ms;
       }
-      locked.store.cloud_account.max_devices = resp.max_devices;
+      if resp.max_devices > 0 {
+        locked.store.cloud_account.max_devices = resp.max_devices;
+      } else {
+        resp.max_devices = locked.store.cloud_account.max_devices;
+      }
       locked.store.cloud_account.avatar_url =
         resp.avatar_url.clone().unwrap_or_default();
       let _ = locked.persist_metadata();
@@ -4800,12 +4839,23 @@ impl SessionManager {
             if !profile.user_id.trim().is_empty() {
               locked.store.cloud_account.user_id = profile.user_id.clone();
             }
-            if !profile.plan.trim().is_empty() {
-              locked.store.cloud_account.plan = profile.plan.clone();
+            let profile_plan = if !profile.effective_plan.trim().is_empty() {
+              profile.effective_plan.clone()
+            } else {
+              profile.plan.clone()
+            };
+            if !profile_plan.trim().is_empty() {
+              locked.store.cloud_account.plan = profile_plan.clone();
             }
-            locked.store.cloud_account.plan_expires_at_ms = profile.plan_expires_at_ms;
+            if let Some(exempt) = profile.exempt {
+              locked.store.cloud_account.exempt = exempt;
+            }
+            if profile.plan_expires_at_ms > 0 {
+              locked.store.cloud_account.plan_expires_at_ms = profile.plan_expires_at_ms;
+            }
             if profile.trial_expires_at_ms > 0
-              || profile.plan.trim().eq_ignore_ascii_case("buyout")
+              || profile_plan.trim().eq_ignore_ascii_case("buyout")
+              || profile.exempt == Some(true)
             {
               locked.store.cloud_account.trial_expires_at_ms = profile.trial_expires_at_ms;
             }
@@ -4815,9 +4865,10 @@ impl SessionManager {
             if profile.max_devices > 0 {
               locked.store.cloud_account.max_devices = profile.max_devices;
             }
-            if let Some(avatar) = profile.avatar_url.clone() {
-              locked.store.cloud_account.avatar_url = avatar;
-            }
+            // Profile returns avatarUrl:null after deletion on another
+            // device; mirror it instead of keeping a stale cache.
+            locked.store.cloud_account.avatar_url =
+              profile.avatar_url.clone().unwrap_or_default();
             let _ = locked.persist_metadata();
             Self::snapshot_from_locked(&locked)
           };
@@ -4922,7 +4973,9 @@ impl SessionManager {
       crate::self_hosted_sync::upload_avatar(app, &url, &token, &avatar_url).await?;
     let snap = {
       let mut locked = self.inner.lock().await;
-      locked.store.cloud_account.avatar_url = saved.unwrap_or_default();
+      locked.store.cloud_account.avatar_url = saved
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| avatar_url.trim().to_string());
       locked.persist_metadata()?;
       Self::snapshot_from_locked(&locked)
     };

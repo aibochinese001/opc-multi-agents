@@ -759,6 +759,7 @@ export interface CloudAccountSnapshot {
   loggedInAtMs: number;
   isOfficial: boolean;
   avatarUrl?: string;
+  exempt?: boolean;
 }
 
 export interface CloudAccountDevicesResponse {

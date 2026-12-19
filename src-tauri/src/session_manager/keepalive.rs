@@ -159,8 +159,10 @@ impl SessionManager {
   /// Manual login confirmation for generic web providers whose pages
   /// expose no reliable auth signal. The probe watcher records
   /// eligibility (primary host, off the login path, no visible login
-  /// input, substantial page); on platforms without that record the
-  /// user's explicit assertion stands. A later probe that clearly
+  /// input, substantial page). On desktop a fresh eligible record is
+  /// required so a stale page state cannot confirm a logged-out
+  /// account; mobile (no probe record) and custom providers rely on
+  /// the user's explicit assertion. A later probe that clearly
   /// reports logged-out still overrides this state through the normal
   /// apply_logged_out_state path.
   pub async fn confirm_account_logged_in(
@@ -184,8 +186,18 @@ impl SessionManager {
         provider_id: provider_id.clone(),
         uuid: uuid.clone(),
       };
-      if let Some(&eligible) = locked.manual_confirm_eligible.get(&key) {
-        if !eligible {
+      let record = locked.manual_confirm_eligible.get(&key).copied();
+      let fresh_eligible = matches!(
+        record,
+        Some((true, ts)) if now_ms().saturating_sub(ts) <= 15 * 60_000
+      );
+      if cfg!(desktop) && !provider_id.is_custom() && !fresh_eligible {
+        return Err(
+          "请先打开账号页面完成登录，停留在主域名非登录页后再手动确认".to_string(),
+        );
+      }
+      if let Some((false, ts)) = record {
+        if now_ms().saturating_sub(ts) <= 15 * 60_000 {
           return Err("当前页面不满足手动确认条件（需在主域名、非登录页且无登录表单）".to_string());
         }
       }
@@ -203,6 +215,7 @@ impl SessionManager {
         acc.alias = "已登录账号".to_string();
       }
       locked.account_page_errors.remove(&key);
+      locked.manual_confirm_eligible.remove(&key);
       locked.persist_metadata()?;
       append_auth_event_log(
         &locked.app_data_dir,

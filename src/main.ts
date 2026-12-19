@@ -2101,6 +2101,8 @@ function formatAccountExpiryLabel(ms: number | null | undefined): string {
 type CommercePlan = "trial" | "buyout" | "other";
 
 function commercePlanOf(state: ManagerSnapshot): CommercePlan {
+  // Personal-instance exempt accounts carry no commerce UI at all.
+  if (state.cloudAccount?.exempt) return "other";
   const plan = (state.cloudAccount?.plan || "").trim().toLowerCase();
   if (plan === "trial") return "trial";
   if (plan === "buyout") return "buyout";
@@ -2135,18 +2137,19 @@ function commerceStatusOf(state: ManagerSnapshot): CommerceStatus | null {
     return { plan, expired: false, urgent: false, label: t("已买断") };
   }
   if (plan === "trial") {
+    // A trial without an expiry is a legacy/personal stored session,
+    // not a commerce trial; never badge or upsell it.
+    if ((state.cloudAccount?.trialExpiresAtMs || 0) <= 0) return null;
     const remainMs = trialRemainingMs(state);
-    const expired = remainMs <= 0 && (state.cloudAccount?.trialExpiresAtMs || 0) > 0;
-    const urgent = expired || (remainMs > 0 && remainMs < 6 * 3_600_000);
+    const expired = remainMs <= 0;
+    const urgent = expired || remainMs < 6 * 3_600_000;
     return {
       plan,
       expired,
       urgent,
       label: expired
         ? t("试用已结束")
-        : (state.cloudAccount?.trialExpiresAtMs || 0) > 0
-          ? t("试用中 · 剩 {0}", formatTrialRemaining(remainMs))
-          : t("试用中"),
+        : t("试用中 · 剩 {0}", formatTrialRemaining(remainMs)),
     };
   }
   return null;
@@ -2168,7 +2171,10 @@ function formatTrialRemaining(ms: number): string {
 }
 
 function formatPriceCents(cents: number | null | undefined): string {
-  const value = cents && cents > 0 ? cents / 100 : 99;
+  // Unknown price (config not loaded yet) must not invent a figure;
+  // callers fall back to a price-less label on empty string.
+  if (!cents || cents <= 0) return "";
+  const value = cents / 100;
   return Number.isInteger(value) ? String(value) : value.toFixed(2);
 }
 
@@ -2215,6 +2221,8 @@ function commerceErrorText(err: unknown): string {
 
 let payPollTimer: number | null = null;
 let payPollSeq = 0;
+let payPollInFlightSeq = 0;
+let payFinishInFlight = false;
 
 function stopPayPolling(): void {
   payPollSeq += 1;
@@ -4415,7 +4423,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           if (!loggedIn) {
             return `<button id="open-account-btn" class="glass-account-pill" title="${tHtml("登录或注册智能组织引擎账号")}" type="button"><span class="glass-account-icon">${ICON_ME}</span><span>${tHtml("登录")}</span></button>`;
           }
-          return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("管理智能组织引擎账号：{0}", acctName)}" type="button"><span class="glass-account-avatar">${escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
+          return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("管理智能组织引擎账号：{0}", acctName)}" type="button"><span class="glass-account-avatar">${acct?.avatarUrl ? `<img src="${escapeHtml(acct.avatarUrl)}" alt="" />` : escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
         })()}
         <button id="sync-btn" class="glass-icon-pill ${syncInd?.dotClass === "online" ? "active" : ""}" title="${escapeHtml(syncInd ? syncInd.tooltip : t("多端加密同步"))}" type="button">${ICON_SYNC}</button>
         
@@ -8118,7 +8126,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="settings-account-label">${tHtml("账号状态")}：<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span></span>
           ${
             commerce.plan === "trial"
-              ? `<button id="settings-buy-btn" class="btn primary account-buy-btn" type="button" ${saving ? "disabled" : ""}>${commerce.expired ? tHtml("立即买断") : tHtml("{0}元买断", formatPriceCents(null))}</button>`
+              ? `<button id="settings-buy-btn" class="btn primary account-buy-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("立即买断")}</button>`
               : ""
           }
         </div>
@@ -9051,7 +9059,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </div>
             </div>
             <div class="pay-price-row">
-              <span class="pay-price">¥${escapeHtml(priceLabel)}</span>
+              <span class="pay-price">${priceLabel ? `¥${escapeHtml(priceLabel)}` : "—"}</span>
               <span class="account-section-meta">${tHtml("买断价（一次性）")}</span>
             </div>
             ${
@@ -9094,7 +9102,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               ${
                 !aModal.payConfig && !aModal.payConfigBusy
                   ? `<button id="account-pay-reload-btn" class="btn primary" type="button">${tHtml("重新加载")}</button>`
-                  : `<button id="account-pay-submit-btn" class="btn primary" type="button" ${payBusy || methods.length === 0 || aModal.payStatus === "pending" ? "disabled" : ""}>${aModal.payBusy ? tHtml("下单中...") : tHtml("立即支付 ¥{0}", priceLabel)}</button>`
+                  : `<button id="account-pay-submit-btn" class="btn primary" type="button" ${payBusy || methods.length === 0 || aModal.payOrderId ? "disabled" : ""}>${aModal.payBusy ? tHtml("下单中...") : priceLabel ? tHtml("立即支付 ¥{0}", priceLabel) : tHtml("立即支付")}</button>`
               }
             </div>
           </div>
@@ -9197,9 +9205,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   if (!commerce) return "";
                   const badge = `<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span>`;
                   if (commerce.plan === "buyout") return badge;
-                  const btnLabel = commerce.expired
-                    ? tHtml("立即买断")
-                    : tHtml("{0}元买断", formatPriceCents(aModal.payConfig?.priceCents));
+                  const knownPrice = formatPriceCents(aModal.payConfig?.priceCents);
+                  const btnLabel =
+                    commerce.expired || !knownPrice
+                      ? tHtml("立即买断")
+                      : tHtml("{0}元买断", knownPrice);
                   return `${badge}<button id="account-buy-btn" class="btn primary account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${btnLabel}</button>`;
                 })()}
               </div>
@@ -10170,7 +10180,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
           }
           return `
             <button id="open-account-btn" class="me-profile-card is-clickable" type="button">
-              <div class="me-profile-avatar">${escapeHtml(initial)}</div>
+              <div class="me-profile-avatar">${acct?.avatarUrl ? `<img src="${escapeHtml(acct.avatarUrl)}" alt="" />` : escapeHtml(initial)}</div>
               <div class="me-profile-meta">
                 <div class="me-profile-title-row">
                   <span class="me-profile-name">${escapeHtml(acctName)}</span>
@@ -14101,41 +14111,67 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   };
 
   const finishPaid = async (cur: AccountModal): Promise<void> => {
-    stopPayPolling();
-    cur.payStatus = "paid";
-    cur.payBusy = false;
-    render();
+    if (payFinishInFlight) return;
+    payFinishInFlight = true;
     try {
-      snapshot = await invoke<ManagerSnapshot>("account_refresh_profile");
-      syncViewModeFromSnapshot(snapshot);
-    } catch {
-      // Payment already confirmed by order status; profile refresh is
-      // best-effort and the next account open will re-read it.
-    }
-    if (modal !== cur) return;
-    cur.payView = false;
-    cur.payOrderId = "";
-    cur.payUrl = "";
-    cur.hint = t("支付成功，已买断");
-    cur.error = undefined;
-    render();
-    try {
-      const res = await invoke<CloudAccountDevicesResponse>("account_list_devices");
       if (modal === cur) {
-        cur.devices = res.devices;
-        cur.maxDevices = res.maxDevices;
+        stopPayPolling();
+        cur.payStatus = "paid";
+        cur.payBusy = false;
         render();
       }
-    } catch {
+      // Only leave the payment view once the refreshed profile actually
+      // shows the buyout; otherwise keep the order so the user can
+      // refresh instead of being offered a second payment.
+      let confirmed = false;
+      try {
+        snapshot = await invoke<ManagerSnapshot>("account_refresh_profile");
+        syncViewModeFromSnapshot(snapshot);
+        confirmed =
+          Boolean(snapshot.cloudAccount?.exempt) ||
+          commercePlanOf(snapshot) === "buyout";
+      } catch {
+      }
+      if (modal !== cur) return;
+      if (!confirmed) {
+        cur.payStatus = "paid";
+        cur.payError = t("尚未确认到支付结果，如已付款请点击「刷新支付状态」");
+        render();
+        return;
+      }
+      cur.payView = false;
+      cur.payOrderId = "";
+      cur.payUrl = "";
+      cur.payError = undefined;
+      cur.hint = t("支付成功，已买断");
+      cur.error = undefined;
+      render();
+      try {
+        const res = await invoke<CloudAccountDevicesResponse>("account_list_devices");
+        if (modal === cur) {
+          cur.devices = res.devices;
+          cur.maxDevices = res.maxDevices || cur.maxDevices;
+          render();
+        }
+      } catch {
+      }
+    } finally {
+      payFinishInFlight = false;
     }
   };
 
-  const checkPayOrderOnce = async (cur: AccountModal): Promise<boolean> => {
+  const checkPayOrderOnce = async (
+    cur: AccountModal,
+    seq?: number
+  ): Promise<boolean> => {
     if (!cur.payOrderId) return false;
     const res = await invoke<{ status: string }>("pay_order_status", {
       serverUrl: cur.serverUrl.trim() || snapshot?.cloudAccount?.serverUrl || null,
       orderId: cur.payOrderId,
     });
+    // A poll superseded by back/logout/a newer order must not finish
+    // against the current modal or kill its polling.
+    if (seq !== undefined && seq !== payPollSeq) return false;
     if (res.status.trim().toLowerCase() === "paid") {
       await finishPaid(cur);
       return true;
@@ -14149,7 +14185,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.payStatus = "pending";
     cur.payPollDeadlineMs = Date.now() + 5 * 60_000;
     payPollTimer = window.setInterval(() => {
-      if (seq !== payPollSeq || modal !== cur || !cur.payOrderId) {
+      if (seq !== payPollSeq) return;
+      if (modal !== cur || !cur.payOrderId) {
         stopPayPolling();
         return;
       }
@@ -14161,9 +14198,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
         return;
       }
-      void checkPayOrderOnce(cur).catch(() => {
-        // Transient poll failures keep polling until the deadline.
-      });
+      if (payPollInFlightSeq === seq) return;
+      payPollInFlightSeq = seq;
+      void checkPayOrderOnce(cur, seq)
+        .catch(() => {
+          // Transient poll failures keep polling until the deadline.
+        })
+        .finally(() => {
+          if (payPollInFlightSeq === seq) payPollInFlightSeq = 0;
+        });
     }, 3000);
   };
 
@@ -17397,7 +17440,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           });
           if (modal === cur) cur.hint = t("头像已更新");
         } catch (err) {
-          if (modal === cur) cur.error = String(err);
+          if (modal === cur) cur.error = commerceErrorText(err);
         } finally {
           if (modal === cur) {
             cur.busy = false;

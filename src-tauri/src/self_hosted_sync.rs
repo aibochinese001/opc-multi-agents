@@ -185,6 +185,14 @@ pub struct SelfHostedAuthResult {
   pub access_token: String,
   #[serde(default)]
   pub plan: String,
+  /// Server-computed effective plan (exempt/personal accounts report
+  /// "buyout" here while raw `plan` may still say "trial").
+  #[serde(default)]
+  pub effective_plan: String,
+  /// Personal-instance exempt account: no commerce UI must be shown.
+  /// Option so responses without entitlement fields don't clear it.
+  #[serde(default)]
+  pub exempt: Option<bool>,
   #[serde(default)]
   pub plan_expires_at_ms: u64,
   #[serde(default, alias = "trialExpiresAt", deserialize_with = "de_time_ms")]
@@ -206,6 +214,14 @@ pub struct SelfHostedDevicesResponse {
   pub username: String,
   #[serde(default)]
   pub plan: String,
+  /// Server-computed effective plan (exempt/personal accounts report
+  /// "buyout" here while raw `plan` may still say "trial").
+  #[serde(default)]
+  pub effective_plan: String,
+  /// Personal-instance exempt account: no commerce UI must be shown.
+  /// Option so responses without entitlement fields don't clear it.
+  #[serde(default)]
+  pub exempt: Option<bool>,
   #[serde(default)]
   pub plan_expires_at_ms: u64,
   #[serde(default, alias = "trialExpiresAt", deserialize_with = "de_time_ms")]
@@ -229,6 +245,14 @@ pub struct SelfHostedProfileResponse {
   pub username: String,
   #[serde(default)]
   pub plan: String,
+  /// Server-computed effective plan (exempt/personal accounts report
+  /// "buyout" here while raw `plan` may still say "trial").
+  #[serde(default)]
+  pub effective_plan: String,
+  /// Personal-instance exempt account: no commerce UI must be shown.
+  /// Option so responses without entitlement fields don't clear it.
+  #[serde(default)]
+  pub exempt: Option<bool>,
   #[serde(default)]
   pub plan_expires_at_ms: u64,
   #[serde(default, alias = "trialExpiresAt", deserialize_with = "de_time_ms")]
@@ -561,9 +585,19 @@ fn parse_error_message(body: &str, fallback: String) -> String {
   if let Ok(val) = serde_json::from_str::<Value>(body) {
     for key in ["message", "errorMessage", "error"] {
       if let Some(msg) = val.get(key).and_then(|v| v.as_str()).map(str::trim) {
-        if !msg.is_empty() {
-          return msg.to_string();
+        if msg.is_empty() {
+          continue;
         }
+        // `error` often carries a machine code (invalid_credentials);
+        // only surface it when it reads like a human message.
+        if key == "error"
+          && msg
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        {
+          continue;
+        }
+        return msg.to_string();
       }
     }
   }
@@ -647,6 +681,8 @@ fn extract_restricted_auth(
     },
     access_token,
     plan: if plan.is_empty() { "trial".to_string() } else { plan },
+    effective_plan: pick_str(&["effectivePlan"]),
+    exempt: scopes.iter().find_map(|s| s.get("exempt").and_then(|v| v.as_bool())),
     plan_expires_at_ms: pick_time(&["planExpiresAtMs", "planExpiresAt"]),
     trial_expires_at_ms: pick_time(&["trialExpiresAt", "trialExpiresAtMs"]),
     paid_at_ms: pick_time(&["paidAt", "paidAtMs"]),
@@ -951,7 +987,12 @@ pub async fn auth_register_or_login(
   }
   let mut parsed: SelfHostedAuthResult = serde_json::from_str(&resp_body)
     .map_err(|_| "解析自建同步登录响应失败".to_string())?;
-  if is_trial_expired(&parsed.plan, parsed.trial_expires_at_ms) {
+  let effective = if parsed.effective_plan.trim().is_empty() {
+    parsed.plan.as_str()
+  } else {
+    parsed.effective_plan.as_str()
+  };
+  if parsed.exempt != Some(true) && is_trial_expired(effective, parsed.trial_expires_at_ms) {
     parsed.restricted = true;
   }
   Ok((clean_base, parsed))

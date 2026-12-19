@@ -4157,7 +4157,9 @@ impl SessionManager {
           let eligible = probe.auth_diag.contains("manualEligible=1");
           {
             let mut locked = mgr.inner.lock().await;
-            locked.manual_confirm_eligible.insert(key.clone(), eligible);
+            locked
+              .manual_confirm_eligible
+              .insert(key.clone(), (eligible, now_ms()));
           }
           let now_diag_ms = now_ms();
           if probe.auth_diag != last_probe_diag

@@ -16112,12 +16112,16 @@ body.wx-split-dragging {
 }
 
 .chat-user-avatar.has-image,
-.account-banner-avatar:has(> img) {
+.account-banner-avatar:has(> img),
+.me-profile-avatar:has(> img),
+.glass-account-avatar:has(> img) {
   overflow: hidden;
   padding: 0;
 }
 .chat-user-avatar.has-image img,
-.account-banner-avatar > img {
+.account-banner-avatar > img,
+.me-profile-avatar > img,
+.glass-account-avatar > img {
   width: 100%;
   height: 100%;
   object-fit: cover;
