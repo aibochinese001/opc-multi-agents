@@ -1560,9 +1560,26 @@ const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   grok: { src: "/logos/grok.png", fullBleed: true },
   workbuddy: { src: "/logos/workbuddy.svg", fullBleed: true },
   qoder: { src: "/logos/qoder.png", fullBleed: true },
+  duet: { src: "/logos/duet.png", fullBleed: true },
 };
 
+// Providers confirmed on a real device to be unbindable (login state
+// cannot be recognized): shown greyed out and not clickable in the
+// add list. Do not pre-grey unverified providers: try binding first
+// (aggregation alone is valuable even without group chat), and only
+// list a provider here after a real-device test shows it cannot bind.
 const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set<string>([]);
+
+// Providers pinned to the end of the add list while still clickable
+// (unverified binding, e.g. Duet is waitlist-gated). Kept separate
+// from UNSUPPORTED so ordering and clickability lift independently.
+const SORT_LAST_PROVIDER_IDS = new Set<string>(["duet"]);
+
+function sortProvidersForAddList(providers: ProviderInfo[]): ProviderInfo[] {
+  const normal = providers.filter((p) => !SORT_LAST_PROVIDER_IDS.has(p.id));
+  const last = providers.filter((p) => SORT_LAST_PROVIDER_IDS.has(p.id));
+  return [...normal, ...last];
+}
 
 function isUnsupportedProvider(provider?: ProviderInfo | null): boolean {
   if (!provider) return false;
@@ -4528,7 +4545,7 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
 
 function renderDesktopQuickMenu(state: ManagerSnapshot): string {
   if (!desktopQuickMenuOpen) return "";
-  const enabledProviders = state.providers.filter((p) => p.enabled);
+  const enabledProviders = sortProvidersForAddList(state.providers.filter((p) => p.enabled));
   return `
     <div id="desktop-quick-backdrop" class="wx-plus-backdrop"></div>
     <div class="wx-plus-menu" role="menu">
@@ -9588,7 +9605,7 @@ function renderConflictsHtml(state: ManagerSnapshot): string {
 
 function renderMobileQuickMenu(state: ManagerSnapshot): string {
   if (!mobileQuickMenuOpen) return "";
-  const enabledProviders = state.providers.filter((p) => p.enabled);
+  const enabledProviders = sortProvidersForAddList(state.providers.filter((p) => p.enabled));
   return `
     <div id="mobile-quick-backdrop" class="mobile-quick-backdrop"></div>
     <div class="mobile-quick-menu" role="menu">

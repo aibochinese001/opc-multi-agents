@@ -63,6 +63,10 @@ impl ProviderId {
     Self("qoder".to_string())
   }
 
+  pub fn duet() -> Self {
+    Self("duet".to_string())
+  }
+
   pub fn api() -> Self {
     Self("api".to_string())
   }
@@ -121,7 +125,7 @@ impl ProviderId {
     matches!(
       self.as_str(),
       "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "instinct" | "grok" | "lightvela"
-      | "lingguang" | "today" | "yuanbao" | "qianwen" | "manus" | "workbuddy" | "qoder"
+      | "lingguang" | "today" | "yuanbao" | "qianwen" | "manus" | "workbuddy" | "qoder" | "duet"
     )
   }
 
@@ -689,6 +693,39 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "accounts.google.com".to_string(),
         "aliyun.com".to_string(),
         "alicdn.com".to_string(),
+      ],
+    },
+    // Claude Duet (Anthropic personal agent, launched 2026-10): web
+    // entry is claude.ai/duet (verified from the product page
+    // claude.com/product/claude-duet, whose links point there).
+    // Login is the Claude account (email magic link / Google).
+    // WebView-isolated like the other generic web providers.
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::duet(),
+        name: "Claude Duet".to_string(),
+        short_name: "Duet".to_string(),
+        enabled: true,
+        status_text: "网页隔离".to_string(),
+        entry_url: "https://claude.ai/duet".to_string(),
+        homepage_url: "https://claude.com/product/claude-duet".to_string(),
+        callback_origins: vec![
+          "https://claude.ai".to_string(),
+          "https://claude.com".to_string(),
+        ],
+        verified_methods: vec![
+          "email".to_string(),
+          "google".to_string(),
+          "cookie".to_string(),
+        ],
+        is_custom: false,
+      },
+      allowed_hosts: vec![
+        "claude.ai".to_string(),
+        "claude.com".to_string(),
+        "anthropic.com".to_string(),
+        "accounts.google.com".to_string(),
+        "appleid.apple.com".to_string(),
       ],
     },
   ]

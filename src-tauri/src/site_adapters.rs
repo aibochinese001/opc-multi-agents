@@ -809,6 +809,63 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       prefer_enter_submit: false,
       async_agent: true,
     },
+    // Claude Duet: generic chat-page selectors cloned from the other
+    // generic web providers; calibrate composer/send/thread structure
+    // on a real logged-in claude.ai/duet page.
+    SiteAdapterConfig {
+      id: "duet".to_string(),
+      name: "Claude Duet".to_string(),
+      host_patterns: svec(&["claude.ai", "*.claude.ai"]),
+      composer_selectors: svec(&[
+        "textarea[placeholder*=\"消息\"]",
+        "textarea[placeholder*=\"输入\"]",
+        "textarea[placeholder*=\"message\" i]",
+        "textarea",
+        "[contenteditable=\"true\"]",
+        "[role=\"textbox\"]",
+      ]),
+      send_button_selectors: svec(&[
+        "button[aria-label*=\"发送\"]",
+        "button[title*=\"发送\"]",
+        "button[data-testid*=\"send\" i]",
+        "button[aria-label*=\"Send\" i]",
+        "button[type=\"submit\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"停止\"]",
+        "button[aria-label*=\"Stop\" i]",
+        "button[data-testid*=\"stop\" i]",
+      ]),
+      message_list_selectors: svec(&[
+        "[data-testid=\"message-list\"]",
+        "[data-testid*=\"chat-messages\" i]",
+        "main",
+        "[role=\"main\"]",
+      ]),
+      assistant_message_selectors: svec(&[
+        "[data-message-author-role=\"assistant\"]",
+        "[data-role=\"assistant\"]",
+        "[data-testid*=\"assistant\" i]",
+      ]),
+      new_chat_selectors: svec(&[
+        "button[aria-label*=\"新对话\"]",
+        "button[aria-label*=\"新建\"]",
+        "button[aria-label*=\"New chat\" i]",
+      ]),
+      new_chat_url: Some("https://claude.ai/duet".to_string()),
+      thread_url_patterns: svec(&["/duet/", "/chat/", "/c/"]),
+      transient_status_words: svec(&[
+        "正在思考",
+        "思考中",
+        "正在生成",
+        "生成中",
+        "Thinking",
+        "Working",
+      ]),
+      chat_api_patterns: svec(&["/api/", "/chat", "/conversation", "/stream"]),
+      prefer_enter_submit: false,
+      async_agent: true,
+    },
     SiteAdapterConfig {
       id: "generic".to_string(),
       name: "通用适配兜底".to_string(),

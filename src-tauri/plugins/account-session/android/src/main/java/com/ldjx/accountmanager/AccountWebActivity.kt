@@ -189,7 +189,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if (window.__maamNetHooked) return;
                 window.__maamNetHooked = true;
                 const initHost = (location.hostname || '').toLowerCase();
-                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn') || initHost === 'x.com' || initHost.endsWith('.x.com') || initHost === 'twitter.com' || initHost.endsWith('.twitter.com') || initHost === 'grok.com' || initHost.endsWith('.grok.com') || initHost === 'yuanbao.tencent.com' || initHost === 'qianwen.com' || initHost.endsWith('.qianwen.com') || initHost === 'workbuddy.cn' || initHost.endsWith('.workbuddy.cn') || initHost === 'workbuddy.ai' || initHost.endsWith('.workbuddy.ai') || initHost === 'qoder.com' || initHost.endsWith('.qoder.com') || initHost === 'qoder.cn' || initHost.endsWith('.qoder.cn');
+                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn') || initHost === 'x.com' || initHost.endsWith('.x.com') || initHost === 'twitter.com' || initHost.endsWith('.twitter.com') || initHost === 'grok.com' || initHost.endsWith('.grok.com') || initHost === 'yuanbao.tencent.com' || initHost === 'qianwen.com' || initHost.endsWith('.qianwen.com') || initHost === 'workbuddy.cn' || initHost.endsWith('.workbuddy.cn') || initHost === 'workbuddy.ai' || initHost.endsWith('.workbuddy.ai') || initHost === 'qoder.com' || initHost.endsWith('.qoder.com') || initHost === 'qoder.cn' || initHost.endsWith('.qoder.cn') || initHost === 'claude.ai' || initHost.endsWith('.claude.ai');
                 const setQuota = (text, pct) => {
                   if (!text) return;
                   const cleanPct = typeof pct === 'number' && Number.isFinite(pct)
@@ -593,14 +593,16 @@ class AccountWebActivity : AppCompatActivity() {
 
         // Providers whose mobile web entry funnels users to a native-app
         // download instead of showing a sign-in form (Cue: the mobile page
-        // has no login window, the desktop page does). Their account
-        // WebViews load with a desktop Chrome UA so the desktop sign-in
+        // has no login window, the desktop page does; Duet/claude.ai is
+        // listed preventively for the same reason and can be removed if
+        // real-device checks show the mobile page signs in fine).
+        // Their account WebViews load with a desktop Chrome UA so the desktop sign-in
         // page is served. Default off: only providers listed here are
         // affected, every other provider keeps the sanitized mobile UA.
         // Add/remove provider ids here to change the list. Android-only:
         // desktop builds already present a desktop UA, and the Custom Tab
         // browser re-auth flow cannot set a UA at all.
-        private val DESKTOP_USER_AGENT_PROVIDER_IDS = setOf("cue")
+        private val DESKTOP_USER_AGENT_PROVIDER_IDS = setOf("cue", "duet")
 
         // Chrome version kept in step with protocol_client::CHROME_UA.
         private const val DESKTOP_USER_AGENT =
@@ -740,7 +742,7 @@ class AccountWebActivity : AppCompatActivity() {
                 const customBase = isCustom ? baseDomain(customHost) : '';
                 const isPrimary = isCustom
                   ? (matchesDomain(host, customHost) || matchesDomain(host, customBase))
-                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'cue.cn' || host.endsWith('.cue.cn') || host === 'manus.cn' || host.endsWith('.manus.cn') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'lightvela.com' || host.endsWith('.lightvela.com') || host === 'lightvela.ai' || host.endsWith('.lightvela.ai') || host === 'instinct.com' || host.endsWith('.instinct.com') || host === 'lingguang.com' || host.endsWith('.lingguang.com') || host === 'today.ai' || host.endsWith('.today.ai') || host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com') || host === 'grok.com' || host.endsWith('.grok.com') || host === 'yuanbao.tencent.com' || host === 'qianwen.com' || host.endsWith('.qianwen.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn'));
+                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'cue.cn' || host.endsWith('.cue.cn') || host === 'manus.cn' || host.endsWith('.manus.cn') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'lightvela.com' || host.endsWith('.lightvela.com') || host === 'lightvela.ai' || host.endsWith('.lightvela.ai') || host === 'instinct.com' || host.endsWith('.instinct.com') || host === 'lingguang.com' || host.endsWith('.lingguang.com') || host === 'today.ai' || host.endsWith('.today.ai') || host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com') || host === 'grok.com' || host.endsWith('.grok.com') || host === 'yuanbao.tencent.com' || host === 'qianwen.com' || host.endsWith('.qianwen.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn')) || host === 'claude.ai' || host.endsWith('.claude.ai');
                 const isExternalLoginHost =
                   host === 'meta.com' || host.endsWith('.meta.com') ||
                   host === 'facebook.com' || host.endsWith('.facebook.com') ||
@@ -1152,7 +1154,8 @@ class AccountWebActivity : AppCompatActivity() {
                   host === 'yuanbao.tencent.com' ||
                   host === 'qianwen.com' || host.endsWith('.qianwen.com') ||
                   host === 'manus.im' || host.endsWith('.manus.im') ||
-                  host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn');
+                  host === 'x.com' || host.endsWith('.x.com') ||
+                  host === 'grok.com' || host.endsWith('.grok.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn') || host === 'claude.ai' || host.endsWith('.claude.ai');
                 const genericLoginPath = !isAuthSuccessPath && /^\/(login|signin|sign-in|signup|auth|sso|verify-phone)(?:\/|$)/.test(path);
                 if (isGenericWebHost && !genericLoginPath) {
                   const hasAccountFeature =

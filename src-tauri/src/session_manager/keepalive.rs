@@ -175,7 +175,7 @@ impl SessionManager {
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     const GENERIC: &[&str] = &[
       "instinct", "lightvela", "lingguang", "today", "yuanbao", "qianwen",
-      "manus", "grok", "workbuddy", "qoder",
+      "manus", "grok", "workbuddy", "qoder", "duet",
     ];
     if !provider_id.is_custom() && !GENERIC.contains(&provider_id.as_str()) {
       return Err("该服务有专用登录判定，无需手动确认".to_string());
