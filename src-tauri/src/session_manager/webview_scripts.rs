@@ -527,7 +527,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     if (location.protocol !== 'https:') return;
     if (window !== window.top) return;
     const initHost = (location.hostname || '').toLowerCase();
-    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn') || initHost === 'x.com' || initHost.endsWith('.x.com') || initHost === 'grok.com' || initHost.endsWith('.grok.com') || initHost === 'yuanbao.tencent.com' || initHost === 'qianwen.com' || initHost.endsWith('.qianwen.com');
+    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn') || initHost === 'x.com' || initHost.endsWith('.x.com') || initHost === 'grok.com' || initHost.endsWith('.grok.com') || initHost === 'yuanbao.tencent.com' || initHost === 'qianwen.com' || initHost.endsWith('.qianwen.com') || initHost === 'workbuddy.cn' || initHost.endsWith('.workbuddy.cn') || initHost === 'workbuddy.ai' || initHost.endsWith('.workbuddy.ai') || initHost === 'qoder.com' || initHost.endsWith('.qoder.com') || initHost === 'qoder.cn' || initHost.endsWith('.qoder.cn');
     const origFetch = window.fetch;
     const authCheck = window.__maamAuthCheck || {
       status: 'unknown',
@@ -2049,7 +2049,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       host === 'today.ai' || host.endsWith('.today.ai') ||
       host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'grok.com' || host.endsWith('.grok.com') ||
       host === 'yuanbao.tencent.com' ||
-      host === 'qianwen.com' || host.endsWith('.qianwen.com');
+      host === 'qianwen.com' || host.endsWith('.qianwen.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn');
     const isMetaAccountCenter = host === 'accountscenter.meta.com';
     const isExternalLoginHost =
       host === 'meta.com' || host.endsWith('.meta.com') ||
@@ -2259,7 +2259,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       host === 'qianwen.com' || host.endsWith('.qianwen.com') ||
       host === 'manus.im' || host.endsWith('.manus.im') ||
       host === 'x.com' || host.endsWith('.x.com') ||
-      host === 'grok.com' || host.endsWith('.grok.com');
+      host === 'grok.com' || host.endsWith('.grok.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn');
     const genericWebAuthed = isGenericWebHost &&
       document.readyState === 'complete' &&
       !/(login|signin)/.test(path) &&

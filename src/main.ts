@@ -1543,6 +1543,8 @@ const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   qianwen: { src: "/logos/qianwen.png", fullBleed: true },
   manus: { src: "/logos/manus.png", fullBleed: true },
   grok: { src: "/logos/grok.png", fullBleed: true },
+  workbuddy: { src: "/logos/workbuddy.svg", fullBleed: true },
+  qoder: { src: "/logos/qoder.png", fullBleed: true },
 };
 
 const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set<string>([]);
