@@ -55,6 +55,14 @@ impl ProviderId {
     Self("manus".to_string())
   }
 
+  pub fn workbuddy() -> Self {
+    Self("workbuddy".to_string())
+  }
+
+  pub fn qoder() -> Self {
+    Self("qoder".to_string())
+  }
+
   pub fn api() -> Self {
     Self("api".to_string())
   }
@@ -113,7 +121,7 @@ impl ProviderId {
     matches!(
       self.as_str(),
       "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "instinct" | "grok" | "lightvela"
-      | "lingguang" | "today" | "yuanbao" | "qianwen" | "manus"
+      | "lingguang" | "today" | "yuanbao" | "qianwen" | "manus" | "workbuddy" | "qoder"
     )
   }
 
@@ -603,6 +611,74 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "accounts.google.com".to_string(),
         "appleid.apple.com".to_string(),
         "idmsa.apple.com".to_string(),
+      ],
+    },
+    // WorkBuddy (Tencent office agent): China web app at
+    // workbuddy.cn/app (WeChat scan / phone / QQ / email login),
+    // international site workbuddy.ai. WebView-isolated.
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::workbuddy(),
+        name: "WorkBuddy · 腾讯".to_string(),
+        short_name: "WorkBuddy".to_string(),
+        enabled: true,
+        status_text: "网页隔离".to_string(),
+        entry_url: "https://www.workbuddy.cn/app".to_string(),
+        homepage_url: "https://www.workbuddy.cn/".to_string(),
+        callback_origins: vec![
+          "https://www.workbuddy.cn".to_string(),
+          "https://workbuddy.cn".to_string(),
+          "https://www.workbuddy.ai".to_string(),
+        ],
+        verified_methods: vec![
+          "wechat".to_string(),
+          "phone".to_string(),
+          "qq".to_string(),
+          "email".to_string(),
+          "cookie".to_string(),
+        ],
+        is_custom: false,
+      },
+      allowed_hosts: vec![
+        "workbuddy.cn".to_string(),
+        "workbuddy.ai".to_string(),
+        "tencent.com".to_string(),
+        "qq.com".to_string(),
+        "gtimg.com".to_string(),
+        "qpic.cn".to_string(),
+      ],
+    },
+    // Qoder (Alibaba coding agent): web task entry qoder.com/agents
+    // (email / Google / GitHub login); China site qoder.cn.
+    // Task-type agent: group send creates a cloud task.
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::qoder(),
+        name: "Qoder · 阿里".to_string(),
+        short_name: "Qoder".to_string(),
+        enabled: true,
+        status_text: "网页隔离".to_string(),
+        entry_url: "https://qoder.com/agents".to_string(),
+        homepage_url: "https://qoder.com/".to_string(),
+        callback_origins: vec![
+          "https://qoder.com".to_string(),
+          "https://qoder.cn".to_string(),
+        ],
+        verified_methods: vec![
+          "email".to_string(),
+          "google".to_string(),
+          "github".to_string(),
+          "cookie".to_string(),
+        ],
+        is_custom: false,
+      },
+      allowed_hosts: vec![
+        "qoder.com".to_string(),
+        "qoder.cn".to_string(),
+        "github.com".to_string(),
+        "accounts.google.com".to_string(),
+        "aliyun.com".to_string(),
+        "alicdn.com".to_string(),
       ],
     },
   ]
