@@ -1642,6 +1642,9 @@ const ICON_TRASH = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" 
 const ICON_USER_PLUS = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" y1="8" x2="19" y2="14"/><line x1="22" y1="11" x2="16" y2="11"/></svg>`;
 
 const ICON_SETTINGS = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`;
+const ICON_APPEARANCE = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22a10 10 0 1 1 10-10c0 1.7-1.3 3-3 3h-2.2a2.3 2.3 0 0 0-1.7 3.9c.3.4.2 1.1-.3 1.6-.8.9-1.7 1.5-2.8 1.5z"/><circle cx="7.5" cy="10.5" r="1" fill="currentColor" stroke="none"/><circle cx="12" cy="7.5" r="1" fill="currentColor" stroke="none"/><circle cx="16.5" cy="10.5" r="1" fill="currentColor" stroke="none"/></svg>`;
+const ICON_BELL = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>`;
+const ICON_BELL_OFF = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8.7 3A6 6 0 0 1 18 8c0 2.4.5 4.2 1.1 5.5"/><path d="M17 17H3s3-2 3-9a6 6 0 0 1 1.2-3.6"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
 const ICON_THEME_DARK = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
 const ICON_THEME_LIGHT = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="6.34" y1="17.66" x2="4.93" y2="19.07"/><line x1="19.07" y1="4.93" x2="17.66" y2="6.34"/></svg>`;
 const ICON_THEME_SYSTEM = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>`;
@@ -2095,6 +2098,29 @@ let viewMode: "provider" | "groups" = "provider";
 let mobileGroupListOpen = false;
 type MobileTab = "messages" | "contacts" | "me";
 let mobileTab: MobileTab = "messages";
+// Bottom nav auto-hide: scrolling down through a list hides it, scrolling
+// back up or stopping (idle timer) shows it again. State lives outside the
+// DOM because render() rebuilds the nav on every snapshot update.
+let mobileBottomNavHidden = false;
+let mobileBottomNavLastScrollTop = 0;
+let mobileBottomNavScrollAccum = 0;
+let mobileBottomNavIdleTimer: number | null = null;
+let mobileBottomNavBoundAtMs = 0;
+function setMobileBottomNavHidden(hidden: boolean): void {
+  mobileBottomNavHidden = hidden;
+  document
+    .querySelector<HTMLElement>(".mobile-bottom-nav")
+    ?.classList.toggle("is-scroll-hidden", hidden);
+}
+function resetMobileBottomNav(): void {
+  if (mobileBottomNavIdleTimer !== null) {
+    window.clearTimeout(mobileBottomNavIdleTimer);
+    mobileBottomNavIdleTimer = null;
+  }
+  mobileBottomNavScrollAccum = 0;
+  mobileBottomNavLastScrollTop = 0;
+  setMobileBottomNavHidden(false);
+}
 let mobileQuickMenuOpen = false;
 let mobileContactQuery = "";
 let mobileMessagesQuery = "";
@@ -2623,6 +2649,11 @@ type DesktopTab = "chats" | "contacts" | (string & {});
 let desktopTab: DesktopTab = "chats";
 let desktopSearchQuery = "";
 let desktopQuickMenuOpen = false;
+// PC rail inline settings: appearance / notifications live as icon buttons
+// next to the brain + custom-category buttons; clicking one opens a small
+// panel beside the rail instead of the old settings modal.
+type DesktopRailSettingsPanel = "appearance" | "notifications";
+let desktopRailSettingsPanel: DesktopRailSettingsPanel | null = null;
 let desktopDrawerOpen = false;
 type DesktopSplitViewMode = "both" | "left" | "right";
 let desktopSplitViewMode: DesktopSplitViewMode = (() => {
@@ -3980,9 +4011,12 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         }
         
         
-        <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : t("设置与外观")}" type="button">
-          ${ICON_SETTINGS}
+        <button id="rail-appearance-btn" class="wx-rail-util-btn ${desktopRailSettingsPanel === "appearance" ? "active" : ""} ${state.globalShortcutError ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : tHtml("外观")}" aria-label="${tHtml("外观")}" aria-expanded="${desktopRailSettingsPanel === "appearance" ? "true" : "false"}" type="button">
+          ${ICON_APPEARANCE}
           ${state.globalShortcutError ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}
+        </button>
+        <button id="rail-notifications-btn" class="wx-rail-util-btn ${desktopRailSettingsPanel === "notifications" ? "active" : ""}" title="${tHtml("消息提醒")}" aria-label="${tHtml("消息提醒")}" aria-expanded="${desktopRailSettingsPanel === "notifications" ? "true" : "false"}" type="button">
+          ${(state.settings.replyNotificationEnabled ?? true) ? ICON_BELL : ICON_BELL_OFF}
         </button>
       </div>
     </aside>
@@ -4157,6 +4191,70 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
 
 function renderDesktopPaneToggleGroup(): string {
   return "";
+}
+
+function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
+  if (!desktopRailSettingsPanel || modal.kind !== "none") return "";
+  const panel = desktopRailSettingsPanel;
+  const bodyHtml =
+    panel === "appearance"
+      ? `
+        <div class="appearance-section">
+          <div class="appearance-row-head">
+            <div>
+              <div class="appearance-title">${tHtml("主题模式")}</div>
+              <div class="appearance-sub">${tHtml("全局浅色 / 深色毛玻璃画布")}</div>
+            </div>
+            <div class="appearance-seg" role="group">
+              ${(["light", "dark", "system"] as const)
+                .map(
+                  (m) =>
+                    `<button class="appearance-seg-btn ${themeMode === m ? "active" : ""}" data-appearance-theme="${m}" type="button">${m === "light" ? tHtml("白天") : m === "dark" ? tHtml("夜晚") : tHtml("跟随系统")}</button>`
+                )
+                .join("")}
+            </div>
+          </div>
+        </div>
+        <div class="appearance-section">
+          <div>
+            <div class="appearance-title">${tHtml("强调色")}</div>
+            <div class="appearance-sub">${tHtml("仅作用于按钮、气泡与选中状态，不改变背景画布")}</div>
+          </div>
+          <div class="appearance-swatches">
+            ${ACCENT_PRESETS.map(
+              (p) =>
+                `<button class="appearance-swatch ${appearanceConfig.accent.toLowerCase() === p.color.toLowerCase() ? "active" : ""}" style="background:${p.color};" title="${escapeHtml(t(p.label))}" data-appearance-accent="${p.color}" type="button">${appearanceConfig.accent.toLowerCase() === p.color.toLowerCase() ? "✓" : ""}</button>`
+            ).join("")}
+            <label class="appearance-custom-color-label" title="${tHtml("自定义强调色")}">
+              <input id="appearance-custom-accent" class="appearance-custom-color-input" type="color" value="${escapeHtml(appearanceConfig.accent)}" />
+            </label>
+          </div>
+        </div>
+        <div class="modal-hint">${tHtml("主题与强调色即时生效并自动保存在本地。")}</div>
+      `
+      : `
+        <div class="setting-field">
+          <div class="setting-field-head">
+            <span class="modal-desc">${tHtml("消息提醒与提示音（协议直聊 / 群聊回复）")}</span>
+          </div>
+          <label class="setting-row" for="rail-reply-notification-checkbox">
+            <span class="setting-label">${tHtml("AI 回复时弹出系统通知")}</span>
+            <input id="rail-reply-notification-checkbox" class="setting-checkbox" type="checkbox" ${(state.settings.replyNotificationEnabled ?? true) ? "checked" : ""} />
+          </label>
+          <label class="setting-row" for="rail-reply-sound-checkbox">
+            <span class="setting-label">${tHtml("AI 回复时播放提示音")}</span>
+            <input id="rail-reply-sound-checkbox" class="setting-checkbox" type="checkbox" ${(state.settings.replySoundEnabled ?? true) ? "checked" : ""} />
+          </label>
+          <div class="modal-hint">${tHtml("开关即时生效；覆盖协议直聊与群聊 AI 回复，网页模式不触发。")}</div>
+        </div>
+      `;
+  return `
+    <div id="rail-settings-backdrop" class="rail-settings-backdrop"></div>
+    <div class="rail-settings-panel" role="dialog" aria-label="${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}">
+      <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}</div>
+      ${bodyHtml}
+    </div>
+  `;
 }
 
 function renderDesktopQuickMenu(state: ManagerSnapshot): string {
@@ -12713,7 +12811,7 @@ function render(): void {
             <div class="lg-blob lg-blob-3"></div>
           </div>
           <div class="mobile-im-body">${mobileBodyHtml}</div>
-          <nav class="mobile-bottom-nav" data-lg-lens-axis="x" aria-label="${tHtml("主导航")}">
+          <nav class="mobile-bottom-nav ${mobileBottomNavHidden ? "is-scroll-hidden" : ""}" data-lg-lens-axis="x" aria-label="${tHtml("主导航")}">
             <button class="mobile-nav-item ${mobileTab === "messages" ? "active" : ""}" data-mobile-tab="messages" type="button">
               <span class="mobile-nav-icon">${ICON_CHAT_BUBBLE}${unreadTotal > 0 ? renderUnreadBadgeHtml(unreadTotal, "wx-unread-badge mobile-nav-badge") : anyGroupNeedsAuth ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}</span>
               <span class="mobile-nav-label">${tHtml("消息")}</span>
@@ -12810,6 +12908,7 @@ function render(): void {
           }
         </div>
         
+        ${renderDesktopRailSettingsPanel(snapshot)}
         ${renderDesktopNoticeToast(snapshot)}
         ${renderDownloadToast()}
         ${renderModal(snapshot, provider)}
@@ -13565,12 +13664,63 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const next = btn.dataset.mobileTab as MobileTab | undefined;
       if (!next || mobileTab === next) return;
       mobileTab = next;
+      resetMobileBottomNav();
       mobileQuickMenuOpen = false;
       mobileGroupToolsOpen = false;
       mobileGroupListOpen = true;
       render();
     });
   });
+
+  // Bottom nav auto-hide on mobile lists: scroll down hides, scroll up or
+  // stopping for ~0.9s shows. Direct class toggles only — no rerender while
+  // scrolling, so streaming updates cannot fight the gesture.
+  const mobileNavScrollEl = document.querySelector<HTMLElement>(".mobile-im-scroll");
+  if (mobileNavScrollEl && document.querySelector(".mobile-bottom-nav")) {
+    mobileBottomNavBoundAtMs = performance.now();
+    mobileBottomNavLastScrollTop = mobileNavScrollEl.scrollTop;
+    mobileNavScrollEl.addEventListener(
+      "scroll",
+      () => {
+        const top = mobileNavScrollEl.scrollTop;
+        // Ignore the programmatic scroll restore right after a rerender.
+        if (performance.now() - mobileBottomNavBoundAtMs < 300) {
+          mobileBottomNavLastScrollTop = top;
+          return;
+        }
+        const delta = top - mobileBottomNavLastScrollTop;
+        mobileBottomNavLastScrollTop = top;
+        if (mobileBottomNavIdleTimer !== null) {
+          window.clearTimeout(mobileBottomNavIdleTimer);
+        }
+        mobileBottomNavIdleTimer = window.setTimeout(() => {
+          mobileBottomNavIdleTimer = null;
+          mobileBottomNavScrollAccum = 0;
+          setMobileBottomNavHidden(false);
+        }, 900);
+        if (top <= 24) {
+          mobileBottomNavScrollAccum = 0;
+          setMobileBottomNavHidden(false);
+          return;
+        }
+        if (
+          (delta > 0 && mobileBottomNavScrollAccum < 0) ||
+          (delta < 0 && mobileBottomNavScrollAccum > 0)
+        ) {
+          mobileBottomNavScrollAccum = 0;
+        }
+        mobileBottomNavScrollAccum += delta;
+        if (mobileBottomNavScrollAccum > 24) {
+          mobileBottomNavScrollAccum = 0;
+          setMobileBottomNavHidden(true);
+        } else if (mobileBottomNavScrollAccum < -12) {
+          mobileBottomNavScrollAccum = 0;
+          setMobileBottomNavHidden(false);
+        }
+      },
+      { passive: true }
+    );
+  }
 
   document.querySelectorAll<HTMLElement>("[data-toggle-qq-group]").forEach((head) => {
     head.addEventListener("click", (ev) => {
@@ -13950,6 +14100,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#chat-filter-config-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
+    desktopRailSettingsPanel = null;
     const orderDraft = buildAllChatPlatformFilterPills(state)
       .filter((p) => p.id !== "all" && p.id !== "group")
       .map((p) => p.id);
@@ -14676,6 +14827,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   
   document.querySelector("#rail-brain-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
+    desktopRailSettingsPanel = null;
     void openBrainModal("model");
   });
   document.querySelector("#open-brain-mobile-btn")?.addEventListener("click", (ev) => {
@@ -15990,6 +16142,55 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   document.querySelector("#settings-btn")?.addEventListener("click", () => {
     void openSettingsModal();
   });
+
+  // PC rail inline settings (appearance / notifications). The settings
+  // modal entry is gone on desktop; mobile keeps #settings-btn above.
+  const toggleRailSettingsPanel = (panel: DesktopRailSettingsPanel) => {
+    desktopRailSettingsPanel = desktopRailSettingsPanel === panel ? null : panel;
+    desktopQuickMenuOpen = false;
+    rerenderPreservingScroll();
+  };
+  document.querySelector("#rail-appearance-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    toggleRailSettingsPanel("appearance");
+  });
+  document.querySelector("#rail-notifications-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    toggleRailSettingsPanel("notifications");
+  });
+  document.querySelector("#rail-settings-backdrop")?.addEventListener("click", () => {
+    desktopRailSettingsPanel = null;
+    rerenderPreservingScroll();
+  });
+  const saveRailNotificationSettings = async (
+    replyNotificationEnabled: boolean,
+    replySoundEnabled: boolean
+  ) => {
+    await callCommand("update_app_settings", {
+      minimizeToTray: state.settings.minimizeToTray,
+      globalShortcut: state.settings.globalShortcut,
+      replyNotificationEnabled,
+      replySoundEnabled,
+    });
+  };
+  document
+    .querySelector<HTMLInputElement>("#rail-reply-notification-checkbox")
+    ?.addEventListener("change", (ev) => {
+      void saveRailNotificationSettings(
+        (ev.currentTarget as HTMLInputElement).checked,
+        state.settings.replySoundEnabled ?? true
+      );
+    });
+  document
+    .querySelector<HTMLInputElement>("#rail-reply-sound-checkbox")
+    ?.addEventListener("change", (ev) => {
+      const enabled = (ev.currentTarget as HTMLInputElement).checked;
+      if (enabled) ensureNotifyAudioContext();
+      void saveRailNotificationSettings(
+        state.settings.replyNotificationEnabled ?? true,
+        enabled
+      );
+    });
   
 
   document.querySelectorAll<HTMLButtonElement>("[data-settings-tab]").forEach((btn) => {
@@ -21066,6 +21267,12 @@ async function bootstrap(): Promise<void> {
         ev.preventDefault();
         await closeCurrentModal();
       }
+      return;
+    }
+    if (ev.key === "Escape" && desktopRailSettingsPanel) {
+      ev.preventDefault();
+      desktopRailSettingsPanel = null;
+      rerenderPreservingScroll();
       return;
     }
     if (ev.key === "Escape" && closeActiveExtensionModal()) {
