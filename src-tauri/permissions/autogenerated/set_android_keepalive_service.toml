@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-android-keepalive-service"
+description = "Enables the set_android_keepalive_service command without any pre-configured scope."
+commands.allow = ["set_android_keepalive_service"]
+
+[[permission]]
+identifier = "deny-set-android-keepalive-service"
+description = "Denies the set_android_keepalive_service command without any pre-configured scope."
+commands.deny = ["set_android_keepalive_service"]

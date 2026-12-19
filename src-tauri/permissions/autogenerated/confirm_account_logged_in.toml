@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-confirm-account-logged-in"
+description = "Enables the confirm_account_logged_in command without any pre-configured scope."
+commands.allow = ["confirm_account_logged_in"]
+
+[[permission]]
+identifier = "deny-confirm-account-logged-in"
+description = "Denies the confirm_account_logged_in command without any pre-configured scope."
+commands.deny = ["confirm_account_logged_in"]

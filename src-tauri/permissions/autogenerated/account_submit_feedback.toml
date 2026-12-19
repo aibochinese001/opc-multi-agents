@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-account-submit-feedback"
+description = "Enables the account_submit_feedback command without any pre-configured scope."
+commands.allow = ["account_submit_feedback"]
+
+[[permission]]
+identifier = "deny-account-submit-feedback"
+description = "Denies the account_submit_feedback command without any pre-configured scope."
+commands.deny = ["account_submit_feedback"]

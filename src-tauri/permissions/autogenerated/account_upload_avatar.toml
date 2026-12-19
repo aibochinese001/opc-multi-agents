@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-account-upload-avatar"
+description = "Enables the account_upload_avatar command without any pre-configured scope."
+commands.allow = ["account_upload_avatar"]
+
+[[permission]]
+identifier = "deny-account-upload-avatar"
+description = "Denies the account_upload_avatar command without any pre-configured scope."
+commands.deny = ["account_upload_avatar"]
