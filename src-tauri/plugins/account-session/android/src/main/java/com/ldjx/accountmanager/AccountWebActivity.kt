@@ -1694,7 +1694,7 @@ class AccountWebActivity : AppCompatActivity() {
                     }
                     val uri = Uri.parse(url)
                     if (boundName != spec.uuid ||
-                        !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+                        (!AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) && !isLoginRelatedUrl(uri))
                     ) {
                         AccountSessionCoordinator.emitSessionFailed(
                             spec.switchSeq,
@@ -2007,7 +2007,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 val uri = Uri.parse(url)
                 if (boundName != spec.uuid ||
-                    !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+                    (!AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) && !isLoginRelatedUrl(uri))
                 ) {
                     destroyPopupWebView()
                     return
@@ -2424,6 +2424,25 @@ class AccountWebActivity : AppCompatActivity() {
         mediaPermissionLauncher.launch(missingPerms.toTypedArray())
     }
 
+    // Login-related navigation (IdP/OAuth/SSO/captcha) must stay inside the
+    // account WebView; escaping to the system browser loses the session.
+    private fun isLoginRelatedUrl(uri: android.net.Uri): Boolean {
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        val host = (uri.host ?: "").lowercase()
+        val loginHosts = listOf(
+            "open.weixin.qq.com", "graph.qq.com", "auth.alipay.com",
+            "appleid.apple.com", "login.microsoftonline.com", "login.live.com",
+            "accounts.google.com", "github.com",
+        )
+        if (loginHosts.any { host == it || host.endsWith(".$it") }) return true
+        val hostKeys = listOf("login", "auth", "sso", "passport", "accounts", "oauth", "signin", "captcha", "verify")
+        if (host.split('.').any { label -> hostKeys.any { label.contains(it) } }) return true
+        val path = (uri.path ?: "").lowercase()
+        val query = (uri.query ?: "").lowercase()
+        val pathKeys = listOf("/login", "/signin", "/sign-in", "/oauth", "/authorize", "/auth/", "/sso", "/passport", "/callback", "/verify", "/captcha")
+        return pathKeys.any { path.contains(it) } || query.contains("redirect_uri=") || query.contains("oauth")
+    }
+
     private fun decideMainFrameOverride(
         view: WebView,
         spec: AndroidAccountSessionSpec,
@@ -2461,7 +2480,7 @@ class AccountWebActivity : AppCompatActivity() {
             )
             return true
         }
-        val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+        val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) || isLoginRelatedUrl(uri)
         val downloadHint = shouldInterceptUrlAsDownload(uri, checkExtension = request.isRedirect || !allowed)
         val sourceUrl = if (isPopup && popupOverlayRoot.visibility != View.VISIBLE) mainWebView?.url else view.url
         val probeAttachment = !allowed && !downloadHint && uri.scheme.equals("https", ignoreCase = true) &&

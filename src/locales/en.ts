@@ -1284,6 +1284,7 @@ export const english = {
   "切回网页端": "Open WebView",
   "保存到下载": "Save to Downloads",
   "打开链接": "Open Link",
+  "打开链接失败：{0}": "Failed to open link: {0}",
   "预览": "Preview",
   "打开": "Open",
   "正在加载预览内容…": "Loading preview…",

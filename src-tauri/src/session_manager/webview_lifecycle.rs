@@ -1765,6 +1765,11 @@ impl SessionManager {
           if Self::has_explicit_download_hint(url) {
             return true;
           }
+          if is_login_related_url(url) {
+            // Binding login must stay in the account WebView; escaping to
+            // the system browser loses the session cookie.
+            return true;
+          }
           if Self::is_probable_download_url(url) {
             let _ = open::that_detached(url.as_str());
           }
@@ -1792,6 +1797,7 @@ impl SessionManager {
           classify_top_level_url(&spec_for_popup, &unwrapped, false),
           NavigationDecision::Deny
         ) && !Self::has_explicit_download_hint(&unwrapped)
+          && !is_login_related_url(&unwrapped)
         {
           let _ = open::that_detached(unwrapped.as_str());
           return tauri::webview::NewWindowResponse::Deny;
@@ -1812,7 +1818,10 @@ impl SessionManager {
           return tauri::webview::NewWindowResponse::Deny;
         }
         NavigationDecision::Deny => {
-          if !Self::has_explicit_download_hint(&url) {
+          if is_login_related_url(&url) {
+            // Fall through: create the auth popup inside the client so the
+            // login session lands in the account profile.
+          } else if !Self::has_explicit_download_hint(&url) {
             if matches!(url.scheme(), "https" | "http") {
               let _ = open::that_detached(url.as_str());
             }
@@ -1960,6 +1969,9 @@ impl SessionManager {
           }
           NavigationDecision::Deny => {
             let target = Self::unwrap_link_shim_url(nav_url).unwrap_or_else(|| nav_url.clone());
+            if is_login_related_url(&target) {
+              return true;
+            }
             if Self::is_probable_download_url(&target) {
               return true;
             }
