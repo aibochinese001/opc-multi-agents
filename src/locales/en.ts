@@ -1711,8 +1711,6 @@ export const english = {
   "本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发，原项目采用 Apache License 2.0。": "This software is a derivative work based on the open-source project Multi-Agent Account Manager (叠号), licensed under the Apache License 2.0.",
   "改动说明：在原项目基础上增加了商用买断与试用、账号权益状态与支付等功能，并调整了部分界面文案。": "Changes: added commercial lifetime purchase and trial, account entitlement status and payment features, and adjusted some UI wording.",
   "商标声明：各智能体平台的名称与图标归其各自权利人所有；本软件与这些平台无合作或授权关系，相关名称与图标仅作入口标识。": "Trademark notice: the names and icons of each agent platform belong to their respective owners. This software has no partnership with or endorsement from those platforms; such names and icons are used only as entry identifiers.",
-  "查看 Apache License 2.0 全文": "View the full Apache License 2.0",
-  "返回关于": "Back to About",
   "试用中 · 剩 {0}": "Trial · {0} left",
   "试用已结束": "Trial ended",
   "{0}元买断": "Buy lifetime ¥{0}",

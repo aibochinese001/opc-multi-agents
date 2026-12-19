@@ -15244,6 +15244,37 @@ body.wx-split-dragging {
   margin: 0;
 }
 
+/* Discreet secondary "关于" entry at the bottom of the settings surfaces */
+.about-entry-row {
+  display: flex;
+  justify-content: center;
+  flex-shrink: 0;
+  padding-top: 2px;
+}
+
+.about-entry-btn {
+  background: none;
+  border: none;
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--wx-text-sub, var(--text-sub));
+  cursor: pointer;
+}
+
+.about-entry-btn:hover {
+  color: var(--wx-text, var(--text-main));
+  text-decoration: underline;
+}
+
+.about-modal-card {
+  width: min(560px, 100%);
+}
+
+.about-modal-card .about-section {
+  margin-top: 0;
+}
+
 .me-profile-card.is-clickable {
   width: 100%;
   text-align: left;
