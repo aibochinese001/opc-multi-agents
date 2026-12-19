@@ -11,11 +11,27 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.WebViewCompat
+
+/**
+ * Persist the account profile's cookies to disk so a fresh login survives
+ * the process being killed. Flushes the WebView's own MULTI_PROFILE
+ * CookieManager; falls back to the global CookieManager when the profile
+ * cannot be resolved. Never throws into the calling lifecycle path.
+ */
+internal fun flushWebViewProfileCookies(view: WebView?) {
+    val flushed = view?.let {
+        runCatching { WebViewCompat.getProfile(it).cookieManager.flush() }.isSuccess
+    } ?: false
+    if (!flushed) {
+        runCatching { CookieManager.getInstance().flush() }
+    }
+}
 
 internal object RecentAccountPages : ComponentCallbacks2 {
     private const val MAX_ACCOUNT_PAGES = 2
@@ -66,6 +82,7 @@ internal object RecentAccountPages : ComponentCallbacks2 {
         trim(MAX_ACCOUNT_PAGES - 1)
         if (view == null) return null
         if (spec.isColdStart || !isReusable(view, spec)) {
+            flushWebViewProfileCookies(view)
             view.destroy()
             return null
         }
@@ -75,13 +92,16 @@ internal object RecentAccountPages : ComponentCallbacks2 {
     fun park(view: WebView, spec: AndroidAccountSessionSpec) {
         if (!canRetain(view.context)) {
             trim(0)
+            flushWebViewProfileCookies(view)
             view.destroy()
             return
         }
         if (!isReusable(view, spec)) {
+            flushWebViewProfileCookies(view)
             view.destroy()
             return
         }
+        flushWebViewProfileCookies(view)
         view.webViewClient = parkedClient
         view.onPause()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -90,13 +110,21 @@ internal object RecentAccountPages : ComponentCallbacks2 {
         val context = view.context as MutableContextWrapper
         context.baseContext = context.applicationContext
         val key = spec.providerId to spec.uuid
-        pages.remove(key)?.view?.destroy()
+        pages.remove(key)?.view?.let {
+            flushWebViewProfileCookies(it)
+            it.destroy()
+        }
         pages[key] = Entry(view, SystemClock.elapsedRealtime() + IDLE_TIMEOUT_MS)
         trim(MAX_ACCOUNT_PAGES)
     }
 
     fun discardProfile(uuid: String) {
-        pages.keys.filter { it.second == uuid }.forEach { pages.remove(it)?.view?.destroy() }
+        pages.keys.filter { it.second == uuid }.forEach {
+            pages.remove(it)?.view?.let { view ->
+                flushWebViewProfileCookies(view)
+                view.destroy()
+            }
+        }
     }
 
     fun discardAll() = trim(0)
@@ -104,6 +132,7 @@ internal object RecentAccountPages : ComponentCallbacks2 {
     private fun discardView(view: WebView) {
         val key = pages.entries.firstOrNull { it.value.view === view }?.key ?: return
         pages.remove(key)
+        flushWebViewProfileCookies(view)
         view.destroy()
     }
 
@@ -117,6 +146,7 @@ internal object RecentAccountPages : ComponentCallbacks2 {
                 return
             }
             pages.remove(first.key)
+            flushWebViewProfileCookies(first.value.view)
             first.value.view.destroy()
         }
     }

@@ -1178,6 +1178,8 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onPause() {
         stopIdentityProbeLoop()
+        flushWebViewProfileCookies(mainWebView)
+        flushWebViewProfileCookies(popupWebView)
         mainWebView?.onPause()
         popupWebView?.onPause()
         super.onPause()
@@ -1185,6 +1187,8 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         val spec = currentSpec
+        flushWebViewProfileCookies(mainWebView)
+        flushWebViewProfileCookies(popupWebView)
         cancelDownloadBannerTimer()
         cancelPendingWebPermissionRequest()
         releaseSessionViews()
@@ -1752,6 +1756,7 @@ class AccountWebActivity : AppCompatActivity() {
         } catch (t: Throwable) {
             mainWebView = null
             mainWebContainer.removeAllViews()
+            flushWebViewProfileCookies(wv)
             runCatching { wv?.destroy() }
             val detail = t.message ?: t.javaClass.simpleName
             AccountSessionCoordinator.emitSessionFailed(
@@ -2005,6 +2010,7 @@ class AccountWebActivity : AppCompatActivity() {
         val probeScript = buildProbeScript(spec)
         var consecutiveLoggedOut = 0
         var loggedOutReported = false
+        var authCookieFlushed = false
         val task = object : Runnable {
             override fun run() {
                 if (!AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
@@ -2033,6 +2039,14 @@ class AccountWebActivity : AppCompatActivity() {
                             consecutiveLoggedOut = 0
                             probeAwaitingConfirm = false
                             loggedOutReported = false
+                            if (!authCookieFlushed) {
+                                // First confirmed-authenticated probe after
+                                // (re)login: persist the fresh session
+                                // cookies immediately instead of waiting
+                                // for pause/destroy.
+                                authCookieFlushed = true
+                                flushWebViewProfileCookies(mainWebView)
+                            }
                             val resolved = parsed.email.ifEmpty { capturedIdentityHint.orEmpty() }
                             AccountSessionCoordinator.emitIdentityDetected(
                                 spec,
@@ -2051,6 +2065,7 @@ class AccountWebActivity : AppCompatActivity() {
                             } else if (consecutiveLoggedOut >= 2 && !loggedOutReported) {
                                 probeAwaitingConfirm = false
                                 loggedOutReported = true
+                                authCookieFlushed = false
                                 AccountSessionCoordinator.emitSessionLoggedOut(spec)
                             } else {
                                 probeAwaitingConfirm = false
@@ -2141,6 +2156,7 @@ class AccountWebActivity : AppCompatActivity() {
         popupWebContainer.removeAllViews()
         popup?.setDownloadListener(null)
         popup?.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
+        flushWebViewProfileCookies(popup)
         popup?.destroy()
     }
 
@@ -2164,6 +2180,7 @@ class AccountWebActivity : AppCompatActivity() {
         destroyPopupWebView()
         mainWebContainer.removeAllViews()
         if (view == null) return
+        flushWebViewProfileCookies(view)
         view.setDownloadListener(null)
         view.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
         view.removeJavascriptInterface("__diehaoDesktop")
