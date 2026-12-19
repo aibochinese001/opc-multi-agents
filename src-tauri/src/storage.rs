@@ -900,6 +900,10 @@ pub struct AppSettings {
   pub translation_secondary_lang: String,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub translation_muse_uuids: Vec<String>,
+  /// Android keepalive foreground service (protocol probing only,
+  /// no resident WebView). Ignored on desktop/iOS.
+  #[serde(default = "default_true")]
+  pub android_keepalive_service: bool,
 }
 
 impl Default for AppSettings {
@@ -941,6 +945,7 @@ impl Default for AppSettings {
       translation_target_lang: default_translation_target_lang(),
       translation_secondary_lang: default_translation_secondary_lang(),
       translation_muse_uuids: Vec::new(),
+      android_keepalive_service: true,
     }
   }
 }

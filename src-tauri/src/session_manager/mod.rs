@@ -3296,6 +3296,25 @@ impl SessionManager {
         Ok(())
       });
       let _ = crate::platform::mobile::subscribe_events(app, channel).await;
+      // Android keepalive foreground service: align the native
+      // service + SharedPreferences switch with the stored setting
+      // on every launch (boot receiver reads the pref before Rust
+      // runs). Failure must never block startup.
+      #[cfg(target_os = "android")]
+      {
+        let enabled = {
+          let locked = self.inner.lock().await;
+          locked.store.settings.android_keepalive_service
+        };
+        let app_fgs = app.clone();
+        tauri::async_runtime::spawn(async move {
+          if let Err(err) =
+            crate::platform::mobile::set_keepalive_service(&app_fgs, enabled).await
+          {
+            eprintln!("[keepalive] startup set_keepalive_service({enabled}) failed: {err}");
+          }
+        });
+      }
     }
 
     self.ensure_auto_approve_watcher_started(app.clone());

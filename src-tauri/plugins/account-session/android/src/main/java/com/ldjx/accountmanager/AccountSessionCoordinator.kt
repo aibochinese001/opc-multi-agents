@@ -385,6 +385,19 @@ object AccountSessionCoordinator {
         ch.send(obj)
     }
 
+    /**
+     * Keepalive alarm wake from the foreground service. If Rust has
+     * not subscribed yet (cold start via boot/alarm), the event is
+     * dropped on purpose: the startup probe tick covers that window,
+     * and the next alarm fires 30 minutes later.
+     */
+    fun emitKeepaliveWake() {
+        val ch = synchronized(lock) { eventChannel } ?: return
+        runCatching {
+            ch.send(JSObject().apply { put("kind", "keepaliveWake") })
+        }
+    }
+
     fun emitDesktopActionRequested(
         spec: AndroidAccountSessionSpec,
         requestId: String,

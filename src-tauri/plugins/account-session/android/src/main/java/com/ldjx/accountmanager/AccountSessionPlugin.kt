@@ -192,6 +192,11 @@ class HttpRequestArgs {
 }
 
 @InvokeArg
+class KeepaliveServiceArgs {
+    var enabled: Boolean = true
+}
+
+@InvokeArg
 class DownloadApkArgs {
     var url: String = ""
     var sha256: String? = null
@@ -1137,6 +1142,55 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         "Failed to request local network permission",
                     ),
                 )
+            }
+        }
+    }
+
+    /**
+     * Start/stop the keepalive foreground service. Never rejects:
+     * keepalive must not block the main flow. On Android 13+ the
+     * notification permission is requested best-effort; without it
+     * the service still runs, only the notification is degraded
+     * (system may show it in the task manager instead).
+     */
+    @Command
+    fun setKeepaliveService(invoke: Invoke) {
+        val enabled = runCatching {
+            invoke.parseArgs(KeepaliveServiceArgs::class.java).enabled
+        }.getOrDefault(true)
+        runCatching { KeepaliveServiceControl.setEnabled(activity, enabled) }
+        if (enabled) {
+            requestNotificationPermissionBestEffort()
+        }
+        invoke.resolve(JSObject().apply { put("enabled", enabled) })
+    }
+
+    @Command
+    fun openBatteryOptimizationSettings(invoke: Invoke) {
+        runCatching { KeepaliveServiceControl.openBatteryOptimizationSettings(activity) }
+        invoke.resolve(JSObject())
+    }
+
+    private fun requestNotificationPermissionBestEffort() {
+        runCatching {
+            if (Build.VERSION.SDK_INT < 33) return
+            val permission = "android.permission.POST_NOTIFICATIONS"
+            if (ContextCompat.checkSelfPermission(activity, permission) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val compActivity = activity as? ComponentActivity ?: return
+            activity.runOnUiThread {
+                runCatching {
+                    val key = "maam_notif_perm_${localNetPermSeq.incrementAndGet()}"
+                    var launcher: ActivityResultLauncher<String>? = null
+                    launcher = compActivity.activityResultRegistry.register(
+                        key,
+                        ActivityResultContracts.RequestPermission(),
+                    ) { launcher?.unregister() }
+                    launcher.launch(permission)
+                }
             }
         }
     }

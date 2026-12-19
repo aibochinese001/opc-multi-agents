@@ -8,6 +8,31 @@ const AUTH_LOG_MAX_BYTES: u64 = 1024 * 1024;
 const KEEPALIVE_PROBE_INTERVAL_MS: u64 = 8 * 3600 * 1000;
 const KEEPALIVE_MAX_PER_TICK: usize = 4;
 
+/// Probe ticks can be triggered from two clocks: the tokio 30-minute
+/// timer (desktop / foreground Android) and the Android foreground
+/// service alarm (Doze-proof). This guard makes overlapping triggers
+/// collapse into one run. Process-wide is fine: one SessionManager.
+static KEEPALIVE_TICK_RUNNING: std::sync::atomic::AtomicBool =
+  std::sync::atomic::AtomicBool::new(false);
+
+struct KeepaliveTickGuard;
+
+impl KeepaliveTickGuard {
+  fn try_acquire() -> Option<Self> {
+    if KEEPALIVE_TICK_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+      None
+    } else {
+      Some(Self)
+    }
+  }
+}
+
+impl Drop for KeepaliveTickGuard {
+  fn drop(&mut self) {
+    KEEPALIVE_TICK_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+  }
+}
+
 pub(super) fn append_auth_event_log(
   app_data_dir: &Path,
   provider_id: &str,
@@ -141,6 +166,9 @@ impl SessionManager {
   /// (429/network -> FallbackWebView), and only NeedsAuth marks logout
   /// through the existing refresh paths.
   pub(super) async fn run_keepalive_probe_tick(self: &Arc<Self>, app: &AppHandle, tick_index: u64) {
+    let Some(_tick_guard) = KeepaliveTickGuard::try_acquire() else {
+      return;
+    };
     let now = now_ms();
     let due: Vec<AccountKey> = {
       let mut locked = self.inner.lock().await;
@@ -404,4 +432,58 @@ impl SessionManager {
       self.emit_snapshot(app, &snap);
     }
   }
+  /// Android foreground-service alarm wake. Tokio timers do not
+  /// advance while the device sleeps in Doze, so the service wakes
+  /// the process every 30 minutes and lands here: run one probe
+  /// tick (tick_index saturated so never-verified accounts are all
+  /// eligible; the per-account 8h attempt map still paces them)
+  /// plus a Gemini cookie-rotation pass.
+  pub(super) async fn run_keepalive_wake(self: &Arc<Self>, app: &AppHandle) {
+    self.run_keepalive_probe_tick(app, u64::MAX).await;
+    self.run_gemini_keepalive_tick(app).await;
+  }
+
+  /// Persist the Android keepalive-service toggle and start/stop
+  /// the foreground service. Desktop/iOS: setting is stored but has
+  /// no effect. Service start failure never fails the command.
+  pub async fn set_android_keepalive_service(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    enabled: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if locked.store.settings.android_keepalive_service != enabled {
+        locked.store.settings.android_keepalive_service = enabled;
+        locked.persist_metadata()?;
+      }
+      Self::snapshot_from_locked(&locked)
+    };
+    #[cfg(target_os = "android")]
+    {
+      if let Err(err) = crate::platform::mobile::set_keepalive_service(app, enabled).await {
+        eprintln!("[keepalive] set_keepalive_service({enabled}) failed: {err}");
+      }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn open_battery_optimization_settings(
+    self: &Arc<Self>,
+    app: &AppHandle,
+  ) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+      if let Err(err) = crate::platform::mobile::open_battery_optimization_settings(app).await {
+        eprintln!("[keepalive] open battery settings failed: {err}");
+      }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
+    Ok(())
+  }
+
 }

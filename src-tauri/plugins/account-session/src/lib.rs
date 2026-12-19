@@ -99,6 +99,10 @@ pub enum MobileSessionEvent {
   },
   #[serde(rename_all = "camelCase")]
   AppForegrounded {},
+  /// Android keepalive foreground-service alarm wake: run one
+  /// protocol probe tick now (tokio timers do not advance in Doze).
+  #[serde(rename_all = "camelCase")]
+  KeepaliveWake {},
   #[serde(rename_all = "camelCase")]
   UpdateProgress {
     stage: String,
@@ -587,5 +591,33 @@ pub async fn download_and_install_apk(
       }),
     )
     .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub async fn set_keepalive_service(app: &AppHandle, enabled: bool) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "setKeepaliveService",
+      serde_json::json!({ "enabled": enabled }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub async fn open_battery_optimization_settings(app: &AppHandle) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "openBatteryOptimizationSettings",
+      serde_json::json!({}),
+    )
+    .await
+    .map(|_| ())
     .map_err(|e| e.to_string())
 }

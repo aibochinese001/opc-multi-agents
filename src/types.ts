@@ -340,6 +340,7 @@ export interface AppSettings {
   translationTargetLang?: string;
   translationSecondaryLang?: string;
   translationMuseUuids?: string[];
+  androidKeepaliveService?: boolean;
 }
 
 export type AppearanceDensity = "comfortable" | "compact";
