@@ -1929,7 +1929,7 @@ impl SessionManager {
         } else {
           Self::cache_user_upload_attachments(&locked.app_data_dir, &atts)?
         };
-        let workflow_mode = if active_template.is_some() || linked_task_card_id.is_some() {
+        let mut workflow_mode = if active_template.is_some() || linked_task_card_id.is_some() {
           GroupWorkflowMode::A2aRelay
         } else {
           locked.store.group_chats[g_idx].workflow_mode
@@ -1945,6 +1945,29 @@ impl SessionManager {
               .any(|m| m.id == *rid && !m.content.trim().is_empty())
           })
           .map(ToString::to_string);
+        // Directed quote (quoting a member's reply and dispatching only to
+        // them) answers once and must not enter the A2A relay chain.
+        if matches!(workflow_mode, GroupWorkflowMode::A2aRelay)
+          && active_template.is_none()
+          && linked_task_card_id.is_none()
+          && target_accounts.len() == 1
+        {
+          let quoted_sender_matches = valid_reply_to_id
+            .as_deref()
+            .and_then(|rid| {
+              locked.store.group_chats[g_idx]
+                .messages
+                .iter()
+                .find(|m| m.id == rid)
+            })
+            .and_then(|m| m.sender.as_ref())
+            .is_some_and(|sender| {
+              base_account_key(sender) == base_account_key(&target_accounts[0].0)
+            });
+          if quoted_sender_matches {
+            workflow_mode = GroupWorkflowMode::Parallel;
+          }
+        }
         let user_id = Uuid::new_v4().hyphenated().to_string();
         let target_keys: Vec<AccountKey> =
           target_accounts.iter().map(|(k, _, _)| k.clone()).collect();

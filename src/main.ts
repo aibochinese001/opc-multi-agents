@@ -9920,8 +9920,8 @@ type DirectShellConfig = {
   logoutBtnHtml?: string;
 };
 
-async function copyTextWithFlash(text: string, btn: HTMLElement | null, doneLabel = t("已复制")): Promise<void> {
-  if (!text) return;
+async function copyTextWithFlash(text: string, btn: HTMLElement | null, doneLabel = t("已复制")): Promise<boolean> {
+  if (!text) return false;
   try {
     await navigator.clipboard.writeText(text);
     if (btn) {
@@ -9933,8 +9933,10 @@ async function copyTextWithFlash(text: string, btn: HTMLElement | null, doneLabe
         }
       }, 1200);
     }
+    return true;
   } catch {
-    // ignore clipboard failures in restricted views
+    // clipboard may be unavailable in restricted views; caller shows feedback
+    return false;
   }
 }
 
@@ -12227,10 +12229,10 @@ function renderGroupMessagesHtml(
             const pinBtnHtml = msg.content.trim()
               ? `<button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("沉淀到共享上下文")}" aria-label="${tHtml("沉淀到共享上下文")}" type="button">${ICON_PIN}</button>`
               : "";
-            const quoteBtnHtml = msg.content.trim()
+            const quoteBtnHtml = msg.content.trim() && msg.status === "done"
               ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
               : "";
-            const copyBtnHtml = msg.content.trim()
+            const copyBtnHtml = msg.content.trim() && !isRunning(msg)
               ? `${quoteBtnHtml}<button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button>`
               : "";
             const pinHoverAction =
@@ -12823,7 +12825,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               ${
                 activeQuoteMsg
                   ? `<div class="group-quote-bar">
-                      <span class="group-quote-bar-text">${tHtml("引用")} <strong>${escapeHtml(activeQuoteMsg.role === "user" ? t("我") : resolveGroupMessageSenderName(state, activeQuoteMsg))}</strong>：${escapeHtml(activeQuoteMsg.content.replace(/\s+/g, " ").trim().slice(0, 120))}</span>
+                      <span class="group-quote-bar-text">${activeQuoteMsg.role !== "user" && activeQuoteMsg.sender ? `${tHtml("只发给")} <strong>@${escapeHtml(resolveGroupMessageSenderName(state, activeQuoteMsg))}</strong> · ` : ""}${tHtml("引用")} <strong>${escapeHtml(activeQuoteMsg.role === "user" ? t("我") : resolveGroupMessageSenderName(state, activeQuoteMsg))}</strong>：${escapeHtml(activeQuoteMsg.content.replace(/\s+/g, " ").trim().slice(0, 120))}</span>
                       <button id="group-quote-clear-btn" class="group-quote-clear" type="button" title="${tHtml("取消引用")}" aria-label="${tHtml("取消引用")}">×</button>
                     </div>`
                   : ""
@@ -13545,6 +13547,16 @@ function bindGroupMessageRegionEvents(
       const mid = btn.dataset.quoteGroupMsgId ?? "";
       if (!mid) return;
       groupReplyToMsgId[state.activeGroupId] = mid;
+      const quoteGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
+      const quotedMsg = quoteGroup?.messages.find((m) => m.id === mid);
+      const quotedSender = quotedMsg?.role !== "user" ? quotedMsg?.sender : null;
+      if (
+        quotedSender &&
+        quoteGroup?.members.some((m) => sameAccountKey(m, quotedSender))
+      ) {
+        groupTargets[state.activeGroupId] = [quotedSender];
+        groupAutoChannels[state.activeGroupId] = [];
+      }
       rerenderPreservingScroll();
       const input = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
       if (input) {
@@ -13561,7 +13573,12 @@ function bindGroupMessageRegionEvents(
         : undefined;
       const msg = activeGroup?.messages.find((m) => m.id === mid);
       if (msg?.content) {
-        void copyTextWithFlash(msg.content, null);
+        const copyContent = msg.noteActions?.length
+          ? stripNoteActionBlocksForDisplay(msg.content)
+          : msg.content;
+        void copyTextWithFlash(copyContent, null).then((ok) => {
+          showInlineNotice(ok ? t("已复制") : t("复制失败，请手动复制"));
+        });
       }
     });
   });
@@ -15378,6 +15395,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const mid = btn.dataset.quoteGroupMsgId ?? "";
       if (!mid) return;
       groupReplyToMsgId[state.activeGroupId] = mid;
+      const quoteGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
+      const quotedMsg = quoteGroup?.messages.find((m) => m.id === mid);
+      const quotedSender = quotedMsg?.role !== "user" ? quotedMsg?.sender : null;
+      if (
+        quotedSender &&
+        quoteGroup?.members.some((m) => sameAccountKey(m, quotedSender))
+      ) {
+        groupTargets[state.activeGroupId] = [quotedSender];
+        groupAutoChannels[state.activeGroupId] = [];
+      }
       rerenderPreservingScroll();
       const input = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
       if (input) {
@@ -15400,7 +15427,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         : undefined;
       const msg = activeGroup?.messages.find((m) => m.id === mid);
       if (msg?.content) {
-        void copyTextWithFlash(msg.content, null);
+        const copyContent = msg.noteActions?.length
+          ? stripNoteActionBlocksForDisplay(msg.content)
+          : msg.content;
+        void copyTextWithFlash(copyContent, null).then((ok) => {
+          showInlineNotice(ok ? t("已复制") : t("复制失败，请手动复制"));
+        });
       }
     });
   });
@@ -15844,7 +15876,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const combinedContent = [raw, attachBlock].filter(Boolean).join("\n\n");
       const uploadAttachments = await buildUploadAttachmentsWithPdfText(binFiles);
       const group = state.groupChats.find((g) => g.id === gid);
-      const chosen = (groupTargets[gid] ?? []).filter((t) =>
+      let chosen = (groupTargets[gid] ?? []).filter((t) =>
         group?.members.some((m) => sameAccountKey(m, t))
       );
       const membersForMention = (group?.members ?? []).map((m) => ({
@@ -15853,6 +15885,32 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         providerShort: memberProviderTag(m.providerId),
       }));
       const inline = extractComposerAtMentions(combinedContent, membersForMention);
+      const quotedForDirected = groupReplyToMsgId[gid]
+        ? group?.messages.find((m) => m.id === groupReplyToMsgId[gid])
+        : undefined;
+      const directedSender =
+        quotedForDirected &&
+        quotedForDirected.role !== "user" &&
+        quotedForDirected.sender &&
+        group?.members.some((m) => sameAccountKey(m, quotedForDirected.sender!))
+          ? quotedForDirected.sender
+          : null;
+      if (
+        directedSender &&
+        (inline.isAll ||
+          inline.targets.some((t) => !sameAccountKey(t, directedSender)))
+      ) {
+        if (snapshot) {
+          snapshot.notice = t(
+            "已引用定向给 {0}，请删除正文中的 @ 其他成员，或取消引用后再发送",
+            resolveGroupMessageSenderName(state, quotedForDirected!)
+          );
+        }
+        return;
+      }
+      if (directedSender) {
+        chosen = [directedSender];
+      }
       let chosenAutoChannels: string[] = [];
       if (!inline.isAll) {
         const explicitForConflict = inline.hasMention ? inline.targets : chosen;
@@ -15868,6 +15926,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             })
         );
         groupAutoChannels[gid] = chosenAutoChannels;
+      }
+      if (directedSender) {
+        chosenAutoChannels = [];
       }
       replyToId = groupReplyToMsgId[gid] ?? null;
       forceChatScrollBottomKeys.add(`group:${gid}`);

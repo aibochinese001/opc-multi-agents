@@ -5296,35 +5296,29 @@ body,
   color: #475569;
 }
 
+/* Message actions (quote / copy / pin / sync) live in-flow at the bubble
+   bottom and stay visible: hover-only outside the bubble was unreachable
+   on touch devices. */
 .group-save-ctx-wrap {
-  position: absolute;
-  bottom: 4px;
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 4px;
-  opacity: 0;
-  pointer-events: none;
-  transform: translateY(2px);
-  transition: opacity 0.14s ease, transform 0.14s ease;
-  z-index: 4;
-}
-
-.group-bubble.assistant .group-save-ctx-wrap {
-  left: 100%;
-  padding-left: 6px;
-}
-
-.group-bubble.user .group-save-ctx-wrap {
-  right: 100%;
-  padding-right: 6px;
+  margin-top: 6px;
+  opacity: 0.55;
+  transition: opacity 0.14s ease;
 }
 
 .group-bubble:hover .group-save-ctx-wrap,
 .group-save-ctx-wrap:focus-within,
 .group-save-ctx-wrap.is-active {
   opacity: 1;
-  pointer-events: auto;
-  transform: translateY(0);
+}
+
+.wx-mobile .group-pin-icon-btn,
+.mobile-shell .group-pin-icon-btn {
+  width: 34px;
+  height: 34px;
 }
 
 @keyframes group-sync-spin {
