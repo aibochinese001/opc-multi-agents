@@ -15,9 +15,16 @@ function localizeProviderShortName(prov: Pick<ProviderInfo, "shortName"> | null 
   return raw ? t(raw) : "";
 }
 
-function localizeAccountAlias(alias: string | null | undefined): string {
+function isPlaceholderAccountAlias(alias: string | null | undefined): boolean {
   const clean = (alias ?? "").trim();
-  return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
+  return !clean || clean === "待登录账号" || clean === "已登录账号";
+}
+
+function accountDisplayName(state: ManagerSnapshot, acc: AccountRecord): string {
+  const alias = acc.alias.trim();
+  if (!isPlaceholderAccountAlias(alias)) return alias;
+  const prov = state.providers.find((p) => p.id === acc.providerId);
+  return localizeProviderShortName(prov) || localizeProviderName(prov) || acc.providerId;
 }
 import "./styles.css";
 import {
@@ -1803,7 +1810,7 @@ function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24)
     const acc = accMap.get(`${pid}:${dc.accountUuid}`);
     const ext = extMap.get(dc.accountUuid);
     const prov = provMap.get(pid);
-    const title = acc?.alias || ext?.name || dc.accountUuid;
+    const title = acc ? accountDisplayName(state, acc) : ext?.name || dc.accountUuid;
     const badge = prov?.shortName || pid;
 
     for (let i = dc.messages.length - 1; i >= 0; i -= 1) {
@@ -4127,7 +4134,7 @@ function showQuotaHoverPopover(stripEl: HTMLElement, fromRerender = false): void
   const nextHtml = `
     <div class="wx-quota-popover-head">
       <div class="wx-quota-popover-title-wrap">
-        <span class="wx-quota-popover-title">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+        <span class="wx-quota-popover-title">${escapeHtml(accountDisplayName(snapshot, acc))}</span>
         <span class="wx-quota-popover-sub">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
       </div>
       <span class="wx-quota-popover-badge ${badgeTone}"><i></i>${escapeHtml(badgeText)}</span>
@@ -5002,14 +5009,14 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
-              return av ? `<img loading="lazy" decoding="async" src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
+              return av ? `<img loading="lazy" decoding="async" src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(computeAvatarText(acc, accountDisplayName(state, acc)))}" />` : `<span>${escapeHtml(computeAvatarText(acc, accountDisplayName(state, acc)))}</span>`;
             })()}
             <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(presence)}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+              <span class="wx-chat-name" title="${escapeHtml(accountDisplayName(state, acc))}">${escapeHtml(accountDisplayName(state, acc))}</span>
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
               ${renderSessionExpiryBadgeHtml(acc)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
@@ -5238,13 +5245,13 @@ function renderDesktopContactsTab(
                                 <div class="wx-contact-avatar ${isAlertSub ? "warn" : ""}">
                                   ${(() => {
                                     const av = resolveAccountAvatarUrl(acc);
-                                    return av ? `<img loading="lazy" decoding="async" src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
+                                    return av ? `<img loading="lazy" decoding="async" src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(computeAvatarText(acc, accountDisplayName(state, acc)))}" />` : `<span>${escapeHtml(computeAvatarText(acc, accountDisplayName(state, acc)))}</span>`;
                                   })()}
                                   ${renderPresencePip(presence)}
                                 </div>
                                 <div class="wx-contact-meta">
                                   <div class="wx-contact-name-row">
-                                    <span class="wx-contact-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                                    <span class="wx-contact-name">${escapeHtml(accountDisplayName(state, acc))}</span>
                                     ${renderSessionExpiryBadgeHtml(acc)}
                                   </div>
                                   <div class="wx-contact-sub ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(subParts.join(" · ") || t("点击打开会话"))}</div>
@@ -5685,7 +5692,7 @@ function renderDesktopDetailDrawer(
       <div class="wx-drawer-body">
         <div class="wx-drawer-card">
           <div class="wx-drawer-title-row">
-            <span class="wx-drawer-name" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+            <span class="wx-drawer-name" title="${escapeHtml(accountDisplayName(state, acc))}">${escapeHtml(accountDisplayName(state, acc))}</span>
             <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
           </div>
           <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
@@ -5839,7 +5846,7 @@ function renderDesktopStageArea(
           <div class="wx-stage-title-wrap" data-wx-drag="1">
             ${renderDesktopPaneToggleGroup()}
             <span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>
-            <span class="wx-stage-title">${escapeHtml(localizeAccountAlias(activeAcc.alias))}</span>
+            <span class="wx-stage-title">${escapeHtml(accountDisplayName(state, activeAcc))}</span>
             <span class="wx-brand-tag">${escapeHtml(localizeProviderShortName(prov))}</span>
             ${modeHtml}
             ${
@@ -6152,7 +6159,7 @@ function resolveLocalBrainTarget(
     providerId: acc.providerId,
     uuid: acc.uuid,
     tag: getBrainProviderShortLabel(acc.providerId, state),
-    label: localizeAccountAlias(acc.alias),
+    label: accountDisplayName(state, acc),
   };
 }
 
@@ -6370,7 +6377,7 @@ function resolveMemberMeta(
   const loggedOut = !acc || (!isCustomProviderId(key.providerId) && acc.authState === "logged_out");
   const { roleUid } = key.providerId === "cue" ? parseCueRoleUuid(key.uuid) : { roleUid: null };
   const cueRole = roleUid ? (acc?.cueAgents ?? []).find((p) => p.agentUid === roleUid) : undefined;
-  const baseAlias = acc?.alias ?? key.uuid.slice(0, 6);
+  const baseAlias = acc ? accountDisplayName(state, acc) : key.uuid.slice(0, 6);
   const displayAlias = cueRole?.name ? `${cueRole.name}·${baseAlias}` : baseAlias;
   return {
     key,
@@ -6443,6 +6450,10 @@ function resolveGroupMessageSenderName(state: ManagerSnapshot, msg: GroupChatMes
   if (msg.sender) {
     const meta = resolveMemberMeta(state, msg.sender);
     if (meta.acc) return meta.alias;
+    if (isPlaceholderAccountAlias(msg.senderName)) {
+      const prov = state.providers.find((p) => p.id === msg.sender?.providerId);
+      return localizeProviderShortName(prov) || localizeProviderName(prov) || msg.sender.providerId;
+    }
   }
   return msg.senderName;
 }
@@ -6461,7 +6472,7 @@ function resolveAccountAvatarUrl(
 }
 
 function renderMemberAvatarNode(
-  _state: ManagerSnapshot,
+  state: ManagerSnapshot,
   acc: AccountRecord | undefined,
   fallbackName: string,
   extraClass = "",
@@ -6474,7 +6485,7 @@ function renderMemberAvatarNode(
   }
   const avUrl = resolveAccountAvatarUrl(acc);
   const cls = acc ? acc.providerId : "custom";
-  const initial = Array.from((acc?.alias || fallbackName).trim())[0]?.toUpperCase() || "#";
+  const initial = Array.from((acc ? accountDisplayName(state, acc) : fallbackName).trim())[0]?.toUpperCase() || "#";
   if (avUrl) {
     return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><img loading="lazy" decoding="async" src="${escapeHtml(avUrl)}" class="avatar-photo" alt="" draggable="false" data-avatar-fallback="${escapeHtml(initial)}" /></div>`;
   }
@@ -6517,13 +6528,10 @@ function renderCategoryIcon(
   return `<span class="group-provider-tag">${escapeHtml(initial)}</span>`;
 }
 
-function computeAvatarText(acc: AccountRecord): string {
-  if (acc.autoAlias) {
-    return "@";
-  }
-  const clean = acc.alias.trim();
+function computeAvatarText(acc: AccountRecord, displayName?: string): string {
+  const clean = (isPlaceholderAccountAlias(acc.alias) ? displayName ?? "" : acc.alias).trim();
   const first = Array.from(clean)[0];
-  return first ? first.toUpperCase() : "#";
+  return first ? first.toUpperCase() : "@";
 }
 
 const MAX_CUSTOM_AVATAR_FILE_BYTES = 10 * 1024 * 1024;
@@ -7749,7 +7757,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       <label class="sync-account-pick-item">
                         <input class="sync-account-pick-cb" type="checkbox" data-account-key="${escapeHtml(key)}" ${checked ? "checked" : ""} ${busyAny ? "disabled" : ""} />
                         <span class="sync-account-pick-tag">${escapeHtml(providerLabel)}</span>
-                        <span class="sync-account-pick-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                        <span class="sync-account-pick-name">${escapeHtml(accountDisplayName(state, acc))}</span>
                         <span class="sync-account-pick-auth ${isCustom || acc.authState === "authenticated" ? "ok" : ""}">${authLabel}</span>
                       </label>
                     `;
@@ -8459,12 +8467,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         })
       : undefined;
     const previewName = currentAcc
-      ? modal.draft.trim() || currentAcc.alias
+      ? modal.draft.trim() || accountDisplayName(state, currentAcc)
       : "";
     const previewInitial = currentAcc
       ? modal.draft.trim()
         ? Array.from(modal.draft.trim())[0]?.toUpperCase() || "#"
-        : computeAvatarText(currentAcc)
+        : computeAvatarText(currentAcc, accountDisplayName(state, currentAcc))
       : "#";
     const isBatch = hasProExtensions() && creating && Boolean(accountModal.batchMode);
     const batchItems = isBatch
@@ -8527,7 +8535,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ${currentAcc.authState !== "authenticated" && ["instinct", "lightvela", "lingguang", "today", "yuanbao", "qianwen", "manus", "grok", "workbuddy", "qoder"].includes(currentAcc.providerId) ? `
               <div class="account-manual-confirm" style="margin-top:8px;">
                 <button id="modal-manual-confirm-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("我已登录，手动确认")}</button>
-                <div class="modal-hint">${tHtml("已在账号页完成登录但状态仍显示待登录时使用；需停留在主域名非登录页，之后探针明确判定退出时会推翻。")}</div>
+                <div class="modal-hint">${tHtml("已在账号页完成登录但状态仍未更新时使用；需停留在主域名非登录页，之后探针明确判定退出时会推翻。")}</div>
               </div>
             ` : ""}
           ` : ""}
@@ -8653,9 +8661,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         ${saving ? "disabled" : ""}
                       >
                         <span class="group-check-box">${checked ? "✓" : ""}</span>
-                        ${renderMemberAvatarNode(state, acc, acc.alias, "mini")}
+                        ${renderMemberAvatarNode(state, acc, accountDisplayName(state, acc), "mini")}
                         <span class="group-option-meta">
-                          <span class="group-option-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                          <span class="group-option-name">${escapeHtml(accountDisplayName(state, acc))}</span>
                           ${cookieHint ? `<span class="group-option-sub">${escapeHtml(cookieHint.shortText)}</span>` : ""}
                         </span>
                       </button>
@@ -8943,7 +8951,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       brainAccountOptions.push({
         key: makeBrainKeyForAccount(acc.providerId, acc.uuid),
         tag: getBrainProviderShortLabel(acc.providerId, state),
-        label: localizeAccountAlias(acc.alias),
+        label: accountDisplayName(state, acc),
         offline: acc.authState === "logged_out",
       });
     }
@@ -9651,7 +9659,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   return `
     <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
       <div class="modal-card">
-        <div class="modal-title">${tHtml("移除「{0}」", escapeHtml(modal.account.alias))}</div>
+        <div class="modal-title">${tHtml("移除「{0}」", escapeHtml(accountDisplayName(state, modal.account)))}</div>
         <div class="modal-desc">${tHtml("将关闭该视图并彻底清除本机独立浏览资料（Cookie 与存储）。云端账号及历史对话仍由官方保留。")}</div>
         <div class="modal-footer">
           <button id="modal-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
@@ -9675,7 +9683,7 @@ function renderAccountRowHtml(
   const switchingKey = effectiveSwitchingKey(state);
   const switching = isSameKey(switchingKey, acc);
   const active = !switching && isSameKey(state.activeAccount, acc);
-  const avatarText = computeAvatarText(acc);
+  const avatarText = computeAvatarText(acc, accountDisplayName(state, acc));
   const isCustomAcc = isCustomProviderId(acc.providerId);
   const isLoggedOut = !isCustomAcc && acc.authState === "logged_out";
   const pageError = isLoggedOut ? null : findAccountPageError(state, acc);
@@ -9731,9 +9739,8 @@ function renderAccountRowHtml(
     if (isCustomAcc && !acc.quotaText) {
       compactSubHtml = `<div class="account-sub"><span class="quota-label-text">${tHtml("已就绪")}</span></div>`;
     } else {
-      const fallbackLabel = acc.autoAlias
-        ? t("登录后自动同步额度")
-        : dashboardRefreshingAll || switching
+      const fallbackLabel =
+        dashboardRefreshingAll || switching
           ? t("正在同步额度明细…")
           : acc.authState === "authenticated"
             ? t("已登录")
@@ -9797,7 +9804,7 @@ function renderAccountRowHtml(
         </div>
         <div class="account-meta">
           <div class="account-alias-row">
-            <span class="account-alias" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+            <span class="account-alias" title="${escapeHtml(accountDisplayName(state, acc))}">${escapeHtml(accountDisplayName(state, acc))}</span>
             ${proxyBadgeHtml}
             ${(acc.providerId === "hark" || acc.providerId === "muse") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="${tHtml("已开启原生轻量单聊")}">${tHtml("轻量")}</span>` : ""}
             ${shortcutHint}
@@ -10035,14 +10042,14 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
-              return av ? `<img loading="lazy" decoding="async" src="${escapeHtml(av)}" alt="" class="wx-avatar-img" draggable="false" data-avatar-fallback="${escapeHtml(computeAvatarText(acc))}" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
+              return av ? `<img loading="lazy" decoding="async" src="${escapeHtml(av)}" alt="" class="wx-avatar-img" draggable="false" data-avatar-fallback="${escapeHtml(computeAvatarText(acc, accountDisplayName(state, acc)))}" />` : `<span>${escapeHtml(computeAvatarText(acc, accountDisplayName(state, acc)))}</span>`;
             })()}
             <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(presence)}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+              <span class="wx-chat-name" title="${escapeHtml(accountDisplayName(state, acc))}">${escapeHtml(accountDisplayName(state, acc))}</span>
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
               ${renderSessionExpiryBadgeHtml(acc)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
@@ -11450,7 +11457,7 @@ function renderNativeDirectStageCard(
     return renderDirectChatShell(state, {
       providerId: acc.providerId,
       uuid: acc.uuid,
-      displayName: localizeAccountAlias(acc.alias),
+      displayName: accountDisplayName(state, acc),
       avatarHtml: headerAvatar,
       badgeHtml: authBadge,
       subHtml,
@@ -11524,7 +11531,7 @@ function renderNativeDirectStageCard(
             : avatarHtml
         }
         <div class="cue-stage-heading">
-          <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
+          <div class="placeholder-title">${escapeHtml(accountDisplayName(state, acc))}</div>
           ${authBadge}
         </div>
         <div class="placeholder-desc">
@@ -11574,7 +11581,7 @@ function renderNativeDirectStageCard(
             : avatarHtml
         }
         <div class="cue-stage-heading">
-          <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
+          <div class="placeholder-title">${escapeHtml(accountDisplayName(state, acc))}</div>
           ${authBadge}
         </div>
         <div class="placeholder-desc">
@@ -11675,7 +11682,7 @@ function renderNativeDirectStageCard(
         ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml("小豆协议账号")}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
         ${avatarHtml}
         <div class="cue-stage-heading">
-          <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
+          <div class="placeholder-title">${escapeHtml(accountDisplayName(state, acc))}</div>
           ${authBadge}
         </div>
         <div class="placeholder-desc">
@@ -11719,7 +11726,7 @@ function renderNativeDirectStageCard(
       ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml("Cue 协议账号")}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
       ${avatarHtml}
       <div class="cue-stage-heading">
-        <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
+        <div class="placeholder-title">${escapeHtml(accountDisplayName(state, acc))}</div>
         ${authBadge}
       </div>
       <div class="placeholder-desc">
@@ -11753,7 +11760,7 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
 
   if (switchingKey) {
     const targetName = switchingAcc
-      ? localizeAccountAlias(switchingAcc.alias)
+      ? accountDisplayName(state, switchingAcc)
       : localizeProviderShortName(provider);
     return `
       <main class="right-placeholder">
@@ -19157,7 +19164,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         ? {
             providerId: acc.providerId,
             uuid: acc.uuid,
-            displayName: acc.alias,
+            displayName: accountDisplayName(state, acc),
             isExternal: false,
             account: acc,
           }
@@ -19186,7 +19193,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       return {
         providerId: candidate.providerId,
         uuid: candidate.uuid,
-        displayName: candidate.alias,
+        displayName: accountDisplayName(state, candidate),
         isExternal: false,
         account: candidate,
       };
