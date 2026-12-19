@@ -129,6 +129,10 @@ pub struct AppState {
   config: ServerConfig,
   ws_clients: Mutex<HashMap<String, Vec<WsClientHandle>>>,
   next_conn_id: AtomicU64,
+  /// Cache of (sha256(provided), stored_hash) for the last successful
+  /// DB-password admin auth, so PBKDF2 runs once per password change
+  /// instead of on every admin API call.
+  admin_auth_cache: Mutex<Option<(String, String)>>,
 }
 
 impl AppState {
@@ -318,6 +322,7 @@ impl AppState {
       config,
       ws_clients: Mutex::new(HashMap::new()),
       next_conn_id: AtomicU64::new(1),
+      admin_auth_cache: Mutex::new(None),
     }))
   }
 
@@ -416,6 +421,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
       "/v1/admin/settings",
       get(admin_get_settings_handler).put(admin_put_settings_handler),
     )
+    .route("/v1/admin/password", post(admin_change_password_handler))
     .route("/v1/admin/users", get(admin_list_users_handler))
     .route("/v1/admin/users/:id/disable", post(admin_disable_user_handler))
     .route("/v1/admin/users/:id/enable", post(admin_enable_user_handler))
@@ -759,7 +765,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         "trialDays": settings.trial_days,
         "priceCents": settings.price_cents,
         "payReady": settings.epay_configured(),
-        "adminEnabled": state.config.admin_token.is_some(),
+        "adminEnabled": state.config.admin_token.is_some() || admin_password_hash(&conn).is_some(),
       });
       (has_users, commerce)
     }
@@ -2009,6 +2015,7 @@ fn seed_default_settings(conn: &Connection) -> Result<(), rusqlite::Error> {
     ("epay_key", String::new()),
     ("pay_methods", default_pay_methods().to_string()),
     ("download_url", String::new()),
+    ("admin_password_hash", String::new()),
   ] {
     conn.execute(
       "INSERT OR IGNORE INTO settings (key, value, updated_at_ms) VALUES (?1, ?2, ?3)",
@@ -2852,14 +2859,39 @@ impl AppState {
   }
 }
 
+fn admin_password_hash(conn: &Connection) -> Option<String> {
+  get_setting(conn, "admin_password_hash")
+    .map(|v| v.trim().to_string())
+    .filter(|v| !v.is_empty())
+}
+
+fn admin_enabled(state: &AppState) -> bool {
+  if state.config.admin_token.is_some() {
+    return true;
+  }
+  state
+    .db
+    .lock()
+    .map(|conn| admin_password_hash(&conn).is_some())
+    .unwrap_or(false)
+}
+
 fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
-  let Some(expected) = &state.config.admin_token else {
+  // A password set in the panel (stored as a PBKDF2 hash in settings)
+  // takes precedence: once set, the ADMIN_TOKEN env value no longer
+  // authenticates. Before that, ADMIN_TOKEN is the initial credential.
+  let stored_hash = state
+    .db
+    .lock()
+    .ok()
+    .and_then(|conn| admin_password_hash(&conn));
+  if stored_hash.is_none() && state.config.admin_token.is_none() {
     return Err(json_error(
       StatusCode::SERVICE_UNAVAILABLE,
       "admin_disabled",
       "管理后台未启用：服务端未设置 ADMIN_TOKEN",
     ));
-  };
+  }
   let provided = extract_bearer_token(headers, None).or_else(|| {
     headers
       .get("x-admin-token")
@@ -2867,18 +2899,89 @@ fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> 
       .map(|s| s.trim().to_string())
       .filter(|s| !s.is_empty())
   });
-  match provided {
-    Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => Ok(()),
-    _ => Err(json_error(
+  let authorized = match (&provided, &stored_hash) {
+    (Some(token), Some(hash)) => {
+      let token_digest = sha256_hex(token.as_bytes());
+      let cached = state
+        .admin_auth_cache
+        .lock()
+        .map(|cache| {
+          cache
+            .as_ref()
+            .map(|(digest, cached_hash)| digest == &token_digest && cached_hash == hash)
+            .unwrap_or(false)
+        })
+        .unwrap_or(false);
+      if cached {
+        true
+      } else if verify_password(token, hash) {
+        if let Ok(mut cache) = state.admin_auth_cache.lock() {
+          *cache = Some((token_digest, hash.clone()));
+        }
+        true
+      } else {
+        false
+      }
+    }
+    (Some(token), None) => state
+      .config
+      .admin_token
+      .as_ref()
+      .map(|expected| constant_time_eq(token.as_bytes(), expected.as_bytes()))
+      .unwrap_or(false),
+    _ => false,
+  };
+  if authorized {
+    Ok(())
+  } else {
+    Err(json_error(
       StatusCode::UNAUTHORIZED,
       "admin_unauthorized",
-      "管理员令牌无效",
-    )),
+      "管理员密码无效",
+    ))
   }
 }
 
+async fn admin_change_password_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(body): Json<Value>,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let new_password = body_string(&body, &["newPassword", "new_password"]).unwrap_or_default();
+  let confirm = body_string(&body, &["confirmPassword", "confirm_password"]).unwrap_or_default();
+  if new_password.chars().count() < 8 || new_password.len() > 256 {
+    return json_error(
+      StatusCode::BAD_REQUEST,
+      "invalid_password",
+      "管理员密码长度需在 8~256 个字符之间",
+    );
+  }
+  if new_password != confirm {
+    return json_error(
+      StatusCode::BAD_REQUEST,
+      "password_mismatch",
+      "两次输入的新密码不一致",
+    );
+  }
+  let hash = hash_password(&new_password);
+  let stored = match state.db.lock() {
+    Ok(conn) => set_setting(&conn, "admin_password_hash", &hash).is_ok(),
+    Err(_) => false,
+  };
+  if !stored {
+    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙");
+  }
+  if let Ok(mut cache) = state.admin_auth_cache.lock() {
+    *cache = None;
+  }
+  Json(json!({ "ok": true, "adminPasswordSet": true })).into_response()
+}
+
 async fn admin_page_handler(State(state): State<Arc<AppState>>) -> Response {
-  if state.config.admin_token.is_none() {
+  if !admin_enabled(&state) {
     return (
       StatusCode::SERVICE_UNAVAILABLE,
       HTML_SECURITY_HEADERS,
@@ -2920,7 +3023,11 @@ async fn admin_get_settings_handler(
     return resp;
   }
   match state.db.lock() {
-    Ok(conn) => Json(admin_settings_json(&load_settings(&conn))).into_response(),
+    Ok(conn) => {
+      let mut value = admin_settings_json(&load_settings(&conn));
+      value["adminPasswordSet"] = json!(admin_password_hash(&conn).is_some());
+      Json(value).into_response()
+    }
     Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   }
 }
@@ -3722,10 +3829,10 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 <main>
   <div id="loginCard" class="card">
     <h2>管理员登录</h2>
-    <label>管理员令牌（ADMIN_TOKEN）</label>
-    <input type="password" id="tokenInput" autocomplete="current-password" placeholder="输入令牌">
+    <label>管理员密码（首次登录用初始令牌 ADMIN_TOKEN）</label>
+    <input type="password" id="tokenInput" autocomplete="current-password" placeholder="输入管理员密码">
     <div style="margin-top:14px"><button onclick="login()">登录</button></div>
-    <p class="hint">令牌仅保存在本页 sessionStorage，请求以 Bearer 方式发送。</p>
+    <p class="hint">密码仅保存在本页 sessionStorage，请求以 Bearer 方式发送。登录后可在下方「修改管理员密码」改为自己的密码，修改后初始令牌失效。</p>
   </div>
   <div id="panel" class="hidden">
     <div id="msg"></div>
@@ -3750,6 +3857,15 @@ const ADMIN_HTML: &str = r##"<!doctype html>
         <button class="ghost" onclick="loadAll()">刷新</button>
       </div>
       <p class="hint" id="payState"></p>
+    </section>
+    <section class="card">
+      <h2>修改管理员密码</h2>
+      <div class="row">
+        <div><label>新密码（至少 8 个字符）</label><input type="password" id="newAdminPassword" autocomplete="new-password" placeholder="输入新密码"></div>
+        <div><label>确认新密码</label><input type="password" id="confirmAdminPassword" autocomplete="new-password" placeholder="再次输入新密码"></div>
+      </div>
+      <div style="margin-top:14px"><button onclick="changeAdminPassword()">修改密码</button></div>
+      <p class="hint" id="adminPasswordState"></p>
     </section>
     <section class="card">
       <h2>用户</h2>
@@ -3806,6 +3922,7 @@ async function loadSettings(){
     return '<div class="method"><label><input type="checkbox" id="m_'+m+'_enabled" '+(cfg.enabled?"checked":"")+'> '+label+'</label>'+
       '<input type="text" id="m_'+m+'_type" placeholder="type，如 '+m+'" value="'+esc(cfg.type||"")+'"></div>';
   }).join("");
+  $("adminPasswordState").textContent=s.adminPasswordSet?"当前使用后台设置的管理员密码（初始令牌已失效）。":"当前使用初始令牌登录，建议立即改为自己的密码。";
   $("payState").textContent=s.epayConfigured?"易支付已配置完整。":"易支付尚未配置完整（接口地址/商户ID/密钥缺一不可），用户暂不能下单。";
 }
 async function saveSettings(){
@@ -3817,6 +3934,17 @@ async function saveSettings(){
   const key=$("epayKey").value.trim();if(key)body.epayKey=key;
   try{await api("/v1/admin/settings",{method:"PUT",body:JSON.stringify(body)});msg("设置已保存");loadSettings();}
   catch(e){msg("保存失败："+e.message)}
+}
+async function changeAdminPassword(){
+  const next=$("newAdminPassword").value,confirm=$("confirmAdminPassword").value;
+  if(next.length<8){msg("新密码至少 8 个字符");return}
+  if(next!==confirm){msg("两次输入的新密码不一致");return}
+  try{
+    await api("/v1/admin/password",{method:"POST",body:JSON.stringify({newPassword:next,confirmPassword:confirm})});
+    token=next;sessionStorage.setItem("adminToken",token);
+    $("newAdminPassword").value="";$("confirmAdminPassword").value="";
+    msg("管理员密码已修改，旧令牌/旧密码已失效");loadSettings();
+  }catch(e){msg("修改失败："+e.message)}
 }
 const STATUS_LABEL={buyout:"买断",trial:"试用中",trial_expired:"试用到期",disabled:"已禁用"};
 async function loadUsers(){

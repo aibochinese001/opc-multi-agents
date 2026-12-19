@@ -554,7 +554,7 @@ async fn admin_auth_required_and_admin_disabled_without_token() {
 
   for token in [None, Some("wrong-token")] {
     let mut req = http.get(format!("{base}/v1/admin/users"));
-    if let Some(t) = token {
+    if let Some(t) = &token {
       req = req.bearer_auth(t);
     }
     let resp = req.send().await.unwrap();
@@ -771,6 +771,94 @@ async fn audit_hardening_avatar_settings_atomicity_and_duplicate_notify() {
     .await
     .unwrap();
   assert_eq!(profile["plan"], json!("trial"));
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn admin_password_change_replaces_env_token() {
+  let (base, dir) = spawn(RegisterMode::True, Some(ADMIN_TOKEN)).await;
+  let http = reqwest::Client::new();
+  let change = |token: Option<String>, body: Value| {
+    let http = http.clone();
+    let url = format!("{base}/v1/admin/password");
+    async move {
+      let mut req = http.post(url).json(&body);
+      if let Some(t) = &token {
+        req = req.bearer_auth(t);
+      }
+      let resp = req.send().await.unwrap();
+      (resp.status().as_u16(), resp.json::<Value>().await.unwrap())
+    }
+  };
+
+  // Unauthenticated change is rejected; env token works initially.
+  let (status, _) = change(
+    None::<String>,
+    json!({ "newPassword": "new-admin-pass", "confirmPassword": "new-admin-pass" }),
+  )
+  .await;
+  assert_eq!(status, 401);
+  let (status, _) = change(
+    Some(ADMIN_TOKEN.to_string()),
+    json!({ "newPassword": "short", "confirmPassword": "short" }),
+  )
+  .await;
+  assert_eq!(status, 400);
+  let (status, body) = change(
+    Some(ADMIN_TOKEN.to_string()),
+    json!({ "newPassword": "new-admin-pass", "confirmPassword": "different-pass" }),
+  )
+  .await;
+  assert_eq!(status, 400);
+  assert_eq!(body["error"], json!("password_mismatch"));
+
+  let (status, body) = change(
+    Some(ADMIN_TOKEN.to_string()),
+    json!({ "newPassword": "new-admin-pass", "confirmPassword": "new-admin-pass" }),
+  )
+  .await;
+  assert_eq!(status, 200);
+  assert_eq!(body["adminPasswordSet"], json!(true));
+
+  // Old env token is dead; new password authenticates and reports set.
+  let old = http
+    .get(format!("{base}/v1/admin/settings"))
+    .bearer_auth(ADMIN_TOKEN)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(old.status().as_u16(), 401);
+  let resp = http
+    .get(format!("{base}/v1/admin/settings"))
+    .bearer_auth("new-admin-pass")
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.status().as_u16(), 200);
+  assert_eq!(
+    resp.json::<Value>().await.unwrap()["adminPasswordSet"],
+    json!(true)
+  );
+
+  // Restart on the same data dir without ADMIN_TOKEN: DB password rules.
+  let (base2, dir) = spawn_in(dir, RegisterMode::True, None).await;
+  let page = http.get(format!("{base2}/admin")).send().await.unwrap();
+  assert_eq!(page.status().as_u16(), 200);
+  let ok = http
+    .get(format!("{base2}/v1/admin/users"))
+    .bearer_auth("new-admin-pass")
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(ok.status().as_u16(), 200);
+  let old = http
+    .get(format!("{base2}/v1/admin/users"))
+    .bearer_auth(ADMIN_TOKEN)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(old.status().as_u16(), 401);
 
   let _ = std::fs::remove_dir_all(&dir);
 }
