@@ -4213,9 +4213,9 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           const initial = acctName ? acctName[0].toUpperCase() : "U";
           const isPro = isEffectiveAccountPro(state);
           if (!loggedIn) {
-            return `<button id="open-account-btn" class="glass-account-pill" title="${tHtml("登录或注册叠号账号")}" type="button"><span class="glass-account-icon">${ICON_ME}</span><span>${tHtml("登录")}</span></button>`;
+            return `<button id="open-account-btn" class="glass-account-pill" title="${tHtml("登录或注册智能组织引擎账号")}" type="button"><span class="glass-account-icon">${ICON_ME}</span><span>${tHtml("登录")}</span></button>`;
           }
-          return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("管理叠号账号：{0}", acctName)}" type="button"><span class="glass-account-avatar">${escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
+          return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("管理智能组织引擎账号：{0}", acctName)}" type="button"><span class="glass-account-avatar">${escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
         })()}
         <button id="sync-btn" class="glass-icon-pill ${syncInd?.dotClass === "online" ? "active" : ""}" title="${escapeHtml(syncInd ? syncInd.tooltip : t("多端加密同步"))}" type="button">${ICON_SYNC}</button>
         
@@ -7620,7 +7620,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="sync-section-title">${tHtml("WebDAV 私有云配置")}</div>
             <div class="modal-hint">${tHtml("支持坚果云、Nextcloud、AList / OpenList、NAS 等标准 WebDAV，所有数据均在本机 AES-256-GCM 端到端加密后上传。")}</div>
             ${providerTabsHtml}
-            <input id="sync-webdav-url" class="modal-input" maxlength="512" placeholder="${tHtml("WebDAV 地址（如 https://dav.jianguoyun.com/dav/diehao/）")}" value="${escapeHtml(modal.webdavUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+            <input id="sync-webdav-url" class="modal-input" maxlength="512" placeholder="${tHtml("WebDAV 地址（如 https://dav.jianguoyun.com/dav/smart-organization-engine/）")}" value="${escapeHtml(modal.webdavUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
             <div class="sync-inline-row">
               <input id="sync-webdav-user" class="modal-input" maxlength="128" placeholder="${tHtml("用户名 / 邮箱")}" value="${escapeHtml(modal.webdavUserDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
               <input id="sync-webdav-pass" class="modal-input" type="password" maxlength="256" placeholder="${tHtml("应用密码")}" value="${escapeHtml(modal.webdavPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
@@ -8719,7 +8719,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="account-modal-head">
               ${renderAppLogoSvg("account-modal-logo")}
               <div class="account-modal-head-meta">
-                <div class="modal-title">${tHtml(isReg ? "注册叠号账号" : "登录叠号账号")}</div>
+                <div class="modal-title">${tHtml(isReg ? "注册智能组织引擎账号" : "登录智能组织引擎账号")}</div>
                 <div class="modal-desc">${tHtml(shouldShowProAccountUi(state) ? "四端通用账号，用于多端云同步、远程控制与 Pro 会员权益漫游" : "四端通用账号，用于多端云同步、远程控制与登录设备管理")}</div>
               </div>
             </div>
@@ -9751,7 +9751,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
               <button id="open-account-btn" class="me-profile-card is-clickable" type="button">
                 ${renderAppLogoSvg("me-profile-logo")}
                 <div class="me-profile-meta">
-                  <div class="me-profile-name">${tHtml("登录 / 注册叠号账号")}</div>
+                  <div class="me-profile-name">${tHtml("登录 / 注册智能组织引擎账号")}</div>
                   <div class="me-profile-sub">${tHtml(showProUi ? "{0} 个账号 · {1} 个群聊 · 多端同步与会员权益" : "{0} 个账号 · {1} 个群聊 · 多端云同步与设备管理", state.accounts.length, state.groupChats.length)}</div>
                 </div>
                 <span class="me-login-cta">${tHtml("登录")}</span>

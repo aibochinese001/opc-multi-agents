@@ -1048,7 +1048,7 @@ struct RemoteCommunityConfig {
 
 fn fallback_community_qr() -> CommunityQrInfo {
   CommunityQrInfo {
-    title: "加入「叠号」AI交流群".to_string(),
+    title: "加入「智能组织引擎」AI交流群".to_string(),
     subtitle: "问题反馈 · 许愿新 AI 平台适配 · 交流多账号玩法".to_string(),
     qr_data_url: None,
     wechat_qr_data_url: None,
@@ -1394,7 +1394,7 @@ fn build_thanks_base(cfg: &RemoteThanksConfig, source: &str) -> SpecialThanksInf
       .as_deref()
       .map(str::trim)
       .filter(|s| !s.is_empty())
-      .unwrap_or("感谢每一位赞赏与支持「叠号」的朋友")
+      .unwrap_or("感谢每一位赞赏与支持「智能组织引擎」的朋友")
       .to_string(),
     footer_tip: cfg
       .footer_tip

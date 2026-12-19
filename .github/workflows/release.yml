@@ -208,7 +208,7 @@ jobs:
           for key in ("app_name", "main_activity_title"):
               txt = re.sub(
                   rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1Diehao\2',
+                  r'\1Smart Organization Engine\2',
                   txt,
               )
           en_strings.write_text(txt, encoding="utf-8")
@@ -218,7 +218,7 @@ jobs:
           for key in ("app_name", "main_activity_title"):
               zh_txt = re.sub(
                   rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1叠号\2',
+                  r'\1智能组织引擎\2',
                   zh_txt,
               )
           (zh_dir / "strings.xml").write_text(zh_txt, encoding="utf-8")
@@ -266,7 +266,7 @@ jobs:
           fi
           debug_apk=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/debug/*.apk' | head -n 1)
           : "${debug_apk:?Missing debug APK}"
-          cp "$debug_apk" "$RUNNER_TEMP/account-manager-debug.apk"
+          cp "$debug_apk" "$RUNNER_TEMP/smart-organization-engine-debug.apk"
       - name: Build release APK
         if: env.APK_VARIANT == 'release'
         env:
@@ -299,7 +299,7 @@ jobs:
           export ANDROID_KEYSTORE_PASSWORD
           : "${ANDROID_KEYSTORE_BASE64:?Missing release keystore}"
           keystore="$RUNNER_TEMP/android-release.keystore"
-          aligned="$RUNNER_TEMP/account-manager-aligned.apk"
+          aligned="$RUNNER_TEMP/smart-organization-engine-aligned.apk"
           trap 'rm -f "$keystore" "$aligned"' EXIT
           printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           keytool -list -keystore "$keystore" -storepass "$ANDROID_KEYSTORE_PASSWORD"
@@ -312,11 +312,11 @@ jobs:
             --v1-signing-enabled true \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
-            --out "$RUNNER_TEMP/account-manager-release.apk" \
+            --out "$RUNNER_TEMP/smart-organization-engine-release.apk" \
             "$aligned"
       - name: Verify APK signature
         run: |
-          apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'account-manager-*.apk' | head -n 1)
+          apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'smart-organization-engine-*.apk' | head -n 1)
           : "${apk:?Missing built APK}"
           if [ "$APK_VARIANT" = "release" ]; then
             verify_out=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --min-sdk-version 23 --verbose "$apk")
@@ -327,10 +327,15 @@ jobs:
           else
             "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --verbose "$apk"
           fi
+          echo "--- APK identity (for overlay-install checks) ---"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --print-certs "$apk" 2>/dev/null | grep -i "SHA-256" || true
+          if [ -x "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" ]; then
+            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$apk" 2>/dev/null | head -n 1 || true
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: android-universal-${{ env.APK_VARIANT }}
-          path: ${{ runner.temp }}/account-manager-*.apk
+          path: ${{ runner.temp }}/smart-organization-engine-*.apk
           if-no-files-found: error
 
   publish:
@@ -366,9 +371,6 @@ jobs:
             exit 1
           fi
 
-          cp "$win_exe" "$pub_dir/account-manager-windows-x64-setup.exe"
-          cp "$android_apk" "$pub_dir/account-manager-android-universal-release.apk"
-
           cfg_version=$(jq -r '.version' src-tauri/tauri.conf.json)
           if [ "${{ github.ref_type }}" = "tag" ]; then
             tag="${GITHUB_REF_NAME}"
@@ -378,10 +380,15 @@ jobs:
             tag="v${version}"
           fi
 
-          win_sha=$(sha256sum "$pub_dir/account-manager-windows-x64-setup.exe" | awk '{print $1}')
-          win_size=$(stat -c%s "$pub_dir/account-manager-windows-x64-setup.exe")
-          apk_sha=$(sha256sum "$pub_dir/account-manager-android-universal-release.apk" | awk '{print $1}')
-          apk_size=$(stat -c%s "$pub_dir/account-manager-android-universal-release.apk")
+          win_name="smart-organization-engine-windows-x64-setup-v${version}.exe"
+          apk_name="smart-organization-engine-android-release-v${version}.apk"
+          cp "$win_exe" "$pub_dir/$win_name"
+          cp "$android_apk" "$pub_dir/$apk_name"
+
+          win_sha=$(sha256sum "$pub_dir/$win_name" | awk '{print $1}')
+          win_size=$(stat -c%s "$pub_dir/$win_name")
+          apk_sha=$(sha256sum "$pub_dir/$apk_name" | awk '{print $1}')
+          apk_size=$(stat -c%s "$pub_dir/$apk_name")
 
           base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
           pub_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -398,10 +405,12 @@ jobs:
             --arg notes "$notes" \
             --arg pub_date "$pub_date" \
             --arg release_page_url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}" \
-            --arg win_url "${base_url}/account-manager-windows-x64-setup.exe" \
+            --arg win_url "${base_url}/${win_name}" \
+            --arg win_name "$win_name" \
             --arg win_sha "$win_sha" \
             --argjson win_size "$win_size" \
-            --arg apk_url "${base_url}/account-manager-android-universal-release.apk" \
+            --arg apk_url "${base_url}/${apk_name}" \
+            --arg apk_name "$apk_name" \
             --arg apk_sha "$apk_sha" \
             --argjson apk_size "$apk_size" \
             '{
@@ -413,13 +422,13 @@ jobs:
                 windows: {
                   url: $win_url,
                   sha256: $win_sha,
-                  filename: "account-manager-windows-x64-setup.exe",
+                  filename: $win_name,
                   size: $win_size
                 },
                 android: {
                   url: $apk_url,
                   sha256: $apk_sha,
-                  filename: "account-manager-android-universal-release.apk",
+                  filename: $apk_name,
                   size: $apk_size
 
                 }
@@ -427,6 +436,8 @@ jobs:
             }' > "$pub_dir/latest.json"
 
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "RELEASE_WIN_NAME=$win_name" >> "$GITHUB_ENV"
+          echo "RELEASE_APK_NAME=$apk_name" >> "$GITHUB_ENV"
           printf '%s\n' "$notes" > "$pub_dir/release-notes.txt"
       - name: Create or update GitHub Release
         env:
@@ -434,13 +445,13 @@ jobs:
         run: |
           pub_dir="$RUNNER_TEMP/publish"
           files=(
-            "$pub_dir/account-manager-windows-x64-setup.exe"
-            "$pub_dir/account-manager-android-universal-release.apk"
+            "$pub_dir/$RELEASE_WIN_NAME"
+            "$pub_dir/$RELEASE_APK_NAME"
             "$pub_dir/latest.json"
           )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --title "叠号 $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"
+            gh release edit "$RELEASE_TAG" --title "智能组织引擎 $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"
           else
             extra_args=()
             if [ "${{ github.ref_type }}" != "tag" ]; then
@@ -448,6 +459,6 @@ jobs:
             fi
             gh release create "$RELEASE_TAG" "${files[@]}" \
               "${extra_args[@]}" \
-              --title "叠号 $RELEASE_TAG" \
+              --title "智能组织引擎 $RELEASE_TAG" \
               --notes-file "$pub_dir/release-notes.txt"
           fi

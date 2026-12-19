@@ -16,7 +16,7 @@ function loadLanguage(): AppLanguage {
 
 let language = loadLanguage();
 document.documentElement.lang = language;
-document.title = language === "en" ? "Smart Organization Engine · AI Account Manager" : "智能组织引擎";
+document.title = language === "en" ? "Smart Organization Engine" : "智能组织引擎";
 
 export function getLanguage(): AppLanguage {
   return language;
@@ -25,7 +25,7 @@ export function getLanguage(): AppLanguage {
 export function setLanguage(next: AppLanguage): void {
   language = next;
   document.documentElement.lang = next;
-  document.title = next === "en" ? "Smart Organization Engine · AI Account Manager" : "智能组织引擎";
+  document.title = next === "en" ? "Smart Organization Engine" : "智能组织引擎";
   try {
     localStorage.setItem(LANGUAGE_STORAGE_KEY, next);
   } catch {
@@ -197,32 +197,32 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "缺少小豆（豆包）登录 Cookie": "Missing Xiaodou (Doubao) sign-in cookie",
   "所选代理池内没有可用节点（如已勾选订阅节点请先保存代理池）": "No available nodes in the selected proxy pool (save pool first if using subscription nodes)",
   "当前平台不支持内置 sing-box 二级链式代理测试": "Chained sing-box proxy testing is not supported on this platform",
-  "仅账号管理页可以拉取云端同步": "Only Account Manager can pull cloud sync",
-  "仅账号管理页可以生成云同步配置二维码": "Only Account Manager can generate cloud sync config QR",
-  "仅账号管理页可以导入云同步配置": "Only Account Manager can import cloud sync config",
-  "仅账号管理页可以保存云端同步配置": "Only Account Manager can save cloud sync config",
-  "仅账号管理页可以测试云端连接": "Only Account Manager can test cloud connection",
-  "仅账号管理页可以推送云端同步": "Only Account Manager can push cloud sync",
-  "仅账号管理页可以配置浏览器伴侣": "Only Account Manager can configure browser companion",
-  "仅账号管理页可以打开浏览器扩展目录": "Only Account Manager can open browser extension folder",
-  "仅账号管理页可以预热账号": "Only Account Manager can prewarm accounts",
-  "仅账号管理页可以批量切换轻量模式": "Only Account Manager can batch switch lightweight mode",
+  "仅智能组织引擎主界面可以拉取云端同步": "Only the Smart Organization Engine main window can pull cloud sync",
+  "仅智能组织引擎主界面可以生成云同步配置二维码": "Only the Smart Organization Engine main window can generate cloud sync config QR",
+  "仅智能组织引擎主界面可以导入云同步配置": "Only the Smart Organization Engine main window can import cloud sync config",
+  "仅智能组织引擎主界面可以保存云端同步配置": "Only the Smart Organization Engine main window can save cloud sync config",
+  "仅智能组织引擎主界面可以测试云端连接": "Only the Smart Organization Engine main window can test cloud connection",
+  "仅智能组织引擎主界面可以推送云端同步": "Only the Smart Organization Engine main window can push cloud sync",
+  "仅智能组织引擎主界面可以配置浏览器伴侣": "Only the Smart Organization Engine main window can configure browser companion",
+  "仅智能组织引擎主界面可以打开浏览器扩展目录": "Only the Smart Organization Engine main window can open browser extension folder",
+  "仅智能组织引擎主界面可以预热账号": "Only the Smart Organization Engine main window can prewarm accounts",
+  "仅智能组织引擎主界面可以批量切换轻量模式": "Only the Smart Organization Engine main window can batch switch lightweight mode",
   "当前没有需要切换的账号": "No accounts need switching",
-  "仅账号管理页可以读取媒体缓存": "Only Account Manager can read cached media",
-  "仅账号管理页可以保存附件": "Only Account Manager can save attachments",
-  "仅账号管理页可以保存消息通道配置": "Only Account Manager can save messaging channel settings",
-  "仅账号管理页可以删除消息通道": "Only Account Manager can delete messaging channels",
-  "仅账号管理页可以查看消息通道状态": "Only Account Manager can view messaging channel status",
-  "仅账号管理页可以发起微信扫码绑定": "Only Account Manager can start WeChat QR sign-in",
-  "仅账号管理页可以轮询微信扫码状态": "Only Account Manager can poll WeChat QR sign-in",
-  "仅账号管理页可以保存笔记": "Only Account Manager can save notes",
-  "仅账号管理页可以删除笔记": "Only Account Manager can delete notes",
-  "仅账号管理页可以导出笔记": "Only Account Manager can export notes",
-  "仅账号管理页可以切换 AI 笔记本权限": "Only Account Manager can change AI notebook permissions",
-  "仅账号管理页可以处理 AI 笔记请求": "Only Account Manager can resolve AI note actions",
-  "仅账号管理页可以撤销 AI 笔记操作": "Only Account Manager can undo AI note actions",
-  "仅账号管理页可以处理群聊授权": "Only Account Manager can resolve group approvals",
-  "仅账号管理页可以查看浏览器伴侣状态": "Only Account Manager can view browser companion status",
+  "仅智能组织引擎主界面可以读取媒体缓存": "Only the Smart Organization Engine main window can read cached media",
+  "仅智能组织引擎主界面可以保存附件": "Only the Smart Organization Engine main window can save attachments",
+  "仅智能组织引擎主界面可以保存消息通道配置": "Only the Smart Organization Engine main window can save messaging channel settings",
+  "仅智能组织引擎主界面可以删除消息通道": "Only the Smart Organization Engine main window can delete messaging channels",
+  "仅智能组织引擎主界面可以查看消息通道状态": "Only the Smart Organization Engine main window can view messaging channel status",
+  "仅智能组织引擎主界面可以发起微信扫码绑定": "Only the Smart Organization Engine main window can start WeChat QR sign-in",
+  "仅智能组织引擎主界面可以轮询微信扫码状态": "Only the Smart Organization Engine main window can poll WeChat QR sign-in",
+  "仅智能组织引擎主界面可以保存笔记": "Only the Smart Organization Engine main window can save notes",
+  "仅智能组织引擎主界面可以删除笔记": "Only the Smart Organization Engine main window can delete notes",
+  "仅智能组织引擎主界面可以导出笔记": "Only the Smart Organization Engine main window can export notes",
+  "仅智能组织引擎主界面可以切换 AI 笔记本权限": "Only the Smart Organization Engine main window can change AI notebook permissions",
+  "仅智能组织引擎主界面可以处理 AI 笔记请求": "Only the Smart Organization Engine main window can resolve AI note actions",
+  "仅智能组织引擎主界面可以撤销 AI 笔记操作": "Only the Smart Organization Engine main window can undo AI note actions",
+  "仅智能组织引擎主界面可以处理群聊授权": "Only the Smart Organization Engine main window can resolve group approvals",
+  "仅智能组织引擎主界面可以查看浏览器伴侣状态": "Only the Smart Organization Engine main window can view browser companion status",
   "外部消息通道仅支持桌面端": "External messaging channels are desktop-only",
   "微信 iLink 通道仅支持桌面端": "WeChat iLink channel is desktop-only",
   "浏览器伴侣仅支持桌面端": "Browser companion is desktop-only",
@@ -231,12 +231,12 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "缓存文件体积过大，请使用保存功能到本地查看": "Cached file is too large for inline preview; use Save to open locally",
   "当前平台暂不支持保存到下载目录": "Saving to Downloads is not supported on this platform",
   "缓存文件已被清理或不存在": "Cached file was cleared or does not exist",
-  "仅账号管理页可以刷新代理会话": "Only Account Manager can rotate proxy sessions",
-  "仅账号管理页可以登录自建同步服务": "Only Account Manager can sign in to self-hosted sync",
-  "仅账号管理页可以查看已登录设备": "Only Account Manager can list signed-in devices",
-  "仅账号管理页可以踢出同步设备": "Only Account Manager can revoke sync devices",
-  "仅账号管理页可以退出自建同步登录": "Only Account Manager can sign out of self-hosted sync",
-  "仅账号管理页可以拉取实时消息": "Only Account Manager can pull realtime messages",
+  "仅智能组织引擎主界面可以刷新代理会话": "Only the Smart Organization Engine main window can rotate proxy sessions",
+  "仅智能组织引擎主界面可以登录自建同步服务": "Only the Smart Organization Engine main window can sign in to self-hosted sync",
+  "仅智能组织引擎主界面可以查看已登录设备": "Only the Smart Organization Engine main window can list signed-in devices",
+  "仅智能组织引擎主界面可以踢出同步设备": "Only the Smart Organization Engine main window can revoke sync devices",
+  "仅智能组织引擎主界面可以退出自建同步登录": "Only the Smart Organization Engine main window can sign out of self-hosted sync",
+  "仅智能组织引擎主界面可以拉取实时消息": "Only the Smart Organization Engine main window can pull realtime messages",
   "请先登录或注册自建同步账号": "Please sign in or register a self-hosted sync account first",
   "请先登录自建同步账号": "Please sign in to self-hosted sync first",
   "自建同步地址格式无效": "Invalid self-hosted sync server URL",
@@ -354,7 +354,7 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "绑定的代理池或指定节点不可用": "Bound proxy pool or selected node is unavailable",
   "无法打开目录选择器": "Unable to open folder picker",
   "下载目录路径包含不支持的字符": "Download folder path contains unsupported characters",
-  "仅账号管理页可以选择下载目录": "Only Account Manager can pick a download folder",
+  "仅智能组织引擎主界面可以选择下载目录": "Only the Smart Organization Engine main window can pick a download folder",
   "当前平台不支持选择下载目录": "Selecting a download folder is not supported on this platform",
   "订阅节点缺少本地端口": "Subscription node is missing a local port",
   "无法获取下载目录": "Unable to resolve downloads directory",

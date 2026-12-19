@@ -110,7 +110,7 @@
       <div class="frame" id="dh-frame"></div>
       <div class="bar" id="dh-bar">
         <span class="dot"></span>
-        <span class="label" id="dh-label">叠号 AI 正在运行…</span>
+        <span class="label" id="dh-label">智能组织引擎 AI 正在运行…</span>
         <button class="btn warn" id="dh-takeover-btn" type="button">人工接管</button>
         <button class="btn primary" id="dh-resume-btn" type="button" style="display:none;">交还 AI 继续</button>
         <button class="btn danger" id="dh-stop-btn" type="button">停止</button>
@@ -153,8 +153,8 @@
           ? "AI paused — take over directly in the page"
           : "已暂停 AI，你可直接操作页面"
         : isEn
-        ? "Diehao AI controlling page…"
-        : "叠号 AI 正在操控…");
+        ? "Smart Organization Engine AI controlling page…"
+        : "智能组织引擎 AI 正在操控…");
     takeBtn.textContent = isEn ? "Take Over" : "人工接管";
     resBtn.textContent = isEn ? "Hand Back to AI" : "交还 AI 继续";
     stopBtn.textContent = isEn ? "Stop" : "停止";

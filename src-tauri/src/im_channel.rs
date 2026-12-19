@@ -171,7 +171,7 @@ pub fn split_text_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Vec
       break;
     }
     if chunks.len() + 1 == cap {
-      let suffix = "\n…（回复过长已截断，请在叠号桌面端查看全文）";
+      let suffix = "\n…（回复过长已截断，请在智能组织引擎桌面端查看全文）";
       let take_len = limit.saturating_sub(suffix.chars().count()).max(80);
       let mut s: String = chars[idx..(idx + take_len).min(chars.len())]
         .iter()
@@ -1190,7 +1190,7 @@ async fn handle_inbound_message(
 
   if !is_sender_allowed(&cfg, &msg.sender_id) {
     let reject = format!(
-      "未授权访问（你的发送者 ID：{}）。\n请先在叠号桌面端「设置 → 外部消息通道」把该 ID 加入白名单。",
+      "未授权访问（你的发送者 ID：{}）。\n请先在智能组织引擎桌面端「设置 → 外部消息通道」把该 ID 加入白名单。",
       msg.sender_id
     );
     let _ = sink.send_text(&reject).await;
@@ -1202,7 +1202,7 @@ async fn handle_inbound_message(
   }
 
   if let Some(cmd) = parse_im_command(&msg.text) {
-    let help_text = "叠号控制指令：\n• /m：查看当前群成员与编号（配合 @1 或 @平台名 点名）\n• /mode [并行|评审|接力|指挥官]：查看或切换群聊模式\n• /commander 编号或名称：指定群指挥官\n• /group [群名]：查看全部群聊 / 切换目标群\n• /accounts：查看全部账号，/chat 账号名：切单聊\n• /status：查看当前绑定目标与模式\n• @1 @3 问题 或 @muse 问题：指定 1 个或多个成员回复";
+    let help_text = "智能组织引擎控制指令：\n• /m：查看当前群成员与编号（配合 @1 或 @平台名 点名）\n• /mode [并行|评审|接力|指挥官]：查看或切换群聊模式\n• /commander 编号或名称：指定群指挥官\n• /group [群名]：查看全部群聊 / 切换目标群\n• /accounts：查看全部账号，/chat 账号名：切单聊\n• /status：查看当前绑定目标与模式\n• @1 @3 问题 或 @muse 问题：指定 1 个或多个成员回复";
     let needs_admin = matches!(
       cmd,
       ImCommand::ListMembers
@@ -1220,7 +1220,7 @@ async fn handle_inbound_message(
       match cmd {
       ImCommand::Help => help_text.to_string(),
       ImCommand::Unknown(raw_cmd) => {
-        format!("未知指令：{raw_cmd}\n（以 `/` 开头为叠号控制命令，不会发给 AI）\n\n{help_text}")
+        format!("未知指令：{raw_cmd}\n（以 `/` 开头为智能组织引擎控制命令，不会发给 AI）\n\n{help_text}")
       }
       ImCommand::ListMembers => {
         if cfg.target_kind != ImChannelTargetKind::Group || cfg.target_group_id.is_none() {
@@ -1298,7 +1298,7 @@ async fn handle_inbound_message(
       ImCommand::ListGroups => {
         let groups = mgr.list_im_group_summaries().await;
         if groups.is_empty() {
-          "当前叠号中暂无群聊，请先在桌面端创建一个群聊。".to_string()
+          "当前智能组织引擎中暂无群聊，请先在桌面端创建一个群聊。".to_string()
         } else {
           let lines = groups
             .into_iter()
@@ -1320,7 +1320,7 @@ async fn handle_inbound_message(
       ImCommand::ListAccounts => {
         let accounts = mgr.list_im_account_summaries().await;
         if accounts.is_empty() {
-          "当前叠号中暂无账号，请先在桌面端添加或登录账号。".to_string()
+          "当前智能组织引擎中暂无账号，请先在桌面端添加或登录账号。".to_string()
         } else {
           let lines = accounts
             .into_iter()
@@ -1453,7 +1453,7 @@ async fn handle_inbound_message(
         cancel_fwd.abort();
         if !*stop_rx.borrow() {
           let _ = sink
-            .send_text("当前通道尚未绑定目标群聊，请在叠号设置或发送 `/group 群名` 进行绑定。")
+            .send_text("当前通道尚未绑定目标群聊，请在智能组织引擎设置或发送 `/group 群名` 进行绑定。")
             .await;
         }
         return;
@@ -1486,7 +1486,7 @@ async fn handle_inbound_message(
         cancel_fwd.abort();
         if !*stop_rx.borrow() {
           let _ = sink
-            .send_text("当前通道尚未绑定单聊账号，请在叠号「设置 → 外部消息通道」选择目标账号。")
+            .send_text("当前通道尚未绑定单聊账号，请在智能组织引擎「设置 → 外部消息通道」选择目标账号。")
             .await;
         }
         return;

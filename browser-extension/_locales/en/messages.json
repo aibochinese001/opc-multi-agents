@@ -1,11 +1,11 @@
 {
   "extName": {
-    "message": "Diehao Browser Companion"
+    "message": "Smart Organization Engine Browser Companion"
   },
   "extDesc": {
-    "message": "Connect to local Diehao Desktop so Muse, Hark, Cue, Dot, Xiaodou and custom models can safely read pages and automate Chrome."
+    "message": "Connect to local Smart Organization Engine Desktop so Muse, Hark, Cue, Dot, Xiaodou and custom models can safely read pages and automate Chrome."
   },
   "actionTitle": {
-    "message": "Open Diehao Side Panel"
+    "message": "Open Smart Organization Engine Side Panel"
   }
 }
