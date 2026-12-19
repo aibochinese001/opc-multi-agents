@@ -252,12 +252,26 @@ pub fn resolve_noise_ws_url(gateway_url: &str) -> url::Url {
     };
     if let Ok(mut parsed) = url::Url::parse(&normalized) {
       if let Some(host) = parsed.host_str() {
-        let low = host.to_ascii_lowercase();
-        let is_public_gateway = low == "hatch.metaaivm.com"
-          || low.ends_with(".metaaivm.com")
-          || low.ends_with(".muse.ai")
-          || low.ends_with(".meta.ai");
+        // Normalise: a trailing root dot or stray case is fine for DNS,
+        // but empty labels / underscores make getaddrinfo fail with
+        // "No address associated with hostname" on Android, so such a
+        // gateway value must fall back to the default host instead of
+        // being dialled verbatim.
+        let low = host.trim_end_matches('.').to_ascii_lowercase();
+        let labels_ok = !low.is_empty()
+          && low
+            .split('.')
+            .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+        let is_public_gateway = labels_ok
+          && (low == "hatch.metaaivm.com"
+            || low.ends_with(".metaaivm.com")
+            || low.ends_with(".muse.ai")
+            || low.ends_with(".meta.ai"));
         if is_public_gateway {
+          let _ = parsed.set_host(Some(&low));
+          let _ = parsed.set_username("");
+          let _ = parsed.set_password(None);
+          parsed.set_fragment(None);
           let cur_path = parsed.path().trim_end_matches('/');
           if cur_path.is_empty() || !cur_path.ends_with("/v1/noise") {
             parsed.set_path("/v1/noise");
@@ -2576,6 +2590,18 @@ fn evict_cached_muse_creds(cookie_header: &str, proxy_url: Option<&url::Url>) {
   }
 }
 
+/// True when a tunnel error is a DNS lookup failure (dead/unknown
+/// gateway hostname) rather than a refused/timed-out connection.
+fn is_dns_lookup_error(err: &str) -> bool {
+  let low = err.to_ascii_lowercase();
+  low.contains("no address associated with hostname")
+    || low.contains("failed to lookup address information")
+    || low.contains("name or service not known")
+    || low.contains("nodename nor servname")
+    || low.contains("temporary failure in name resolution")
+    || low.contains("dns")
+}
+
 fn muse_ws_http_status(err: &tokio_tungstenite::tungstenite::Error) -> Option<u16> {
   match err {
     tokio_tungstenite::tungstenite::Error::Http(resp) => Some(resp.status().as_u16()),
@@ -2594,6 +2620,10 @@ async fn connect_muse_noise(
   // still rejected with 401/403: the account authorisation itself is
   // stale, so surface NeedsAuth instead of a generic failure.
   let mut fresh_auth_rejected: Option<(u16, String, bool)> = None;
+  // Host whose DNS lookup failed even with freshly leased creds, and
+  // whether we already spent the one default-gateway rescue attempt.
+  let mut dns_failed_host: Option<String> = None;
+  let mut tried_default_rescue = false;
   for attempt in 0..3 {
     if attempt > 0 {
       tokio::time::sleep(Duration::from_millis(800)).await;
@@ -2631,7 +2661,57 @@ async fn connect_muse_noise(
     let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, &ws_host, ws_port).await {
       Ok(s) => s,
       Err(e) => {
-        last_ws_err = Some(format!("Muse Noise 代理隧道建立失败: {e}"));
+        // A dead gateway hostname (VM recycled/reassigned, DNS record
+        // gone) must never be reused: drop the cached creds so the next
+        // attempt re-leases and gets the current gateway. This is a
+        // network/DNS failure, not an auth failure, so it stays a
+        // retryable FallbackWebView with the hostname named (no token).
+        evict_cached_muse_creds(cookie_header, proxy_url);
+        let is_dns = is_dns_lookup_error(&e);
+        if is_dns && attempt > 0 {
+          dns_failed_host = Some(ws_host.clone());
+        }
+        last_ws_err = Some(format!(
+          "Muse Noise 隧道建立失败（网关 {ws_host}:{ws_port}，第 {} 次尝试{}）: {e}",
+          attempt + 1,
+          if is_dns { "，域名解析失败" } else { "" }
+        ));
+        // Last-resort rescue: the account gateway hostname does not
+        // resolve at all, so dialling it again cannot succeed. Try the
+        // default gateway once with the same vm_id/token; if the token
+        // is bound to the dead host this fails 401 and the original DNS
+        // error is what we surface.
+        if is_dns && !tried_default_rescue && ws_host != "hatch.metaaivm.com" {
+          tried_default_rescue = true;
+          if let Ok(s) = crate::proxy_bridge::connect_proxied_tcp(
+            proxy_url,
+            "hatch.metaaivm.com",
+            443,
+          )
+          .await
+          {
+            let mut rescue_url = url::Url::parse(DEFAULT_MUSE_NOISE_WS).unwrap();
+            {
+              let mut q = rescue_url.query_pairs_mut();
+              q.append_pair("vm_id", &creds.vm_id);
+              q.append_pair("auth_token", &creds.auth_token);
+              if let Some(ref nt) = creds.notary_token {
+                q.append_pair("notary_token", nt);
+              }
+              q.append_pair("app_id", "hatch-web");
+              q.append_pair("request_id", &request_id);
+            }
+            if let Ok(Ok((ws, _))) = tokio::time::timeout(
+              Duration::from_secs(12),
+              tokio_tungstenite::client_async_tls(rescue_url.as_str(), s),
+            )
+            .await
+            {
+              connected_ws = Some(ws);
+              break;
+            }
+          }
+        }
         continue;
       }
     };
@@ -2679,6 +2759,11 @@ async fn connect_muse_noise(
       return ProtocolOutcome::NeedsAuth(format!(
         "Muse 网关授权失效（HTTP {code}，网关 {host}{}），请重新登录该账号",
         if notary_missing { "，notary 令牌缺失" } else { "" }
+      ));
+    }
+    if let Some(host) = dns_failed_host {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "Muse 网关域名解析失败（{host}），已刷新凭据重试仍无法解析；请检查网络/VPN 的 DNS，或稍后重试"
       ));
     }
     return ProtocolOutcome::FallbackWebView(
@@ -8113,6 +8198,20 @@ mod tests {
     assert_eq!(resolve_noise_ws_url("vm-123.internal").as_str(), DEFAULT_MUSE_NOISE_WS);
     assert_eq!(resolve_noise_ws_url("10.0.0.5:8080").as_str(), DEFAULT_MUSE_NOISE_WS);
     assert_eq!(resolve_noise_ws_url("").as_str(), DEFAULT_MUSE_NOISE_WS);
+    // Trailing root dot / case normalise to a resolvable host.
+    assert_eq!(
+      resolve_noise_ws_url("https://US-East.MetaAiVM.com./").as_str(),
+      "wss://us-east.metaaivm.com/v1/noise"
+    );
+    // Underscore / empty labels cannot resolve on Android: fall back.
+    assert_eq!(
+      resolve_noise_ws_url("https://vm_123.metaaivm.com").as_str(),
+      DEFAULT_MUSE_NOISE_WS
+    );
+    assert!(is_dns_lookup_error(
+      "直连目标主机失败: failed to lookup address information: No address associated with hostname"
+    ));
+    assert!(!is_dns_lookup_error("直连目标主机失败: Connection refused"));
   }
 
   #[test]
