@@ -22418,12 +22418,15 @@ async function bootstrap(): Promise<void> {
       void loadHistory(historyButton);
       return;
     }
-    const anchor = target?.closest<HTMLAnchorElement>("a.md-link[href], a.group-media-file[href], a.group-media-img-link[href], .group-media-doc-ops a[href], .modal-footer a.btn[href]");
-    if (!anchor) return;
-    const href = anchor.getAttribute("href") ?? "";
+    const anchor = target?.closest<HTMLAnchorElement>("a[href]");
+    if (!anchor || anchor.hasAttribute("download") || anchor.hasAttribute("data-no-external")) return;
+    const href = (anchor.getAttribute("href") ?? "").trim();
     if (/^https?:\/\//i.test(href)) {
       ev.preventDefault();
-      void invoke("open_external_url", { url: href });
+      void invoke("open_external_url", { url: href }).catch((err) => {
+        if (snapshot) snapshot.notice = t("打开链接失败：{0}", String(err));
+        rerenderPreservingScroll();
+      });
     }
   });
 

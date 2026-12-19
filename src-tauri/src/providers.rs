@@ -855,6 +855,43 @@ fn is_embedded_widget_url(url: &Url, host: &str) -> bool {
     && url.path().starts_with("/recaptcha")
 }
 
+/// Login-related navigation (IdP / OAuth / SSO / captcha) must stay inside
+/// the account WebView: if it escapes to the system browser, the resulting
+/// session cookie never lands in the account profile and binding fails.
+/// Message-area links are the opposite (opened externally by the UI layer).
+pub fn is_login_related_url(url: &Url) -> bool {
+  if url.scheme() != "https" {
+    return false;
+  }
+  let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+  const LOGIN_HOSTS: &[&str] = &[
+    "open.weixin.qq.com",
+    "graph.qq.com",
+    "auth.alipay.com",
+    "appleid.apple.com",
+    "login.microsoftonline.com",
+    "login.live.com",
+    "accounts.google.com",
+    "github.com",
+  ];
+  if LOGIN_HOSTS.iter().any(|h| host_matches(&host, h)) {
+    return true;
+  }
+  let host_hit = ["login", "auth", "sso", "passport", "accounts", "oauth", "signin", "captcha", "verify"]
+    .iter()
+    .any(|k| host.split('.').any(|label| label.contains(k)));
+  if host_hit {
+    return true;
+  }
+  let path = url.path().to_ascii_lowercase();
+  let query = url.query().unwrap_or("").to_ascii_lowercase();
+  ["/login", "/signin", "/sign-in", "/oauth", "/authorize", "/auth/", "/sso", "/passport", "/callback", "/verify", "/captcha"]
+    .iter()
+    .any(|k| path.contains(k))
+    || query.contains("redirect_uri=")
+    || query.contains("oauth")
+}
+
 pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool) -> NavigationDecision {
   let raw = url.as_str();
   if raw == "about:srcdoc"
