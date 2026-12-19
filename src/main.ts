@@ -21,7 +21,14 @@ function isPlaceholderAccountAlias(alias: string | null | undefined): boolean {
 }
 
 function accountDisplayName(state: ManagerSnapshot, acc: AccountRecord): string {
+  // Display-name priority:
+  // 1. Name the user typed when creating/renaming the account
+  //    (stored in alias with autoAlias=false).
+  // 2. Detected login identity (email/nickname, also stored in alias;
+  //    autoAlias may still be true for a soft identity).
+  // 3. Provider name, only when alias is empty or an internal placeholder.
   const alias = acc.alias.trim();
+  if (!acc.autoAlias && !isPlaceholderAccountAlias(alias)) return alias;
   if (!isPlaceholderAccountAlias(alias)) return alias;
   const prov = state.providers.find((p) => p.id === acc.providerId);
   return localizeProviderShortName(prov) || localizeProviderName(prov) || acc.providerId;
@@ -20698,6 +20705,18 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     }
   });
 
+  document.querySelector<HTMLInputElement>("#modal-alias-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "add" || modal.kind === "rename") {
+      modal.draft = (ev.currentTarget as HTMLInputElement).value;
+    }
+  });
+
+  document.querySelector<HTMLInputElement>("#modal-timezone-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "add" || modal.kind === "rename") {
+      modal.timezoneDraft = (ev.currentTarget as HTMLInputElement).value;
+    }
+  });
+
   document.querySelector<HTMLTextAreaElement>("#modal-cookie-import-input")?.addEventListener("input", (ev) => {
     if (modal.kind === "add" || modal.kind === "rename") {
       modal.cookieDraft = (ev.currentTarget as HTMLTextAreaElement).value;
@@ -21560,6 +21579,10 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     if (currentModal.kind === "add" || currentModal.kind === "rename") {
       if (currentModal.saving) return;
       
+      const aliasInput = document.querySelector<HTMLInputElement>("#modal-alias-input");
+      if (aliasInput) currentModal.draft = aliasInput.value;
+      const timezoneInput = document.querySelector<HTMLInputElement>("#modal-timezone-input");
+      if (timezoneInput) currentModal.timezoneDraft = timezoneInput.value;
       const alias = currentModal.draft.trim();
       const proxyPoolId = "";
       const proxyPoolNodeId =
