@@ -3409,6 +3409,26 @@ function formatCompactSidebarReset(raw: string | null): string {
   return short.replace(/^约\s*/, "").trim();
 }
 
+// Quota bars site-wide show REMAINING percent: full = plenty, empty = depleted.
+// quotaPercent is already remaining%; planUsedPercent/extraUsedPercent are used%.
+function clampQuotaPct(value: number): number {
+  return Math.max(0, Math.min(100, value));
+}
+
+function remainingPctFromUsed(used: number | null | undefined): number | null {
+  return typeof used === "number" ? clampQuotaPct(100 - used) : null;
+}
+
+function sidebarToneForRemaining(
+  remaining: number | null,
+  base: SidebarQuotaTone
+): SidebarQuotaTone {
+  if (remaining === null) return base;
+  if (remaining <= 0) return "limited";
+  if (remaining <= 20) return "low";
+  return base === "limited" || base === "low" ? "normal" : base;
+}
+
 function buildSidebarQuotaSummary(
   acc: AccountRecord,
   presence: { state: AccountPresenceState; label: string; resetText: string },
@@ -3437,7 +3457,7 @@ function buildSidebarQuotaSummary(
       quotaState.label && quotaState.label !== t("用尽") ? quotaState.label : t("已限额");
     return {
       tone: "limited",
-      barPct: 100,
+      barPct: 0,
       wideText: limitedLabel,
       narrowText: t("已限额"),
       resetText,
@@ -3448,25 +3468,24 @@ function buildSidebarQuotaSummary(
   if (d) {
     const extraIsCap = Boolean(d.extraLabel && /月|周|monthly|weekly/i.test(d.extraLabel));
     if (extraIsCap) {
-      const primaryPct =
-        typeof d.planUsedPercent === "number"
-          ? Math.max(0, Math.min(100, d.planUsedPercent))
-          : null;
-      const secondaryPct =
-        typeof d.extraUsedPercent === "number"
-          ? Math.max(0, Math.min(100, d.extraUsedPercent))
-          : null;
-      const primaryKey = /5小时|5h/i.test(d.planLabel) ? "5h {0}%" : "日 {0}%";
-      const secondaryKey = /周|weekly/i.test(d.extraLabel || "") ? "周 {0}%" : "月 {0}%";
+      const primaryPct = remainingPctFromUsed(d.planUsedPercent);
+      const secondaryPct = remainingPctFromUsed(d.extraUsedPercent);
+      const primaryKey = /5小时|5h/i.test(d.planLabel) ? "5h 余{0}%" : "日余{0}%";
+      const secondaryKey = /周|weekly/i.test(d.extraLabel || "") ? "周余{0}%" : "月余{0}%";
       const parts: string[] = [];
       if (primaryPct !== null) parts.push(t(primaryKey, primaryPct));
       if (secondaryPct !== null) parts.push(t(secondaryKey, secondaryPct));
       const fallback = tBackend(splitQuotaValue(d.planValue).main || acc.quotaText || "");
       const wideText = parts.length > 0 ? parts.join(" · ") : fallback;
       const narrowText = primaryPct !== null ? t(primaryKey, primaryPct) : fallback;
+      const barPct = primaryPct ?? secondaryPct;
+      const tonePct =
+        primaryPct !== null && secondaryPct !== null
+          ? Math.min(primaryPct, secondaryPct)
+          : barPct;
       return {
-        tone,
-        barPct: primaryPct,
+        tone: sidebarToneForRemaining(tonePct, tone),
+        barPct,
         wideText,
         narrowText,
         resetText,
@@ -3476,15 +3495,12 @@ function buildSidebarQuotaSummary(
 
     if (quotaState.status === "extra") {
       const shortExtra = formatShortExtraText(d, quotaState.extraDepleted) || t("用额外");
-      const extraPct =
-        typeof d.extraUsedPercent === "number"
-          ? Math.max(0, Math.min(100, d.extraUsedPercent))
-          : null;
+      const extraPct = remainingPctFromUsed(d.extraUsedPercent);
       return {
-        tone: "extra",
-        barPct: extraPct ?? 100,
+        tone: sidebarToneForRemaining(extraPct, "extra"),
+        barPct: extraPct,
         wideText: shortExtra,
-        narrowText: extraPct !== null ? t("额外 {0}%", extraPct) : t("用额外"),
+        narrowText: extraPct !== null ? t("额外余 {0}%", extraPct) : t("用额外"),
         resetText: formatCompactSidebarReset(d.extraSubtext ?? d.planSubtext ?? null),
         title:
           [
@@ -3496,17 +3512,17 @@ function buildSidebarQuotaSummary(
     }
 
     if (typeof d.planUsedPercent === "number") {
-      const usedPct = Math.max(0, Math.min(100, d.planUsedPercent));
+      const remainingPct = remainingPctFromUsed(d.planUsedPercent) ?? 0;
       const hasUsableExtra =
         Boolean(d.extraLabel || d.extraValue || d.extraUsedPercent !== null) &&
         !quotaState.extraDepleted;
-      const baseText = t("已用 {0}%", usedPct);
+      const baseText = t("剩余 {0}%", remainingPct);
       const wideText = hasUsableExtra ? `${baseText} · ${t("+额外")}` : baseText;
       return {
-        tone,
-        barPct: usedPct,
+        tone: sidebarToneForRemaining(remainingPct, tone),
+        barPct: remainingPct,
         wideText,
-        narrowText: `${usedPct}%`,
+        narrowText: `${remainingPct}%`,
         resetText,
         title: [acc.quotaText ? tBackend(acc.quotaText) : wideText, d.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
       };
@@ -3514,11 +3530,9 @@ function buildSidebarQuotaSummary(
 
     const parsedMain = tBackend(splitQuotaValue(d.planValue).main || acc.quotaText || "");
     const pct =
-      typeof acc.quotaPercent === "number"
-        ? Math.max(0, Math.min(100, acc.quotaPercent))
-        : null;
+      typeof acc.quotaPercent === "number" ? clampQuotaPct(acc.quotaPercent) : null;
     return {
-      tone,
+      tone: sidebarToneForRemaining(pct, tone),
       barPct: pct,
       wideText: parsedMain,
       narrowText: parsedMain,
@@ -3528,18 +3542,16 @@ function buildSidebarQuotaSummary(
   }
 
   const remPct =
-    typeof acc.quotaPercent === "number"
-      ? Math.max(0, Math.min(100, acc.quotaPercent))
-      : null;
-  const usedBar = remPct !== null ? Math.max(0, Math.min(100, 100 - remPct)) : null;
+    typeof acc.quotaPercent === "number" ? clampQuotaPct(acc.quotaPercent) : null;
   const text =
-    (acc.quotaText ? tBackend(acc.quotaText.trim()) : "") || (usedBar !== null ? t("已用 {0}%", usedBar) : "");
+    (acc.quotaText ? tBackend(acc.quotaText.trim()) : "") ||
+    (remPct !== null ? t("剩余 {0}%", remPct) : "");
   if (!text) return null;
   return {
-    tone,
-    barPct: usedBar,
+    tone: sidebarToneForRemaining(remPct, tone),
+    barPct: remPct,
     wideText: text,
-    narrowText: usedBar !== null ? `${usedBar}%` : text,
+    narrowText: remPct !== null ? `${remPct}%` : text,
     resetText: "",
     title: text,
   };
@@ -6161,12 +6173,12 @@ function formatShortExtraText(
         ? t("周")
         : t("额外");
   if (extraDepleted) {
-    return t("{0} 100% · 已耗尽", prefix);
+    return t("{0} 余 0% · 已耗尽", prefix);
   }
   const parsed = splitQuotaValue(detail.extraValue ?? "");
   const pctPart =
     typeof detail.extraUsedPercent === "number"
-      ? `${detail.extraUsedPercent}%`
+      ? t("余 {0}%", remainingPctFromUsed(detail.extraUsedPercent) ?? 0)
       : tBackend(parsed.main.replace(/^已使用\s*/, "").trim());
   const rawNote = parsed.note
     ? parsed.note
@@ -6272,17 +6284,24 @@ function renderQuotaDetailPanel(
   status: QuotaStatus,
   extraDepleted: boolean
 ): string {
+  const remainingPct = remainingPctFromUsed(detail.planUsedPercent);
   const shortVal =
-    typeof detail.planUsedPercent === "number"
-      ? `${detail.planUsedPercent}%`
+    remainingPct !== null
+      ? t("余 {0}%", remainingPct)
       : tBackend(splitQuotaValue(detail.planValue).main);
-  const clamped =
-    typeof detail.planUsedPercent === "number"
-      ? Math.max(0, Math.min(100, detail.planUsedPercent))
-      : null;
+  const barStatus: QuotaStatus =
+    remainingPct === null
+      ? status
+      : remainingPct <= 0
+        ? "critical"
+        : remainingPct <= 20
+          ? "low"
+          : status === "extra"
+            ? "extra"
+            : "normal";
   const barHtml =
-    clamped !== null
-      ? `<div class="quota-bar-track ${status}"><div class="quota-bar-fill ${status} ${clamped > 0 ? "has-fill" : ""}" style="width:${clamped}%"></div></div>`
+    remainingPct !== null
+      ? `<div class="quota-bar-track ${barStatus}"><div class="quota-bar-fill ${barStatus} ${remainingPct > 0 ? "has-fill" : ""}" style="width:${remainingPct}%"></div></div>`
       : `<div class="quota-compact-spacer"></div>`;
 
   const rawReset = tBackend(detail.planSubtext ?? "");
