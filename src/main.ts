@@ -9046,6 +9046,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       const cfg = aModal.payConfig;
       const priceLabel = formatPriceCents(cfg?.priceCents);
       const methods = cfg?.methods ?? [];
+      const methodIcon = (id: string): string => {
+        if (id === "wxpay") return "/logos/pay-wxpay.png";
+        if (id === "alipay") return "/logos/pay-alipay.png";
+        if (id === "ecny") return "/logos/pay-ecny.svg";
+        if (id === "usdt") return "/logos/pay-usdt.png";
+        return "";
+      };
       const methodLabel = (id: string, label: string): string => {
         // Known ids use local i18n; the server label is always Chinese and
         // would bypass translation in the English UI.
@@ -9081,7 +9088,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       ${methods
                         .map(
                           (m) => `
-                            <button class="pay-method-btn ${aModal.payMethod === m.id ? "active" : ""}" data-pay-method="${escapeHtml(m.id)}" type="button" ${payBusy || aModal.payStatus === "pending" ? "disabled" : ""}>${escapeHtml(methodLabel(m.id, m.label))}</button>
+                            <button class="pay-method-btn ${aModal.payMethod === m.id ? "active" : ""}" data-pay-method="${escapeHtml(m.id)}" type="button" title="${escapeHtml(methodLabel(m.id, m.label))}" aria-label="${escapeHtml(methodLabel(m.id, m.label))}" aria-pressed="${aModal.payMethod === m.id}" ${payBusy || aModal.payStatus === "pending" ? "disabled" : ""}>${methodIcon(m.id) ? `<img class="pay-method-icon" src="${methodIcon(m.id)}" alt="" draggable="false" />` : `<span class="pay-method-fallback">${escapeHtml(methodLabel(m.id, m.label))}</span>`}</button>
                           `
                         )
                         .join("")}
