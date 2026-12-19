@@ -3973,10 +3973,9 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       <label>客户端下载链接（download_url，公开下载地址；留空时落地页显示「下载即将开放」）</label>
       <input type="url" id="downloadUrl" placeholder="https://...">
       <div class="row">
-        <div><label>最新版本号（latest_version，如 0.9.15；留空不推送更新）</label><input type="text" id="latestVersion" placeholder="0.9.15"></div>
-        <div><label>强制更新（勾选后旧版客户端弹窗不可关闭）</label><label style="display:flex;gap:8px;align-items:center;color:#e6e9f0;font-size:14px;margin:0"><input type="checkbox" id="forceUpdate"> 强制更新</label></div>
+        <div><label>最新版本号（latest_version，如 0.9.15；留空不提示更新，客户端仅轻提示一次、不弹窗不强制）</label><input type="text" id="latestVersion" placeholder="0.9.15"></div>
       </div>
-      <label>更新日志（changelog，客户端更新弹窗显示）</label>
+      <label>更新日志（changelog，客户端设置页显示）</label>
       <textarea id="changelog" rows="4" maxlength="4000" placeholder="本次更新内容，每行一条"></textarea>
       <label>支付方式（勾选启用；type 为易支付通道类型，数字人民币/USDT 按商户后台实际值填写）</label>
       <div id="methods"></div>
@@ -4046,7 +4045,6 @@ async function loadSettings(){
   $("downloadUrl").value=s.downloadUrl||"";
   $("latestVersion").value=s.latestVersion||"";
   $("changelog").value=s.changelog||"";
-  $("forceUpdate").checked=!!s.forceUpdate;
   $("epayKey").value="";$("epayKey").placeholder=s.epayKeySet?"已设置（********），留空不修改":"尚未设置";
   $("methods").innerHTML=METHODS.map(([m,label])=>{
     const cfg=(s.payMethods||{})[m]||{};
@@ -4064,7 +4062,7 @@ async function saveSettings(){
     downloadUrl:$("downloadUrl").value.trim(),
     latestVersion:$("latestVersion").value.trim(),
     changelog:$("changelog").value.trim(),
-    forceUpdate:$("forceUpdate").checked,payMethods};
+    payMethods};
   const key=$("epayKey").value.trim();if(key)body.epayKey=key;
   try{await api("/v1/admin/settings",{method:"PUT",body:JSON.stringify(body)});msg("设置已保存");loadSettings();}
   catch(e){msg("保存失败："+e.message)}

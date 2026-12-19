@@ -1967,4 +1967,10 @@ export const english = {
   "本次为强制更新，请下载新版本后继续使用。": "This is a required update. Please download the new version to continue.",
   "检查更新失败，请稍后重试。": "Update check failed. Please try again later.",
   "打开下载链接失败，请稍后重试。": "Could not open the download link. Please try again later.",
+  "发现新版本 v{0}（当前 v{1}），可在设置中自愿下载更新。": "Update available: v{0} (current v{1}). Download it from Settings whenever you like.",
+  "当前版本 v{0}": "Current version: v{0}",
+  "当前版本 -": "Current version: -",
+  "最新版本 v{0}": "Latest version: v{0}",
+  "尚未检查": "Not checked yet",
+  "正在检查更新…": "Checking for updates…",
 } as const;
