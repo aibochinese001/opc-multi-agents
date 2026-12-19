@@ -1464,7 +1464,7 @@ export const english = {
   "仅当前设备": "This device only",
   "自定义显示与排序": "Customize tabs & order",
   "自定义顶部筛选标签": "Customize Filter Tabs",
-  "勾选要显示的平台或分组，使用上下按钮调整先后顺序（「全部」固定在首位）。": "Check tabs to display and adjust order (“All” stays first).",
+  "勾选要显示的平台或分组，使用上下按钮调整先后顺序（「群聊」「全部」固定在最前面）。": "Check tabs to display and adjust order (“Groups” and “All” stay first).",
   "{0} 项": "{0} items",
   "已保存筛选栏设置": "Filter bar preferences saved",
   "暂未支持": "Not yet supported",

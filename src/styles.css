@@ -15342,3 +15342,280 @@ body.wx-split-dragging {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ===== 消息列表网格布局（桌面 4 列 / 移动端 3 列） ===== */
+.wx-chat-list.wx-chat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding: 6px;
+  align-content: start;
+}
+
+.wx-chat-grid .wx-chat-card {
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 3px;
+  min-width: 0;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 16px 4px 7px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+}
+
+.wx-chat-grid .wx-chat-card:hover {
+  background: var(--wx-list-hover);
+}
+
+.wx-chat-grid .wx-chat-card.active {
+  background: var(--wx-list-active);
+  border-color: color-mix(in srgb, var(--primary) 45%, transparent);
+}
+
+.wx-chat-grid .wx-chat-card.pinned {
+  background: rgba(7, 193, 96, 0.07);
+  border-color: rgba(7, 193, 96, 0.28);
+}
+
+.wx-chat-grid .wx-chat-card.active.pinned {
+  background: var(--wx-list-active);
+  border-color: color-mix(in srgb, var(--primary) 45%, transparent);
+}
+
+.wx-chat-grid .wx-chat-card.is-limited {
+  border-color: rgba(220, 38, 38, 0.35);
+}
+
+.wx-chat-grid .wx-chat-card .wx-chat-avatar {
+  width: 38px;
+  height: 38px;
+  flex: 0 0 38px;
+  border-radius: 10px;
+  font-size: 15px;
+}
+
+.wx-chat-grid .wx-chat-card .wx-avatar-img {
+  border-radius: 10px;
+}
+
+.wx-chat-grid .wx-chat-body {
+  width: 100%;
+  align-items: center;
+  gap: 3px;
+}
+
+.wx-chat-grid .wx-chat-top {
+  flex-wrap: wrap;
+  justify-content: center;
+  width: 100%;
+  gap: 2px 4px;
+}
+
+.wx-chat-grid .wx-chat-name {
+  flex: 0 0 100%;
+  width: 100%;
+  font-size: 11.5px;
+  line-height: 1.25;
+  min-height: 2.5em;
+  white-space: normal;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wx-chat-grid .wx-chat-top .wx-brand-tag {
+  max-width: 100%;
+  font-size: 9px;
+  padding: 0 4px;
+}
+
+.wx-chat-grid .wx-chat-time {
+  display: none;
+}
+
+.wx-chat-grid .wx-chat-sub {
+  width: 100%;
+  justify-content: center;
+}
+
+.wx-chat-grid .wx-chat-preview {
+  flex: 0 1 auto;
+  max-width: 100%;
+  font-size: 10.5px;
+  text-align: center;
+}
+
+.wx-chat-grid .wx-quota-strip {
+  width: 100%;
+  justify-content: center;
+  margin-top: 1px;
+}
+
+.wx-chat-grid .wx-quota-bar {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+.wx-chat-grid .wx-quota-text-wide,
+.wx-chat-grid .wx-quota-reset {
+  display: none;
+}
+
+.wx-chat-grid .wx-quota-text-narrow {
+  display: inline-block;
+  font-size: 10px;
+}
+
+.wx-chat-grid .ext-host-tag,
+.wx-chat-grid .ext-remote-pill,
+.wx-chat-grid .ext-local-pill {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9px;
+  padding: 0 4px;
+}
+
+.wx-chat-grid .loading-status-badge {
+  font-size: 9px;
+}
+
+/* 卡片角标操作：不占布局，悬停/聚焦浮现；已置顶常显作标记 */
+.wx-chat-grid .wx-chat-card .wx-chat-sub-ops {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  right: 3px;
+  justify-content: space-between;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.wx-chat-grid .wx-chat-card .wx-chat-sub-ops > button {
+  pointer-events: auto;
+}
+
+.wx-chat-grid .wx-chat-card .wx-chat-sub > .wx-pin-btn {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  z-index: 4;
+}
+
+.wx-chat-grid .wx-chat-card .wx-pin-btn {
+  font-size: 9px;
+  line-height: 1.5;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: var(--wx-card-bg, var(--wx-list-bg));
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.18);
+}
+
+.wx-chat-grid .wx-chat-card:focus-within .wx-pin-btn,
+.wx-chat-grid .wx-chat-card:focus-within .wx-chat-del-btn {
+  display: inline-flex;
+}
+
+.wx-chat-grid .wx-chat-card .wx-chat-del-btn {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--wx-card-bg, var(--wx-list-bg));
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.18);
+}
+
+/* 搜索命中区保持单列整行 */
+.wx-chat-grid .wx-search-hits-section {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+/* 网格拖拽指示：左右插入边 + 描边 */
+.wx-chat-grid .wx-chat-card.drag-over-top {
+  box-shadow: inset 3px 0 0 0 var(--primary);
+  outline: 2px solid color-mix(in srgb, var(--primary) 55%, transparent);
+  outline-offset: -2px;
+  background: var(--wx-list-hover);
+}
+
+.wx-chat-grid .wx-chat-card.drag-over-bottom {
+  box-shadow: inset -3px 0 0 0 var(--primary);
+  outline: 2px solid color-mix(in srgb, var(--primary) 55%, transparent);
+  outline-offset: -2px;
+  background: var(--wx-list-hover);
+}
+
+/* ===== 移动端 3 列 ===== */
+.wx-mobile .wx-mob-chat-list.wx-chat-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 2px 12px 12px;
+  align-content: start;
+}
+
+.wx-mobile .wx-chat-grid .wx-chat-card {
+  padding: 24px 6px 10px;
+  border-radius: 16px;
+}
+
+.wx-mobile .wx-chat-grid .wx-chat-card .wx-chat-avatar {
+  width: 48px;
+  height: 48px;
+  flex: 0 0 48px;
+  border-radius: 13px;
+  font-size: 17px;
+}
+
+.wx-mobile .wx-chat-grid .wx-chat-card .wx-avatar-img {
+  border-radius: 13px;
+}
+
+.wx-mobile .wx-chat-grid .wx-chat-name {
+  font-size: 13px;
+}
+
+.wx-mobile .wx-chat-grid .wx-chat-preview {
+  font-size: 11px;
+}
+
+.wx-mobile .wx-chat-grid .wx-chat-time {
+  display: inline;
+  font-size: 10px;
+}
+
+/* 移动端操作常显（触摸无悬停）：置顶左上、拖拽手柄右上 */
+.wx-mobile .wx-chat-grid .wx-chat-card .wx-pin-btn {
+  display: inline-flex;
+  opacity: 0.9;
+}
+
+.wx-mobile .wx-chat-grid .wx-chat-card .wx-chat-sub-ops {
+  right: 30px;
+  justify-content: flex-start;
+  gap: 2px;
+}
+
+.wx-mobile .wx-chat-grid .wx-chat-card .mob-drag-handle {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 24px;
+  height: 28px;
+  z-index: 4;
+}
+
+.wx-mobile .wx-chat-grid .wx-chat-card .wx-mob-del-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--wx-card-bg, var(--wx-list-bg));
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.18);
+}
