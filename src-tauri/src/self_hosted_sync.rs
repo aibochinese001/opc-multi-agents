@@ -1208,6 +1208,61 @@ pub async fn upload_avatar(
   )
 }
 
+pub async fn submit_feedback(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  contact: &str,
+  content: &str,
+  client_version: &str,
+) -> Result<(), String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let clean_contact = contact.trim();
+  if clean_contact.chars().count() > 128 {
+    return Err("联系方式不能超过 128 字".to_string());
+  }
+  let clean_content = content.trim();
+  if clean_content.is_empty() {
+    return Err("请填写意见内容".to_string());
+  }
+  if clean_content.chars().count() > 2000 {
+    return Err("意见内容不能超过 2000 字".to_string());
+  }
+  let headers = bearer_headers(token, true)?;
+  let url = format!("{clean_base}/v1/feedback");
+  let payload = json!({
+    "contact": clean_contact,
+    "content": clean_content,
+    "clientVersion": client_version.trim(),
+  })
+  .to_string();
+  let (status, body) =
+    cloud_http_request(app, "POST", &url, headers, Some(payload), false).await?;
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if status == 429 {
+    return Err(parse_error_message(
+      &body,
+      "提交太频繁，请稍后再试".to_string(),
+    ));
+  }
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &body,
+      format!("提交意见反馈失败（HTTP {status}）"),
+    ));
+  }
+  let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+  if parsed.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+    return Err(parse_error_message(
+      &body,
+      format!("提交意见反馈失败（HTTP {status}）"),
+    ));
+  }
+  Ok(())
+}
+
 pub async fn revoke_device(
   app: &AppHandle,
   base_url: &str,

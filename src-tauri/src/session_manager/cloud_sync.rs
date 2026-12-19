@@ -4983,6 +4983,25 @@ impl SessionManager {
     Ok(snap)
   }
 
+  pub async fn account_submit_feedback(
+    &self,
+    app: &AppHandle,
+    contact: String,
+    content: String,
+  ) -> Result<(), String> {
+    let (url, token, _dev_id) = self.resolve_logged_account_credentials().await?;
+    let client_version = app.package_info().version.to_string();
+    crate::self_hosted_sync::submit_feedback(
+      app,
+      &url,
+      &token,
+      &contact,
+      &content,
+      &client_version,
+    )
+    .await
+  }
+
   pub async fn account_revoke_device(
     self: &Arc<Self>,
     app: &AppHandle,
