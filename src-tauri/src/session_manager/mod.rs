@@ -17,6 +17,7 @@ use crate::storage::{
   base_account_key, cue_role_uid_from_key, detect_conflicts, format_cue_role_uuid,
   load_or_migrate_store, normalize_idle_reclaim_mins, normalize_max_warm_desktop_views,
   normalize_reply_sound_preset, normalize_ui_zoom_percent, normalize_uuid, now_ms,
+  validate_custom_avatar_url,
   parse_cue_role_uuid, AccountKey, AccountRecord, AccountStorage, AccountsStoreFile,
   AiNoteActionKind, AiNoteActionRecord, AiNoteActionStatus, AppSettings, AuthState,
   CloudSyncProvider, ConflictItem, CueDirectChatRecord, CustomProviderRecord,

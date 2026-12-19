@@ -260,6 +260,8 @@ type AccountDraft = {
   proxyTestResult?: ProxyTestResult | null;
   confirmClear?: boolean;
   lightweightChat?: boolean;
+  /** 自定义头像草稿：undefined=不变，""=清除，data URL=新头像（保存才落库） */
+  customAvatarDraft?: string;
 };
 
 const TIMEZONE_PRESETS: Array<{ label: string; value: string }> = [
@@ -5214,7 +5216,10 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
                  .map(
                    (a) => `
                  <div class="wx-contact-row" data-provider-id="${escapeHtml(a.providerId)}" data-switch-uuid="${escapeHtml(a.uuid)}">
-                   <div class="wx-contact-avatar"><span>${escapeHtml(computeAvatarText(a))}</span></div>
+                   <div class="wx-contact-avatar">${(() => {
+                     const av = resolveAccountAvatarUrl(a);
+                     return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" draggable="false" data-avatar-fallback="${escapeHtml(computeAvatarText(a))}" />` : `<span>${escapeHtml(computeAvatarText(a))}</span>`;
+                   })()}</div>
                    <div class="wx-contact-meta">
                      <div class="wx-contact-name">${escapeHtml(a.alias)}</div>
                      <div class="wx-contact-sub">${escapeHtml(a.proxyUrl || "")}</div>
@@ -6361,8 +6366,13 @@ function resolveGroupMessageSenderName(state: ManagerSnapshot, msg: GroupChatMes
 }
 
 function resolveAccountAvatarUrl(
-  acc?: { providerId?: string; avatarUrl?: string | null } | null
+  acc?: {
+    providerId?: string;
+    avatarUrl?: string | null;
+    customAvatarUrl?: string | null;
+  } | null
 ): string | undefined {
+  if (acc?.customAvatarUrl) return acc.customAvatarUrl;
   if (acc?.avatarUrl) return acc.avatarUrl;
   if (acc?.providerId === "dot") return "/logos/dot.png";
   return undefined;
@@ -6432,6 +6442,72 @@ function computeAvatarText(acc: AccountRecord): string {
   const clean = acc.alias.trim();
   const first = Array.from(clean)[0];
   return first ? first.toUpperCase() : "#";
+}
+
+const MAX_CUSTOM_AVATAR_FILE_BYTES = 10 * 1024 * 1024;
+const CUSTOM_AVATAR_SIZE = 256;
+
+/** 把用户选的图片居中裁成正方形、缩放至 256x256，导出 JPEG data URL（白底，透明图不发黑）。 */
+async function processCustomAvatarFile(file: File): Promise<string> {
+  if (file.type && !file.type.startsWith("image/")) {
+    throw new Error(t("请选择图片文件（PNG / JPG / WebP）"));
+  }
+  if (file.size > MAX_CUSTOM_AVATAR_FILE_BYTES) {
+    throw new Error(t("头像图片过大，请选择 10MB 以内的图片"));
+  }
+  let bitmap: ImageBitmap | null = null;
+  let img: HTMLImageElement | null = null;
+  let objectUrl = "";
+  try {
+    if (typeof createImageBitmap === "function") {
+      try {
+        bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+      } catch {
+        bitmap = await createImageBitmap(file);
+      }
+    } else {
+      objectUrl = URL.createObjectURL(file);
+      img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error(t("无法读取这张图片，请换一张试试")));
+        el.src = objectUrl;
+      });
+    }
+    const source: CanvasImageSource = bitmap ?? img!;
+    const srcW = bitmap ? bitmap.width : img!.naturalWidth;
+    const srcH = bitmap ? bitmap.height : img!.naturalHeight;
+    if (!srcW || !srcH) {
+      throw new Error(t("无法读取这张图片，请换一张试试"));
+    }
+    const side = Math.min(srcW, srcH);
+    const sx = Math.floor((srcW - side) / 2);
+    const sy = Math.floor((srcH - side) / 2);
+    const canvas = document.createElement("canvas");
+    canvas.width = CUSTOM_AVATAR_SIZE;
+    canvas.height = CUSTOM_AVATAR_SIZE;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error(t("当前环境不支持处理图片"));
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, CUSTOM_AVATAR_SIZE, CUSTOM_AVATAR_SIZE);
+    ctx.drawImage(source, sx, sy, side, side, 0, 0, CUSTOM_AVATAR_SIZE, CUSTOM_AVATAR_SIZE);
+    let dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+    if (dataUrl.length > 700 * 1024) {
+      dataUrl = canvas.toDataURL("image/jpeg", 0.65);
+    }
+    if (!dataUrl.startsWith("data:image/jpeg;base64,")) {
+      throw new Error(t("无法读取这张图片，请换一张试试"));
+    }
+    return dataUrl;
+  } catch (err) {
+    if (err instanceof Error && err.message) throw err;
+    throw new Error(t("无法读取这张图片，请换一张试试"));
+  } finally {
+    bitmap?.close();
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+  }
 }
 
 function splitQuotaValue(raw: string): { main: string; note: string | null } {
@@ -8923,6 +8999,26 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       : null;
     const cookieInfo = currentAcc ? formatCookieExpiry(currentAcc) : null;
     const accountModal = modal;
+    const avatarDraft = accountModal.customAvatarDraft;
+    const effectiveCustomAvatar = currentAcc
+      ? avatarDraft === undefined
+        ? currentAcc.customAvatarUrl || ""
+        : avatarDraft
+      : "";
+    const previewAvatarUrl = currentAcc
+      ? resolveAccountAvatarUrl({
+          ...currentAcc,
+          customAvatarUrl: effectiveCustomAvatar || null,
+        })
+      : undefined;
+    const previewName = currentAcc
+      ? modal.draft.trim() || currentAcc.alias
+      : "";
+    const previewInitial = currentAcc
+      ? modal.draft.trim()
+        ? Array.from(modal.draft.trim())[0]?.toUpperCase() || "#"
+        : computeAvatarText(currentAcc)
+      : "#";
     const isBatch = hasProExtensions() && creating && Boolean(accountModal.batchMode);
     const batchItems = isBatch
       ? parseBatchCookieItems(accountModal.batchTextDraft ?? "", accountModal.batchFiles ?? [])
@@ -8958,7 +9054,24 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <button class="settings-tab-btn${isBatch ? " active" : ""}" type="button" data-add-mode="batch" ${saving ? "disabled" : ""}>${tHtml("批量导入 Cookie")}</button>
             </div>
           ` : ""}
-          ${!isBatch ? `<input id="modal-alias-input" class="modal-input" maxlength="60" placeholder="${aliasPlaceholder}" aria-label="${tHtml("备注名称")}" value="${escapeHtml(modal.draft)}" ${saving ? "disabled" : ""} />` : ""}
+          ${!creating && currentAcc ? `
+            <div class="account-avatar-editor">
+              <div class="account-avatar-preview avatar ${escapeHtml(currentAcc.providerId)}${previewAvatarUrl ? " has-photo" : ""}" aria-hidden="true">
+                ${previewAvatarUrl ? `<img src="${escapeHtml(previewAvatarUrl)}" class="avatar-photo" alt="" draggable="false" data-avatar-fallback="${escapeHtml(previewInitial)}" />` : `<span id="account-avatar-preview-initial">${escapeHtml(previewInitial)}</span>`}
+              </div>
+              <div class="account-avatar-meta">
+                <div id="account-avatar-preview-name" class="account-avatar-name">${escapeHtml(previewName)}</div>
+                <div class="account-avatar-actions">
+                  <input id="modal-avatar-file-input" type="file" accept="image/*" style="display:none" />
+                  <button id="modal-avatar-upload-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("上传头像")}</button>
+                  ${effectiveCustomAvatar ? `<button id="modal-avatar-reset-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("恢复默认")}</button>` : ""}
+                </div>
+                <div class="modal-hint">${tHtml("支持 PNG / JPG / WebP，自动居中裁剪为正方形，保存后生效")}</div>
+              </div>
+            </div>
+          ` : ""}
+          ${!isBatch && !creating ? `<label class="modal-desc" for="modal-alias-input">${tHtml("显示名称")}</label>` : ""}
+          ${!isBatch ? `<input id="modal-alias-input" class="modal-input" maxlength="60" placeholder="${aliasPlaceholder}" aria-label="${tHtml(creating ? "备注名称" : "显示名称")}" value="${escapeHtml(modal.draft)}" ${saving ? "disabled" : ""} />` : ""}
           ${supportsProxy ? `
             ${pools.length > 0 ? `
               <label class="modal-desc" for="modal-proxy-pool-select">${tHtml("代理方式（绑定代理池或使用独立代理）")}</label>
@@ -25280,6 +25393,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             modal.timezoneDraft = input.value;
           } else {
             modal.draft = input.value;
+            if (modal.kind === "rename") {
+              const nameEl = document.querySelector("#account-avatar-preview-name");
+              if (nameEl) {
+                nameEl.textContent = input.value.trim() || modal.account.alias;
+              }
+              const initialEl = document.querySelector("#account-avatar-preview-initial");
+              if (initialEl) {
+                initialEl.textContent = input.value.trim()
+                  ? Array.from(input.value.trim())[0]?.toUpperCase() || "#"
+                  : computeAvatarText(modal.account);
+              }
+            }
           }
           if (modal.error) {
             modal.error = undefined;
@@ -25319,6 +25444,37 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       });
     });
+
+  document.querySelector("#modal-avatar-upload-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "rename" || modal.saving) return;
+    document.querySelector<HTMLInputElement>("#modal-avatar-file-input")?.click();
+  });
+
+  document
+    .querySelector<HTMLInputElement>("#modal-avatar-file-input")
+    ?.addEventListener("change", async (ev) => {
+      const input = ev.target as HTMLInputElement;
+      const file = input.files?.[0];
+      input.value = "";
+      if (!file || modal.kind !== "rename" || modal.saving) return;
+      const currentModal = modal;
+      try {
+        currentModal.customAvatarDraft = await processCustomAvatarFile(file);
+        currentModal.error = undefined;
+      } catch (err) {
+        currentModal.error = err instanceof Error ? err.message : String(err);
+      }
+      if (modal === currentModal) {
+        render();
+      }
+    });
+
+  document.querySelector("#modal-avatar-reset-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "rename" || modal.saving) return;
+    modal.customAvatarDraft = "";
+    modal.error = undefined;
+    render();
+  });
 
   document.querySelector("#modal-cancel-btn")?.addEventListener("click", async () => {
     if (isModalCloseBlocked(modal)) return;
@@ -25425,6 +25581,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             proxyPoolId: supportsProxy ? proxyPoolId ?? "" : undefined,
             proxyPoolNodeId: supportsProxy ? proxyPoolNodeId ?? "" : undefined,
             proxyViaRelay,
+            customAvatarUrl: currentModal.customAvatarDraft,
           });
         if (
           saved &&
@@ -26496,6 +26653,7 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
       a.alias,
       a.authState,
       a.avatarUrl,
+      a.customAvatarUrl,
       a.cookieExpiresAtMs,
       a.cookieSessionOnly,
     ]),

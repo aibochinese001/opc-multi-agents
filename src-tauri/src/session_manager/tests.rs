@@ -15,6 +15,7 @@
       proxy_session_nonce: None,
       timezone: None,
       avatar_url: None,
+      custom_avatar_url: None,
       quota_text: None,
       quota_percent: None,
       quota_detail: None,

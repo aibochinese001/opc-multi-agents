@@ -12,6 +12,32 @@ mod database;
 pub use database::{AccountStorage, MessageWrites};
 pub const STORE_VERSION: u32 = 2;
 
+/// 自定义头像 data URL 的解码后大小上限（前端已裁剪到 256x256，这里兜底防滥用）。
+pub const MAX_CUSTOM_AVATAR_BYTES: usize = 512 * 1024;
+/// 自定义头像 data URL 总长度上限（base64 膨胀约 4/3，留足余量）。
+pub const MAX_CUSTOM_AVATAR_DATA_URL_LEN: usize = 768 * 1024;
+
+/// 校验用户上传的自定义头像：只接受 png/jpeg/webp 的 base64 data URL，
+/// 不接受 http(s) URL（防追踪像素/SSRF），并限制解码后大小。
+pub fn validate_custom_avatar_url(raw: &str) -> Result<String, String> {
+  let value = raw.trim();
+  if value.len() > MAX_CUSTOM_AVATAR_DATA_URL_LEN {
+    return Err("头像图片过大，请换一张更小的图片".to_string());
+  }
+  let payload = ["data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,"]
+    .iter()
+    .find_map(|prefix| value.strip_prefix(prefix))
+    .ok_or_else(|| "头像格式不支持，请上传 PNG、JPG 或 WebP 图片".to_string())?;
+  use base64::Engine as _;
+  let decoded = base64::engine::general_purpose::STANDARD
+    .decode(payload)
+    .map_err(|_| "头像图片数据损坏，请重新选择".to_string())?;
+  if decoded.is_empty() || decoded.len() > MAX_CUSTOM_AVATAR_BYTES {
+    return Err("头像图片过大，请换一张更小的图片".to_string());
+  }
+  Ok(value.to_string())
+}
+
 fn default_true() -> bool {
   true
 }
@@ -963,6 +989,9 @@ pub struct AccountRecord {
   pub timezone: Option<String>,
   #[serde(default)]
   pub avatar_url: Option<String>,
+  /// 用户手动上传的自定义头像（data URL），优先于自动抓取的 avatar_url。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub custom_avatar_url: Option<String>,
   #[serde(default)]
   pub quota_text: Option<String>,
   #[serde(default)]
@@ -2049,6 +2078,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty());
+      let custom_avatar_url = item_obj
+        .get("customAvatarUrl")
+        .or_else(|| item_obj.get("custom_avatar_url"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| validate_custom_avatar_url(s).ok());
       let auth_state = item_obj
         .get("authState")
         .or_else(|| item_obj.get("auth_state"))
@@ -2168,6 +2202,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         proxy_session_nonce,
         timezone,
         avatar_url,
+        custom_avatar_url,
         quota_text,
         quota_percent,
         quota_detail,
@@ -3603,9 +3638,56 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
 #[cfg(test)]
 mod tests {
   use super::{
-    format_cue_role_uuid, migrate_from_value, parse_cue_role_uuid, GroupWorkflowMode, STORE_VERSION,
+    format_cue_role_uuid, migrate_from_value, parse_cue_role_uuid, validate_custom_avatar_url,
+    GroupWorkflowMode, STORE_VERSION,
   };
   use serde_json::json;
+
+  #[test]
+  fn validate_custom_avatar_url_accepts_data_url_and_rejects_others() {
+    // 1x1 PNG
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    assert_eq!(validate_custom_avatar_url(png).unwrap(), png);
+    assert!(validate_custom_avatar_url("https://example.com/a.png").is_err());
+    assert!(validate_custom_avatar_url("data:image/gif;base64,R0lGODlhAQABAAAAACw=").is_err());
+    assert!(validate_custom_avatar_url("data:image/jpeg;base64,!!!not-base64!!!").is_err());
+    let oversized = format!("data:image/jpeg;base64,{}", "A".repeat(700 * 1024));
+    assert!(validate_custom_avatar_url(&oversized).is_err());
+  }
+
+  #[test]
+  fn migrate_custom_avatar_url_keeps_valid_and_drops_invalid() {
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    let raw = json!({
+      "version": 2,
+      "accounts": [
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000011",
+          "alias": "with_avatar",
+          "customAvatarUrl": png
+        },
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000012",
+          "alias": "bad_avatar",
+          "customAvatarUrl": "https://example.com/a.png"
+        },
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000013",
+          "alias": "legacy_no_field"
+        }
+      ]
+    });
+    let (store, _) = migrate_from_value(raw).expect("migrate ok");
+    assert_eq!(
+      store.accounts[0].custom_avatar_url.as_deref(),
+      Some(png)
+    );
+    assert_eq!(store.accounts[1].custom_avatar_url, None);
+    assert_eq!(store.accounts[2].custom_avatar_url, None);
+  }
 
   #[test]
   fn migrate_proxy_url_accepts_camel_snake_and_malformed_types() {

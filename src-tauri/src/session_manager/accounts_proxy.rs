@@ -218,6 +218,7 @@ impl SessionManager {
         proxy_session_nonce: None,
         timezone,
         avatar_url: None,
+        custom_avatar_url: None,
         quota_text: None,
         quota_percent: None,
         quota_detail: None,
@@ -598,6 +599,7 @@ impl SessionManager {
     raw_proxy_pool_id: Option<&str>,
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
+    raw_custom_avatar_url: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
@@ -605,12 +607,19 @@ impl SessionManager {
     if alias.is_empty()
       && raw_timezone.is_none()
       && raw_proxy_pool_id.is_none()
+      && raw_custom_avatar_url.is_none()
       && (raw_proxy_url.is_none() || !platform::SUPPORTS_ACCOUNT_PROXY)
     {
       return Err("账号别名不能为空".to_string());
     }
     let proxy_update = raw_proxy_url.map(platform::parse_account_proxy).transpose()?;
     let timezone_update = raw_timezone.map(platform::parse_account_timezone).transpose()?;
+    // 三态：None=不变，空字符串=清除自定义头像，data URL=设置（校验后存）。
+    let custom_avatar_update = match raw_custom_avatar_url {
+      None => None,
+      Some(raw) if raw.trim().is_empty() => Some(None),
+      Some(raw) => Some(Some(validate_custom_avatar_url(raw)?)),
+    };
 
     let mut locked = self.inner.lock().await;
     let spec = resolve_provider(&provider_id)
@@ -625,6 +634,9 @@ impl SessionManager {
     if !alias.is_empty() {
       updated.alias = alias.to_string();
       updated.auto_alias = false;
+    }
+    if let Some(custom_avatar) = custom_avatar_update {
+      updated.custom_avatar_url = custom_avatar;
     }
 
     if let Some(raw_pid) = raw_proxy_pool_id {

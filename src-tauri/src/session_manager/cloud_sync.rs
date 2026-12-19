@@ -705,6 +705,14 @@ impl SessionManager {
           if existing.avatar_url.is_none() && incoming.avatar_url.is_some() {
             existing.avatar_url = incoming.avatar_url;
           }
+          // 自定义头像：传入非空且校验通过才覆盖，空值不清除本机已有自定义头像。
+          if let Some(custom) = incoming
+            .custom_avatar_url
+            .as_deref()
+            .and_then(|s| validate_custom_avatar_url(s).ok())
+          {
+            existing.custom_avatar_url = Some(custom);
+          }
           if incoming.lightweight_chat
             && !existing.provider_id.is_dot()
             && !existing.provider_id.is_gemini()
@@ -749,6 +757,10 @@ impl SessionManager {
             rec.proxy_session_nonce = None;
           }
           rec.timezone = tz_valid;
+          rec.custom_avatar_url = rec
+            .custom_avatar_url
+            .as_deref()
+            .and_then(|s| validate_custom_avatar_url(s).ok());
           rec.auth_state = if rec.provider_id.is_custom() {
             AuthState::Authenticated
           } else {

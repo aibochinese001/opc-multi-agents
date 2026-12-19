@@ -2467,6 +2467,10 @@ mod tests {
         proxy_session_nonce: None,
         timezone: Some("America/New_York".to_string()),
         avatar_url: None,
+        custom_avatar_url: Some(
+          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+            .to_string(),
+        ),
         quota_text: None,
         quota_percent: None,
         quota_detail: None,
@@ -2538,6 +2542,10 @@ mod tests {
     let dec = decrypt_sync_bundle(&encrypted, "pass1234").expect("decrypt ok");
     assert_eq!(dec.accounts.len(), 1);
     assert_eq!(dec.accounts[0].alias, "work@example.com");
+    assert!(dec.accounts[0]
+      .custom_avatar_url
+      .as_deref()
+      .is_some_and(|s| s.starts_with("data:image/png;base64,")));
     assert_eq!(dec.proxy_pools.len(), 1);
     assert_eq!(dec.proxy_pools[0].proxies, vec!["socks5://127.0.0.1:1080".to_string()]);
     assert_eq!(dec.proxy_pools[0].updated_at_ms, 1700000000000);
