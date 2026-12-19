@@ -3886,7 +3886,13 @@ mod tests {
     assert_eq!(store.accounts[0].alias, "m1");
     assert_eq!(store.accounts[1].alias, "gemini1");
     assert!(!store.settings.minimize_to_tray);
-    assert_eq!(store.settings.global_shortcut, "Alt+Space");
+    // Slim-build migration clears the global shortcut on desktop only;
+    // mobile keeps the stored value.
+    if cfg!(desktop) {
+      assert_eq!(store.settings.global_shortcut, "");
+    } else {
+      assert_eq!(store.settings.global_shortcut, "Alt+Space");
+    }
   }
 
   #[test]
@@ -4189,7 +4195,12 @@ mod tests {
     });
     let (migrated_auto, _) = migrate_from_value(with_auto).expect("migrate settings with autoApprove");
     assert!(!migrated_auto.settings.minimize_to_tray);
-    assert!(migrated_auto.settings.auto_approve);
+    // Slim-build migration forces auto-approve off on desktop only.
+    if cfg!(desktop) {
+      assert!(!migrated_auto.settings.auto_approve);
+    } else {
+      assert!(migrated_auto.settings.auto_approve);
+    }
   }
 
   #[test]
@@ -4329,12 +4340,15 @@ mod tests {
       }
     });
     let (migrated_bridge, _) = migrate_from_value(bridge_cfg).expect("migrate browser bridge settings");
-    assert!(migrated_bridge.settings.browser_bridge.enabled);
+    // Slim-build migration disables the bridge/IM channels on desktop;
+    // the stored config itself is preserved for data/sync compatibility.
+    assert!(!migrated_bridge.settings.browser_bridge.enabled);
     assert_eq!(migrated_bridge.settings.browser_bridge.port, 18888);
     assert_eq!(migrated_bridge.settings.browser_bridge.token, "abc123token");
     assert_eq!(migrated_bridge.settings.browser_bridge.max_agent_steps, 20);
     assert!(!migrated_bridge.settings.browser_bridge.require_approval_for_sensitive);
     assert_eq!(migrated_bridge.settings.im_channels.len(), 1);
+    assert!(!migrated_bridge.settings.im_channels[0].enabled);
     assert_eq!(migrated_bridge.settings.im_channels[0].kind, super::ImChannelKind::WechatIlink);
     assert_eq!(migrated_bridge.settings.im_channels[0].wechat_bot_token, "wx_tok_1");
 
@@ -4747,7 +4761,13 @@ mod tests {
     let (store, dirty) = migrate_from_value(val).expect("migrate localGateway");
     assert!(dirty);
     let gw = &store.settings.local_gateway;
-    assert!(gw.enabled);
+    // Slim-build migration disables the local gateway on desktop only;
+    // pool records are preserved for data/sync compatibility.
+    if cfg!(desktop) {
+      assert!(!gw.enabled);
+    } else {
+      assert!(gw.enabled);
+    }
     assert_eq!(gw.port, 19740);
     assert!(gw.allow_lan);
     assert_eq!(gw.api_key, "dh-gw-test-key");
