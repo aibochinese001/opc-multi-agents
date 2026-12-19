@@ -1487,13 +1487,17 @@ impl SessionManager {
         }
       }
       if restored_app_config {
-        self.auto_approve.store(locked.store.settings.auto_approve, Ordering::SeqCst);
-        if locked.store.settings.auto_approve {
+        // Slim build: synced config cannot re-enable auto-approve on desktop.
+        self.auto_approve.store(
+          !cfg!(desktop) && locked.store.settings.auto_approve,
+          Ordering::SeqCst,
+        );
+        if !cfg!(desktop) && locked.store.settings.auto_approve {
           self.ensure_auto_approve_watcher_started(app.clone());
         }
         self.ui_zoom_percent.store(locked.store.settings.ui_zoom_percent, Ordering::SeqCst);
         #[cfg(desktop)]
-        crate::platform::set_prevent_sleep(locked.store.settings.prevent_sleep);
+        crate::platform::set_prevent_sleep(false); // Slim build
       }
       locked.persist_metadata()?;
       let mut notice = format!(

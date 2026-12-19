@@ -850,6 +850,8 @@ impl LocalMcpServerRuntime {
     mgr: Arc<SessionManager>,
     mut next_cfg: LocalMcpServerConfig,
   ) {
+    // Slim build: local MCP server never runs on desktop.
+    next_cfg.enabled = false;
     let _guard = self.lifecycle_lock.lock().await;
     self.stop();
     if let Some(prev) = self.server_handle.lock().await.take() {

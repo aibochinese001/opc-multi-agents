@@ -1295,8 +1295,10 @@ impl BrowserBridgeRuntime {
     self: &Arc<Self>,
     mgr: Arc<SessionManager>,
     app: AppHandle,
-    next_cfg: BrowserBridgeConfig,
+    mut next_cfg: BrowserBridgeConfig,
   ) {
+    // Slim build: browser bridge never runs on desktop.
+    next_cfg.enabled = false;
     let _guard = self.lifecycle_lock.lock().await;
     self.stop();
     if let Some(prev_handle) = self.server_handle.lock().await.take() {

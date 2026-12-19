@@ -332,6 +332,7 @@ impl SessionManager {
     require_approval_for_sensitive: bool,
     regenerate_token: bool,
   ) -> Result<(ManagerSnapshot, crate::storage::BrowserBridgeStatus), String> {
+    let enabled = false; // Slim build: browser bridge removed on desktop.
     if port < 1024 {
       return Err("端口号须在 1024 ~ 65535 之间".to_string());
     }
@@ -871,6 +872,7 @@ impl SessionManager {
     app: &AppHandle,
     mut channel: crate::storage::ImChannelConfig,
   ) -> Result<(ManagerSnapshot, Vec<crate::storage::ImChannelRuntimeStatus>), String> {
+    channel.enabled = false; // Slim build: IM channels removed on desktop.
     channel.name = channel.name.trim().to_string();
     if channel.name.is_empty() {
       channel.name = match channel.kind {

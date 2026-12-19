@@ -3009,7 +3009,9 @@ impl SessionManager {
       (false, None)
     };
 
-    let next_auto_approve = auto_approve.unwrap_or_else(|| self.auto_approve.load(Ordering::SeqCst));
+    // Slim build: auto-approve removed on desktop.
+    let next_auto_approve = !cfg!(desktop)
+      && auto_approve.unwrap_or_else(|| self.auto_approve.load(Ordering::SeqCst));
 
     let (snap, warm_labels, suspended_labels, should_trigger_prewarm) = {
       let mut locked = self.inner.lock().await;
@@ -3144,7 +3146,7 @@ impl SessionManager {
       }
       self.minimize_to_tray.store(minimize_to_tray, Ordering::SeqCst);
       #[cfg(desktop)]
-      crate::platform::set_prevent_sleep(next_prevent_sleep);
+      crate::platform::set_prevent_sleep(false); // Slim build
       self.auto_approve.store(next_auto_approve, Ordering::SeqCst);
       if next_auto_approve {
         self.ensure_auto_approve_watcher_started(app.clone());

@@ -1490,8 +1490,10 @@ impl SessionManager {
           .collect();
         #[cfg(desktop)]
         {
-          let include_desktop_tools = agent.enable_computer_use && cu_settings.enabled;
-          let has_enabled_mcp = mcp_servers.iter().any(|s| s.enabled);
+          // Slim build: desktop-control and MCP tool loops removed.
+          let include_desktop_tools = false;
+          let has_enabled_mcp = false;
+          let _ = (agent.enable_computer_use, cu_settings.enabled, &mcp_servers);
           if include_desktop_tools || has_enabled_mcp {
             let app_prog_ev = app.clone();
             let agent_name_ev = agent.name.clone();

@@ -1784,8 +1784,10 @@ impl SessionManager {
       ExternalAgentKind::OpenaiApi => {
         #[cfg(desktop)]
         {
-          let include_desktop_tools = ext.enable_computer_use && cu_settings.enabled;
-          let has_enabled_mcp = mcp_servers.iter().any(|s| s.enabled);
+          // Slim build: desktop-control and MCP tool loops removed.
+          let include_desktop_tools = false;
+          let has_enabled_mcp = false;
+          let _ = (ext.enable_computer_use, cu_settings.enabled, &mcp_servers);
           if include_desktop_tools || has_enabled_mcp {
             let app_prog_ev = app_handle.clone();
             let ext_name_ev = ext.name.clone();
