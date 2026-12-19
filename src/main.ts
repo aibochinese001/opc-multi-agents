@@ -1537,6 +1537,8 @@ const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   gemini: { src: "/logos/gemini.svg", fullBleed: true },
   lightvela: { src: "/logos/lightvela.png", fullBleed: true },
   instinct: { src: "/logos/instinct.svg", fullBleed: true },
+  lingguang: { src: "/logos/lingguang.png", fullBleed: true },
+  today: { src: "/logos/today.png", fullBleed: true },
 };
 
 const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set(["grok"]);

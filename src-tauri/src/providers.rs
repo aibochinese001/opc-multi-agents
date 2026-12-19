@@ -35,6 +35,14 @@ impl ProviderId {
     Self("lightvela".to_string())
   }
 
+  pub fn lingguang() -> Self {
+    Self("lingguang".to_string())
+  }
+
+  pub fn today() -> Self {
+    Self("today".to_string())
+  }
+
   pub fn api() -> Self {
     Self("api".to_string())
   }
@@ -93,6 +101,7 @@ impl ProviderId {
     matches!(
       self.as_str(),
       "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "instinct" | "grok" | "lightvela"
+      | "lingguang" | "today"
     )
   }
 
@@ -412,7 +421,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         short_name: "LightVela".to_string(),
         enabled: true,
         status_text: "网页隔离".to_string(),
-        entry_url: "https://lightvela.com/subscribe".to_string(),
+        entry_url: "https://lightvela.com/agents/chat".to_string(),
         homepage_url: "https://lightvela.com/".to_string(),
         callback_origins: vec![
           "https://lightvela.com".to_string(),
@@ -434,6 +443,59 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "gtimg.com".to_string(),
         "qpic.cn".to_string(),
       ],
+    },
+    // Lingguang (Ant Group): web chat at lingguang.com/chat, phone-code
+    // login proxied via auth.alipay.com (verified from the page shell's
+    // site config). WebView-isolated like LightVela.
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::lingguang(),
+        name: "灵光 · 蚂蚁集团".to_string(),
+        short_name: "灵光".to_string(),
+        enabled: true,
+        status_text: "网页隔离".to_string(),
+        entry_url: "https://www.lingguang.com/chat".to_string(),
+        homepage_url: "https://www.lingguang.com/".to_string(),
+        callback_origins: vec![
+          "https://www.lingguang.com".to_string(),
+          "https://lingguang.com".to_string(),
+        ],
+        verified_methods: vec!["phone".to_string(), "cookie".to_string()],
+        is_custom: false,
+      },
+      allowed_hosts: vec![
+        "lingguang.com".to_string(),
+        "alipay.com".to_string(),
+        "alipayobjects.com".to_string(),
+        "lingguangcontent.com".to_string(),
+        "uniocontent.com".to_string(),
+      ],
+    },
+    // Today (personal agent): domestic web entry todayai.cn (today.ai is
+    // the international mirror of the same app). Login page offers
+    // phone / email / WeChat (verified from page copy).
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::today(),
+        name: "Today".to_string(),
+        short_name: "Today".to_string(),
+        enabled: true,
+        status_text: "网页隔离".to_string(),
+        entry_url: "https://todayai.cn/".to_string(),
+        homepage_url: "https://todayai.cn/".to_string(),
+        callback_origins: vec![
+          "https://todayai.cn".to_string(),
+          "https://today.ai".to_string(),
+        ],
+        verified_methods: vec![
+          "phone".to_string(),
+          "email".to_string(),
+          "wechat".to_string(),
+          "cookie".to_string(),
+        ],
+        is_custom: false,
+      },
+      allowed_hosts: vec!["todayai.cn".to_string(), "today.ai".to_string()],
     },
   ]
 }

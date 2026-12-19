@@ -189,7 +189,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if (window.__maamNetHooked) return;
                 window.__maamNetHooked = true;
                 const initHost = (location.hostname || '').toLowerCase();
-                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai');
+                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn');
                 const setQuota = (text, pct) => {
                   if (!text) return;
                   const cleanPct = typeof pct === 'number' && Number.isFinite(pct)
@@ -725,7 +725,7 @@ class AccountWebActivity : AppCompatActivity() {
                 const customBase = isCustom ? baseDomain(customHost) : '';
                 const isPrimary = isCustom
                   ? (matchesDomain(host, customHost) || matchesDomain(host, customBase))
-                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'lightvela.com' || host.endsWith('.lightvela.com') || host === 'lightvela.ai' || host.endsWith('.lightvela.ai'));
+                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'lightvela.com' || host.endsWith('.lightvela.com') || host === 'lightvela.ai' || host.endsWith('.lightvela.ai') || host === 'instinct.com' || host.endsWith('.instinct.com') || host === 'lingguang.com' || host.endsWith('.lingguang.com') || host === 'today.ai' || host.endsWith('.today.ai') || host === 'todayai.cn' || host.endsWith('.todayai.cn'));
                 const isExternalLoginHost =
                   host === 'meta.com' || host.endsWith('.meta.com') ||
                   host === 'facebook.com' || host.endsWith('.facebook.com') ||
@@ -752,7 +752,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if (document.readyState === 'loading') {
                   return makeLoading();
                 }
-                const loginInputs = document.querySelectorAll('input[type="email"], input[type="password"], input[autocomplete="one-time-code"], input[placeholder*="邮箱"], input[placeholder*="手机"], input[placeholder*="email" i], input[placeholder*="phone" i]');
+                const loginInputs = document.querySelectorAll('input[type="email"], input[type="password"], input[type="tel"], input[autocomplete="one-time-code"], input[placeholder*="邮箱"], input[placeholder*="手机"], input[placeholder*="验证码"], input[placeholder*="email" i], input[placeholder*="phone" i]');
                 const hasVisibleLoginInput = () => {
                   for (const inp of loginInputs) {
                     if (inp.disabled || inp.readOnly) continue;
@@ -1101,6 +1101,26 @@ class AccountWebActivity : AppCompatActivity() {
                     window.__maamQuota = qObj;
                     qText = qObj.text;
                     if (typeof qObj.pct === 'number') qPct = qObj.pct;
+                  }
+                }
+                // Generic web providers (Instinct/LightVela/灵光/Today):
+                // no session API; without a composer or an account
+                // feature (logout/account/console text or avatar) this
+                // is a marketing/login page, not an authenticated one.
+                const isGenericWebHost =
+                  host === 'instinct.com' || host.endsWith('.instinct.com') ||
+                  host === 'lightvela.com' || host.endsWith('.lightvela.com') ||
+                  host === 'lightvela.ai' || host.endsWith('.lightvela.ai') ||
+                  host === 'lingguang.com' || host.endsWith('.lingguang.com') ||
+                  host === 'today.ai' || host.endsWith('.today.ai') ||
+                  host === 'todayai.cn' || host.endsWith('.todayai.cn');
+                if (isGenericWebHost && !hasChatComposer && !hasVisibleLoginInput()) {
+                  const hasAccountFeature =
+                    ['退出登录', '我的账号', '个人中心', '控制台', 'Log out', 'Sign out', 'My account']
+                      .some((w) => bodyText.includes(w)) ||
+                    Boolean(document.querySelector('[class*="avatar" i] img, img[alt*="avatar" i], [data-testid*="avatar" i]'));
+                  if (!hasAccountFeature) {
+                    return makeLoading();
                   }
                 }
                 const av = extractAvatar();
