@@ -1179,6 +1179,13 @@ impl SessionManager {
               }
               Self::apply_desktop_layout_locked(app, &locked);
             }
+            // Turn finished: suspend this member's page right away
+            // (Windows) instead of leaving WebView2 running until the
+            // idle reclaim pass. Next round resumes it via the
+            // in-flight layout path.
+            self
+              .suspend_warm_entry_after_group_turn(app, member_key)
+              .await;
             reply
           }
           #[cfg(not(desktop))]
