@@ -109,6 +109,28 @@ async fn open_register_grants_trial_and_pay_config_defaults() {
   assert_eq!(cfg["trialDays"], json!(1));
   assert_eq!(cfg["payReady"], json!(false));
   assert_eq!(cfg["enabledMethods"], json!(["wxpay", "alipay"]));
+  // Download link defaults empty (landing shows "下载即将开放").
+  assert_eq!(cfg["downloadUrl"], json!(""));
+  // Invalid download URL is rejected and does not clobber settings.
+  let (status, _) = admin_put_settings(&http, &base, json!({ "downloadUrl": "not a url" })).await;
+  assert_eq!(status, 400);
+  let (status, saved) = admin_put_settings(
+    &http,
+    &base,
+    json!({ "downloadUrl": "https://example.com/app.apk" }),
+  )
+  .await;
+  assert_eq!(status, 200);
+  assert_eq!(saved["downloadUrl"], json!("https://example.com/app.apk"));
+  let cfg2: Value = http
+    .get(format!("{base}/v1/pay/config"))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(cfg2["downloadUrl"], json!("https://example.com/app.apk"));
 
   // Order before epay is configured -> epay_not_configured.
   let order = http

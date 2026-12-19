@@ -1987,6 +1987,7 @@ fn seed_default_settings(conn: &Connection) -> Result<(), rusqlite::Error> {
     ("epay_pid", String::new()),
     ("epay_key", String::new()),
     ("pay_methods", default_pay_methods().to_string()),
+    ("download_url", String::new()),
   ] {
     conn.execute(
       "INSERT OR IGNORE INTO settings (key, value, updated_at_ms) VALUES (?1, ?2, ?3)",
@@ -2026,6 +2027,7 @@ struct CommerceSettings {
   epay_pid: String,
   epay_key: String,
   pay_methods: Value,
+  download_url: String,
 }
 
 impl CommerceSettings {
@@ -2083,6 +2085,7 @@ fn load_settings(conn: &Connection) -> CommerceSettings {
     epay_pid: get_setting(conn, "epay_pid").unwrap_or_default(),
     epay_key: get_setting(conn, "epay_key").unwrap_or_default(),
     pay_methods,
+    download_url: get_setting(conn, "download_url").unwrap_or_default(),
   }
 }
 
@@ -2470,6 +2473,7 @@ async fn pay_config_handler(State(state): State<Arc<AppState>>) -> Response {
     "currency": "CNY",
     "trialDays": settings.trial_days,
     "payReady": settings.epay_configured() && !methods.is_empty(),
+    "downloadUrl": settings.download_url.trim(),
     "methods": methods,
     "enabledMethods": enabled_methods,
   }))
@@ -2882,6 +2886,7 @@ fn admin_settings_json(settings: &CommerceSettings) -> Value {
     "epayKeySet": !settings.epay_key.trim().is_empty(),
     "epayKeyMasked": if settings.epay_key.trim().is_empty() { "" } else { "********" },
     "epayConfigured": settings.epay_configured(),
+    "downloadUrl": settings.download_url,
     "payMethods": methods,
   })
 }
@@ -2907,6 +2912,22 @@ fn body_string(body: &Value, keys: &[&str]) -> Option<String> {
   keys
     .iter()
     .find_map(|k| body.get(*k).and_then(|v| v.as_str()).map(ToString::to_string))
+}
+
+fn valid_download_url(raw: &str) -> bool {
+  let url = raw.trim();
+  if url.is_empty() {
+    return true;
+  }
+  if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    return false;
+  }
+  let rest = match url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
+    Some(r) => r,
+    None => return false,
+  };
+  let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+  !host.is_empty() && host.contains('.')
 }
 
 async fn admin_put_settings_handler(
@@ -2994,6 +3015,25 @@ async fn admin_put_settings_handler(
       epay_key = Some(clean);
     }
   }
+  let mut download_url: Option<String> = None;
+  if body.get("downloadUrl").is_some() || body.get("download_url").is_some() {
+    let Some(url) = body_string(&body, &["downloadUrl", "download_url"]) else {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_download_url",
+        "下载链接需为 http(s):// 开头的完整网址，留空表示暂未开放",
+      );
+    };
+    let clean = url.trim().to_string();
+    if !valid_download_url(&clean) {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_download_url",
+        "下载链接需为 http(s):// 开头的完整网址，留空表示暂未开放",
+      );
+    }
+    download_url = Some(clean);
+  }
   let pay_methods = body.get("payMethods").or_else(|| body.get("pay_methods"));
   if let Some(methods) = pay_methods {
     if !methods.is_object() {
@@ -3023,6 +3063,9 @@ async fn admin_put_settings_handler(
   }
   if let Some(key) = epay_key {
     let _ = set_setting(&conn, "epay_key", &key);
+  }
+  if let Some(url) = download_url {
+    let _ = set_setting(&conn, "download_url", &url);
   }
   if let Some(methods) = pay_methods {
     let current = load_settings(&conn).pay_methods;
@@ -3414,6 +3457,8 @@ const ADMIN_HTML: &str = r##"<!doctype html>
         <div><label>商户 ID（epay_pid）</label><input type="text" id="epayPid"></div>
         <div><label>商户密钥（epay_key，留空不修改）</label><input type="password" id="epayKey" placeholder=""></div>
       </div>
+      <label>客户端下载链接（download_url，公开下载地址；留空时落地页显示「下载即将开放」）</label>
+      <input type="url" id="downloadUrl" placeholder="https://...">
       <label>支付方式（勾选启用；type 为易支付通道类型，数字人民币/USDT 按商户后台实际值填写）</label>
       <div id="methods"></div>
       <div style="margin-top:14px;display:flex;gap:10px">
@@ -3463,6 +3508,7 @@ async function loadSettings(){
   const s=await api("/v1/admin/settings");
   $("trialDays").value=s.trialDays;$("priceYuan").value=(s.priceCents/100).toFixed(2);
   $("epayApiUrl").value=s.epayApiUrl||"";$("epayPid").value=s.epayPid||"";
+  $("downloadUrl").value=s.downloadUrl||"";
   $("epayKey").value="";$("epayKey").placeholder=s.epayKeySet?"已设置（********），留空不修改":"尚未设置";
   $("methods").innerHTML=METHODS.map(([m,label])=>{
     const cfg=(s.payMethods||{})[m]||{};
@@ -3475,7 +3521,8 @@ async function saveSettings(){
   const payMethods={};
   for(const [m] of METHODS)payMethods[m]={enabled:$("m_"+m+"_enabled").checked,type:$("m_"+m+"_type").value.trim()};
   const body={trialDays:parseInt($("trialDays").value,10),priceCents:Math.round(parseFloat($("priceYuan").value)*100),
-    epayApiUrl:$("epayApiUrl").value.trim(),epayPid:$("epayPid").value.trim(),payMethods};
+    epayApiUrl:$("epayApiUrl").value.trim(),epayPid:$("epayPid").value.trim(),
+    downloadUrl:$("downloadUrl").value.trim(),payMethods};
   const key=$("epayKey").value.trim();if(key)body.epayKey=key;
   try{await api("/v1/admin/settings",{method:"PUT",body:JSON.stringify(body)});msg("设置已保存");loadSettings();}
   catch(e){msg("保存失败："+e.message)}

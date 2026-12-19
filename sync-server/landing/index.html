@@ -67,6 +67,7 @@
   .btn-primary:hover{box-shadow:0 10px 34px rgba(94,120,255,.5)}
   .btn-ghost{background:var(--surface);border-color:var(--border-strong);color:var(--text)}
   .btn-ghost:hover{background:var(--surface-2)}
+  .btn-disabled{background:var(--surface-2)!important;color:var(--muted)!important;box-shadow:none!important;cursor:not-allowed;pointer-events:none}
   .btn-sm{padding:8px 16px;font-size:14px;border-radius:10px}
   .nav .btn{margin-left:6px}
 
@@ -226,7 +227,7 @@
       <a href="#start">怎么登录</a>
       <a href="#faq">常见问题</a>
     </nav>
-    <a class="btn btn-primary btn-sm" href="https://github.com/aibochinese001/opc-multi-agents/releases" target="_blank" rel="noopener">下载客户端</a>
+    <a class="btn btn-primary btn-sm js-download btn-disabled" href="#" aria-disabled="true" data-label="下载客户端">下载即将开放</a>
   </div>
 </header>
 
@@ -260,7 +261,7 @@
     <h1>多个智能体，<span class="grad">一个工作台</span></h1>
     <p class="hero-sub">智能组织引擎把 Muse、豆包、Gemini 等多个智能体账号收进同一个客户端：账号彼此隔离，群聊里协作分工，跨设备同步，登录状态长期保活。不用再在十几个网页和 App 之间来回切换。</p>
     <div class="hero-cta">
-      <a class="btn btn-primary" href="https://github.com/aibochinese001/opc-multi-agents/releases" target="_blank" rel="noopener">下载客户端</a>
+      <a class="btn btn-primary js-download btn-disabled" href="#" aria-disabled="true" data-label="下载客户端">下载即将开放</a>
       <a class="btn btn-ghost" href="#start">三步开始使用</a>
     </div>
     <p class="hero-note">支持安卓与 Windows · 服务器地址 https://ai.opcgrow.org</p>
@@ -374,8 +375,8 @@
         <article class="step reveal">
           <div class="step-num">1</div>
           <h3>下载客户端</h3>
-          <p>前往 GitHub Release 下载最新版客户端，安卓与 Windows 均可。</p>
-          <a class="btn btn-primary" href="https://github.com/aibochinese001/opc-multi-agents/releases" target="_blank" rel="noopener">前往下载</a>
+          <p>下载最新版客户端，安卓与 Windows 均可。</p>
+          <a class="btn btn-primary js-download btn-disabled" href="#" aria-disabled="true" data-label="前往下载">下载即将开放</a>
         </article>
         <article class="step reveal">
           <div class="step-num">2</div>
@@ -441,7 +442,7 @@
       <a href="#features">功能</a>
       <a href="#pricing">价格</a>
       <a href="#start">怎么登录</a>
-      <a href="https://github.com/aibochinese001/opc-multi-agents/releases" target="_blank" rel="noopener">下载客户端</a>
+      <a class="js-download btn-disabled" href="#" aria-disabled="true" data-label="下载客户端">下载即将开放</a>
     </nav>
     <p>© 2026 OPCGROW · 智能组织引擎</p>
     <div class="compliance">
@@ -584,6 +585,18 @@
     if (trial != null) {
       document.querySelectorAll(".js-trial").forEach(function (el) { el.textContent = trial; });
     }
+    var dl = (typeof data.downloadUrl === "string") ? data.downloadUrl.trim() : "";
+    document.querySelectorAll(".js-download").forEach(function (el) {
+      if (dl) {
+        el.href = dl; el.target = "_blank"; el.rel = "noopener";
+        el.classList.remove("btn-disabled"); el.removeAttribute("aria-disabled");
+        el.textContent = el.getAttribute("data-label") || "下载客户端";
+      } else {
+        el.href = "#"; el.removeAttribute("target");
+        el.classList.add("btn-disabled"); el.setAttribute("aria-disabled", "true");
+        el.textContent = "下载即将开放";
+      }
+    });
     var meta = document.querySelector('meta[name="description"]');
     if (meta && (price || trial != null)) {
       var content = meta.getAttribute("content") || "";
