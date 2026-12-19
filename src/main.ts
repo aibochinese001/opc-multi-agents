@@ -2142,7 +2142,6 @@ const SYNC_INCLUDE_FULL_CONFIG_KEY = "maam_sync_include_full_config_v1";
 const DESKTOP_RAIL_DEFAULT_W = 60;
 const DESKTOP_RAIL_MIN_W = 52;
 const DESKTOP_RAIL_MAX_W = 124;
-const DESKTOP_RAIL_COLLAPSE_THRESHOLD = 36;
 const DESKTOP_LIST_DEFAULT_W = 268;
 const DESKTOP_LIST_MIN_W = 180;
 const DESKTOP_LIST_MAX_W = 400;
@@ -2537,10 +2536,6 @@ function applyDesktopSidebarDom(animate = false): void {
     rail.classList.toggle("is-compact", rw > 0 && rw <= 58);
     rail.classList.toggle("is-wide", rw >= 95);
   }
-  const railResizer = shell.querySelector<HTMLElement>("#wx-rail-resizer");
-  if (railResizer) {
-    railResizer.style.display = desktopSidebarLayout.railVisible ? "" : "none";
-  }
 
   const listCol = shell.querySelector<HTMLElement>(".wx-middle-col");
   if (listCol) {
@@ -2654,6 +2649,15 @@ let desktopQuickMenuOpen = false;
 // panel beside the rail instead of the old settings modal.
 type DesktopRailSettingsPanel = "appearance" | "notifications";
 let desktopRailSettingsPanel: DesktopRailSettingsPanel | null = null;
+// Draft + serialized save chain for rail inline app settings, so rapid
+// toggling cannot lose a change to callCommand's busy guard or stale state.
+type RailAppSettingsDraft = {
+  minimizeToTray: boolean;
+  replyNotificationEnabled: boolean;
+  replySoundEnabled: boolean;
+};
+let railAppSettingsDraft: RailAppSettingsDraft | null = null;
+let railAppSettingsSaveChain: Promise<void> = Promise.resolve();
 let desktopDrawerOpen = false;
 type DesktopSplitViewMode = "both" | "left" | "right";
 let desktopSplitViewMode: DesktopSplitViewMode = (() => {
@@ -4005,7 +4009,7 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         </button>
         ${
           allAiPills.length > 2
-            ? `<button id="chat-filter-config-btn" class="wx-rail-util-btn" title="${tHtml("自定义分类显示与排序")}" type="button">
+            ? `<button class="chat-filter-config-btn wx-rail-util-btn" title="${tHtml("自定义分类显示与排序")}" type="button">
                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
                </button>`
             : ""
@@ -4017,7 +4021,7 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
           ${state.globalShortcutError ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}
         </button>
         <button id="rail-notifications-btn" class="wx-rail-util-btn ${desktopRailSettingsPanel === "notifications" ? "active" : ""}" title="${tHtml("消息提醒")}" aria-label="${tHtml("消息提醒")}" aria-expanded="${desktopRailSettingsPanel === "notifications" ? "true" : "false"}" type="button">
-          ${(state.settings.replyNotificationEnabled ?? true) ? ICON_BELL : ICON_BELL_OFF}
+          ${(railAppSettingsDraft?.replyNotificationEnabled ?? state.settings.replyNotificationEnabled ?? true) ? ICON_BELL : ICON_BELL_OFF}
         </button>
       </div>
     </aside>
@@ -4233,6 +4237,41 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
             </label>
           </div>
         </div>
+        <div class="appearance-section">
+          <div>
+            <div class="appearance-title">${tHtml("窗口与性能")}</div>
+            <div class="appearance-sub">${tHtml("关闭行为与渲染选项，即时生效")}</div>
+          </div>
+          <label class="setting-row" for="rail-minimize-tray-checkbox">
+            <span class="setting-label">${tHtml("关闭窗口时最小化到托盘")}</span>
+            <input id="rail-minimize-tray-checkbox" class="setting-checkbox" type="checkbox" ${(railAppSettingsDraft?.minimizeToTray ?? state.settings.minimizeToTray) ? "checked" : ""} />
+          </label>
+          <label class="setting-row">
+            <span class="setting-label">${tHtml("性能模式（减少毛玻璃与动效开销）")}</span>
+            <input class="setting-checkbox" type="checkbox" data-appearance-toggle="performanceMode" ${appearanceConfig.performanceMode ? "checked" : ""} />
+          </label>
+          <label class="setting-row">
+            <span class="setting-label">${tHtml("减少动效")}</span>
+            <input class="setting-checkbox" type="checkbox" data-appearance-toggle="reduceMotion" ${appearanceConfig.reduceMotion ? "checked" : ""} />
+          </label>
+          <div class="appearance-row-head">
+            <div class="appearance-title">${tHtml("界面密度")}</div>
+            <div class="appearance-seg" role="group">
+              <button class="appearance-seg-btn ${appearanceConfig.density === "comfortable" ? "active" : ""}" data-appearance-density="comfortable" type="button">${tHtml("舒适")}</button>
+              <button class="appearance-seg-btn ${appearanceConfig.density === "compact" ? "active" : ""}" data-appearance-density="compact" type="button">${tHtml("紧凑")}</button>
+            </div>
+          </div>
+          <div class="appearance-row-head">
+            <div class="appearance-title">${tHtml("毛玻璃强度")}</div>
+            <span class="appearance-sub" id="rail-glass-blur-value">${appearanceConfig.glassBlurPx}px</span>
+          </div>
+          <input id="rail-glass-blur" class="rail-glass-blur-range" type="range" min="0" max="60" step="1" value="${appearanceConfig.glassBlurPx}" aria-label="${tHtml("毛玻璃强度")}" />
+          ${
+            state.globalShortcutError
+              ? `<div class="rail-settings-warn">${tHtml("全局快捷键注册失败：{0}。多半是快捷键被其他程序占用；当前快捷键 {1}，换一个组合或关闭占用程序后重启即可恢复。", escapeHtml(state.globalShortcutError), escapeHtml(state.settings.globalShortcut || t("未设置")))}</div>`
+              : ""
+          }
+        </div>
         <div class="modal-hint">${tHtml("主题与强调色即时生效并自动保存在本地。")}</div>
       `
       : `
@@ -4242,11 +4281,11 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
           </div>
           <label class="setting-row" for="rail-reply-notification-checkbox">
             <span class="setting-label">${tHtml("AI 回复时弹出系统通知")}</span>
-            <input id="rail-reply-notification-checkbox" class="setting-checkbox" type="checkbox" ${(state.settings.replyNotificationEnabled ?? true) ? "checked" : ""} />
+            <input id="rail-reply-notification-checkbox" class="setting-checkbox" type="checkbox" ${(railAppSettingsDraft?.replyNotificationEnabled ?? state.settings.replyNotificationEnabled ?? true) ? "checked" : ""} />
           </label>
           <label class="setting-row" for="rail-reply-sound-checkbox">
             <span class="setting-label">${tHtml("AI 回复时播放提示音")}</span>
-            <input id="rail-reply-sound-checkbox" class="setting-checkbox" type="checkbox" ${(state.settings.replySoundEnabled ?? true) ? "checked" : ""} />
+            <input id="rail-reply-sound-checkbox" class="setting-checkbox" type="checkbox" ${(railAppSettingsDraft?.replySoundEnabled ?? state.settings.replySoundEnabled ?? true) ? "checked" : ""} />
           </label>
           <div class="modal-hint">${tHtml("开关即时生效；覆盖协议直聊与群聊 AI 回复，网页模式不触发。")}</div>
         </div>
@@ -4401,7 +4440,7 @@ function renderChatPlatformFilterBar(state: ManagerSnapshot, variant: "desktop" 
           return `<button class="wx-chat-filter-pill ${active ? "active" : ""} ${unsupported ? "is-unsupported" : ""}" data-chat-filter="${escapeHtml(p.id)}" role="tab" aria-selected="${active}" type="button" ${unsupported ? `disabled aria-disabled="true" title="${tHtml("暂未支持")}"` : ""}>${escapeHtml(p.label)}${dotHtml}</button>`;
         })
         .join("")}
-      <button id="chat-filter-config-btn" class="wx-chat-filter-config-btn" type="button" title="${tHtml("自定义显示与排序")}" aria-label="${tHtml("自定义显示与排序")}">${ICON_SETTINGS}</button>
+      <button class="chat-filter-config-btn wx-chat-filter-config-btn" type="button" title="${tHtml("自定义显示与排序")}" aria-label="${tHtml("自定义显示与排序")}">${ICON_SETTINGS}</button>
     </div>
   `;
 }
@@ -12933,6 +12972,7 @@ function render(): void {
       {
         axis: "y",
         goo: true,
+        wheelSelect: false,
         itemSelector: ".wx-rail-btn",
         activeSelector: ".wx-rail-btn.active",
         iconSelector: ".wx-rail-icon",
@@ -12945,6 +12985,7 @@ function render(): void {
       {
         axis: "y",
         goo: true,
+        wheelSelect: false,
         itemSelector: ".wx-rail-btn",
         activeSelector: ".wx-rail-btn.active",
         iconSelector: ".wx-rail-icon",
@@ -12962,14 +13003,6 @@ function render(): void {
         onSelect: (el) => el.click(),
       }
     );
-      attachLiquidLens(document.querySelector<HTMLElement>(".settings-nav-col"), "settings-nav", {
-        axis: "y",
-        goo: false,
-        itemSelector: ".settings-nav-item",
-        activeSelector: ".settings-nav-item.active",
-        iconSelector: ".settings-nav-dot",
-        onSelect: (el) => el.click(),
-      });
     }
     if (shouldAnimateModal && modal.kind !== "none") {
       const cardEl = document.querySelector<HTMLElement>(".wx-desktop > .inline-modal .modal-card");
@@ -14101,7 +14134,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  document.querySelector("#chat-filter-config-btn")?.addEventListener("click", (ev) => {
+  document.querySelectorAll<HTMLElement>(".chat-filter-config-btn").forEach((btn) =>
+    btn.addEventListener("click", (ev) => {
     ev.stopPropagation();
     desktopRailSettingsPanel = null;
     const orderDraft = buildAllChatPlatformFilterPills(state)
@@ -14113,7 +14147,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       orderDraft,
       hiddenDraft,
     });
-  });
+    })
+  );
 
   document.querySelectorAll<HTMLInputElement>("[data-filter-toggle-id]").forEach((cb) => {
     cb.addEventListener("change", () => {
@@ -14506,25 +14541,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   };
 
-  attachColResizer(
-    document.querySelector<HTMLElement>("#wx-rail-resizer"),
-    (dx, startRail) => {
-      const raw = startRail + dx;
-      if (raw < DESKTOP_RAIL_COLLAPSE_THRESHOLD) {
-        desktopSidebarLayout.railVisible = false;
-      } else {
-        desktopSidebarLayout.railVisible = true;
-        desktopSidebarLayout.railWidth = Math.max(
-          DESKTOP_RAIL_MIN_W,
-          Math.min(DESKTOP_RAIL_MAX_W, Math.round(raw))
-        );
-      }
-    },
-    () => {
-      desktopSidebarLayout.railVisible = true;
-      desktopSidebarLayout.railWidth = DESKTOP_RAIL_DEFAULT_W;
-    }
-  );
 
   attachColResizer(
     document.querySelector<HTMLElement>("#wx-list-resizer"),
@@ -14779,22 +14795,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void invoke("window_control", { action: "close" }).catch(() => {});
   });
 
-  document.querySelector("#group-chat-rail-btn")?.addEventListener("click", async () => {
-    if (viewMode === "groups") {
-      if (isMobilePlatform(state.platform) && !mobileGroupListOpen) {
-        mobileGroupListOpen = true;
-        render();
-      }
-      return;
-    }
-    if (modal.kind !== "none") {
-      await setModal({ kind: "none" });
-    }
-    viewMode = "groups";
-    mobileGroupListOpen = isMobilePlatform(state.platform) && !state.activeGroupId;
-    const targetId = state.activeGroupId ?? state.groupChats[0]?.id ?? null;
-    await callCommand("select_group_chat", { groupId: targetId });
-  });
 
   document.querySelector("#mobile-group-back-btn")?.addEventListener("click", () => {
     mobileGroupToolsOpen = false;
@@ -15716,6 +15716,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (ok) {
         forceChatScrollBottomKeys.add(`group:${gid}`);
       }
+    } catch (err) {
+      if (snapshot) snapshot.notice = String(err);
     } finally {
       groupSending = false;
       if (!ok) {
@@ -16165,34 +16167,102 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     desktopRailSettingsPanel = null;
     rerenderPreservingScroll();
   });
-  const saveRailNotificationSettings = async (
-    replyNotificationEnabled: boolean,
-    replySoundEnabled: boolean
-  ) => {
-    await callCommand("update_app_settings", {
-      minimizeToTray: state.settings.minimizeToTray,
-      globalShortcut: state.settings.globalShortcut,
-      replyNotificationEnabled,
-      replySoundEnabled,
+  // Serialized rail app-settings saves: toggles merge into one draft and
+  // saves run one at a time, so rapid clicking cannot drop a change or
+  // leave the checkbox showing a state that was never saved.
+  const queueRailAppSettingsSave = (patch: Partial<RailAppSettingsDraft>) => {
+    railAppSettingsDraft = {
+      minimizeToTray:
+        railAppSettingsDraft?.minimizeToTray ?? state.settings.minimizeToTray,
+      replyNotificationEnabled:
+        railAppSettingsDraft?.replyNotificationEnabled ??
+        state.settings.replyNotificationEnabled ??
+        true,
+      replySoundEnabled:
+        railAppSettingsDraft?.replySoundEnabled ??
+        state.settings.replySoundEnabled ??
+        true,
+      ...patch,
+    };
+    const globalShortcut = state.settings.globalShortcut;
+    railAppSettingsSaveChain = railAppSettingsSaveChain.then(async () => {
+      const draft = railAppSettingsDraft;
+      if (!draft) return;
+      const ok = await callCommand("update_app_settings", {
+        minimizeToTray: draft.minimizeToTray,
+        globalShortcut,
+        replyNotificationEnabled: draft.replyNotificationEnabled,
+        replySoundEnabled: draft.replySoundEnabled,
+      });
+      if (!ok) {
+        // Busy-rejected or failed: drop the draft and rerender so the
+        // checkboxes roll back to the actually-saved values.
+        railAppSettingsDraft = null;
+        rerenderPreservingScroll();
+        return;
+      }
+      const saved = snapshot?.settings;
+      if (
+        saved &&
+        railAppSettingsDraft &&
+        railAppSettingsDraft.minimizeToTray === saved.minimizeToTray &&
+        railAppSettingsDraft.replyNotificationEnabled ===
+          (saved.replyNotificationEnabled ?? true) &&
+        railAppSettingsDraft.replySoundEnabled ===
+          (saved.replySoundEnabled ?? true)
+      ) {
+        railAppSettingsDraft = null;
+      }
     });
   };
   document
     .querySelector<HTMLInputElement>("#rail-reply-notification-checkbox")
     ?.addEventListener("change", (ev) => {
-      void saveRailNotificationSettings(
-        (ev.currentTarget as HTMLInputElement).checked,
-        state.settings.replySoundEnabled ?? true
-      );
+      queueRailAppSettingsSave({
+        replyNotificationEnabled: (ev.currentTarget as HTMLInputElement).checked,
+      });
     });
   document
     .querySelector<HTMLInputElement>("#rail-reply-sound-checkbox")
     ?.addEventListener("change", (ev) => {
       const enabled = (ev.currentTarget as HTMLInputElement).checked;
       if (enabled) ensureNotifyAudioContext();
-      void saveRailNotificationSettings(
-        state.settings.replyNotificationEnabled ?? true,
-        enabled
-      );
+      queueRailAppSettingsSave({ replySoundEnabled: enabled });
+    });
+  document
+    .querySelector<HTMLInputElement>("#rail-minimize-tray-checkbox")
+    ?.addEventListener("change", (ev) => {
+      queueRailAppSettingsSave({
+        minimizeToTray: (ev.currentTarget as HTMLInputElement).checked,
+      });
+    });
+  document
+    .querySelectorAll<HTMLInputElement>("[data-appearance-toggle]")
+    .forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const key = cb.dataset.appearanceToggle;
+        if (key === "performanceMode" || key === "reduceMotion") {
+          updateAppearanceConfig({ [key]: cb.checked });
+        }
+      });
+    });
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-appearance-density]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const density = btn.dataset.appearanceDensity;
+        if (density === "comfortable" || density === "compact") {
+          updateAppearanceConfig({ density });
+        }
+      });
+    });
+  document
+    .querySelector<HTMLInputElement>("#rail-glass-blur")
+    ?.addEventListener("input", (ev) => {
+      const val = Number((ev.currentTarget as HTMLInputElement).value);
+      updateAppearanceConfig({ glassBlurPx: val }, false);
+      const label = document.querySelector("#rail-glass-blur-value");
+      if (label) label.textContent = `${appearanceConfig.glassBlurPx}px`;
     });
   
 
@@ -16323,11 +16393,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       });
     });
 
-    document.querySelector("#account-toggle-server-btn")?.addEventListener("click", () => {
-      if (modal.kind !== "account" || modal.busy) return;
-      modal.showAdvancedServer = !modal.showAdvancedServer;
-      render();
-    });
 
     document.querySelector<HTMLInputElement>("#account-username-input")?.addEventListener("input", (ev) => {
       if (modal.kind === "account") {
@@ -16834,29 +16899,9 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     modal.error = undefined;
   });
 
-  document.querySelector<HTMLInputElement>("#sync-cloud-header")?.addEventListener("input", (ev) => {
-    if (modal.kind !== "sync") return;
-    modal.cloudAuthHeaderDraft = (ev.currentTarget as HTMLInputElement).value;
-    modal.error = undefined;
-  });
 
-  document.querySelector<HTMLInputElement>("#sync-cloud-token")?.addEventListener("input", (ev) => {
-    if (modal.kind !== "sync") return;
-    modal.cloudAuthTokenDraft = (ev.currentTarget as HTMLInputElement).value;
-    modal.error = undefined;
-  });
 
-  document.querySelector<HTMLInputElement>("#sync-cloud-gist-id")?.addEventListener("input", (ev) => {
-    if (modal.kind !== "sync") return;
-    modal.cloudGistIdDraft = (ev.currentTarget as HTMLInputElement).value;
-    modal.error = undefined;
-  });
 
-  document.querySelector<HTMLInputElement>("#sync-cloud-slot")?.addEventListener("input", (ev) => {
-    if (modal.kind !== "sync") return;
-    modal.cloudSlotIdDraft = (ev.currentTarget as HTMLInputElement).value;
-    modal.error = undefined;
-  });
 
   document.querySelector<HTMLInputElement>("#sync-webdav-sync-pass")?.addEventListener("input", (ev) => {
     if (modal.kind !== "sync") return;
@@ -17754,7 +17799,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   const openOfficial = async () => {
     await callCommand("open_official_site", { providerId: provider.id });
   };
-  document.querySelector("#open-site-btn")?.addEventListener("click", openOfficial);
   document.querySelector("#stage-open-site-btn")?.addEventListener("click", openOfficial);
 
   document.querySelector("#sync-all-btn")?.addEventListener("click", async () => {
@@ -17770,7 +17814,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   const openAddModal = async () => {
     await setModal({ kind: "add", providerId: provider.id, draft: "", proxyDraft: "", proxyViaRelayDraft: false, proxyPoolIdDraft: "", proxyPoolNodeIdDraft: "", timezoneDraft: "", cookieDraft: "" });
   };
-  document.querySelector("#add-account-btn")?.addEventListener("click", openAddModal);
   document.querySelector("#stage-add-btn")?.addEventListener("click", openAddModal);
 
   const cueAuthModal = modal.kind === "cue-auth" ? modal : null;
@@ -18097,17 +18140,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       });
     });
 
-    document.querySelector("#cue-goto-group-btn")?.addEventListener("click", async () => {
-      if (modal.kind === "cue-auth") {
-        await setModal({ kind: "none" });
-      }
-      if (isMobilePlatform(state.platform)) {
-        mobileTab = "messages";
-        mobileGroupListOpen = true;
-      }
-      viewMode = "groups";
-      rerenderPreservingScroll();
-    });
 
     document.querySelector("#cue-cancel-waiting-btn")?.addEventListener("click", async () => {
       try {
@@ -18437,13 +18469,15 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         })
         .join("\n\n");
       const text = [baseText, attachBlock].filter(Boolean).join("\n\n");
-      const uploadAttachments = await buildUploadAttachmentsWithPdfText(binFiles);
       const directScrollKey = `direct:${activeDirectPid}:${activeCueUuid}`;
+      // Mark sending before the (slow) PDF attachment processing so a
+      // second Enter/click cannot send the same message twice.
       cueDirectSending = true;
       cueStageError = "";
       forceChatScrollBottomKeys.add(directScrollKey);
       rerenderPreservingScroll();
       try {
+        const uploadAttachments = await buildUploadAttachmentsWithPdfText(binFiles);
         snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
@@ -19733,9 +19767,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
 
   
 
-  document.querySelector("#desktop-control-stop-btn")?.addEventListener("click", () => {
-    void invoke("stop_desktop_control").catch(() => {});
-  });
 
   
   

@@ -13185,6 +13185,30 @@ body.wx-col-resizing * {
   justify-content: flex-end;
   gap: 8px;
   min-width: 0;
+  overflow: hidden;
+}
+.glass-account-name {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 900px) {
+  .glass-topbar-title {
+    font-size: 13px;
+    letter-spacing: 0.04em;
+  }
+  .glass-account-name {
+    max-width: 72px;
+  }
+}
+@media (max-width: 820px) {
+  .glass-topbar-center {
+    display: none;
+  }
+  .glass-topbar {
+    grid-template-columns: 1fr auto;
+  }
 }
 
 .glass-seg-pill {
@@ -15705,7 +15729,9 @@ body.wx-split-dragging {
 /* PC rail inline settings panel (appearance / notifications) */
 .rail-settings-backdrop {
   position: fixed;
-  inset: 0 0 0 72px;
+  /* Leave the top bar uncovered so window/sync/account buttons work on
+     the first click while the panel is open. */
+  inset: 58px 0 0 72px;
   z-index: 29;
   background: transparent;
 }
@@ -15765,4 +15791,19 @@ body.wx-split-dragging {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.rail-settings-warn {
+  font-size: 12px;
+  line-height: 1.5;
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.1);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  border-radius: 9px;
+  padding: 8px 10px;
+}
+.rail-glass-blur-range {
+  width: 100%;
+  accent-color: var(--primary);
+  cursor: pointer;
 }

@@ -9,6 +9,9 @@ export interface LiquidLensOptions {
   axis: "x" | "y";
   goo?: boolean;
   magnify?: boolean;
+  /** Set false for scrollable containers (desktop rails) so the wheel
+   *  scrolls the list instead of switching the selection. Default true. */
+  wheelSelect?: boolean;
   stiffness?: number;
   damping?: number;
   itemSelector: string;
@@ -382,7 +385,9 @@ export function attachLiquidLens(
   container.addEventListener("pointermove", onPointerMove);
   container.addEventListener("pointerup", endDrag);
   container.addEventListener("pointercancel", endDrag);
-  container.addEventListener("wheel", onWheel, { passive: false });
+  if (opts.wheelSelect !== false) {
+    container.addEventListener("wheel", onWheel, { passive: false });
+  }
 
   activeLensCleanup.set(key, () => {
     destroyed = true;
