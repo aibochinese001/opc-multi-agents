@@ -7142,21 +7142,32 @@ async function runDownloadAndInstall(): Promise<void> {
 function isModalCloseBlocked(m: ModalMode): boolean {
   if (m.kind === "none") return false;
   if (m.kind === "update") return updateState.installing;
+  if (m.kind === "add" || m.kind === "rename") {
+    return Boolean(m.saving || m.proxyTesting || m.proxyRotating || m.cookieImporting);
+  }
+  if (m.kind === "brain") {
+    return Boolean(m.saving || m.fetchingModels || m.mcpTestingId || m.gwPoolTestingId);
+  }
+  if (m.kind === "external-agents") {
+    return Boolean(m.saving || m.fetchingModels);
+  }
   if (
-    m.kind === "add" ||
-    m.kind === "rename" ||
     m.kind === "group" ||
     m.kind === "group-knowledge" ||
-    m.kind === "brain" ||
-    m.kind === "external-agents" ||
     m.kind === "custom-provider" ||
     m.kind === "prompt-templates" ||
     m.kind === "note-editor"
   ) {
     return Boolean(m.saving);
   }
+  if (m.kind === "proxy-pool") {
+    return Boolean(m.saving || m.relaySaving || m.testing || m.subFetching);
+  }
+  if (m.kind === "account") {
+    return Boolean(m.busy || m.proBusy || m.devicesBusy || m.revokingDeviceId);
+  }
   if (m.kind === "settings") {
-    return Boolean(m.saving || m.bridgeSaving || m.imSaving);
+    return Boolean(m.saving || m.bridgeSaving || m.imSaving || m.pickingDownloadDirectory);
   }
   if (m.kind === "sync") {
     return Boolean(
@@ -26994,6 +27005,62 @@ async function bootstrap(): Promise<void> {
     }
     lastRenderedUpdateStage = evt.stage;
     rerenderPreservingScroll();
+  });
+
+  // 点击弹窗遮罩外部区域关闭：pointerdown 与 click 都必须落在遮罩本身，
+  // 卡片内部点击、拖选文本松开到遮罩、点滚动条都不会误关。
+  // 关闭走与取消按钮相同的路径（isModalCloseBlocked + closeCurrentModal），
+  // 保存/测速/登录等进行中状态不关闭，删除确认类等同取消、绝不执行危险动作。
+  let backdropDownKind: ModalMode["kind"] | null = null;
+  document.addEventListener("pointerdown", (ev) => {
+    backdropDownKind = null;
+    const target = ev.target as HTMLElement | null;
+    if (!target || !target.classList.contains("inline-modal")) return;
+    const rect = target.getBoundingClientRect();
+    if (
+      ev.clientX - rect.left > target.clientWidth ||
+      ev.clientY - rect.top > target.clientHeight
+    ) {
+      return;
+    }
+    backdropDownKind = modal.kind;
+  });
+  document.addEventListener("click", (ev) => {
+    const target = ev.target as HTMLElement | null;
+    // 非弹窗浮层：点击外部关闭（目标元素自身的点击处理先执行，不吞点击）
+    let floaterClosed = false;
+    if (
+      groupTargetPopoverOpen &&
+      !target?.closest(".wx-target-popover") &&
+      !target?.closest("#wx-group-target-popover-btn")
+    ) {
+      groupTargetPopoverOpen = false;
+      floaterClosed = true;
+    }
+    if (directTopicsOpen && !target?.closest(".direct-topics-wrap")) {
+      directTopicsOpen = false;
+      floaterClosed = true;
+    }
+    if (floaterClosed) {
+      rerenderPreservingScroll();
+    }
+    if (backdropDownKind === null) return;
+    const downKind = backdropDownKind;
+    backdropDownKind = null;
+    if (!target || !target.classList.contains("inline-modal")) return;
+    if (modal.kind !== downKind) return;
+    if (modal.kind === "none") {
+      if (closeActiveExtensionModal()) {
+        syncDesktopOverlayActive();
+        rerenderPreservingScroll();
+      }
+      return;
+    }
+    if (isModalCloseBlocked(modal)) return;
+    const cancelBtn =
+      document.querySelector<HTMLButtonElement>("#modal-cancel-btn");
+    if (cancelBtn?.disabled) return;
+    void closeCurrentModal();
   });
 
   document.addEventListener("click", (ev) => {
