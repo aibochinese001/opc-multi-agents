@@ -490,12 +490,32 @@ pub async fn connect_proxied_tcp(
     .cloned()
     .or_else(|| resolve_system_proxy_for_host(clean_host, target_port));
   let Some(ref upstream) = effective_upstream else {
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&connect_target))
-      .await
-      .map_err(|_| "直连目标主机超时".to_string())?
-      .map_err(|e| format!("直连目标主机失败: {e}"))?;
-    let _ = stream.set_nodelay(true);
-    return Ok(stream);
+    // Resolve explicitly so a DNS failure names the host and every
+    // returned address gets a chance (a stale AAAA record must not
+    // mask a working A record, and vice versa).
+    let addrs: Vec<std::net::SocketAddr> =
+      tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host(&connect_target))
+        .await
+        .map_err(|_| format!("直连目标主机 DNS 解析超时（{clean_host}）"))?
+        .map_err(|e| format!("直连目标主机 DNS 解析失败（{clean_host}）: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+      return Err(format!(
+        "直连目标主机 DNS 解析失败（{clean_host}）: no addresses"
+      ));
+    }
+    let mut last_err = String::new();
+    for addr in addrs {
+      match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => {
+          let _ = stream.set_nodelay(true);
+          return Ok(stream);
+        }
+        Ok(Err(e)) => last_err = format!("直连目标主机失败（{clean_host}）: {e}"),
+        Err(_) => last_err = format!("直连目标主机超时（{clean_host}）"),
+      }
+    }
+    return Err(last_err);
   };
 
   let effective = resolve_local_http_proxy(upstream)?;
