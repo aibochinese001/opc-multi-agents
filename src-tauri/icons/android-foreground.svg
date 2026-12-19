@@ -1,6 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="672" height="672" viewBox="-80 -80 672 672">
-  <rect x="127" y="130" width="302" height="210" rx="36" fill="#65DED0" />
-  <rect x="83" y="172" width="302" height="210" rx="36" fill="#F7FAFF" />
-  <circle cx="234" cy="247" r="33" fill="#1556E8" />
-  <path d="M 167 333 C 167 308 190 290 220 290 H 248 C 278 290 301 308 301 333 Q 301 342 292 342 H 176 Q 167 342 167 333 Z" fill="#1556E8" />
+  <g transform="translate(256 256) scale(0.72) translate(-256 -256)">
+  <path d="M402.7 242.6 A177 77 -24 1 1 364.1 156" fill="none" stroke="#22D3EE" stroke-width="20" stroke-linecap="round"/>
+  <circle cx="417.7" cy="184" r="23" fill="#22D3EE" opacity="0.35"/>
+  <circle cx="417.7" cy="184" r="13" fill="#F0FDFF"/>
+  <polygon points="256,152 346.1,204 346.1,308 256,360 165.9,308 165.9,204" fill="none" stroke="#22D3EE" stroke-width="24" stroke-linejoin="round"/>
+  <polygon points="256,198 306.2,227 306.2,285 256,314 205.8,285 205.8,227" fill="#0EA5E9" opacity="0.92"/>
+  <circle cx="256" cy="256" r="36" fill="#22D3EE" opacity="0.45"/>
+  <circle cx="256" cy="256" r="17" fill="#F0FDFF"/>
+  </g>
 </svg>
