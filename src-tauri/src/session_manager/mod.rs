@@ -497,6 +497,15 @@ impl InnerState {
     }
     if let Err(error) = self.storage.save(&mut self.store, changes) {
       self.notice = Some(error);
+      // Keep the change pending so the background flush retries it
+      // instead of silently dropping it (exit would lose it for good).
+      #[cfg(desktop)]
+      {
+        self.pending_persist = true;
+        if matches!(changes, MessageWrites::All | MessageWrites::Only(_)) {
+          self.pending_persist_all = true;
+        }
+      }
     }
   }
 
@@ -511,6 +520,10 @@ impl InnerState {
     let changes = if all { MessageWrites::All } else { MessageWrites::Unchanged };
     if let Err(error) = self.storage.save(&mut self.store, changes) {
       self.notice = Some(error);
+      // Stay pending: the 400ms background flush retries until the save
+      // succeeds (last_persist_ms above paces retries to that cadence).
+      self.pending_persist = true;
+      self.pending_persist_all = all;
     }
   }
 }
@@ -1646,6 +1659,22 @@ impl SessionManager {
     next
   }
 
+  /// True when this group message was manually stopped (or deleted):
+  /// callers must discard any in-flight reply and run no side effects.
+  pub(super) async fn group_message_stopped(&self, group_id: &str, msg_id: &str) -> bool {
+    let locked = self.inner.lock().await;
+    locked
+      .store
+      .group_chats
+      .iter()
+      .find(|group| group.id == group_id)
+      .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+      .is_none_or(|message| {
+        message.status == GroupReplyStatus::Error
+          && message.error.as_deref() == Some("已手动停止接力")
+      })
+  }
+
   pub(crate) async fn lock_muse_turn(&self, key: &AccountKey) -> Option<tokio::sync::OwnedMutexGuard<()>> {
     if !key.provider_id.is_muse() {
       return None;
@@ -2170,10 +2199,25 @@ impl SessionManager {
 
   #[cfg(desktop)]
   pub fn flush_pending_persist_on_exit(&self) {
-    // Best effort at exit: if the inner lock is contended, the pending
-    // window is at most 400ms of coalesced state.
-    if let Ok(mut locked) = self.inner.try_lock() {
-      locked.flush_pending_persist();
+    // Blocking flush with a bounded wait: a contended inner lock must not
+    // silently drop the pending window (which now also covers saves that
+    // previously failed and are awaiting retry). Cap the wait so exit
+    // cannot hang forever on a wedged lock holder.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+      match self.inner.try_lock() {
+        Ok(mut locked) => {
+          locked.flush_pending_persist();
+          return;
+        }
+        Err(_) => {
+          if std::time::Instant::now() >= deadline {
+            eprintln!("[persist] exit flush gave up after 3s waiting for inner lock");
+            return;
+          }
+          std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+      }
     }
   }
 

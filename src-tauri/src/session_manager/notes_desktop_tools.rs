@@ -683,6 +683,20 @@ impl SessionManager {
       if !locked.store.settings.ai_note_access_enabled {
         return None;
       }
+      // Stopped group: never apply note side effects from a late reply.
+      let stopped = locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+        .is_none_or(|m| {
+          m.status == GroupReplyStatus::Error
+            && m.error.as_deref() == Some("已手动停止接力")
+        });
+      if stopped {
+        return None;
+      }
       let source_label = locked
         .store
         .group_chats
@@ -2024,6 +2038,10 @@ impl SessionManager {
     msg_id: &str,
     raw_reply: &str,
   ) -> Option<(String, Vec<crate::protocol_client::DirectUploadAttachment>, bool)> {
+    // Stopped group: never run desktop actions from a late reply.
+    if self.group_message_stopped(group_id, msg_id).await {
+      return None;
+    }
     let target_name = {
       let locked = self.inner.lock().await;
       Self::resolve_member_alias_locked(&locked, member_key).unwrap_or_else(|| "助手".to_string())

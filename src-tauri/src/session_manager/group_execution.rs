@@ -1,5 +1,44 @@
 use super::*;
 
+/// A desktop concurrency permit that can be temporarily released while a
+/// member turn waits for human approval, then re-acquired to continue.
+/// The gate/worker semaphores bound load, not correctness (the per-account
+/// member lock still serializes same-account turns), so re-acquire uses a
+/// bounded wait and proceeds without a permit rather than deadlocking
+/// against queued turns that hold permits while waiting for this turn's
+/// member lock.
+pub(super) type GroupTurnPermitSlot =
+  Arc<tokio::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>;
+
+async fn release_permit_slot(slot: &Option<GroupTurnPermitSlot>) {
+  if let Some(slot) = slot {
+    slot.lock().await.take();
+  }
+}
+
+async fn reacquire_permit_slot(
+  slot: &Option<GroupTurnPermitSlot>,
+  semaphore: &Arc<tokio::sync::Semaphore>,
+) {
+  let Some(slot) = slot else { return };
+  if slot.lock().await.is_some() {
+    return;
+  }
+  match tokio::time::timeout(
+    std::time::Duration::from_secs(30),
+    Arc::clone(semaphore).acquire_owned(),
+  )
+  .await
+  {
+    Ok(Ok(permit)) => {
+      *slot.lock().await = Some(permit);
+    }
+    _ => {
+      eprintln!("[group] approval resume could not re-acquire concurrency permit; continuing without it");
+    }
+  }
+}
+
 impl SessionManager {
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn try_protocol_member_turn(
@@ -998,40 +1037,33 @@ impl SessionManager {
     // lock is taken inside (gate -> member lock); a lock holder either
     // already owns a permit or bypasses the gate (direct follow-ups), so
     // gate waiters can never block the lock holder. Mobile is ungated.
-    #[cfg(desktop)]
-    let _turn_permit = {
-      let stop_ver = self.group_stop_version(group_id);
-      let acquire = Arc::clone(&self.group_turn_gate).acquire_owned();
-      tokio::pin!(acquire);
-      loop {
-        match tokio::time::timeout(std::time::Duration::from_millis(250), &mut acquire).await {
-          Ok(Ok(permit)) => break permit,
-          Ok(Err(_)) => return None,
-          Err(_) => {
-            // Still queued (message keeps its Queued status, shown as
-            // 候场中). Bail out promptly when the user stops the group
-            // instead of lingering in the queue.
-            if self.group_stop_version(group_id) != stop_ver {
-              return None;
-            }
-            let stopped = {
-              let locked = self.inner.lock().await;
-              locked
-                .store
-                .group_chats
-                .iter()
-                .find(|group| group.id == group_id)
-                .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
-                .is_none_or(|message| {
-                  message.status == GroupReplyStatus::Error
-                    && message.error.as_deref() == Some("已手动停止接力")
-                })
-            };
-            if stopped {
-              return None;
+    let turn_permit_slot: Option<GroupTurnPermitSlot> = {
+      #[cfg(not(desktop))]
+      {
+        None
+      }
+      #[cfg(desktop)]
+      {
+        let stop_ver = self.group_stop_version(group_id);
+        let acquire = Arc::clone(&self.group_turn_gate).acquire_owned();
+        tokio::pin!(acquire);
+        let permit = loop {
+          match tokio::time::timeout(std::time::Duration::from_millis(250), &mut acquire).await {
+            Ok(Ok(permit)) => break permit,
+            Ok(Err(_)) => return None,
+            Err(_) => {
+              // Still queued (message keeps its Queued status, shown as
+              // 候场中). Bail out promptly when the user stops the group
+              // instead of lingering in the queue.
+              if self.group_stop_version(group_id) != stop_ver
+                || self.group_message_stopped(group_id, msg_id).await
+              {
+                return None;
+              }
             }
           }
-        }
+        };
+        Some(Arc::new(tokio::sync::Mutex::new(Some(permit))))
       }
     };
     self
@@ -1047,6 +1079,7 @@ impl SessionManager {
         attachment,
         hop_depth,
         true,
+        turn_permit_slot,
       )
       .await
   }
@@ -1065,7 +1098,12 @@ impl SessionManager {
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
     allow_read_followup: bool,
+    turn_permit_slot: Option<GroupTurnPermitSlot>,
   ) -> Option<String> {
+    // If the user stops the group while this turn is in flight, the reply
+    // that eventually returns must be discarded: no note/desktop side
+    // effects and no follow-up turns.
+    let stop_ver_at_start = self.group_stop_version(group_id);
     let transport = {
       let mut locked = self.inner.lock().await;
       let message = locked.store.group_chats.iter_mut().find(|group| group.id == group_id)?
@@ -1193,7 +1231,11 @@ impl SessionManager {
                 .or_insert(0) += 1;
               Self::apply_desktop_layout_locked(app, &locked);
             }
-            let reply = if let Ok(_permit) = Arc::clone(&self.group_worker_semaphore).acquire_owned().await {
+            let reply = if let Ok(worker_permit) =
+              Arc::clone(&self.group_worker_semaphore).acquire_owned().await
+            {
+              let worker_permit_slot: Option<GroupTurnPermitSlot> =
+                Some(Arc::new(tokio::sync::Mutex::new(Some(worker_permit))));
               self
                 .execute_webview_member_turn(
                   app,
@@ -1206,6 +1248,8 @@ impl SessionManager {
                   fallback_stage_instruction,
                   attachment,
                   hop_depth,
+                  turn_permit_slot.clone(),
+                  worker_permit_slot,
                 )
                 .await
             } else {
@@ -1271,6 +1315,13 @@ impl SessionManager {
     };
     drop(member_guard);
 
+    if reply_opt.is_some()
+      && (self.group_stop_version(group_id) != stop_ver_at_start
+        || self.group_message_stopped(group_id, msg_id).await)
+    {
+      return None;
+    }
+
     if let Some(ref reply_text) = reply_opt {
       if let Some(followup_prompt) = self
         .process_ai_note_actions_for_group(
@@ -1300,6 +1351,7 @@ impl SessionManager {
               None,
               hop_depth,
               false,
+              turn_permit_slot.clone(),
             ))
             .await;
             if followup_res.is_some() {
@@ -1307,6 +1359,13 @@ impl SessionManager {
             }
           }
         }
+      }
+      // Re-check before desktop side effects: a stop during the note
+      // follow-up above must not let the original reply act on the desktop.
+      if self.group_stop_version(group_id) != stop_ver_at_start
+        || self.group_message_stopped(group_id, msg_id).await
+      {
+        return None;
       }
       if !member_key.provider_id.is_external() {
         if let Some((followup_prompt, followup_atts, aborted)) = self
@@ -1353,6 +1412,7 @@ impl SessionManager {
               None,
               hop_depth,
               allow_read_followup,
+              turn_permit_slot.clone(),
             ))
             .await;
             if followup_res.is_some() {
@@ -1970,6 +2030,8 @@ impl SessionManager {
     fallback_stage_instruction: Option<&str>,
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
+    turn_permit_slot: Option<GroupTurnPermitSlot>,
+    worker_permit_slot: Option<GroupTurnPermitSlot>,
   ) -> Option<String> {
     if !self
       .update_group_message_state(
@@ -2438,6 +2500,11 @@ impl SessionManager {
               }
               return None;
             }
+            // Human approval can take minutes: release the desktop
+            // concurrency permits while waiting so other group turns are
+            // not starved behind this one. Re-acquired below on continue.
+            release_permit_slot(&worker_permit_slot).await;
+            release_permit_slot(&turn_permit_slot).await;
             let wait_res = tokio::time::timeout(std::time::Duration::from_secs(600), rx).await;
             if let Ok(mut map) = self.group_webview_interactions.lock() {
               map.remove(msg_id);
@@ -2458,6 +2525,8 @@ impl SessionManager {
                     .await;
                   return None;
                 }
+                reacquire_permit_slot(&turn_permit_slot, &self.group_turn_gate).await;
+                reacquire_permit_slot(&worker_permit_slot, &self.group_worker_semaphore).await;
                 let act_js = build_webview_interaction_js(&kind, &decision, input_text.as_deref());
                 let _ = Self::eval_json_callback(&wv, &act_js).await;
                 self
