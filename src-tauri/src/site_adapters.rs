@@ -645,6 +645,53 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       prefer_enter_submit: false,
       async_agent: true,
     },
+    // Grok Bot (x.com/i/chat, also grok.com): generic chat-page
+    // selectors; calibrate on a real logged-in page.
+    SiteAdapterConfig {
+      id: "grok".to_string(),
+      name: "Grok Bot".to_string(),
+      host_patterns: svec(&["x.com", "*.x.com", "grok.com", "*.grok.com"]),
+      composer_selectors: svec(&[
+        "textarea[placeholder*=\"Ask\"]",
+        "textarea[placeholder*=\"message\" i]",
+        "textarea",
+        "[contenteditable=\"true\"]",
+        "[role=\"textbox\"]",
+      ]),
+      send_button_selectors: svec(&[
+        "button[aria-label*=\"Send\" i]",
+        "button[data-testid*=\"send\" i]",
+        "button[type=\"submit\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"Stop\" i]",
+        "button[data-testid*=\"stop\" i]",
+      ]),
+      message_list_selectors: svec(&[
+        "[data-testid=\"message-list\"]",
+        "main",
+        "[role=\"main\"]",
+      ]),
+      assistant_message_selectors: svec(&[
+        "[data-message-author-role=\"assistant\"]",
+        "[data-role=\"assistant\"]",
+      ]),
+      new_chat_selectors: svec(&[
+        "button[aria-label*=\"New chat\" i]",
+        "a[href*=\"/i/chat\"]",
+      ]),
+      new_chat_url: Some("https://x.com/i/chat".to_string()),
+      thread_url_patterns: svec(&["/i/chat/", "/chat/"]),
+      transient_status_words: svec(&[
+        "Thinking",
+        "Working",
+        "正在思考",
+        "思考中",
+      ]),
+      chat_api_patterns: svec(&["/api/", "/chat", "/conversation", "/stream"]),
+      prefer_enter_submit: false,
+      async_agent: true,
+    },
     SiteAdapterConfig {
       id: "generic".to_string(),
       name: "通用适配兜底".to_string(),
