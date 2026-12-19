@@ -13,5 +13,7 @@ services:
       INVITE_CODE: "${INVITE_CODE:-}"
       MAX_SNAPSHOT_BYTES: "${MAX_SNAPSHOT_BYTES:-16777216}"
       MAX_BLOB_BYTES: "${MAX_BLOB_BYTES:-20971520}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
     volumes:
       - ./data:/data

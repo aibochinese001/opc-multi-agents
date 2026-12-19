@@ -53,6 +53,11 @@ pub struct ServerConfig {
   pub invite_code: Option<String>,
   pub max_snapshot_bytes: usize,
   pub max_blob_bytes: usize,
+  /// Admin panel token (ADMIN_TOKEN). None disables /admin and /v1/admin/*.
+  pub admin_token: Option<String>,
+  /// Public base URL (PUBLIC_BASE_URL) used for epay notify/return URLs.
+  /// Falls back to Host / X-Forwarded-Proto of the order request.
+  pub public_base_url: Option<String>,
 }
 
 impl ServerConfig {
@@ -82,12 +87,22 @@ impl ServerConfig {
       .and_then(|s| s.trim().parse::<usize>().ok())
       .filter(|&n| n >= 64 * 1024)
       .unwrap_or(20 * 1024 * 1024);
+    let admin_token = std::env::var("ADMIN_TOKEN")
+      .ok()
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty());
+    let public_base_url = std::env::var("PUBLIC_BASE_URL")
+      .ok()
+      .map(|s| s.trim().trim_end_matches('/').to_string())
+      .filter(|s| !s.is_empty());
     Self {
       data_dir,
       allow_register,
       invite_code,
       max_snapshot_bytes,
       max_blob_bytes,
+      admin_token,
+      public_base_url,
     }
   }
 }
@@ -138,7 +153,11 @@ impl AppState {
           username TEXT UNIQUE NOT NULL,
           password_hash TEXT NOT NULL,
           created_at_ms INTEGER NOT NULL,
-          avatar_url TEXT
+          avatar_url TEXT,
+          plan TEXT NOT NULL DEFAULT 'trial',
+          trial_expires_at_ms INTEGER,
+          paid_at_ms INTEGER,
+          disabled INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS devices (
@@ -185,22 +204,80 @@ impl AppState {
           PRIMARY KEY(user_id, sha256),
           FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
         );
+
+        CREATE TABLE IF NOT EXISTS settings (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL,
+          updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS orders (
+          id TEXT PRIMARY KEY,
+          out_trade_no TEXT UNIQUE NOT NULL,
+          user_id TEXT NOT NULL,
+          amount_cents INTEGER NOT NULL,
+          method TEXT NOT NULL,
+          epay_type TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          trade_no TEXT,
+          notify_raw TEXT,
+          created_at_ms INTEGER NOT NULL,
+          paid_at_ms INTEGER,
+          FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, created_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at_ms);
         "#,
       )
       .map_err(|e| format!("failed to initialize sqlite schema: {e}"))?;
-    // Migration: avatar_url column for databases created before user avatars.
-    let has_avatar_col: bool = conn
+    // Migrations for databases created before later columns existed.
+    let existing_cols: HashSet<String> = conn
       .prepare("PRAGMA table_info(users)")
       .and_then(|mut stmt| {
         let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-        Ok(cols.flatten().any(|c| c == "avatar_url"))
+        Ok(cols.flatten().collect::<HashSet<String>>())
       })
-      .unwrap_or(false);
-    if !has_avatar_col {
-      conn
-        .execute("ALTER TABLE users ADD COLUMN avatar_url TEXT", [])
-        .map_err(|e| format!("failed to migrate users.avatar_url: {e}"))?;
+      .unwrap_or_default();
+    let mut plan_col_newly_added = false;
+    for (col, ddl) in [
+      ("avatar_url", "ALTER TABLE users ADD COLUMN avatar_url TEXT"),
+      (
+        "plan",
+        "ALTER TABLE users ADD COLUMN plan TEXT NOT NULL DEFAULT 'trial'",
+      ),
+      (
+        "trial_expires_at_ms",
+        "ALTER TABLE users ADD COLUMN trial_expires_at_ms INTEGER",
+      ),
+      ("paid_at_ms", "ALTER TABLE users ADD COLUMN paid_at_ms INTEGER"),
+      (
+        "disabled",
+        "ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0",
+      ),
+    ] {
+      if !existing_cols.contains(col) {
+        conn
+          .execute(ddl, [])
+          .map_err(|e| format!("failed to migrate users.{col}: {e}"))?;
+        if col == "plan" {
+          plan_col_newly_added = true;
+        }
+      }
     }
+    if plan_col_newly_added {
+      // Grandfather every pre-commerce account (e.g. the personal
+      // first_only instance) as buyout so the upgrade can never lock
+      // an existing user out. New registrations get trial/buyout by mode.
+      conn
+        .execute(
+          "UPDATE users SET plan = 'buyout', paid_at_ms = COALESCE(paid_at_ms, created_at_ms)",
+          [],
+        )
+        .map_err(|e| format!("failed to grandfather existing users: {e}"))?;
+    }
+    seed_default_settings(&conn)
+      .map_err(|e| format!("failed to seed default settings: {e}"))?;
 
     Ok(Arc::new(Self {
       db: Mutex::new(conn),
@@ -281,6 +358,33 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route(
       "/v1/blobs/:sha256",
       get(get_blob_handler).put(put_blob_handler).head(head_blob_handler),
+    )
+    .route("/v1/pay/config", get(pay_config_handler))
+    .route("/v1/pay/orders", post(create_order_handler))
+    .route("/v1/pay/orders/:id", get(get_order_handler))
+    .route("/v1/pay/notify", get(pay_notify_handler).post(pay_notify_handler))
+    .route("/v1/pay/return", get(pay_return_handler))
+    .route("/admin", get(admin_page_handler))
+    .route(
+      "/v1/admin/settings",
+      get(admin_get_settings_handler).put(admin_put_settings_handler),
+    )
+    .route("/v1/admin/users", get(admin_list_users_handler))
+    .route("/v1/admin/users/:id/disable", post(admin_disable_user_handler))
+    .route("/v1/admin/users/:id/enable", post(admin_enable_user_handler))
+    .route(
+      "/v1/admin/users/:id/grant-buyout",
+      post(admin_grant_buyout_handler),
+    )
+    .route(
+      "/v1/admin/users/:id/extend-trial",
+      post(admin_extend_trial_handler),
+    )
+    .route("/v1/admin/users/:id/revoke", post(admin_revoke_user_handler))
+    .route("/v1/admin/orders", get(admin_list_orders_handler))
+    .route(
+      "/v1/admin/orders/:id/mark-paid",
+      post(admin_mark_paid_handler),
     )
     .layer(DefaultBodyLimit::max(max_body))
     .layer(cors)
@@ -412,6 +516,7 @@ struct AuthedDevice {
   user_id: String,
   username: String,
   device_id: String,
+  entitlement: Entitlement,
 }
 
 fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Option<&str>) -> Result<AuthedDevice, Response> {
@@ -426,26 +531,51 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Opti
   let conn = state.db.lock().map_err(|_| {
     json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务内部繁忙")
   })?;
-  let row: Option<(String, String, String)> = conn
+  let row: Option<(String, String, String, String, Option<i64>, Option<i64>, i64, i64)> = conn
     .query_row(
       r#"
-      SELECT d.id, d.user_id, u.username
+      SELECT d.id, d.user_id, u.username, u.plan, u.trial_expires_at_ms,
+             u.paid_at_ms, u.disabled,
+             (u.id = (SELECT id FROM users ORDER BY created_at_ms ASC, id ASC LIMIT 1))
       FROM devices d
       JOIN users u ON u.id = d.user_id
       WHERE d.token_hash = ?1
       "#,
       params![token_hash],
-      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+      |r| {
+        Ok((
+          r.get(0)?,
+          r.get(1)?,
+          r.get(2)?,
+          r.get(3)?,
+          r.get(4)?,
+          r.get(5)?,
+          r.get(6)?,
+          r.get(7)?,
+        ))
+      },
     )
     .optional()
     .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "数据库读取失败"))?;
-  let Some((device_id, user_id, username)) = row else {
+  let Some((device_id, user_id, username, plan, trial_expires_at_ms, paid_at_ms, disabled, is_first)) =
+    row
+  else {
     return Err(json_error(
       StatusCode::UNAUTHORIZED,
       "invalid_token",
       "登录令牌已失效或设备已被下线",
     ));
   };
+  let entitlement = Entitlement {
+    plan,
+    trial_expires_at_ms,
+    paid_at_ms,
+    disabled: disabled != 0,
+    exempt: state.config.allow_register == RegisterMode::FirstOnly && is_first != 0,
+  };
+  if entitlement.disabled {
+    return Err(account_disabled_error(&entitlement));
+  }
   let _ = conn.execute(
     "UPDATE devices SET last_seen_ms = ?1 WHERE id = ?2",
     params![now_ms() as i64, device_id],
@@ -454,6 +584,7 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Opti
     user_id,
     username,
     device_id,
+    entitlement,
   })
 }
 
@@ -562,13 +693,25 @@ fn upsert_device_session(
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
-  let has_users = state
-    .db
-    .lock()
-    .ok()
-    .and_then(|c| c.query_row("SELECT EXISTS(SELECT 1 FROM users LIMIT 1)", [], |r| r.get::<_, i64>(0)).ok())
-    .map(|v| v != 0)
-    .unwrap_or(false);
+  let (has_users, commerce) = match state.db.lock() {
+    Ok(conn) => {
+      let has_users = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM users LIMIT 1)", [], |r| {
+          r.get::<_, i64>(0)
+        })
+        .map(|v| v != 0)
+        .unwrap_or(false);
+      let settings = load_settings(&conn);
+      let commerce = json!({
+        "trialDays": settings.trial_days,
+        "priceCents": settings.price_cents,
+        "payReady": settings.epay_configured(),
+        "adminEnabled": state.config.admin_token.is_some(),
+      });
+      (has_users, commerce)
+    }
+    Err(_) => (false, json!({})),
+  };
   let registration_open = match state.config.allow_register {
     RegisterMode::True => true,
     RegisterMode::False => false,
@@ -581,6 +724,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
     "registrationOpen": registration_open,
     "hasUsers": has_users,
     "requiresInviteCode": state.config.invite_code.is_some(),
+    "commerce": commerce,
   }))
   .into_response()
 }
@@ -654,10 +798,24 @@ async fn register_handler(
 
   let user_id = Uuid::new_v4().to_string();
   let ts = now_ms() as i64;
+  // first_only: the sole first user is buyout/exempt (personal instance).
+  // Open registration: new accounts start a trial (admin-configured days).
+  let (plan, trial_expires_at_ms, paid_at_ms, exempt) =
+    if state.config.allow_register == RegisterMode::FirstOnly {
+      ("buyout", None, Some(ts), true)
+    } else {
+      let trial_days = load_settings(&tx).trial_days;
+      (
+        "trial",
+        Some(ts + trial_days.max(0) * 86_400_000),
+        None,
+        false,
+      )
+    };
   if tx
     .execute(
-      "INSERT INTO users (id, username, password_hash, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
-      params![user_id, username, pwd_hash, ts],
+      "INSERT INTO users (id, username, password_hash, created_at_ms, plan, trial_expires_at_ms, paid_at_ms, disabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+      params![user_id, username, pwd_hash, ts, plan, trial_expires_at_ms, paid_at_ms],
     )
     .is_err()
   {
@@ -678,14 +836,22 @@ async fn register_handler(
     return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_commit", "提交失败");
   }
 
-  Json(json!({
+  let entitlement = Entitlement {
+    plan: plan.to_string(),
+    trial_expires_at_ms,
+    paid_at_ms,
+    disabled: false,
+    exempt,
+  };
+  let mut body = json!({
     "userId": user_id,
     "username": username,
     "deviceId": device_id,
     "accessToken": token,
     "avatarUrl": Value::Null,
-  }))
-  .into_response()
+  });
+  add_entitlement_fields(&mut body, &entitlement);
+  Json(body).into_response()
 }
 
 #[derive(Deserialize)]
@@ -710,20 +876,45 @@ async fn login_handler(
     Ok(c) => c,
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   };
-  let row: Option<(String, String)> = conn
+  let row: Option<(String, String, String, Option<i64>, Option<i64>, i64, i64)> = conn
     .query_row(
-      "SELECT id, password_hash FROM users WHERE username = ?1",
+      r#"
+      SELECT id, password_hash, plan, trial_expires_at_ms, paid_at_ms, disabled,
+             (id = (SELECT id FROM users ORDER BY created_at_ms ASC, id ASC LIMIT 1))
+      FROM users WHERE username = ?1
+      "#,
       params![username],
-      |r| Ok((r.get(0)?, r.get(1)?)),
+      |r| {
+        Ok((
+          r.get(0)?,
+          r.get(1)?,
+          r.get(2)?,
+          r.get(3)?,
+          r.get(4)?,
+          r.get(5)?,
+          r.get(6)?,
+        ))
+      },
     )
     .optional()
     .ok()
     .flatten();
-  let Some((user_id, pwd_hash)) = row else {
+  let Some((user_id, pwd_hash, plan, trial_expires_at_ms, paid_at_ms, disabled, is_first)) = row
+  else {
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   };
   if !verify_password(&req.password, &pwd_hash) {
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
+  }
+  let entitlement = Entitlement {
+    plan,
+    trial_expires_at_ms,
+    paid_at_ms,
+    disabled: disabled != 0,
+    exempt: state.config.allow_register == RegisterMode::FirstOnly && is_first != 0,
+  };
+  if entitlement.disabled {
+    return account_disabled_error(&entitlement);
   }
   let avatar_url = user_avatar_url(&conn, &user_id);
   let active_ids = active_device_ids_for_user(&state, &user_id);
@@ -737,14 +928,28 @@ async fn login_handler(
   ) else {
     return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_device", "签发设备令牌失败");
   };
-  Json(json!({
+  let mut body = json!({
     "userId": user_id,
     "username": username,
     "deviceId": device_id,
     "accessToken": token,
     "avatarUrl": avatar_url,
-  }))
-  .into_response()
+  });
+  add_entitlement_fields(&mut body, &entitlement);
+  if entitlement.trial_expired() {
+    // Restricted state: token is still issued (in this body) so the client
+    // can call profile / pay endpoints, but sync endpoints reject with the
+    // same trial_expired error until buyout is activated.
+    if let Some(obj) = body.as_object_mut() {
+      obj.insert("error".to_string(), json!("trial_expired"));
+      obj.insert(
+        "message".to_string(),
+        json!("试用已到期，买断后可继续同步；当前仅可查看账号与完成支付"),
+      );
+    }
+    return (StatusCode::FORBIDDEN, Json(body)).into_response();
+  }
+  Json(body).into_response()
 }
 
 async fn list_devices_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -752,6 +957,9 @@ async fn list_devices_handler(State(state): State<Arc<AppState>>, headers: Heade
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_entitlement(&authed) {
+    return resp;
+  }
   let conn = match state.db.lock() {
     Ok(c) => c,
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
@@ -799,6 +1007,9 @@ async fn revoke_device_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_entitlement(&authed) {
+    return resp;
+  }
   let clean_target = device_id.trim().to_string();
   let changed = {
     let conn = match state.db.lock() {
@@ -896,12 +1107,13 @@ async fn profile_handler(State(state): State<Arc<AppState>>, headers: HeaderMap)
     };
     user_avatar_url(&conn, &authed.user_id)
   };
-  Json(json!({
+  let mut body = json!({
     "userId": authed.user_id,
     "username": authed.username,
     "avatarUrl": avatar,
-  }))
-  .into_response()
+  });
+  add_entitlement_fields(&mut body, &authed.entitlement);
+  Json(body).into_response()
 }
 
 #[derive(Deserialize)]
@@ -960,6 +1172,9 @@ async fn get_snapshot_handler(State(state): State<Arc<AppState>>, headers: Heade
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_entitlement(&authed) {
+    return resp;
+  }
   let conn = match state.db.lock() {
     Ok(c) => c,
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
@@ -1009,6 +1224,9 @@ async fn put_snapshot_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_entitlement(&authed) {
+    return resp;
+  }
   let clean_payload = req.payload.trim().to_string();
   if clean_payload.is_empty() {
     return json_error(StatusCode::BAD_REQUEST, "empty_payload", "快照密文不能为空");
@@ -1131,6 +1349,9 @@ async fn post_events_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_entitlement(&authed) {
+    return resp;
+  }
   if req.events.is_empty() {
     return json_error(StatusCode::BAD_REQUEST, "empty_events", "事件列表不能为空");
   }
@@ -1244,6 +1465,9 @@ async fn get_events_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_entitlement(&authed) {
+    return resp;
+  }
   let since = query.since.unwrap_or(0).max(0);
   let limit = query.limit.unwrap_or(100).clamp(1, 200);
   let conn = match state.db.lock() {
@@ -1308,6 +1532,9 @@ async fn ws_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_entitlement(&authed) {
+    return resp;
+  }
   ws.on_upgrade(move |socket| handle_ws_socket(state, authed, socket))
 }
 
@@ -1375,7 +1602,25 @@ async fn handle_ws_socket(state: Arc<AppState>, authed: AuthedDevice, socket: We
     }
   });
 
-  while let Some(Ok(msg)) = ws_rx.next().await {
+  loop {
+    // Re-check entitlement at least once a minute so trial expiry or an
+    // admin disable also cuts already-connected sockets.
+    let next = tokio::time::timeout(Duration::from_secs(60), ws_rx.next()).await;
+    let still_entitled = state
+      .db
+      .lock()
+      .ok()
+      .and_then(|conn| load_entitlement(&conn, &state, &authed.user_id))
+      .map(|ent| !ent.disabled && !ent.trial_expired())
+      .unwrap_or(false);
+    if !still_entitled {
+      break;
+    }
+    let msg = match next {
+      Ok(Some(Ok(msg))) => msg,
+      Ok(_) => break,
+      Err(_) => continue,
+    };
     match msg {
       Message::Text(txt) => {
         if let Ok(val) = serde_json::from_str::<Value>(&txt) {
@@ -1433,6 +1678,9 @@ async fn head_blob_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_entitlement(&authed) {
+    return resp;
+  }
   let hash = match validate_blob_sha256(&sha256) {
     Ok(h) => h,
     Err(resp) => return resp,
@@ -1455,6 +1703,9 @@ async fn put_blob_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_entitlement(&authed) {
+    return resp;
+  }
   let hash = match validate_blob_sha256(&sha256) {
     Ok(h) => h,
     Err(resp) => return resp,
@@ -1504,6 +1755,9 @@ async fn get_blob_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_entitlement(&authed) {
+    return resp;
+  }
   let hash = match validate_blob_sha256(&sha256) {
     Ok(h) => h,
     Err(resp) => return resp,
@@ -1513,4 +1767,1624 @@ async fn get_blob_handler(
     return json_error(StatusCode::NOT_FOUND, "blob_not_found", "未找到目标 Blob");
   };
   ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Commerce: trial / buyout entitlement, settings, epay, admin panel.
+// Personal first_only instances are protected two ways: pre-commerce users
+// are grandfathered to buyout at migration time, and the first user of a
+// first_only server is dynamically exempt from entitlement checks.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct Entitlement {
+  plan: String,
+  trial_expires_at_ms: Option<i64>,
+  paid_at_ms: Option<i64>,
+  disabled: bool,
+  exempt: bool,
+}
+
+impl Entitlement {
+  fn effective_plan(&self) -> &str {
+    if self.exempt || self.plan == "buyout" {
+      "buyout"
+    } else {
+      "trial"
+    }
+  }
+
+  fn trial_expired(&self) -> bool {
+    if self.exempt || self.plan == "buyout" {
+      return false;
+    }
+    match self.trial_expires_at_ms {
+      Some(exp) => exp <= now_ms() as i64,
+      None => true,
+    }
+  }
+
+  fn status(&self) -> &'static str {
+    if self.disabled {
+      "disabled"
+    } else if self.effective_plan() == "buyout" {
+      "buyout"
+    } else if self.trial_expired() {
+      "trial_expired"
+    } else {
+      "trial"
+    }
+  }
+}
+
+fn add_entitlement_fields(body: &mut Value, ent: &Entitlement) {
+  if let Some(obj) = body.as_object_mut() {
+    obj.insert("plan".to_string(), json!(ent.plan));
+    obj.insert("effectivePlan".to_string(), json!(ent.effective_plan()));
+    obj.insert("trialExpiresAt".to_string(), json!(ent.trial_expires_at_ms));
+    obj.insert(
+      "trialExpiresAtMs".to_string(),
+      json!(ent.trial_expires_at_ms),
+    );
+    obj.insert("paidAt".to_string(), json!(ent.paid_at_ms));
+    obj.insert("paidAtMs".to_string(), json!(ent.paid_at_ms));
+    obj.insert("disabled".to_string(), json!(ent.disabled));
+    obj.insert("exempt".to_string(), json!(ent.exempt));
+    obj.insert("restricted".to_string(), json!(ent.trial_expired()));
+    obj.insert("entitlementStatus".to_string(), json!(ent.status()));
+  }
+}
+
+fn entitlement_error(status: StatusCode, code: &str, message: &str, ent: &Entitlement) -> Response {
+  let mut body = json!({ "error": code, "message": message });
+  add_entitlement_fields(&mut body, ent);
+  (status, Json(body)).into_response()
+}
+
+fn account_disabled_error(ent: &Entitlement) -> Response {
+  entitlement_error(
+    StatusCode::FORBIDDEN,
+    "account_disabled",
+    "账号已被禁用，请联系管理员",
+    ent,
+  )
+}
+
+/// Gate for sync-class endpoints (snapshot/events/ws/blobs/devices).
+/// Profile, avatar, logout and pay endpoints stay usable while restricted.
+fn require_entitlement(authed: &AuthedDevice) -> Result<(), Response> {
+  if authed.entitlement.trial_expired() {
+    return Err(entitlement_error(
+      StatusCode::FORBIDDEN,
+      "trial_expired",
+      "试用已到期，买断后可继续同步；当前仅可查看账号与完成支付",
+      &authed.entitlement,
+    ));
+  }
+  Ok(())
+}
+
+fn load_entitlement(conn: &Connection, state: &AppState, user_id: &str) -> Option<Entitlement> {
+  conn
+    .query_row(
+      r#"
+      SELECT plan, trial_expires_at_ms, paid_at_ms, disabled,
+             (id = (SELECT id FROM users ORDER BY created_at_ms ASC, id ASC LIMIT 1))
+      FROM users WHERE id = ?1
+      "#,
+      params![user_id],
+      |r| {
+        Ok((
+          r.get::<_, String>(0)?,
+          r.get::<_, Option<i64>>(1)?,
+          r.get::<_, Option<i64>>(2)?,
+          r.get::<_, i64>(3)?,
+          r.get::<_, i64>(4)?,
+        ))
+      },
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .map(|(plan, trial_expires_at_ms, paid_at_ms, disabled, is_first)| Entitlement {
+      plan,
+      trial_expires_at_ms,
+      paid_at_ms,
+      disabled: disabled != 0,
+      exempt: state.config.allow_register == RegisterMode::FirstOnly && is_first != 0,
+    })
+}
+
+// ----- settings (key-value) -----
+
+const PAY_METHODS: [(&str, &str); 4] = [
+  ("wxpay", "微信支付"),
+  ("alipay", "支付宝"),
+  ("ecny", "数字人民币"),
+  ("usdt", "USDT"),
+];
+
+fn pay_method_label(method: &str) -> &'static str {
+  PAY_METHODS
+    .iter()
+    .find(|(m, _)| *m == method)
+    .map(|(_, label)| *label)
+    .unwrap_or("在线支付")
+}
+
+fn default_pay_methods() -> Value {
+  json!({
+    "wxpay": { "enabled": true, "type": "wxpay" },
+    "alipay": { "enabled": true, "type": "alipay" },
+    "ecny": { "enabled": true, "type": "" },
+    "usdt": { "enabled": true, "type": "" },
+  })
+}
+
+fn seed_default_settings(conn: &Connection) -> Result<(), rusqlite::Error> {
+  let ts = now_ms() as i64;
+  for (key, value) in [
+    ("trial_days", "1".to_string()),
+    ("price_cents", "9900".to_string()),
+    ("epay_api_url", String::new()),
+    ("epay_pid", String::new()),
+    ("epay_key", String::new()),
+    ("pay_methods", default_pay_methods().to_string()),
+  ] {
+    conn.execute(
+      "INSERT OR IGNORE INTO settings (key, value, updated_at_ms) VALUES (?1, ?2, ?3)",
+      params![key, value, ts],
+    )?;
+  }
+  Ok(())
+}
+
+fn get_setting(conn: &Connection, key: &str) -> Option<String> {
+  conn
+    .query_row(
+      "SELECT value FROM settings WHERE key = ?1",
+      params![key],
+      |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), rusqlite::Error> {
+  conn.execute(
+    r#"
+    INSERT INTO settings (key, value, updated_at_ms) VALUES (?1, ?2, ?3)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_ms = excluded.updated_at_ms
+    "#,
+    params![key, value, now_ms() as i64],
+  )?;
+  Ok(())
+}
+
+struct CommerceSettings {
+  trial_days: i64,
+  price_cents: i64,
+  epay_api_url: String,
+  epay_pid: String,
+  epay_key: String,
+  pay_methods: Value,
+}
+
+impl CommerceSettings {
+  fn epay_configured(&self) -> bool {
+    !self.epay_api_url.trim().is_empty()
+      && !self.epay_pid.trim().is_empty()
+      && !self.epay_key.trim().is_empty()
+  }
+
+  /// (enabled, epay type) for a method key.
+  fn method_config(&self, method: &str) -> (bool, String) {
+    let entry = self.pay_methods.get(method);
+    let enabled = entry
+      .and_then(|e| e.get("enabled"))
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
+    let epay_type = entry
+      .and_then(|e| e.get("type"))
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .trim()
+      .to_string();
+    (enabled, epay_type)
+  }
+
+  fn available_methods(&self) -> Vec<&'static str> {
+    PAY_METHODS
+      .iter()
+      .map(|(m, _)| *m)
+      .filter(|m| {
+        let (enabled, epay_type) = self.method_config(m);
+        enabled && !epay_type.is_empty()
+      })
+      .collect()
+  }
+}
+
+fn load_settings(conn: &Connection) -> CommerceSettings {
+  let trial_days = get_setting(conn, "trial_days")
+    .and_then(|v| v.trim().parse::<i64>().ok())
+    .filter(|d| (0..=3650).contains(d))
+    .unwrap_or(1);
+  let price_cents = get_setting(conn, "price_cents")
+    .and_then(|v| v.trim().parse::<i64>().ok())
+    .filter(|c| *c > 0)
+    .unwrap_or(9900);
+  let pay_methods = get_setting(conn, "pay_methods")
+    .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+    .filter(|v| v.is_object())
+    .unwrap_or_else(default_pay_methods);
+  CommerceSettings {
+    trial_days,
+    price_cents,
+    epay_api_url: get_setting(conn, "epay_api_url").unwrap_or_default(),
+    epay_pid: get_setting(conn, "epay_pid").unwrap_or_default(),
+    epay_key: get_setting(conn, "epay_key").unwrap_or_default(),
+    pay_methods,
+  }
+}
+
+// ----- MD5 (epay signing; implemented locally to avoid a new dependency) -----
+
+pub fn md5_hex(input: &[u8]) -> String {
+  const S: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
+    14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15,
+    21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+  ];
+  const K: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+  ];
+  let mut a0: u32 = 0x67452301;
+  let mut b0: u32 = 0xefcdab89;
+  let mut c0: u32 = 0x98badcfe;
+  let mut d0: u32 = 0x10325476;
+  let bit_len = (input.len() as u64).wrapping_mul(8);
+  let mut msg = input.to_vec();
+  msg.push(0x80);
+  while msg.len() % 64 != 56 {
+    msg.push(0);
+  }
+  msg.extend_from_slice(&bit_len.to_le_bytes());
+  for chunk in msg.chunks_exact(64) {
+    let mut m = [0u32; 16];
+    for (i, word) in m.iter_mut().enumerate() {
+      *word = u32::from_le_bytes([
+        chunk[i * 4],
+        chunk[i * 4 + 1],
+        chunk[i * 4 + 2],
+        chunk[i * 4 + 3],
+      ]);
+    }
+    let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+    for i in 0..64 {
+      let (f, g) = match i / 16 {
+        0 => ((b & c) | (!b & d), i),
+        1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+        2 => (b ^ c ^ d, (3 * i + 5) % 16),
+        _ => (c ^ (b | !d), (7 * i) % 16),
+      };
+      let tmp = f
+        .wrapping_add(a)
+        .wrapping_add(K[i])
+        .wrapping_add(m[g]);
+      a = d;
+      d = c;
+      c = b;
+      b = b.wrapping_add(tmp.rotate_left(S[i]));
+    }
+    a0 = a0.wrapping_add(a);
+    b0 = b0.wrapping_add(b);
+    c0 = c0.wrapping_add(c);
+    d0 = d0.wrapping_add(d);
+  }
+  let mut hex = String::with_capacity(32);
+  for word in [a0, b0, c0, d0] {
+    for byte in word.to_le_bytes() {
+      use std::fmt::Write as _;
+      let _ = write!(&mut hex, "{byte:02x}");
+    }
+  }
+  hex
+}
+
+/// Epay (易支付) generic MD5 signing: sort params by key (excluding
+/// sign/sign_type and empty values), join `k=v` with `&`, append the
+/// merchant key directly, MD5 hex lowercase.
+pub fn epay_sign(params: &[(String, String)], key: &str) -> String {
+  let mut pairs: Vec<(&str, &str)> = params
+    .iter()
+    .map(|(k, v)| (k.as_str(), v.as_str()))
+    .filter(|(k, v)| *k != "sign" && *k != "sign_type" && !v.is_empty())
+    .collect();
+  pairs.sort_by(|a, b| a.0.cmp(b.0));
+  let mut joined = pairs
+    .iter()
+    .map(|(k, v)| format!("{k}={v}"))
+    .collect::<Vec<_>>()
+    .join("&");
+  joined.push_str(key);
+  md5_hex(joined.as_bytes())
+}
+
+fn epay_verify(params: &[(String, String)], key: &str) -> bool {
+  let Some(sign) = params
+    .iter()
+    .find(|(k, _)| k == "sign")
+    .map(|(_, v)| v.trim().to_ascii_lowercase())
+  else {
+    return false;
+  };
+  if sign.is_empty() || key.is_empty() {
+    return false;
+  }
+  constant_time_eq(epay_sign(params, key).as_bytes(), sign.as_bytes())
+}
+
+fn url_encode(raw: &str) -> String {
+  let mut out = String::with_capacity(raw.len());
+  for b in raw.bytes() {
+    match b {
+      b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+        out.push(b as char)
+      }
+      _ => {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "%{b:02X}");
+      }
+    }
+  }
+  out
+}
+
+fn url_decode(raw: &str) -> String {
+  let bytes = raw.as_bytes();
+  let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    match bytes[i] {
+      b'+' => {
+        out.push(b' ');
+        i += 1;
+      }
+      b'%' if i + 2 < bytes.len() => {
+        let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+        match u8::from_str_radix(hex, 16) {
+          Ok(v) => {
+            out.push(v);
+            i += 3;
+          }
+          Err(_) => {
+            out.push(bytes[i]);
+            i += 1;
+          }
+        }
+      }
+      b => {
+        out.push(b);
+        i += 1;
+      }
+    }
+  }
+  String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_form_params(raw: &str) -> Vec<(String, String)> {
+  raw
+    .split('&')
+    .filter(|part| !part.is_empty())
+    .map(|part| match part.split_once('=') {
+      Some((k, v)) => (url_decode(k), url_decode(v)),
+      None => (url_decode(part), String::new()),
+    })
+    .collect()
+}
+
+fn param_get<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+  params
+    .iter()
+    .find(|(k, _)| k == key)
+    .map(|(_, v)| v.as_str())
+}
+
+fn format_money(cents: i64) -> String {
+  format!("{}.{:02}", cents / 100, (cents % 100).abs())
+}
+
+fn parse_money_to_cents(raw: &str) -> Option<i64> {
+  let clean = raw.trim();
+  if clean.is_empty() || clean.starts_with('-') || clean.starts_with('+') {
+    return None;
+  }
+  let (yuan, frac) = match clean.split_once('.') {
+    Some((y, f)) => (y, f),
+    None => (clean, ""),
+  };
+  if yuan.is_empty()
+    || !yuan.bytes().all(|b| b.is_ascii_digit())
+    || frac.len() > 2
+    || !frac.bytes().all(|b| b.is_ascii_digit())
+  {
+    return None;
+  }
+  let yuan: i64 = yuan.parse().ok()?;
+  let frac_cents: i64 = match frac.len() {
+    0 => 0,
+    1 => frac.parse::<i64>().ok()? * 10,
+    _ => frac.parse().ok()?,
+  };
+  yuan.checked_mul(100)?.checked_add(frac_cents)
+}
+
+fn public_base_url(state: &AppState, headers: &HeaderMap) -> String {
+  if let Some(base) = &state.config.public_base_url {
+    return base.clone();
+  }
+  let proto = headers
+    .get("x-forwarded-proto")
+    .and_then(|v| v.to_str().ok())
+    .and_then(|v| v.split(',').next())
+    .map(str::trim)
+    .filter(|p| *p == "http" || *p == "https")
+    .unwrap_or("http");
+  let host = headers
+    .get(header::HOST)
+    .and_then(|v| v.to_str().ok())
+    .map(str::trim)
+    .filter(|h| !h.is_empty())
+    .unwrap_or("localhost");
+  format!("{proto}://{host}")
+}
+
+// ----- orders / epay handlers -----
+
+struct OrderRow {
+  id: String,
+  out_trade_no: String,
+  user_id: String,
+  username: Option<String>,
+  amount_cents: i64,
+  method: String,
+  epay_type: String,
+  status: String,
+  trade_no: Option<String>,
+  created_at_ms: i64,
+  paid_at_ms: Option<i64>,
+}
+
+fn order_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OrderRow> {
+  Ok(OrderRow {
+    id: r.get(0)?,
+    out_trade_no: r.get(1)?,
+    user_id: r.get(2)?,
+    username: r.get(3)?,
+    amount_cents: r.get(4)?,
+    method: r.get(5)?,
+    epay_type: r.get(6)?,
+    status: r.get(7)?,
+    trade_no: r.get(8)?,
+    created_at_ms: r.get(9)?,
+    paid_at_ms: r.get(10)?,
+  })
+}
+
+const ORDER_SELECT: &str = r#"
+  SELECT o.id, o.out_trade_no, o.user_id, u.username, o.amount_cents, o.method,
+         o.epay_type, o.status, o.trade_no, o.created_at_ms, o.paid_at_ms
+  FROM orders o LEFT JOIN users u ON u.id = o.user_id
+"#;
+
+fn order_json(order: &OrderRow) -> Value {
+  json!({
+    "orderId": order.id,
+    "id": order.id,
+    "outTradeNo": order.out_trade_no,
+    "userId": order.user_id,
+    "username": order.username,
+    "amountCents": order.amount_cents,
+    "money": format_money(order.amount_cents),
+    "method": order.method,
+    "methodLabel": pay_method_label(&order.method),
+    "status": order.status,
+    "tradeNo": order.trade_no,
+    "createdAtMs": order.created_at_ms,
+    "paidAt": order.paid_at_ms,
+    "paidAtMs": order.paid_at_ms,
+  })
+}
+
+/// Mark an order paid and activate buyout. Idempotent: returns Ok(true)
+/// only for the first activation; repeat calls keep the original paid_at.
+fn activate_order(
+  conn: &mut Connection,
+  order_id: &str,
+  trade_no: Option<&str>,
+  notify_raw: Option<&str>,
+) -> Result<bool, String> {
+  let tx = conn.transaction().map_err(|e| e.to_string())?;
+  let row: Option<(String, String)> = tx
+    .query_row(
+      "SELECT user_id, status FROM orders WHERE id = ?1",
+      params![order_id],
+      |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(|e| e.to_string())?;
+  let Some((user_id, status)) = row else {
+    return Err("order_not_found".to_string());
+  };
+  if status == "paid" {
+    return Ok(false);
+  }
+  let ts = now_ms() as i64;
+  tx.execute(
+    "UPDATE orders SET status = 'paid', paid_at_ms = ?1, trade_no = COALESCE(?2, trade_no), notify_raw = COALESCE(?3, notify_raw) WHERE id = ?4",
+    params![ts, trade_no, notify_raw, order_id],
+  )
+  .map_err(|e| e.to_string())?;
+  tx.execute(
+    "UPDATE users SET plan = 'buyout', paid_at_ms = COALESCE(paid_at_ms, ?1) WHERE id = ?2",
+    params![ts, user_id],
+  )
+  .map_err(|e| e.to_string())?;
+  // Other still-pending orders are superseded by this activation. A late
+  // gateway notify for one of them can still flip it to paid (the user did
+  // pay); refunds for double payment stay a manual admin matter.
+  let _ = tx.execute(
+    "UPDATE orders SET status = 'closed' WHERE user_id = ?1 AND status = 'pending' AND id <> ?2",
+    params![user_id, order_id],
+  );
+  tx.commit().map_err(|e| e.to_string())?;
+  Ok(true)
+}
+
+async fn pay_config_handler(State(state): State<Arc<AppState>>) -> Response {
+  let settings = match state.db.lock() {
+    Ok(conn) => load_settings(&conn),
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let methods: Vec<Value> = settings
+    .available_methods()
+    .iter()
+    .map(|m| json!({ "method": m, "label": pay_method_label(m) }))
+    .collect();
+  let enabled_methods: Vec<&str> = settings.available_methods();
+  Json(json!({
+    "priceCents": settings.price_cents,
+    "money": format_money(settings.price_cents),
+    "priceYuan": format_money(settings.price_cents),
+    "currency": "CNY",
+    "trialDays": settings.trial_days,
+    "payReady": settings.epay_configured() && !methods.is_empty(),
+    "methods": methods,
+    "enabledMethods": enabled_methods,
+  }))
+  .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateOrderReq {
+  method: Option<String>,
+  pay_method: Option<String>,
+}
+
+async fn create_order_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<CreateOrderReq>,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  // Restricted (trial-expired) users may pay; buyout users may not re-pay.
+  if authed.entitlement.effective_plan() == "buyout" {
+    return entitlement_error(
+      StatusCode::CONFLICT,
+      "already_buyout",
+      "账号已是买断版，无需重复支付",
+      &authed.entitlement,
+    );
+  }
+  let method = req
+    .method
+    .or(req.pay_method)
+    .unwrap_or_default()
+    .trim()
+    .to_ascii_lowercase();
+  if !PAY_METHODS.iter().any(|(m, _)| *m == method) {
+    return json_error(
+      StatusCode::BAD_REQUEST,
+      "invalid_pay_method",
+      "支付方式无效（wxpay/alipay/ecny/usdt）",
+    );
+  }
+  let settings = match state.db.lock() {
+    Ok(conn) => load_settings(&conn),
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let (enabled, epay_type) = settings.method_config(&method);
+  if !enabled || epay_type.is_empty() {
+    return json_error(
+      StatusCode::BAD_REQUEST,
+      "pay_method_unavailable",
+      "该支付方式未启用",
+    );
+  }
+  if !settings.epay_configured() {
+    return json_error(
+      StatusCode::SERVICE_UNAVAILABLE,
+      "epay_not_configured",
+      "支付通道尚未配置，请联系管理员",
+    );
+  }
+
+  let order_id = Uuid::new_v4().to_string();
+  let ts = now_ms() as i64;
+  let out_trade_no = format!(
+    "SO{}{}",
+    ts,
+    &Uuid::new_v4().simple().to_string()[..12]
+  );
+  {
+    let conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    if conn
+      .execute(
+        "INSERT INTO orders (id, out_trade_no, user_id, amount_cents, method, epay_type, status, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)",
+        params![order_id, out_trade_no, authed.user_id, settings.price_cents, method, epay_type, ts],
+      )
+      .is_err()
+    {
+      return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_insert", "创建订单失败");
+    }
+  }
+
+  let base = public_base_url(&state, &headers);
+  let money = format_money(settings.price_cents);
+  let params: Vec<(String, String)> = vec![
+    ("pid".to_string(), settings.epay_pid.trim().to_string()),
+    ("type".to_string(), epay_type.clone()),
+    ("out_trade_no".to_string(), out_trade_no.clone()),
+    ("notify_url".to_string(), format!("{base}/v1/pay/notify")),
+    ("return_url".to_string(), format!("{base}/v1/pay/return")),
+    ("name".to_string(), "智能组织引擎买断版".to_string()),
+    ("money".to_string(), money.clone()),
+  ];
+  let sign = epay_sign(&params, settings.epay_key.trim());
+  let api_url = settings.epay_api_url.trim().trim_end_matches('/');
+  let submit_url = if api_url.ends_with("submit.php") {
+    api_url.to_string()
+  } else {
+    format!("{api_url}/submit.php")
+  };
+  let mut query_parts: Vec<String> = params
+    .iter()
+    .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+    .collect();
+  query_parts.push(format!("sign={sign}"));
+  query_parts.push("sign_type=MD5".to_string());
+  let pay_url = format!("{submit_url}?{}", query_parts.join("&"));
+
+  let mut body = json!({
+    "orderId": order_id,
+    "id": order_id,
+    "outTradeNo": out_trade_no,
+    "method": method,
+    "methodLabel": pay_method_label(&method),
+    "amountCents": settings.price_cents,
+    "money": money,
+    "status": "pending",
+    "payUrl": pay_url,
+    "createdAtMs": ts,
+  });
+  add_entitlement_fields(&mut body, &authed.entitlement);
+  Json(body).into_response()
+}
+
+async fn get_order_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(id): Path<String>,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let order: Option<OrderRow> = conn
+    .query_row(
+      &format!("{ORDER_SELECT} WHERE (o.id = ?1 OR o.out_trade_no = ?1) AND o.user_id = ?2"),
+      params![id.trim(), authed.user_id],
+      order_from_row,
+    )
+    .optional()
+    .ok()
+    .flatten();
+  let Some(order) = order else {
+    return json_error(StatusCode::NOT_FOUND, "order_not_found", "订单不存在");
+  };
+  let mut body = order_json(&order);
+  if let Some(ent) = load_entitlement(&conn, &state, &authed.user_id) {
+    add_entitlement_fields(&mut body, &ent);
+    // Entitlement fields carry the user's paidAt; restore the order's own.
+    body["userPaidAt"] = json!(ent.paid_at_ms);
+    body["paidAt"] = json!(order.paid_at_ms);
+    body["paidAtMs"] = json!(order.paid_at_ms);
+  }
+  Json(body).into_response()
+}
+
+/// Verify an epay callback and activate on success. Returns true when the
+/// order is (now or already) paid. Amount, pid, type and signature are all
+/// checked; repeat notifications are idempotent.
+fn process_epay_notify(state: &AppState, params: &[(String, String)]) -> bool {
+  let Some(out_trade_no) = param_get(params, "out_trade_no").map(str::trim) else {
+    return false;
+  };
+  if param_get(params, "trade_status").map(str::trim) != Some("TRADE_SUCCESS") {
+    return false;
+  }
+  let mut conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return false,
+  };
+  let settings = load_settings(&conn);
+  if !settings.epay_configured() || !epay_verify(params, settings.epay_key.trim()) {
+    return false;
+  }
+  if param_get(params, "pid").map(str::trim) != Some(settings.epay_pid.trim()) {
+    return false;
+  }
+  let order: Option<OrderRow> = conn
+    .query_row(
+      &format!("{ORDER_SELECT} WHERE o.out_trade_no = ?1"),
+      params![out_trade_no],
+      order_from_row,
+    )
+    .optional()
+    .ok()
+    .flatten();
+  let Some(order) = order else {
+    return false;
+  };
+  let raw = params
+    .iter()
+    .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+    .collect::<Vec<_>>()
+    .join("&");
+  if order.status == "paid" {
+    return true;
+  }
+  let money_ok = param_get(params, "money")
+    .and_then(parse_money_to_cents)
+    .map(|cents| cents == order.amount_cents)
+    .unwrap_or(false);
+  let type_ok = param_get(params, "type")
+    .map(|t| t.trim() == order.epay_type)
+    .unwrap_or(false);
+  if !money_ok || !type_ok {
+    let _ = conn.execute(
+      "UPDATE orders SET notify_raw = ?1 WHERE id = ?2",
+      params![raw, order.id],
+    );
+    return false;
+  }
+  let trade_no = param_get(params, "trade_no").map(str::trim);
+  activate_order(&mut conn, &order.id, trade_no, Some(&raw)).is_ok()
+}
+
+fn collect_callback_params(query: &HashMap<String, String>, body: &Bytes) -> Vec<(String, String)> {
+  let mut params: Vec<(String, String)> = query
+    .iter()
+    .map(|(k, v)| (k.clone(), v.clone()))
+    .collect();
+  if !body.is_empty() {
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') {
+      if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+        for (k, v) in map {
+          let value = match v {
+            Value::String(s) => s,
+            other => other.to_string(),
+          };
+          if !params.iter().any(|(pk, _)| *pk == k) {
+            params.push((k, value));
+          }
+        }
+      }
+    } else {
+      for (k, v) in parse_form_params(trimmed) {
+        if !params.iter().any(|(pk, _)| *pk == k) {
+          params.push((k, v));
+        }
+      }
+    }
+  }
+  params
+}
+
+async fn pay_notify_handler(
+  State(state): State<Arc<AppState>>,
+  Query(query): Query<HashMap<String, String>>,
+  body: Bytes,
+) -> Response {
+  let params = collect_callback_params(&query, &body);
+  let ok = process_epay_notify(&state, &params);
+  (
+    [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+    if ok { "success" } else { "fail" },
+  )
+    .into_response()
+}
+
+async fn pay_return_handler(
+  State(state): State<Arc<AppState>>,
+  Query(query): Query<HashMap<String, String>>,
+) -> Response {
+  // Some gateways only hit return_url; run the same verified activation
+  // when signed params are present, then show a static completion page.
+  let params: Vec<(String, String)> = query.into_iter().collect();
+  if param_get(&params, "sign").is_some() {
+    let _ = process_epay_notify(&state, &params);
+  }
+  (
+    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+    "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+     <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+     <title>支付完成</title></head>\
+     <body style=\"font-family:system-ui;background:#0b0e14;color:#e6e9f0;display:grid;place-items:center;min-height:100vh;margin:0\">\
+     <div style=\"text-align:center;padding:24px\"><h1 style=\"font-size:20px\">支付流程已完成</h1>\
+     <p style=\"color:#9aa3b2\">请返回智能组织引擎查看买断状态，如未生效请稍等片刻后刷新。</p></div>\
+     </body></html>",
+  )
+    .into_response()
+}
+
+// ----- admin panel -----
+
+impl AppState {
+  fn disconnect_user(&self, user_id: &str) {
+    let targets: Vec<mpsc::UnboundedSender<WsOutbound>> = {
+      let guard = match self.ws_clients.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+      };
+      guard
+        .get(user_id)
+        .map(|list| list.iter().map(|c| c.tx.clone()).collect())
+        .unwrap_or_default()
+    };
+    for tx in targets {
+      let _ = tx.send(WsOutbound::Close);
+    }
+  }
+}
+
+fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+  let Some(expected) = &state.config.admin_token else {
+    return Err(json_error(
+      StatusCode::SERVICE_UNAVAILABLE,
+      "admin_disabled",
+      "管理后台未启用：服务端未设置 ADMIN_TOKEN",
+    ));
+  };
+  let provided = extract_bearer_token(headers, None).or_else(|| {
+    headers
+      .get("x-admin-token")
+      .and_then(|v| v.to_str().ok())
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty())
+  });
+  match provided {
+    Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => Ok(()),
+    _ => Err(json_error(
+      StatusCode::UNAUTHORIZED,
+      "admin_unauthorized",
+      "管理员令牌无效",
+    )),
+  }
+}
+
+async fn admin_page_handler(State(state): State<Arc<AppState>>) -> Response {
+  if state.config.admin_token.is_none() {
+    return (
+      StatusCode::SERVICE_UNAVAILABLE,
+      [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+      "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>管理后台未启用</title></head>\
+       <body style=\"font-family:system-ui;background:#0b0e14;color:#e6e9f0;display:grid;place-items:center;min-height:100vh;margin:0\">\
+       <div style=\"text-align:center;padding:24px\"><h1 style=\"font-size:20px\">管理后台未启用</h1>\
+       <p style=\"color:#9aa3b2\">服务端未设置环境变量 ADMIN_TOKEN，设置并重启后可访问后台。</p></div></body></html>",
+    )
+      .into_response();
+  }
+  (
+    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+    ADMIN_HTML,
+  )
+    .into_response()
+}
+
+fn admin_settings_json(settings: &CommerceSettings) -> Value {
+  let mut methods = json!({});
+  for (method, label) in PAY_METHODS {
+    let (enabled, epay_type) = settings.method_config(method);
+    methods[method] = json!({ "enabled": enabled, "type": epay_type, "label": label });
+  }
+  json!({
+    "trialDays": settings.trial_days,
+    "priceCents": settings.price_cents,
+    "money": format_money(settings.price_cents),
+    "epayApiUrl": settings.epay_api_url,
+    "epayPid": settings.epay_pid,
+    "epayKeySet": !settings.epay_key.trim().is_empty(),
+    "epayKeyMasked": if settings.epay_key.trim().is_empty() { "" } else { "********" },
+    "epayConfigured": settings.epay_configured(),
+    "payMethods": methods,
+  })
+}
+
+async fn admin_get_settings_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  match state.db.lock() {
+    Ok(conn) => Json(admin_settings_json(&load_settings(&conn))).into_response(),
+    Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  }
+}
+
+fn body_i64(body: &Value, keys: &[&str]) -> Option<i64> {
+  keys.iter().find_map(|k| body.get(*k).and_then(|v| v.as_i64()))
+}
+
+fn body_string(body: &Value, keys: &[&str]) -> Option<String> {
+  keys
+    .iter()
+    .find_map(|k| body.get(*k).and_then(|v| v.as_str()).map(ToString::to_string))
+}
+
+async fn admin_put_settings_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(body): Json<Value>,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  if let Some(days) = body_i64(&body, &["trialDays", "trial_days"]) {
+    if !(0..=3650).contains(&days) {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_trial_days", "试用天数需在 0~3650 之间");
+    }
+    let _ = set_setting(&conn, "trial_days", &days.to_string());
+  }
+  if let Some(cents) = body_i64(&body, &["priceCents", "price_cents"]) {
+    if !(1..=100_000_000).contains(&cents) {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_price", "买断价格无效");
+    }
+    let _ = set_setting(&conn, "price_cents", &cents.to_string());
+  }
+  if let Some(url) = body_string(&body, &["epayApiUrl", "epay_api_url"]) {
+    let clean = url.trim().trim_end_matches('/').to_string();
+    if !clean.is_empty() && !clean.starts_with("http://") && !clean.starts_with("https://") {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_epay_api_url", "易支付接口地址需以 http(s):// 开头");
+    }
+    let _ = set_setting(&conn, "epay_api_url", &clean);
+  }
+  if let Some(pid) = body_string(&body, &["epayPid", "epay_pid"]) {
+    let clean = pid.trim().to_string();
+    if clean.len() > 64 {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_epay_pid", "商户 ID 过长");
+    }
+    let _ = set_setting(&conn, "epay_pid", &clean);
+  }
+  // Key is write-only: empty/missing keeps the stored key; explicit clear wipes it.
+  if body
+    .get("epayKeyClear")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false)
+  {
+    let _ = set_setting(&conn, "epay_key", "");
+  } else if let Some(key) = body_string(&body, &["epayKey", "epay_key"]) {
+    let clean = key.trim().to_string();
+    if !clean.is_empty() {
+      if clean.len() > 256 {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_epay_key", "商户密钥过长");
+      }
+      let _ = set_setting(&conn, "epay_key", &clean);
+    }
+  }
+  if let Some(methods) = body.get("payMethods").or_else(|| body.get("pay_methods")) {
+    if !methods.is_object() {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_pay_methods", "支付方式配置无效");
+    }
+    let current = load_settings(&conn).pay_methods;
+    let mut merged = default_pay_methods();
+    for (method, _) in PAY_METHODS {
+      let cur_enabled = current
+        .get(method)
+        .and_then(|e| e.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let cur_type = current
+        .get(method)
+        .and_then(|e| e.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+      let entry = methods.get(method);
+      let enabled = entry
+        .and_then(|e| e.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(cur_enabled);
+      let epay_type = entry
+        .and_then(|e| e.get("type"))
+        .and_then(|v| v.as_str())
+        .map(|t| t.trim().chars().take(64).collect::<String>())
+        .unwrap_or(cur_type);
+      merged[method] = json!({ "enabled": enabled, "type": epay_type });
+    }
+    let _ = set_setting(&conn, "pay_methods", &merged.to_string());
+  }
+  Json(admin_settings_json(&load_settings(&conn))).into_response()
+}
+
+fn admin_user_json(
+  state: &AppState,
+  user_id: &str,
+  username: &str,
+  created_at_ms: i64,
+  device_count: i64,
+  ent: &Entitlement,
+) -> Value {
+  let mut body = json!({
+    "userId": user_id,
+    "id": user_id,
+    "username": username,
+    "createdAtMs": created_at_ms,
+    "deviceCount": device_count,
+    "allowRegisterMode": state.config.allow_register,
+  });
+  add_entitlement_fields(&mut body, ent);
+  body
+}
+
+fn load_admin_user(state: &AppState, conn: &Connection, user_id: &str) -> Option<Value> {
+  let row: Option<(String, i64, i64)> = conn
+    .query_row(
+      "SELECT username, created_at_ms, (SELECT COUNT(*) FROM devices WHERE user_id = users.id) FROM users WHERE id = ?1",
+      params![user_id],
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .ok()
+    .flatten();
+  let (username, created_at_ms, device_count) = row?;
+  let ent = load_entitlement(conn, state, user_id)?;
+  Some(admin_user_json(state, user_id, &username, created_at_ms, device_count, &ent))
+}
+
+#[derive(Deserialize)]
+struct AdminListQuery {
+  limit: Option<i64>,
+  q: Option<String>,
+  status: Option<String>,
+}
+
+async fn admin_list_users_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Query(query): Query<AdminListQuery>,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let limit = query.limit.unwrap_or(500).clamp(1, 2000);
+  let pattern = format!("%{}%", query.q.unwrap_or_default().trim().to_ascii_lowercase());
+  let ids: Vec<String> = {
+    let mut stmt = match conn.prepare(
+      "SELECT id FROM users WHERE username LIKE ?1 ORDER BY created_at_ms ASC, id ASC LIMIT ?2",
+    ) {
+      Ok(s) => s,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
+    };
+    let rows = stmt.query_map(params![pattern, limit], |r| r.get::<_, String>(0));
+    match rows {
+      Ok(mapped) => mapped.flatten().collect(),
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
+    }
+  };
+  let users: Vec<Value> = ids
+    .iter()
+    .filter_map(|id| load_admin_user(&state, &conn, id))
+    .collect();
+  Json(json!({ "users": users, "total": users.len() })).into_response()
+}
+
+fn admin_update_user(
+  state: &AppState,
+  headers: &HeaderMap,
+  user_id: &str,
+  update: impl FnOnce(&Connection, &Entitlement) -> Result<(), Response>,
+) -> Response {
+  if let Err(resp) = require_admin(state, headers) {
+    return resp;
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let Some(ent) = load_entitlement(&conn, state, user_id) else {
+    return json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在");
+  };
+  if let Err(resp) = update(&conn, &ent) {
+    return resp;
+  }
+  match load_admin_user(state, &conn, user_id) {
+    Some(user) => Json(json!({ "ok": true, "user": user })).into_response(),
+    None => json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在"),
+  }
+}
+
+async fn admin_disable_user_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(id): Path<String>,
+) -> Response {
+  let resp = admin_update_user(&state, &headers, id.trim(), |conn, _| {
+    let _ = conn.execute("UPDATE users SET disabled = 1 WHERE id = ?1", params![id.trim()]);
+    Ok(())
+  });
+  if resp.status() == StatusCode::OK {
+    state.disconnect_user(id.trim());
+  }
+  resp
+}
+
+async fn admin_enable_user_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(id): Path<String>,
+) -> Response {
+  admin_update_user(&state, &headers, id.trim(), |conn, _| {
+    let _ = conn.execute("UPDATE users SET disabled = 0 WHERE id = ?1", params![id.trim()]);
+    Ok(())
+  })
+}
+
+async fn admin_grant_buyout_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(id): Path<String>,
+) -> Response {
+  admin_update_user(&state, &headers, id.trim(), |conn, _| {
+    let _ = conn.execute(
+      "UPDATE users SET plan = 'buyout', paid_at_ms = COALESCE(paid_at_ms, ?1) WHERE id = ?2",
+      params![now_ms() as i64, id.trim()],
+    );
+    Ok(())
+  })
+}
+
+#[derive(Deserialize)]
+struct ExtendTrialReq {
+  days: i64,
+}
+
+async fn admin_extend_trial_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(id): Path<String>,
+  Json(req): Json<ExtendTrialReq>,
+) -> Response {
+  if req.days == 0 || !(-3650..=3650).contains(&req.days) {
+    // Still enforce admin auth first so unauthenticated callers learn nothing.
+    if let Err(resp) = require_admin(&state, &headers) {
+      return resp;
+    }
+    return json_error(StatusCode::BAD_REQUEST, "invalid_days", "延长天数需在 -3650~3650 之间且不为 0");
+  }
+  admin_update_user(&state, &headers, id.trim(), |conn, ent| {
+    if ent.effective_plan() == "buyout" && !ent.exempt {
+      return Err(json_error(
+        StatusCode::CONFLICT,
+        "already_buyout",
+        "该用户已是买断版，无需延长试用",
+      ));
+    }
+    let now = now_ms() as i64;
+    let base = ent.trial_expires_at_ms.unwrap_or(now).max(now);
+    let next = base + req.days * 86_400_000;
+    let _ = conn.execute(
+      "UPDATE users SET plan = 'trial', trial_expires_at_ms = ?1 WHERE id = ?2",
+      params![next, id.trim()],
+    );
+    Ok(())
+  })
+}
+
+async fn admin_revoke_user_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(id): Path<String>,
+) -> Response {
+  // Note: the first user of a first_only server stays exempt regardless;
+  // the returned user object carries exempt=true so the admin can see it.
+  admin_update_user(&state, &headers, id.trim(), |conn, _| {
+    let _ = conn.execute(
+      "UPDATE users SET plan = 'trial', trial_expires_at_ms = ?1, paid_at_ms = NULL WHERE id = ?2",
+      params![now_ms() as i64, id.trim()],
+    );
+    Ok(())
+  })
+}
+
+async fn admin_list_orders_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Query(query): Query<AdminListQuery>,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let limit = query.limit.unwrap_or(200).clamp(1, 2000);
+  let status = query.status.unwrap_or_default().trim().to_ascii_lowercase();
+  let sql = if status.is_empty() {
+    format!("{ORDER_SELECT} ORDER BY o.created_at_ms DESC LIMIT ?1")
+  } else {
+    format!("{ORDER_SELECT} WHERE o.status = ?2 ORDER BY o.created_at_ms DESC LIMIT ?1")
+  };
+  let mut stmt = match conn.prepare(&sql) {
+    Ok(s) => s,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
+  };
+  let rows = if status.is_empty() {
+    stmt.query_map(params![limit], order_from_row)
+  } else {
+    stmt.query_map(params![limit, status], order_from_row)
+  };
+  let orders: Vec<Value> = match rows {
+    Ok(mapped) => mapped.flatten().map(|o| order_json(&o)).collect(),
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
+  };
+  Json(json!({ "orders": orders, "total": orders.len() })).into_response()
+}
+
+async fn admin_mark_paid_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(id): Path<String>,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let mut conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let order: Option<OrderRow> = conn
+    .query_row(
+      &format!("{ORDER_SELECT} WHERE o.id = ?1 OR o.out_trade_no = ?1"),
+      params![id.trim()],
+      order_from_row,
+    )
+    .optional()
+    .ok()
+    .flatten();
+  let Some(order) = order else {
+    return json_error(StatusCode::NOT_FOUND, "order_not_found", "订单不存在");
+  };
+  let already_paid = order.status == "paid";
+  match activate_order(&mut conn, &order.id, None, Some("manual_admin_mark_paid")) {
+    Ok(_) => {
+      let refreshed: Option<OrderRow> = conn
+        .query_row(
+          &format!("{ORDER_SELECT} WHERE o.id = ?1"),
+          params![order.id],
+          order_from_row,
+        )
+        .optional()
+        .ok()
+        .flatten();
+      let mut body = json!({ "ok": true, "alreadyPaid": already_paid });
+      if let Some(refreshed) = refreshed {
+        body["order"] = order_json(&refreshed);
+      }
+      if let Some(user) = load_admin_user(&state, &conn, &order.user_id) {
+        body["user"] = user;
+      }
+      Json(body).into_response()
+    }
+    Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "补单激活失败"),
+  }
+}
+
+const ADMIN_HTML: &str = r##"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>智能组织引擎 · 管理后台</title>
+<style>
+  :root{color-scheme:dark}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b0e14;color:#e6e9f0}
+  header{display:flex;align-items:center;gap:12px;padding:16px 20px;border-bottom:1px solid #1e2533}
+  header h1{font-size:17px;margin:0;font-weight:600}
+  header .sp{flex:1}
+  main{max-width:1080px;margin:0 auto;padding:20px}
+  .card{background:#121722;border:1px solid #1e2533;border-radius:12px;padding:18px;margin-bottom:18px}
+  .card h2{font-size:15px;margin:0 0 14px}
+  label{display:block;font-size:13px;color:#9aa3b2;margin:10px 0 5px}
+  input[type=text],input[type=password],input[type=number]{width:100%;background:#0b0e14;border:1px solid #2a3347;border-radius:8px;color:#e6e9f0;padding:9px 11px;font-size:14px}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:640px){.row{grid-template-columns:1fr}}
+  button{background:#2f6fed;border:0;color:#fff;border-radius:8px;padding:8px 14px;font-size:13px;cursor:pointer}
+  button.ghost{background:#1c2434;color:#c7cedb}
+  button.danger{background:#5a2430;color:#ffb3bc}
+  button:hover{filter:brightness(1.12)}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:8px 6px;border-bottom:1px solid #1e2533;vertical-align:top}
+  th{color:#9aa3b2;font-weight:500}
+  .tag{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;background:#1c2434;color:#c7cedb}
+  .tag.buyout{background:#14351f;color:#7ee2a0}.tag.trial{background:#17304f;color:#8ec1ff}
+  .tag.trial_expired,.tag.disabled{background:#4a1f28;color:#ffb3bc}.tag.paid{background:#14351f;color:#7ee2a0}
+  .actions{display:flex;gap:6px;flex-wrap:wrap}
+  .actions button{padding:5px 9px;font-size:12px}
+  .hint{color:#7c8698;font-size:12px;margin-top:6px;line-height:1.6}
+  .method{display:grid;grid-template-columns:130px 1fr;gap:12px;align-items:center;margin:8px 0}
+  .method label{margin:0;color:#e6e9f0;font-size:14px;display:flex;gap:8px;align-items:center}
+  #msg{min-height:20px;font-size:13px;color:#8ec1ff;margin:4px 0 12px}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<header><h1>智能组织引擎 · 管理后台</h1><div class="sp"></div>
+<button class="ghost hidden" id="logoutBtn" onclick="logout()">退出</button></header>
+<main>
+  <div id="loginCard" class="card">
+    <h2>管理员登录</h2>
+    <label>管理员令牌（ADMIN_TOKEN）</label>
+    <input type="password" id="tokenInput" autocomplete="current-password" placeholder="输入令牌">
+    <div style="margin-top:14px"><button onclick="login()">登录</button></div>
+    <p class="hint">令牌仅保存在本页 sessionStorage，请求以 Bearer 方式发送。</p>
+  </div>
+  <div id="panel" class="hidden">
+    <div id="msg"></div>
+    <section class="card">
+      <h2>商用设置</h2>
+      <div class="row">
+        <div><label>试用天数（新注册）</label><input type="number" id="trialDays" min="0" max="3650" step="1"></div>
+        <div><label>买断价格（元）</label><input type="number" id="priceYuan" min="0.01" step="0.01"></div>
+      </div>
+      <label>易支付接口地址（epay_api_url，如 https://pay.example.com）</label>
+      <input type="text" id="epayApiUrl" placeholder="https://...">
+      <div class="row">
+        <div><label>商户 ID（epay_pid）</label><input type="text" id="epayPid"></div>
+        <div><label>商户密钥（epay_key，留空不修改）</label><input type="password" id="epayKey" placeholder=""></div>
+      </div>
+      <label>支付方式（勾选启用；type 为易支付通道类型，数字人民币/USDT 按商户后台实际值填写）</label>
+      <div id="methods"></div>
+      <div style="margin-top:14px;display:flex;gap:10px">
+        <button onclick="saveSettings()">保存设置</button>
+        <button class="ghost" onclick="loadAll()">刷新</button>
+      </div>
+      <p class="hint" id="payState"></p>
+    </section>
+    <section class="card">
+      <h2>用户</h2>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>用户名</th><th>权益</th><th>试用到期</th><th>买断时间</th><th>设备</th><th>注册</th><th>操作</th></tr></thead>
+        <tbody id="usersBody"></tbody>
+      </table></div>
+    </section>
+    <section class="card">
+      <h2>订单</h2>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>订单号</th><th>用户</th><th>金额</th><th>方式</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="ordersBody"></tbody>
+      </table></div>
+    </section>
+  </div>
+</main>
+<script>
+const METHODS=[["wxpay","微信支付"],["alipay","支付宝"],["ecny","数字人民币"],["usdt","USDT"]];
+let token=sessionStorage.getItem("adminToken")||"";
+const $=id=>document.getElementById(id);
+function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function fmt(ts){return ts?new Date(ts).toLocaleString("zh-CN",{hour12:false}):"—"}
+function msg(t){$("msg").textContent=t||""}
+async function api(path,opts){
+  opts=opts||{};opts.headers=Object.assign({"Authorization":"Bearer "+token,"Content-Type":"application/json"},opts.headers||{});
+  const r=await fetch(path,opts);const data=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(data.message||data.error||("HTTP "+r.status));
+  return data;
+}
+async function login(){
+  token=$("tokenInput").value.trim();if(!token)return;
+  try{await api("/v1/admin/settings");sessionStorage.setItem("adminToken",token);show();loadAll();}
+  catch(e){alert("登录失败："+e.message)}
+}
+function logout(){token="";sessionStorage.removeItem("adminToken");location.reload()}
+function show(){$("loginCard").classList.add("hidden");$("panel").classList.remove("hidden");$("logoutBtn").classList.remove("hidden")}
+async function loadAll(){try{await Promise.all([loadSettings(),loadUsers(),loadOrders()]);msg("已刷新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false}))}catch(e){msg("加载失败："+e.message)}}
+async function loadSettings(){
+  const s=await api("/v1/admin/settings");
+  $("trialDays").value=s.trialDays;$("priceYuan").value=(s.priceCents/100).toFixed(2);
+  $("epayApiUrl").value=s.epayApiUrl||"";$("epayPid").value=s.epayPid||"";
+  $("epayKey").value="";$("epayKey").placeholder=s.epayKeySet?"已设置（********），留空不修改":"尚未设置";
+  $("methods").innerHTML=METHODS.map(([m,label])=>{
+    const cfg=(s.payMethods||{})[m]||{};
+    return '<div class="method"><label><input type="checkbox" id="m_'+m+'_enabled" '+(cfg.enabled?"checked":"")+'> '+label+'</label>'+
+      '<input type="text" id="m_'+m+'_type" placeholder="type，如 '+m+'" value="'+esc(cfg.type||"")+'"></div>';
+  }).join("");
+  $("payState").textContent=s.epayConfigured?"易支付已配置完整。":"易支付尚未配置完整（接口地址/商户ID/密钥缺一不可），用户暂不能下单。";
+}
+async function saveSettings(){
+  const payMethods={};
+  for(const [m] of METHODS)payMethods[m]={enabled:$("m_"+m+"_enabled").checked,type:$("m_"+m+"_type").value.trim()};
+  const body={trialDays:parseInt($("trialDays").value,10),priceCents:Math.round(parseFloat($("priceYuan").value)*100),
+    epayApiUrl:$("epayApiUrl").value.trim(),epayPid:$("epayPid").value.trim(),payMethods};
+  const key=$("epayKey").value.trim();if(key)body.epayKey=key;
+  try{await api("/v1/admin/settings",{method:"PUT",body:JSON.stringify(body)});msg("设置已保存");loadSettings();}
+  catch(e){msg("保存失败："+e.message)}
+}
+const STATUS_LABEL={buyout:"买断",trial:"试用中",trial_expired:"试用到期",disabled:"已禁用"};
+async function loadUsers(){
+  const d=await api("/v1/admin/users?limit=500");
+  $("usersBody").innerHTML=(d.users||[]).map(u=>{
+    const st=u.entitlementStatus||u.plan;
+    return "<tr><td>"+esc(u.username)+(u.exempt?' <span class="tag">首用户豁免</span>':"")+"</td>"+
+      '<td><span class="tag '+esc(st)+'">'+esc(STATUS_LABEL[st]||st)+"</span></td>"+
+      "<td>"+fmt(u.trialExpiresAt)+"</td><td>"+fmt(u.paidAt)+"</td><td>"+esc(u.deviceCount)+"</td><td>"+fmt(u.createdAtMs)+"</td>"+
+      '<td><div class="actions">'+
+      '<button class="ghost" onclick="userAction(\''+u.userId+'\',\'grant-buyout\')">开通买断</button>'+
+      '<button class="ghost" onclick="extendTrial(\''+u.userId+'\')">延长试用</button>'+
+      '<button class="ghost" onclick="userAction(\''+u.userId+'\',\'revoke\')">撤销权益</button>'+
+      (u.disabled
+        ?'<button class="ghost" onclick="userAction(\''+u.userId+'\',\'enable\')">启用</button>'
+        :'<button class="danger" onclick="userAction(\''+u.userId+'\',\'disable\')">禁用</button>')+
+      "</div></td></tr>";
+  }).join("")||'<tr><td colspan="7">暂无用户</td></tr>';
+}
+async function userAction(id,action){
+  if(action==="revoke"&&!confirm("撤销该用户买断权益并置为试用到期？"))return;
+  if(action==="disable"&&!confirm("禁用该用户？其现有令牌将立即失效。"))return;
+  try{await api("/v1/admin/users/"+id+"/"+action,{method:"POST",body:"{}"});msg("操作成功");loadUsers();}
+  catch(e){msg("操作失败："+e.message)}
+}
+async function extendTrial(id){
+  const v=prompt("延长试用天数（可为负数）","7");if(v===null)return;
+  const days=parseInt(v,10);if(!days){msg("天数无效");return}
+  try{await api("/v1/admin/users/"+id+"/extend-trial",{method:"POST",body:JSON.stringify({days})});msg("已延长试用");loadUsers();}
+  catch(e){msg("操作失败："+e.message)}
+}
+async function loadOrders(){
+  const d=await api("/v1/admin/orders?limit=200");
+  $("ordersBody").innerHTML=(d.orders||[]).map(o=>
+    "<tr><td>"+esc(o.outTradeNo)+"</td><td>"+esc(o.username||"")+"</td><td>¥"+esc(o.money)+"</td>"+
+    "<td>"+esc(o.methodLabel||o.method)+"</td>"+
+    '<td><span class="tag '+esc(o.status)+'">'+(o.status==="paid"?"已支付":"待支付")+"</span></td>"+
+    "<td>"+fmt(o.createdAtMs)+"</td>"+
+    '<td><div class="actions">'+(o.status==="paid"?"":'<button class="ghost" onclick="markPaid(\''+o.orderId+'\')">手动补单</button>')+"</div></td></tr>"
+  ).join("")||'<tr><td colspan="7">暂无订单</td></tr>';
+}
+async function markPaid(id){
+  if(!confirm("确认手动补单并为该用户开通买断？"))return;
+  try{await api("/v1/admin/orders/"+id+"/mark-paid",{method:"POST",body:"{}"});msg("补单成功");loadAll();}
+  catch(e){msg("补单失败："+e.message)}
+}
+if(token){api("/v1/admin/settings").then(()=>{show();loadAll()}).catch(()=>{token="";sessionStorage.removeItem("adminToken")})}
+</script>
+</body>
+</html>
+"##;
+
+#[cfg(test)]
+mod commerce_unit_tests {
+  use super::*;
+
+  #[test]
+  fn md5_known_vectors() {
+    assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+    assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+    assert_eq!(
+      md5_hex(b"The quick brown fox jumps over the lazy dog"),
+      "9e107d9d372bb6826bd81d3542a419d6"
+    );
+    // Multi-block input.
+    assert_eq!(
+      md5_hex(&vec![b'a'; 1000]),
+      "cabe45dcc9ae5b66ba86600cca6b8ba8"
+    );
+  }
+
+  #[test]
+  fn epay_sign_matches_reference() {
+    // Reference computed independently (python hashlib) for the generic
+    // epay rule: sorted k=v joined by &, key appended, MD5 lowercase.
+    let params: Vec<(String, String)> = [
+      ("pid", "1001"),
+      ("type", "wxpay"),
+      ("out_trade_no", "SO123"),
+      ("notify_url", "https://ai.opcgrow.org/v1/pay/notify"),
+      ("return_url", "https://ai.opcgrow.org/v1/pay/return"),
+      ("name", "智能组织引擎买断版"),
+      ("money", "99.00"),
+      ("sign_type", "MD5"),
+      ("empty", ""),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    assert_eq!(
+      epay_sign(&params, "testkey123"),
+      "3d9f10749e2b172d5296d4079f6c6e83"
+    );
+    let mut signed = params.clone();
+    signed.push((
+      "sign".to_string(),
+      "3d9f10749e2b172d5296d4079f6c6e83".to_string(),
+    ));
+    assert!(epay_verify(&signed, "testkey123"));
+    assert!(!epay_verify(&signed, "wrong-key"));
+  }
+
+  #[test]
+  fn money_parse_and_format() {
+    assert_eq!(format_money(9900), "99.00");
+    assert_eq!(format_money(5), "0.05");
+    assert_eq!(parse_money_to_cents("99.00"), Some(9900));
+    assert_eq!(parse_money_to_cents("99"), Some(9900));
+    assert_eq!(parse_money_to_cents("99.5"), Some(9950));
+    assert_eq!(parse_money_to_cents("0.01"), Some(1));
+    assert_eq!(parse_money_to_cents("99.005"), None);
+    assert_eq!(parse_money_to_cents("-1.00"), None);
+    assert_eq!(parse_money_to_cents("abc"), None);
+    assert_eq!(parse_money_to_cents(""), None);
+  }
+
+  #[test]
+  fn url_codec_roundtrip() {
+    let raw = "智能组织引擎 buyout&=?";
+    assert_eq!(url_decode(&url_encode(raw)), raw);
+    assert_eq!(url_decode("a+b%20c"), "a b c");
+    let params = parse_form_params("pid=1001&name=%E4%B8%AD%E6%96%87&empty=");
+    assert_eq!(param_get(&params, "pid"), Some("1001"));
+    assert_eq!(param_get(&params, "name"), Some("中文"));
+  }
 }
