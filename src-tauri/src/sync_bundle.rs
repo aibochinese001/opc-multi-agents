@@ -117,6 +117,10 @@ pub struct SyncBundlePayload {
   pub dot_oauth_credentials: BTreeMap<String, crate::protocol_dot::DotOAuthCredentials>,
   #[serde(default)]
   pub group_chats: Vec<GroupChatRecord>,
+  /// Group-chat deletion tombstones. `serde(default)` keeps old bundles
+  /// (written before tombstones existed) importable.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub deleted_group_chats: Vec<crate::storage::GroupChatTombstone>,
   #[serde(default)]
   pub external_agents: Vec<ExternalAgentRecord>,
   #[serde(default)]
@@ -2500,6 +2504,7 @@ mod tests {
       account_cookies: cookies,
       dot_oauth_credentials: BTreeMap::new(),
       group_chats: Vec::new(),
+      deleted_group_chats: Vec::new(),
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       custom_providers: Vec::new(),

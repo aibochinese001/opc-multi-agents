@@ -47,6 +47,7 @@ impl SessionManager {
     let (
       accounts,
       group_chats,
+      deleted_group_chats,
       external_agents,
       cue_direct_chats,
       custom_providers,
@@ -221,6 +222,7 @@ impl SessionManager {
       (
         accounts,
         group_chats,
+        locked.store.deleted_group_chats.clone(),
         locked.store.external_agents.clone(),
         cue_direct_chats,
         locked.store.custom_providers.clone(),
@@ -344,6 +346,7 @@ impl SessionManager {
       account_cookies,
       dot_oauth_credentials,
       group_chats,
+      deleted_group_chats,
       external_agents,
       cue_direct_chats,
       custom_providers,
@@ -356,13 +359,59 @@ impl SessionManager {
     Ok((payload, cookie_account_count))
   }
 
+  /// Terminal replies outrank in-flight ones when the same message id is
+  /// merged from two devices: a completed reply must repair a copy that is
+  /// still Streaming/Error on another device, and a stale in-flight copy
+  /// must never downgrade a finished one.
+  fn message_status_rank(status: GroupReplyStatus) -> u8 {
+    match status {
+      GroupReplyStatus::Done => 3,
+      GroupReplyStatus::NeedsAuth | GroupReplyStatus::Error => 2,
+      GroupReplyStatus::WaitingApproval => 1,
+      GroupReplyStatus::Queued
+      | GroupReplyStatus::Sending
+      | GroupReplyStatus::Streaming => 0,
+    }
+  }
+
   fn merge_chat_messages(local: &mut Vec<GroupChatMessage>, incoming: Vec<GroupChatMessage>) {
     let mut positions: HashMap<_, _> = local.iter().enumerate()
       .map(|(index, message)| (message.id.clone(), index)).collect();
     let previous = local.len();
     for message in incoming {
       if let Some(&index) = positions.get(&message.id) {
-        Self::merge_message_media_sync_blobs(&mut local[index], &message);
+        let local_rank = Self::message_status_rank(local[index].status);
+        let incoming_rank = Self::message_status_rank(message.status);
+        let replace = incoming_rank > local_rank
+          || (incoming_rank == local_rank
+            && message.content.len() > local[index].content.len())
+          || (local[index].content.trim().is_empty()
+            && !message.content.trim().is_empty()
+            && incoming_rank >= 2);
+        if replace {
+          // Content/status come from the winning copy; media blobs from
+          // both sides are preserved.
+          let mut winner = message;
+          let loser_media = GroupChatMessage {
+            media: local[index].media.clone(),
+            ..winner.clone()
+          };
+          Self::merge_message_media_sync_blobs(&mut winner, &loser_media);
+          for media in &local[index].media {
+            let already_present = winner.media.iter().any(|m| {
+              m.url == media.url
+                && m.name == media.name
+                && m.kind == media.kind
+                && m.local_path == media.local_path
+            });
+            if !already_present {
+              winner.media.push(media.clone());
+            }
+          }
+          local[index] = winner;
+        } else {
+          Self::merge_message_media_sync_blobs(&mut local[index], &message);
+        }
       } else {
         positions.insert(message.id.clone(), local.len());
         local.push(message);
@@ -371,6 +420,73 @@ impl SessionManager {
     if local.len() != previous {
       local.sort_by_key(|message| message.created_at_ms);
     }
+  }
+
+  const MAX_GROUP_TOMBSTONES: usize = 500;
+
+  pub(super) fn record_group_tombstone(
+    tombstones: &mut Vec<crate::storage::GroupChatTombstone>,
+    group_id: &str,
+    deleted_at_ms: u64,
+  ) {
+    if let Some(existing) = tombstones.iter_mut().find(|t| t.id == group_id) {
+      existing.deleted_at_ms = existing.deleted_at_ms.max(deleted_at_ms);
+    } else {
+      tombstones.push(crate::storage::GroupChatTombstone {
+        id: group_id.to_string(),
+        deleted_at_ms,
+      });
+    }
+    Self::prune_group_tombstones(tombstones);
+  }
+
+  fn prune_group_tombstones(tombstones: &mut Vec<crate::storage::GroupChatTombstone>) {
+    if tombstones.len() > Self::MAX_GROUP_TOMBSTONES {
+      tombstones.sort_by_key(|t| t.deleted_at_ms);
+      let excess = tombstones.len() - Self::MAX_GROUP_TOMBSTONES;
+      tombstones.drain(..excess);
+    }
+  }
+
+  fn merge_group_tombstones(
+    local: &mut Vec<crate::storage::GroupChatTombstone>,
+    incoming: Vec<crate::storage::GroupChatTombstone>,
+  ) {
+    for tombstone in incoming {
+      if tombstone.id.trim().is_empty() {
+        continue;
+      }
+      Self::record_group_tombstone(local, &tombstone.id, tombstone.deleted_at_ms);
+    }
+  }
+
+  /// Returns true when a tombstone blocks this group copy (deleted at or
+  /// after the copy was created). A copy created after the deletion is a
+  /// recreation: the tombstone is cleared and the group is accepted.
+  fn group_blocked_by_tombstone(
+    tombstones: &mut Vec<crate::storage::GroupChatTombstone>,
+    group_id: &str,
+    group_created_at_ms: u64,
+  ) -> bool {
+    let Some(pos) = tombstones.iter().position(|t| t.id == group_id) else {
+      return false;
+    };
+    if tombstones[pos].deleted_at_ms >= group_created_at_ms {
+      true
+    } else {
+      tombstones.remove(pos);
+      false
+    }
+  }
+
+  /// True only for the explicit "remote has no backup yet" errors from the
+  /// download paths. Anything else (network, auth, corrupt/empty body,
+  /// missing Gist) must be treated as a failed download, never as empty.
+  fn is_remote_sync_absent_error(err: &str) -> bool {
+    err.contains("尚无备份")
+      || err.contains("尚无云端快照")
+      || err.contains("尚无文件")
+      || err.contains("尚未绑定 GitHub Gist ID")
   }
 
   fn merge_chat_topic(chat: &mut CueDirectChatRecord, topic: DirectChatTopic) {
@@ -956,6 +1072,36 @@ impl SessionManager {
         }
       }
 
+      // Deletion tombstones first: they remove local copies deleted on
+      // another device and block older incoming copies below. A local
+      // group created after its tombstone is a recreation and clears it.
+      Self::merge_group_tombstones(
+        &mut locked.store.deleted_group_chats,
+        payload.deleted_group_chats,
+      );
+      {
+        let mut recreated_ids: Vec<String> = Vec::new();
+        let tombstones_snapshot = locked.store.deleted_group_chats.clone();
+        locked.store.group_chats.retain(|g| {
+          match tombstones_snapshot.iter().find(|t| t.id == g.id) {
+            Some(t) if t.deleted_at_ms >= g.created_at_ms => false,
+            Some(_) => {
+              recreated_ids.push(g.id.clone());
+              true
+            }
+            None => true,
+          }
+        });
+        for id in recreated_ids {
+          locked.store.deleted_group_chats.retain(|t| t.id != id);
+        }
+        if let Some(active) = locked.active_group_id.clone() {
+          if !locked.store.group_chats.iter().any(|g| g.id == active) {
+            locked.active_group_id = locked.store.group_chats.first().map(|g| g.id.clone());
+          }
+        }
+      }
+
       let mut incoming_group_order: HashMap<String, usize> = HashMap::new();
       for (idx, grp) in payload.group_chats.iter().enumerate() {
         let gid = grp.id.trim();
@@ -966,6 +1112,13 @@ impl SessionManager {
 
       for mut grp in payload.group_chats {
         if grp.id.trim().is_empty() || grp.name.trim().is_empty() {
+          continue;
+        }
+        if Self::group_blocked_by_tombstone(
+          &mut locked.store.deleted_group_chats,
+          &grp.id,
+          grp.created_at_ms,
+        ) {
           continue;
         }
         let accs_snapshot = locked.store.accounts.clone();
@@ -2596,17 +2749,43 @@ impl SessionManager {
 
     let _guard = self.webdav_sync_lock.lock().await;
     let mut remote_ts_seen = cfg.last_remote_exported_at_ms;
-    // 先检查云端是否有更新版本，若有则先按时间戳增量合并防覆盖
-    if crate::sync_bundle::validate_cloud_sync_request_config(&req_cfg, true).is_ok() {
-      if let Ok(encrypted_remote) =
-        crate::sync_bundle::download_cloud_sync_bundle(app, &req_cfg).await
-      {
-        if !encrypted_remote.trim().is_empty() {
-          match crate::sync_bundle::decrypt_sync_bundle(&encrypted_remote, &cfg.sync_passphrase) {
+    // Pre-merge guard: before overwriting the remote bundle, pull and merge
+    // any newer remote state. ANY failure here (download, decrypt, merge)
+    // aborts this upload — pushing the local bundle anyway would silently
+    // destroy changes that only exist on the remote. The only exception is
+    // an explicitly absent remote backup (first upload) or an unbound Gist
+    // (upload creates it).
+    let premerge_download = match crate::sync_bundle::validate_cloud_sync_request_config(
+      &req_cfg,
+      true,
+    ) {
+      Ok(()) => Some(
+        crate::sync_bundle::download_cloud_sync_bundle(app, &req_cfg).await,
+      ),
+      Err(err) if Self::is_remote_sync_absent_error(&err) => None,
+      Err(err) => {
+        let msg = format!("自动同步已暂停（云端配置不可用，防覆盖）：{err}");
+        {
+          let mut locked = self.inner.lock().await;
+          locked.notice = Some(msg.clone());
+        }
+        self
+          .update_webdav_sync_meta(app, None, Some(remote_ts_seen), msg, None)
+          .await;
+        return;
+      }
+    };
+    if let Some(download_result) = premerge_download {
+      match download_result {
+        Ok(encrypted_remote) if !encrypted_remote.trim().is_empty() => {
+          match crate::sync_bundle::decrypt_sync_bundle(
+            &encrypted_remote,
+            &cfg.sync_passphrase,
+          ) {
             Ok(remote_payload) => {
               if remote_payload.exported_at_ms > remote_ts_seen {
                 remote_ts_seen = remote_payload.exported_at_ms;
-                if self
+                match self
                   .apply_sync_bundle(
                     app,
                     remote_payload,
@@ -2614,18 +2793,39 @@ impl SessionManager {
                     cfg.auto_include_full_config,
                   )
                   .await
-                  .is_ok()
                 {
-                  let mut locked = self.inner.lock().await;
-                  locked.notice = None;
+                  Ok(_) => {
+                    let mut locked = self.inner.lock().await;
+                    locked.notice = None;
+                  }
+                  Err(err) => {
+                    let msg =
+                      format!("自动同步已暂停（合并云端备份失败，防覆盖）：{err}");
+                    {
+                      let mut locked = self.inner.lock().await;
+                      locked.notice = Some(msg.clone());
+                    }
+                    self
+                      .update_webdav_sync_meta(
+                        app,
+                        None,
+                        Some(remote_ts_seen),
+                        msg,
+                        None,
+                      )
+                      .await;
+                    return;
+                  }
                 }
               }
             }
             Err(dec_err) => {
+              let msg =
+                format!("云端备份解密失败，已暂停自动上传防覆盖：{dec_err}");
               let snap = {
                 let mut locked = self.inner.lock().await;
-                locked.store.settings.webdav.last_sync_status =
-                  format!("云端备份解密失败，已暂停自动上传防覆盖：{dec_err}");
+                locked.notice = Some(msg.clone());
+                locked.store.settings.webdav.last_sync_status = msg;
                 let _ = locked.persist_metadata();
                 Self::snapshot_from_locked(&locked)
               };
@@ -2633,6 +2833,33 @@ impl SessionManager {
               return;
             }
           }
+        }
+        Ok(_) => {
+          // Remote answered but the body is empty: unknown state, do not
+          // treat it as "no backup" and overwrite blindly.
+          let msg = "自动同步已暂停（云端备份内容为空，防覆盖）".to_string();
+          {
+            let mut locked = self.inner.lock().await;
+            locked.notice = Some(msg.clone());
+          }
+          self
+            .update_webdav_sync_meta(app, None, Some(remote_ts_seen), msg, None)
+            .await;
+          return;
+        }
+        Err(err) if Self::is_remote_sync_absent_error(&err) => {
+          // Explicitly no remote backup yet: first upload may proceed.
+        }
+        Err(err) => {
+          let msg = format!("自动同步已暂停（拉取云端备份失败，防覆盖）：{err}");
+          {
+            let mut locked = self.inner.lock().await;
+            locked.notice = Some(msg.clone());
+          }
+          self
+            .update_webdav_sync_meta(app, None, Some(remote_ts_seen), msg, None)
+            .await;
+          return;
         }
       }
     }
@@ -3071,35 +3298,45 @@ impl SessionManager {
     };
     let remote_ctrl_allowed = crate::extensions::is_remote_control_sync_allowed(&sync_url);
 
+    // Process strictly in seq order and stop at the first undecodable or
+    // kind-mismatched event: the cursor only advances over events that were
+    // actually applied (or our own), so a bad event is retried next pull
+    // instead of being silently skipped forever. Events after the failure
+    // are not applied either, keeping application order intact.
+    let mut envelopes = envelopes;
+    envelopes.sort_by_key(|env| env.seq);
     let mut max_seq = 0u64;
-    let mut non_local_count = 0usize;
     let mut decoded: Vec<crate::self_hosted_sync::SyncEventPayload> = Vec::new();
-    let mut first_decrypt_err: Option<String> = None;
+    let mut first_failure: Option<(u64, String)> = None;
 
     for env in envelopes {
-      max_seq = max_seq.max(env.seq);
+      if first_failure.is_some() {
+        break;
+      }
       if !local_device_id.is_empty() && env.device_id == local_device_id {
+        max_seq = max_seq.max(env.seq);
         continue;
       }
-      non_local_count += 1;
       match crate::self_hosted_sync::decrypt_event_payload(&env.ciphertext, &passphrase) {
         Ok(payload) => {
           if !env.kind.trim().eq_ignore_ascii_case(payload.expected_kind()) {
-            continue;
+            first_failure = Some((
+              env.seq,
+              format!(
+                "同步事件类型不匹配（信封 {} / 内容 {}）",
+                env.kind.trim(),
+                payload.expected_kind()
+              ),
+            ));
+            break;
           }
           decoded.push(payload);
+          max_seq = max_seq.max(env.seq);
         }
         Err(err) => {
-          if first_decrypt_err.is_none() {
-            first_decrypt_err = Some(err);
-          }
+          first_failure = Some((env.seq, err));
+          break;
         }
-      }
-    }
-
-    if non_local_count > 0 && decoded.is_empty() {
-      if let Some(err) = first_decrypt_err {
-        return Err(err);
       }
     }
 
@@ -3145,6 +3382,13 @@ impl SessionManager {
         match event {
           crate::self_hosted_sync::SyncEventPayload::GroupUpsert { mut group } => {
             if group.id.trim().is_empty() || group.name.trim().is_empty() {
+              continue;
+            }
+            if Self::group_blocked_by_tombstone(
+              &mut locked.store.deleted_group_chats,
+              &group.id,
+              group.created_at_ms,
+            ) {
               continue;
             }
             if let Some(existing) = locked
@@ -3219,10 +3463,16 @@ impl SessionManager {
                 .find(|m| m.id == message.id)
               {
                 let media_merged = Self::merge_message_media_sync_blobs(existing_msg, &message);
-                let should_update = (message.status == GroupReplyStatus::Done
-                  && existing_msg.status != GroupReplyStatus::Done)
-                  || message.content.len() > existing_msg.content.len()
-                  || (existing_msg.media.is_empty() && !message.media.is_empty());
+                let incoming_rank = Self::message_status_rank(message.status);
+                let existing_rank = Self::message_status_rank(existing_msg.status);
+                let should_update = incoming_rank > existing_rank
+                  || (incoming_rank == existing_rank
+                    && message.content.len() > existing_msg.content.len())
+                  || (existing_msg.content.trim().is_empty()
+                    && !message.content.trim().is_empty()
+                    && incoming_rank >= 2)
+                  || (existing_msg.media.is_empty() && !message.media.is_empty()
+                    && incoming_rank >= existing_rank);
                 if should_update {
                   *existing_msg = message;
                   changed = true;
@@ -3236,11 +3486,36 @@ impl SessionManager {
               }
             }
           }
-          crate::self_hosted_sync::SyncEventPayload::GroupDelete { group_id, .. } => {
-            let before = locked.store.group_chats.len();
-            locked.store.group_chats.retain(|g| g.id != group_id);
-            if locked.store.group_chats.len() != before {
-              if locked.active_group_id.as_deref() == Some(group_id.as_str()) {
+          crate::self_hosted_sync::SyncEventPayload::GroupDelete {
+            group_id,
+            deleted_at_ms,
+          } => {
+            // Record the tombstone even if the group is already gone
+            // locally, so a later snapshot bundle cannot resurrect it.
+            // A local copy created after the deletion is a recreation and
+            // is kept (and clears the tombstone via the check below).
+            let recreated = locked
+              .store
+              .group_chats
+              .iter()
+              .find(|g| g.id == group_id)
+              .is_some_and(|g| g.created_at_ms > deleted_at_ms);
+            if recreated {
+              locked
+                .store
+                .deleted_group_chats
+                .retain(|t| t.id != group_id);
+            } else {
+              Self::record_group_tombstone(
+                &mut locked.store.deleted_group_chats,
+                &group_id,
+                deleted_at_ms,
+              );
+              let before = locked.store.group_chats.len();
+              locked.store.group_chats.retain(|g| g.id != group_id);
+              if locked.store.group_chats.len() != before
+                && locked.active_group_id.as_deref() == Some(group_id.as_str())
+              {
                 locked.active_group_id =
                   locked.store.group_chats.first().map(|g| g.id.clone());
               }
@@ -3781,7 +4056,14 @@ impl SessionManager {
       if cursor_advanced {
         locked.store.settings.webdav.sync_events_cursor = max_seq;
       }
-      if changed || cursor_advanced {
+      if let Some((failed_seq, err)) = &first_failure {
+        let msg = format!(
+          "同步事件在 seq {failed_seq} 处失败，已暂停推进游标，下次同步将重试：{err}"
+        );
+        locked.notice = Some(msg.clone());
+        locked.store.settings.webdav.last_sync_status = msg;
+      }
+      if changed || cursor_advanced || first_failure.is_some() {
         let saved = if changed { locked.persist() } else { locked.persist_metadata() };
         if let Err(error) = saved {
           locked.store.settings.webdav.sync_events_cursor = prev_cursor;
@@ -3792,7 +4074,7 @@ impl SessionManager {
         self.self_hosted_rt.advance_seq(max_seq);
       }
       locked.self_hosted_sync_status = self.self_hosted_rt.status();
-      if changed {
+      if changed || first_failure.is_some() {
         Some(Self::snapshot_from_locked(&locked))
       } else {
         None
@@ -3882,6 +4164,11 @@ impl SessionManager {
           call,
         );
       }
+    }
+    if let Some((failed_seq, err)) = first_failure {
+      return Err(format!(
+        "同步事件在 seq {failed_seq} 处失败，已暂停推进游标，下次同步将重试：{err}"
+      ));
     }
     Ok(applied_count)
   }
@@ -4422,5 +4709,129 @@ impl SessionManager {
     };
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+}
+
+#[cfg(test)]
+mod sync_safety_tests {
+  use super::*;
+
+  fn msg(id: &str, status: GroupReplyStatus, content: &str) -> GroupChatMessage {
+    GroupChatMessage {
+      id: id.to_string(),
+      role: "assistant".to_string(),
+      sender: None,
+      sender_name: String::new(),
+      content: content.to_string(),
+      created_at_ms: 1000,
+      status,
+      targets: Vec::new(),
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+      note_actions: Vec::new(),
+      reply_to_id: None,
+      task: None,
+    }
+  }
+
+  #[test]
+  fn merge_messages_terminal_state_wins() {
+    let mut local = vec![msg("m1", GroupReplyStatus::Streaming, "partial")];
+    SessionManager::merge_chat_messages(
+      &mut local,
+      vec![msg("m1", GroupReplyStatus::Done, "final answer")],
+    );
+    assert_eq!(local[0].status, GroupReplyStatus::Done);
+    assert_eq!(local[0].content, "final answer");
+
+    let mut local = vec![msg("m1", GroupReplyStatus::Done, "final")];
+    SessionManager::merge_chat_messages(
+      &mut local,
+      vec![msg(
+        "m1",
+        GroupReplyStatus::Streaming,
+        "a much longer stale partial stream",
+      )],
+    );
+    assert_eq!(local[0].status, GroupReplyStatus::Done);
+    assert_eq!(local[0].content, "final");
+
+    let mut local = vec![msg("m1", GroupReplyStatus::Error, "")];
+    SessionManager::merge_chat_messages(
+      &mut local,
+      vec![msg("m1", GroupReplyStatus::Done, "recovered")],
+    );
+    assert_eq!(local[0].status, GroupReplyStatus::Done);
+    let mut local = vec![msg("m1", GroupReplyStatus::Streaming, "x")];
+    SessionManager::merge_chat_messages(
+      &mut local,
+      vec![msg("m1", GroupReplyStatus::NeedsAuth, "")],
+    );
+    assert_eq!(local[0].status, GroupReplyStatus::NeedsAuth);
+  }
+
+  #[test]
+  fn group_tombstone_blocks_old_copy_but_not_recreation() {
+    let mut tombstones = Vec::new();
+    SessionManager::record_group_tombstone(&mut tombstones, "g1", 2000);
+    assert!(SessionManager::group_blocked_by_tombstone(
+      &mut tombstones,
+      "g1",
+      1000
+    ));
+    assert_eq!(tombstones.len(), 1);
+    assert!(!SessionManager::group_blocked_by_tombstone(
+      &mut tombstones,
+      "g1",
+      3000
+    ));
+    assert!(tombstones.is_empty());
+
+    let mut local = Vec::new();
+    SessionManager::merge_group_tombstones(
+      &mut local,
+      vec![
+        crate::storage::GroupChatTombstone {
+          id: "g2".to_string(),
+          deleted_at_ms: 100,
+        },
+        crate::storage::GroupChatTombstone {
+          id: "g2".to_string(),
+          deleted_at_ms: 500,
+        },
+      ],
+    );
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].deleted_at_ms, 500);
+  }
+
+  #[test]
+  fn remote_absent_errors_are_distinguished_from_failures() {
+    assert!(SessionManager::is_remote_sync_absent_error(
+      "远端尚无备份文件（404）"
+    ));
+    assert!(SessionManager::is_remote_sync_absent_error(
+      "自建同步服务尚无云端快照"
+    ));
+    assert!(SessionManager::is_remote_sync_absent_error(
+      "尚未绑定 GitHub Gist ID，请先从源设备上传或填写已有 Gist ID"
+    ));
+    assert!(!SessionManager::is_remote_sync_absent_error(
+      "从 HTTP 端点拉取失败（HTTP 500）"
+    ));
+    assert!(!SessionManager::is_remote_sync_absent_error(
+      "找不到指定的 GitHub Gist（404）"
+    ));
+    assert!(!SessionManager::is_remote_sync_absent_error(
+      "WebDAV 认证失败，请检查账号或应用密码"
+    ));
+    assert!(!SessionManager::is_remote_sync_absent_error(
+      "远端 WebDAV 备份文件为空"
+    ));
   }
 }

@@ -1650,6 +1650,18 @@ pub struct GroupChatRecord {
   pub automation: GroupAutomationConfig,
 }
 
+/// Deletion tombstone for a group chat, propagated through sync bundles so
+/// a group deleted on one device is not resurrected by another device's
+/// older copy. A group recreated after `deleted_at_ms` (same id, newer
+/// `created_at_ms`) wins over the tombstone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChatTombstone {
+  pub id: String,
+  #[serde(default)]
+  pub deleted_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteRecord {
@@ -1835,6 +1847,8 @@ pub struct AccountsStoreFile {
   pub pending_cleanup: Vec<AccountKey>,
   #[serde(default)]
   pub group_chats: Vec<GroupChatRecord>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub deleted_group_chats: Vec<GroupChatTombstone>,
   #[serde(default)]
   pub external_agents: Vec<ExternalAgentRecord>,
   #[serde(default)]
@@ -1861,6 +1875,7 @@ impl Default for AccountsStoreFile {
       last_committed: None,
       pending_cleanup: Vec::new(),
       group_chats: Vec::new(),
+      deleted_group_chats: Vec::new(),
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
@@ -3601,6 +3616,12 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
     dirty = true;
   }
 
+  let deleted_group_chats = root
+    .get("deletedGroupChats")
+    .or_else(|| root.get("deleted_group_chats"))
+    .and_then(|v| serde_json::from_value::<Vec<GroupChatTombstone>>(v.clone()).ok())
+    .unwrap_or_default();
+
   Ok((
     AccountsStoreFile {
       version: STORE_VERSION,
@@ -3608,6 +3629,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       last_committed,
       pending_cleanup,
       group_chats,
+      deleted_group_chats,
       external_agents,
       cue_direct_chats,
       proxy_pools,
