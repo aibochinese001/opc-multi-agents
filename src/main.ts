@@ -2168,7 +2168,8 @@ function formatTrialRemaining(ms: number): string {
 }
 
 function formatPriceCents(cents: number | null | undefined): string {
-  const value = cents && cents > 0 ? cents / 100 : 99;
+  if (!cents || cents <= 0) return "--";
+  const value = cents / 100;
   return Number.isInteger(value) ? String(value) : value.toFixed(2);
 }
 
@@ -8118,7 +8119,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="settings-account-label">${tHtml("账号状态")}：<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span></span>
           ${
             commerce.plan === "trial"
-              ? `<button id="settings-buy-btn" class="btn primary account-buy-btn" type="button" ${saving ? "disabled" : ""}>${commerce.expired ? tHtml("立即买断") : tHtml("{0}元买断", formatPriceCents(null))}</button>`
+              ? `<button id="settings-buy-btn" class="btn primary account-buy-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("立即买断")}</button>`
               : ""
           }
         </div>
@@ -9032,12 +9033,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       const priceLabel = formatPriceCents(cfg?.priceCents);
       const methods = cfg?.methods ?? [];
       const methodLabel = (id: string, label: string): string => {
-        if (label.trim()) return label.trim();
+        // Known ids use local i18n; the server label is always Chinese and
+        // would bypass translation in the English UI.
         if (id === "wxpay") return t("微信支付");
         if (id === "alipay") return t("支付宝");
         if (id === "ecny") return t("数字人民币");
         if (id === "usdt") return "USDT";
-        return id;
+        return label.trim() || id;
       };
       const payBusy = Boolean(aModal.payBusy || aModal.payConfigBusy);
       return `
@@ -9197,9 +9199,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   if (!commerce) return "";
                   const badge = `<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span>`;
                   if (commerce.plan === "buyout") return badge;
-                  const btnLabel = commerce.expired
-                    ? tHtml("立即买断")
-                    : tHtml("{0}元买断", formatPriceCents(aModal.payConfig?.priceCents));
+                  const btnLabel = !commerce.expired && aModal.payConfig?.priceCents
+                    ? tHtml("{0}元买断", formatPriceCents(aModal.payConfig.priceCents))
+                    : tHtml("立即买断");
                   return `${badge}<button id="account-buy-btn" class="btn primary account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${btnLabel}</button>`;
                 })()}
               </div>

@@ -2654,7 +2654,8 @@ async fn pay_return_handler(
      <title>支付完成</title></head>\
      <body style=\"font-family:system-ui;background:#0b0e14;color:#e6e9f0;display:grid;place-items:center;min-height:100vh;margin:0\">\
      <div style=\"text-align:center;padding:24px\"><h1 style=\"font-size:20px\">支付流程已完成</h1>\
-     <p style=\"color:#9aa3b2\">请返回智能组织引擎查看买断状态，如未生效请稍等片刻后刷新。</p></div>\
+     <p style=\"color:#9aa3b2\">请返回智能组织引擎查看买断状态，如未生效请稍等片刻后刷新。</p>\
+     <p style=\"color:#9aa3b2\">Payment complete. Return to Smart Organization Engine to check your lifetime status; if it has not taken effect yet, wait a moment and refresh.</p></div>\
      </body></html>",
   )
     .into_response()
@@ -3298,7 +3299,7 @@ async function loadOrders(){
   $("ordersBody").innerHTML=(d.orders||[]).map(o=>
     "<tr><td>"+esc(o.outTradeNo)+"</td><td>"+esc(o.username||"")+"</td><td>¥"+esc(o.money)+"</td>"+
     "<td>"+esc(o.methodLabel||o.method)+"</td>"+
-    '<td><span class="tag '+esc(o.status)+'">'+(o.status==="paid"?"已支付":"待支付")+"</span></td>"+
+    '<td><span class="tag '+esc(o.status)+'">'+(o.status==="paid"?"已支付":o.status==="closed"?"已关闭":"待支付")+"</span></td>"+
     "<td>"+fmt(o.createdAtMs)+"</td>"+
     '<td><div class="actions">'+(o.status==="paid"?"":'<button class="ghost" onclick="markPaid(\''+o.orderId+'\')">手动补单</button>')+"</div></td></tr>"
   ).join("")||'<tr><td colspan="7">暂无订单</td></tr>';
