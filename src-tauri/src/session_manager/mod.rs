@@ -56,9 +56,6 @@ const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
 const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
 #[cfg(desktop)]
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
-#[cfg(desktop)]
-const MAX_CONCURRENT_PREWARMS: usize = 3;
-
 
 mod webview_scripts;
 use webview_scripts::*;
@@ -1064,8 +1061,10 @@ pub struct SessionManager {
   visible_extra_view_ids: Arc<std::sync::Mutex<HashSet<u64>>>,
   view_counter: AtomicU64,
   last_sync_timestamp: AtomicU64,
+  last_focus_sync_timestamp: AtomicU64,
   minimize_to_tray: AtomicBool,
   pub(crate) auto_approve: AtomicBool,
+  auto_approve_watcher_started: AtomicBool,
   ui_zoom_percent: AtomicU16,
   protocol_capture: AtomicBool,
   main_window_focused: AtomicBool,
@@ -1201,8 +1200,10 @@ impl SessionManager {
       visible_extra_view_ids: Arc::new(std::sync::Mutex::new(HashSet::new())),
       view_counter: AtomicU64::new(1),
       last_sync_timestamp: AtomicU64::new(0),
+      last_focus_sync_timestamp: AtomicU64::new(0),
       minimize_to_tray: AtomicBool::new(initial_minimize),
       auto_approve: AtomicBool::new(initial_auto_approve),
+      auto_approve_watcher_started: AtomicBool::new(false),
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
       protocol_capture: AtomicBool::new(false),
       main_window_focused: AtomicBool::new(true),
@@ -1501,6 +1502,22 @@ impl SessionManager {
     res
   }
 
+  /// Desktop slim build: the auto-approve watcher only starts when the
+  /// feature is actually enabled (startup with it on, settings toggle, or
+  /// synced config). Mobile keeps the previous always-start behaviour.
+  pub(crate) fn ensure_auto_approve_watcher_started(self: &Arc<Self>, app: AppHandle) {
+    if cfg!(desktop) && !self.auto_approve.load(Ordering::SeqCst) {
+      return;
+    }
+    if self
+      .auto_approve_watcher_started
+      .swap(true, Ordering::SeqCst)
+    {
+      return;
+    }
+    self.start_webview_auto_approve_watcher(app);
+  }
+
   fn start_webview_auto_approve_watcher(self: &Arc<Self>, app: AppHandle) {
     let mgr = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
@@ -1713,7 +1730,11 @@ impl SessionManager {
     });
   }
 
+  // Desktop slim build: this watcher is intentionally never started
+  // (no background JS polling of warm webviews). Event-driven reply
+  // notifications from group/direct completion still work.
   #[cfg(desktop)]
+  #[allow(dead_code)]
   fn start_webview_reply_notify_watcher(self: &Arc<Self>, app: AppHandle) {
     let mgr = Arc::clone(self);
     let pop_js = r#"(() => {
@@ -1816,7 +1837,9 @@ impl SessionManager {
         }
 
         tick_idx = tick_idx.wrapping_add(1);
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        // Perf: reply notifications are off by default; when re-enabled,
+        // poll every 5s instead of 1.5s to cut cross-process JS evals.
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
       }
     });
   }
@@ -2793,7 +2816,7 @@ impl SessionManager {
             .sync_channels(Arc::clone(self), app.clone(), im_cfgs);
         }
       }
-      self.start_webview_reply_notify_watcher(app.clone());
+      // Reply-notify watcher intentionally not started (desktop slim).
     }
 
     #[cfg(mobile)]
@@ -2833,7 +2856,7 @@ impl SessionManager {
       let _ = crate::platform::mobile::subscribe_events(app, channel).await;
     }
 
-    self.start_webview_auto_approve_watcher(app.clone());
+    self.ensure_auto_approve_watcher_started(app.clone());
     crate::extensions::start_pro_background_services(app.clone(), Arc::clone(self)).await;
     self.retry_pending_cleanups(app).await;
     {

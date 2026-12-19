@@ -3146,6 +3146,9 @@ impl SessionManager {
       #[cfg(desktop)]
       crate::platform::set_prevent_sleep(next_prevent_sleep);
       self.auto_approve.store(next_auto_approve, Ordering::SeqCst);
+      if next_auto_approve {
+        self.ensure_auto_approve_watcher_started(app.clone());
+      }
       self.ui_zoom_percent.store(next_ui_zoom, Ordering::SeqCst);
       locked.global_shortcut_active = global_shortcut_active;
       locked.global_shortcut_error = global_shortcut_error;

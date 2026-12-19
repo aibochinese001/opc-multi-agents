@@ -481,6 +481,20 @@ impl SessionManager {
     self.switch_account(app, provider_id.as_str(), &target_uuid).await
   }
 
+  /// Window-focus entry point: at most one silent sync per 10 minutes,
+  /// regardless of the configured interval, so Alt-Tabbing back and forth
+  /// does not repeatedly wake every warm webview. Manual quota sync
+  /// (force=true) and multi-device cloud pull are unaffected.
+  pub async fn trigger_silent_sync_on_focus(self: &Arc<Self>, app: &AppHandle) {
+    let now = now_ms();
+    let last = self.last_focus_sync_timestamp.load(Ordering::SeqCst);
+    if last != 0 && now > last && now - last < 10 * 60_000 {
+      return;
+    }
+    self.last_focus_sync_timestamp.store(now, Ordering::SeqCst);
+    self.trigger_silent_sync(app, false).await;
+  }
+
   pub async fn trigger_silent_sync(self: &Arc<Self>, app: &AppHandle, force: bool) {
     let now = now_ms();
     let (isolate_same_proxy, interval_mins) = {
@@ -2781,18 +2795,6 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
-  pub(super) async fn prewarm_desktop_account(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    account: AccountRecord,
-  ) -> Result<(), String> {
-    self
-      .prewarm_desktop_account_with_limit(app, account, false)
-      .await
-      .map(|_| ())
-  }
-
-  #[cfg(desktop)]
   pub(super) async fn prewarm_desktop_account_with_limit(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -2931,167 +2933,19 @@ impl SessionManager {
 
   pub async fn prewarm_account(
     self: &Arc<Self>,
-    app: &AppHandle,
-    raw_provider: &str,
-    raw_uuid: &str,
+    _app: &AppHandle,
+    _raw_provider: &str,
+    _raw_uuid: &str,
   ) -> Result<(), String> {
-    #[cfg(not(desktop))]
-    {
-      let _ = (app, raw_provider, raw_uuid);
-      Ok(())
-    }
-    #[cfg(desktop)]
-    {
-      let Some(provider_id) = ProviderId::parse(raw_provider) else {
-        return Ok(());
-      };
-      let Some(uuid) = normalize_uuid(raw_uuid) else {
-        return Ok(());
-      };
-      if provider_id.is_external() || provider_id.is_cue() || provider_id.is_xiaodou() || provider_id.is_dot() || provider_id.is_gemini() {
-        return Ok(());
-      }
-      if !resolve_provider(&provider_id).is_some_and(|s| s.info.enabled) {
-        return Ok(());
-      }
-      let key = AccountKey { provider_id, uuid };
-      let acc_opt = {
-        let mut locked = self.inner.lock().await;
-        if locked.warm_pool.contains_key(&key)
-          || locked.store.pending_cleanup.contains(&key)
-          || (locked.store.settings.isolate_same_proxy_keep_alive
-            && Self::has_warm_proxy_conflict(&locked, &key))
-        {
-          return Ok(());
-        }
-        let Some(acc) = locked
-          .store
-          .accounts
-          .iter()
-          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid && !Self::uses_native_direct_stage(a))
-          .cloned()
-        else {
-          return Ok(());
-        };
-        let max_warm = Self::effective_max_warm_views(&locked.store.settings);
-        if locked.warm_pool.len() >= max_warm {
-          Self::evict_warm_pool_if_needed(
-            app,
-            &mut locked,
-            Some(&key),
-            max_warm.saturating_sub(1),
-          );
-        }
-        if locked.warm_pool.len() >= max_warm {
-          return Ok(());
-        }
-        Some(acc)
-      };
-      if let Some(acc) = acc_opt {
-        let mgr = Arc::clone(self);
-        let app_h = app.clone();
-        tauri::async_runtime::spawn(async move {
-          let _ = mgr.prewarm_desktop_account_with_limit(&app_h, acc, false).await;
-        });
-      }
-      Ok(())
-    }
+    // Desktop slim build: hover prewarm is disabled. Only account pages
+    // the user explicitly opens (or group members) are loaded.
+    Ok(())
   }
 
-  #[cfg(desktop)]
-  pub fn prewarm_next_cold_account(
-    self: &Arc<Self>,
-    app: &AppHandle,
-  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-    let mgr = Arc::clone(self);
-    let app_handle = app.clone();
-    Box::pin(async move {
-      let next_cold = {
-        let locked = mgr.inner.lock().await;
-        let in_flight = locked.warm_pool.values().filter(|e| !e.paint_ready).count();
-        let max_warm = Self::effective_max_warm_views(&locked.store.settings);
-        if locked.active_group_id.is_some()
-          || locked.warm_pool.len() >= max_warm
-          || in_flight >= MAX_CONCURRENT_PREWARMS
-        {
-          None
-        } else {
-          let isolate_same_proxy = locked.store.settings.isolate_same_proxy_keep_alive;
-          let occupied_proxy_groups: HashSet<(ProviderId, String)> = if isolate_same_proxy {
-            let mut set: HashSet<(ProviderId, String)> = locked
-              .warm_pool
-              .keys()
-              .map(|k| Self::proxy_group_for_key(&locked, k))
-              .collect();
-            if let Some(slot) = &locked.active_slot {
-              set.insert(Self::proxy_group_for_key(&locked, &slot.account_key));
-            }
-            set
-          } else {
-            HashSet::new()
-          };
-          let is_eligible_cold = |a: &&AccountRecord| {
-            if a.provider_id.is_cue() || a.provider_id.is_xiaodou() || a.provider_id.is_dot() || a.provider_id.is_gemini() || a.lightweight_chat {
-              return false;
-            }
-            if !resolve_provider(&a.provider_id).is_some_and(|s| s.info.enabled) {
-              return false;
-            }
-            let k = AccountKey {
-              provider_id: a.provider_id.clone(),
-              uuid: a.uuid.clone(),
-            };
-            !locked.warm_pool.contains_key(&k)
-              && !locked.store.pending_cleanup.contains(&k)
-              && !locked.prewarm_failed.contains(&k)
-              && (!isolate_same_proxy
-                || !occupied_proxy_groups.contains(&Self::normalized_proxy_group(&locked.store, a)))
-          };
-          locked
-            .store
-            .accounts
-            .iter()
-            .filter(is_eligible_cold)
-            .find(|a| a.auth_state == AuthState::Authenticated && a.provider_id == locked.selected_provider_id)
-            .or_else(|| {
-              locked
-                .store
-                .accounts
-                .iter()
-                .filter(is_eligible_cold)
-                .find(|a| a.auth_state == AuthState::Authenticated)
-            })
-            .or_else(|| {
-              locked
-                .store
-                .accounts
-                .iter()
-                .filter(is_eligible_cold)
-                .find(|a| a.provider_id == locked.selected_provider_id)
-            })
-            .or_else(|| locked.store.accounts.iter().find(is_eligible_cold))
-            .cloned()
-        }
-      };
-
-      if let Some(account) = next_cold {
-        let failed_key = AccountKey {
-          provider_id: account.provider_id.clone(),
-          uuid: account.uuid.clone(),
-        };
-        if mgr.prewarm_desktop_account(&app_handle, account).await.is_err() {
-          {
-            let mut locked = mgr.inner.lock().await;
-            locked.prewarm_failed.insert(failed_key);
-          }
-          tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-          mgr.prewarm_next_cold_account(&app_handle).await;
-        }
-      }
-    })
-  }
-
-  #[cfg(not(desktop))]
+  /// Automatic background prewarm is disabled in the desktop slim build:
+  /// no startup prewarm, no chain-prewarm after switching accounts or
+  /// silent sync. Mobile never prewarmed. User-opened accounts and group
+  /// members still load on demand via switch/group paths.
   pub fn prewarm_next_cold_account(
     self: &Arc<Self>,
     _app: &AppHandle,

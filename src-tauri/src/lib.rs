@@ -3269,7 +3269,7 @@ pub fn run() {
               let app_inner = app_for_resize.clone();
               let mgr_inner = Arc::clone(&mgr_for_resize);
               tauri::async_runtime::spawn(async move {
-                mgr_inner.trigger_silent_sync(&app_inner, false).await;
+                mgr_inner.trigger_silent_sync_on_focus(&app_inner).await;
                 mgr_inner.trigger_cloud_pull_on_resume(&app_inner, 60_000);
               });
             }

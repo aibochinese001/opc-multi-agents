@@ -67,7 +67,19 @@ pub fn is_local_brain_channel_key(key: &AccountKey) -> bool {
 }
 
 fn default_silent_sync_interval_mins() -> u16 {
-  15
+  // Desktop silent sync wakes warm webviews; mobile keeps the old cadence
+  // (it only refreshes lightweight account status there).
+  if cfg!(desktop) {
+    60
+  } else {
+    15
+  }
+}
+
+fn default_reply_notification_enabled() -> bool {
+  // Desktop slim build: no reply-notification polling by default.
+  // Mobile keeps notifications on.
+  !cfg!(desktop)
 }
 
 fn default_webdav_filename() -> String {
@@ -252,7 +264,7 @@ pub const MIN_UI_ZOOM_PERCENT: u16 = 70;
 pub const MAX_UI_ZOOM_PERCENT: u16 = 150;
 pub const MIN_WARM_DESKTOP_VIEWS: u8 = 2;
 pub const MAX_WARM_DESKTOP_VIEWS_LIMIT: u8 = 24;
-pub const DEFAULT_WARM_DESKTOP_VIEWS: u8 = 10;
+pub const DEFAULT_WARM_DESKTOP_VIEWS: u8 = 2;
 pub const DEFAULT_IDLE_RECLAIM_MINS: u16 = 30;
 pub const MAX_IDLE_RECLAIM_MINS: u16 = 180;
 
@@ -260,12 +272,40 @@ pub fn normalize_max_warm_desktop_views(raw: u8) -> u8 {
   raw.clamp(MIN_WARM_DESKTOP_VIEWS, MAX_WARM_DESKTOP_VIEWS_LIMIT)
 }
 
+/// One-time perf-defaults migration (v1): desktop warm pool, silent-sync
+/// interval and reply notifications used to default to values that keep many
+/// provider webviews awake on Windows. Existing installs get clamped once;
+/// the marker makes sure values the user raises afterwards are kept.
+/// Returns true when the settings were changed (caller should persist).
+pub fn apply_perf_defaults_migration(settings: &mut AppSettings) -> bool {
+  // Desktop-only: mobile behaviour and defaults stay exactly as before.
+  if !cfg!(desktop) || settings.perf_defaults_migrated_v1 {
+    return false;
+  }
+  settings.max_warm_desktop_views =
+    normalize_max_warm_desktop_views(settings.max_warm_desktop_views)
+      .min(DEFAULT_WARM_DESKTOP_VIEWS);
+  // Only the old default (15) is raised; 0 (disabled) and custom values stay.
+  if settings.silent_sync_interval_mins == 15 {
+    settings.silent_sync_interval_mins = default_silent_sync_interval_mins();
+  }
+  settings.reply_notification_enabled = false;
+  settings.reply_sound_enabled = false;
+  settings.perf_defaults_migrated_v1 = true;
+  true
+}
+
 pub fn normalize_idle_reclaim_mins(raw: u16) -> u16 {
   raw.min(MAX_IDLE_RECLAIM_MINS)
 }
 
 fn default_max_warm_desktop_views() -> u8 {
-  DEFAULT_WARM_DESKTOP_VIEWS
+  // Warm pool only exists on desktop; mobile keeps the old stored default.
+  if cfg!(desktop) {
+    DEFAULT_WARM_DESKTOP_VIEWS
+  } else {
+    10
+  }
 }
 
 fn default_idle_reclaim_mins() -> u16 {
@@ -782,10 +822,13 @@ pub struct AppSettings {
   pub silent_sync_interval_mins: u16,
   #[serde(default = "default_true")]
   pub enable_protocol_transport: bool,
-  #[serde(default = "default_true")]
+  #[serde(default = "default_reply_notification_enabled")]
   pub reply_notification_enabled: bool,
-  #[serde(default = "default_true")]
+  #[serde(default = "default_reply_notification_enabled")]
   pub reply_sound_enabled: bool,
+  /// One-time perf-defaults migration marker; absent in old stores.
+  #[serde(default)]
+  pub perf_defaults_migrated_v1: bool,
   #[serde(default = "default_reply_sound_preset")]
   pub reply_sound_preset: String,
   #[serde(default = "default_reply_sound_volume")]
@@ -840,8 +883,11 @@ impl Default for AppSettings {
       idle_reclaim_mins: default_idle_reclaim_mins(),
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
       enable_protocol_transport: true,
-      reply_notification_enabled: true,
-      reply_sound_enabled: true,
+      reply_notification_enabled: default_reply_notification_enabled(),
+      reply_sound_enabled: default_reply_notification_enabled(),
+      // Fresh desktop installs already get the low-power defaults.
+      // Mobile stays unmigrated so a store moved to desktop still migrates.
+      perf_defaults_migrated_v1: cfg!(desktop),
       reply_sound_preset: default_reply_sound_preset(),
       reply_sound_volume: default_reply_sound_volume(),
       reply_sound_custom_name: None,
@@ -2251,6 +2297,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
 
   let mut settings = AppSettings::default();
   if let Some(settings_obj) = obj.get("settings").and_then(|v| v.as_object()) {
+    settings.perf_defaults_migrated_v1 = settings_obj
+      .get("perfDefaultsMigratedV1")
+      .or_else(|| settings_obj.get("perf_defaults_migrated_v1"))
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
     settings.download_directory = settings_obj
       .get("downloadDirectory")
       .and_then(|value| value.as_str())
@@ -3504,6 +3555,10 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
     notes.truncate(500);
   }
 
+  if apply_perf_defaults_migration(&mut settings) {
+    dirty = true;
+  }
+
   Ok((
     AccountsStoreFile {
       version: STORE_VERSION,
@@ -3626,7 +3681,12 @@ fn validate_legacy_counts(raw: &Value, store: &AccountsStoreFile) -> Result<(), 
 }
 
 pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
-  let (storage, mut store, mut startup_notice) = AccountStorage::open(path);
+  let (mut storage, mut store, mut startup_notice) = AccountStorage::open(path);
+  if apply_perf_defaults_migration(&mut store.settings) && storage.error().is_none() {
+    if let Err(error) = storage.save(&mut store, MessageWrites::Unchanged) {
+      startup_notice = Some(error);
+    }
+  }
   let conflicts = detect_conflicts(&store.accounts);
   if !conflicts.is_empty() {
     store.last_committed = None;
@@ -4145,6 +4205,7 @@ mod tests {
     );
   }
 
+  #[cfg(desktop)]
   #[test]
   fn migrate_notification_settings_defaults_and_preserves_overrides() {
     let legacy = json!({
@@ -4153,9 +4214,9 @@ mod tests {
       "settings": { "minimizeToTray": true }
     });
     let (migrated, _) = migrate_from_value(legacy).expect("migrate legacy settings");
-    assert!(migrated.settings.reply_notification_enabled);
+    assert!(!migrated.settings.reply_notification_enabled);
     assert_eq!(migrated.settings.ui_zoom_percent, 100);
-    assert!(migrated.settings.reply_sound_enabled);
+    assert!(!migrated.settings.reply_sound_enabled);
     assert_eq!(migrated.settings.reply_sound_preset, "crystal");
     assert_eq!(migrated.settings.reply_sound_volume, 85);
     assert!(migrated.settings.reply_sound_custom_name.is_none());
@@ -4376,6 +4437,7 @@ mod tests {
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
 
+  #[cfg(desktop)]
   #[test]
   fn migrate_keep_alive_settings_defaults_and_clamps() {
     let empty_val = json!({
@@ -4384,7 +4446,7 @@ mod tests {
       "settings": {}
     });
     let (def_store, _) = migrate_from_value(empty_val).expect("migrate defaults");
-    assert_eq!(def_store.settings.max_warm_desktop_views, 10);
+    assert_eq!(def_store.settings.max_warm_desktop_views, 2);
     assert_eq!(def_store.settings.idle_reclaim_mins, 30);
 
     let low_val = json!({
@@ -4408,8 +4470,73 @@ mod tests {
       }
     });
     let (high_store, _) = migrate_from_value(high_val).expect("migrate high");
-    assert_eq!(high_store.settings.max_warm_desktop_views, 24);
+    // Legacy store without the migration marker: clamped once to the
+    // low-power default even though 99 was saved.
+    assert_eq!(high_store.settings.max_warm_desktop_views, 2);
+    assert!(high_store.settings.perf_defaults_migrated_v1);
+
+    // After migration the user may raise the value again and it is kept.
+    let raised_val = json!({
+      "version": STORE_VERSION,
+      "accounts": [],
+      "settings": {
+        "maxWarmDesktopViews": 99,
+        "perfDefaultsMigratedV1": true,
+        "silentSyncIntervalMins": 15,
+        "replyNotificationEnabled": true,
+        "replySoundEnabled": true
+      }
+    });
+    let (raised_store, _) = migrate_from_value(raised_val).expect("migrate raised");
+    assert_eq!(raised_store.settings.max_warm_desktop_views, 24);
+    assert_eq!(raised_store.settings.silent_sync_interval_mins, 15);
+    assert!(raised_store.settings.reply_notification_enabled);
+    assert!(raised_store.settings.reply_sound_enabled);
     assert_eq!(high_store.settings.idle_reclaim_mins, 180);
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn perf_defaults_migration_is_one_time_and_preserves_custom_values() {
+    // Legacy store: old defaults get clamped once.
+    let legacy = json!({
+      "version": STORE_VERSION,
+      "accounts": [],
+      "settings": {
+        "maxWarmDesktopViews": 10,
+        "silentSyncIntervalMins": 15,
+        "replyNotificationEnabled": true,
+        "replySoundEnabled": true
+      }
+    });
+    let (store, dirty) = migrate_from_value(legacy).expect("migrate legacy perf");
+    assert!(dirty);
+    assert_eq!(store.settings.max_warm_desktop_views, 2);
+    assert_eq!(store.settings.silent_sync_interval_mins, 60);
+    assert!(!store.settings.reply_notification_enabled);
+    assert!(!store.settings.reply_sound_enabled);
+    assert!(store.settings.perf_defaults_migrated_v1);
+
+    // Disabled (0) and custom silent-sync intervals are preserved.
+    for interval in [0u64, 30, 90] {
+      let val = json!({
+        "version": STORE_VERSION,
+        "accounts": [],
+        "settings": { "silentSyncIntervalMins": interval }
+      });
+      let (store, _) = migrate_from_value(val).expect("migrate interval");
+      assert_eq!(store.settings.silent_sync_interval_mins, interval as u16);
+    }
+
+    // Fresh defaults are already low-power and marked migrated, so values
+    // the user raises later survive the next load.
+    let fresh = super::AppSettings::default();
+    assert_eq!(fresh.max_warm_desktop_views, 2);
+    assert_eq!(fresh.silent_sync_interval_mins, 60);
+    assert!(!fresh.reply_notification_enabled);
+    assert!(!fresh.reply_sound_enabled);
+    assert!(fresh.perf_defaults_migrated_v1);
+    assert!(!fresh.auto_approve);
   }
 
   #[test]
