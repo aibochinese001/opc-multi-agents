@@ -16200,15 +16200,45 @@ body.wx-split-dragging {
   border-radius: inherit;
 }
 
+.app-update-status {
+  flex-shrink: 0;
+  padding: 2px 4px 0;
+  text-align: center;
+}
+
+.app-update-status-line {
+  font-size: 11.5px;
+  color: var(--wx-text-sub, var(--text-sub));
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.app-update-status-actions {
+  margin-top: 8px;
+}
+
+.update-entry-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #e5484d;
+  margin-left: 4px;
+  vertical-align: super;
+}
+
 .app-update-changelog {
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 40vh;
+  max-height: 24vh;
   overflow-y: auto;
-  font-size: 13.5px;
-  line-height: 1.65;
-  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  text-align: left;
+  padding: 8px 10px;
   border-radius: 10px;
   background: var(--wx-panel-bg, rgba(127, 127, 127, 0.08));
-  margin: 10px 0;
+  margin: 8px 0 0;
 }
