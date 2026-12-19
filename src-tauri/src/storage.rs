@@ -1803,6 +1803,9 @@ pub struct CloudAccountSession {
   pub max_devices: u32,
   #[serde(default)]
   pub logged_in_at_ms: u64,
+  /// User avatar data URL from the self-hosted account (local cache).
+  #[serde(default)]
+  pub avatar_url: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1818,6 +1821,8 @@ pub struct CloudAccountSnapshot {
   pub max_devices: u32,
   pub logged_in_at_ms: u64,
   pub is_official: bool,
+  #[serde(default)]
+  pub avatar_url: String,
 }
 
 impl CloudAccountSession {
@@ -1848,6 +1853,11 @@ impl CloudAccountSession {
       max_devices: if logged_in { self.max_devices } else { 0 },
       logged_in_at_ms: if logged_in { self.logged_in_at_ms } else { 0 },
       is_official,
+      avatar_url: if logged_in {
+        self.avatar_url.clone()
+      } else {
+        String::new()
+      },
     }
   }
 }

@@ -47,6 +47,8 @@ pub struct SelfHostedAuthResult {
   pub plan: String,
   #[serde(default)]
   pub plan_expires_at_ms: u64,
+  #[serde(default)]
+  pub avatar_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -60,6 +62,8 @@ pub struct SelfHostedDevicesResponse {
   pub plan_expires_at_ms: u64,
   #[serde(default)]
   pub max_devices: u32,
+  #[serde(default)]
+  pub avatar_url: Option<String>,
   #[serde(default)]
   pub devices: Vec<SelfHostedDeviceInfo>,
 }
@@ -621,6 +625,50 @@ pub async fn list_devices(
   token: &str,
 ) -> Result<Vec<SelfHostedDeviceInfo>, String> {
   Ok(list_devices_with_profile(app, base_url, token).await?.devices)
+}
+
+pub async fn upload_avatar(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  avatar_url: &str,
+) -> Result<Option<String>, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let clean_avatar = avatar_url.trim();
+  if !clean_avatar.is_empty()
+    && (clean_avatar.len() > 256 * 1024
+      || !["data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,"]
+        .iter()
+        .any(|p| clean_avatar.starts_with(p)))
+  {
+    return Err("头像图片无效或过大（上限 256KB）".to_string());
+  }
+  let url = format!("{clean_base}/v1/auth/avatar");
+  let (status, body) = if clean_avatar.is_empty() {
+    let headers = bearer_headers(token, false)?;
+    cloud_http_request(app, "DELETE", &url, headers, None, false).await?
+  } else {
+    let headers = bearer_headers(token, true)?;
+    let payload = json!({ "avatarUrl": clean_avatar }).to_string();
+    cloud_http_request(app, "PUT", &url, headers, Some(payload), false).await?
+  };
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &body,
+      format!("上传头像失败（HTTP {status}）"),
+    ));
+  }
+  let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+  Ok(
+    parsed
+      .get("avatarUrl")
+      .and_then(|v| v.as_str())
+      .map(|v| v.to_string())
+      .filter(|v| !v.trim().is_empty()),
+  )
 }
 
 pub async fn revoke_device(
