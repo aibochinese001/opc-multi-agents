@@ -2043,7 +2043,11 @@ impl SessionManager {
           .to_string();
         let pre = url_opt.as_ref().map(Self::normalize_url_for_thread);
         (
-          site_adapters::resolve_adapter_for_host(&app_data_dir, &host),
+          site_adapters::resolve_adapter_for_provider_host(
+            &app_data_dir,
+            member_key.provider_id.as_str(),
+            &host,
+          ),
           pre,
         )
       };

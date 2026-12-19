@@ -527,8 +527,8 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     if (location.protocol !== 'https:') return;
     if (window !== window.top) return;
     const initHost = (location.hostname || '').toLowerCase();
-    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn') || initHost === 'x.com' || initHost.endsWith('.x.com') || initHost === 'grok.com' || initHost.endsWith('.grok.com') || initHost === 'yuanbao.tencent.com' || initHost === 'qianwen.com' || initHost.endsWith('.qianwen.com') || initHost === 'workbuddy.cn' || initHost.endsWith('.workbuddy.cn') || initHost === 'workbuddy.ai' || initHost.endsWith('.workbuddy.ai') || initHost === 'qoder.com' || initHost.endsWith('.qoder.com') || initHost === 'qoder.cn' || initHost.endsWith('.qoder.cn');
-    const isGenericAuthHost = /(?:^|\.)(?:instinct\.com|lightvela\.com|lightvela\.ai|lingguang\.com|today\.ai|todayai\.cn|x\.com|grok\.com|qianwen\.com|manus\.im|workbuddy\.cn|workbuddy\.ai|qoder\.com|qoder\.cn)$/.test(initHost) || initHost === 'yuanbao.tencent.com';
+    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn') || initHost === 'x.com' || initHost.endsWith('.x.com') || initHost === 'twitter.com' || initHost.endsWith('.twitter.com') || initHost === 'grok.com' || initHost.endsWith('.grok.com') || initHost === 'yuanbao.tencent.com' || initHost === 'qianwen.com' || initHost.endsWith('.qianwen.com') || initHost === 'workbuddy.cn' || initHost.endsWith('.workbuddy.cn') || initHost === 'workbuddy.ai' || initHost.endsWith('.workbuddy.ai') || initHost === 'qoder.com' || initHost.endsWith('.qoder.com') || initHost === 'qoder.cn' || initHost.endsWith('.qoder.cn');
+    const isGenericAuthHost = /(?:^|\.)(?:instinct\.com|lightvela\.com|lightvela\.ai|lingguang\.com|today\.ai|todayai\.cn|x\.com|twitter\.com|grok\.com|qianwen\.com|manus\.im|workbuddy\.cn|workbuddy\.ai|qoder\.com|qoder\.cn)$/.test(initHost) || initHost === 'yuanbao.tencent.com';
     const origFetch = window.fetch;
     const authCheck = window.__maamAuthCheck || {
       status: 'unknown',
@@ -944,10 +944,16 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
           authCheck.checkedAt = Date.now();
           return;
         }
-        if (curHost === 'cue.im' || curHost.endsWith('.cue.im') || curHost === 'manus.im' || curHost.endsWith('.manus.im')) {
+        if (curHost === 'cue.im' || curHost.endsWith('.cue.im') || curHost === 'manus.im' || curHost.endsWith('.manus.im') || curHost === 'cue.cn' || curHost.endsWith('.cue.cn') || curHost === 'manus.cn' || curHost.endsWith('.manus.cn')) {
           const mTok = (document.cookie || '').match(/(?:^|;\s*)(?:cue_session_id|session_id)=([^;]+)/);
           const tok = mTok ? decodeURIComponent(mTok[1]).trim() : '';
           if (!tok) {
+            // cn hosts may use a different session cookie name; only
+            // the calibrated im hosts treat a missing token as invalid.
+            if (curHost.endsWith('.cn')) {
+              authCheck.checkedAt = Date.now();
+              return;
+            }
             markAuthInvalid('cue_no_token');
             return;
           }
@@ -1242,7 +1248,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
               }
             }
           }
-        } else if (curHost === 'cue.im' || curHost.endsWith('.cue.im') || curHost === 'manus.im' || curHost.endsWith('.manus.im')) {
+        } else if (curHost === 'cue.im' || curHost.endsWith('.cue.im') || curHost === 'manus.im' || curHost.endsWith('.manus.im') || curHost === 'cue.cn' || curHost.endsWith('.cue.cn') || curHost === 'manus.cn' || curHost.endsWith('.manus.cn')) {
           if (typeof fetchFn === 'function') {
             try {
               const mTok = (document.cookie || '').match(/(?:^|;\s*)(?:cue_session_id|session_id)=([^;]+)/);
@@ -1460,11 +1466,6 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                       }
                     }).catch(() => {});
                   }
-                } else if (
-                  res.ok && isGenericAuthHost &&
-                  /\/(?:user|profile|account|me|session|auth)(?:\/|$|\?)/i.test(reqPath)
-                ) {
-                  markAuthOk();
                 } else if (
                   res.ok &&
                   (reqPath === '/api/client-version' ||
@@ -2071,7 +2072,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       host === 'instinct.com' || host.endsWith('.instinct.com') ||
       host === 'lingguang.com' || host.endsWith('.lingguang.com') ||
       host === 'today.ai' || host.endsWith('.today.ai') ||
-      host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'grok.com' || host.endsWith('.grok.com') ||
+      host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com') || host === 'grok.com' || host.endsWith('.grok.com') ||
       host === 'yuanbao.tencent.com' ||
       host === 'qianwen.com' || host.endsWith('.qianwen.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn');
     const isMetaAccountCenter = host === 'accountscenter.meta.com';
@@ -2303,12 +2304,11 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       host === 'lightvela.ai' || host.endsWith('.lightvela.ai') ||
       host === 'lingguang.com' || host.endsWith('.lingguang.com') ||
       host === 'today.ai' || host.endsWith('.today.ai') ||
-      host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'grok.com' || host.endsWith('.grok.com') ||
+      host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com') || host === 'grok.com' || host.endsWith('.grok.com') ||
       host === 'yuanbao.tencent.com' ||
       host === 'qianwen.com' || host.endsWith('.qianwen.com') ||
       host === 'manus.im' || host.endsWith('.manus.im') ||
-      host === 'x.com' || host.endsWith('.x.com') ||
-      host === 'grok.com' || host.endsWith('.grok.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn');
+      host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn');
     const genericBodyText = isGenericWebHost ? getBodyText() : '';
     const genericAccountFeature = isGenericWebHost && (
       ['退出登录', '退出账号', '我的账号', '我的账户', '个人中心', '控制台', '工作台', '新建任务', '新建对话', '历史记录', '任务列表', '我的智能体', '账号设置', '账户设置', 'Log out', 'Sign out', 'My account', 'New task', 'New chat', 'History', 'Settings']
@@ -2326,10 +2326,12 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     const genericProminentLoginBtn = isGenericWebHost && Array.from(document.querySelectorAll('button, a, [role="button"]')).some((el) => {
       if (!isReallyVisible(el)) return false;
       const label = ((el.innerText || el.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
-      if (!/^(?:登录|立即登录|登录\/注册|注册|免费注册|Log in|Sign in|Sign up|Get started)$/i.test(label)) return false;
+      if (!/^(?:登录|立即登录|登录\/注册|注册\/登录|登录账号|账号登录|免费登录|微信登录|手机号登录|注册|免费注册|Log in|Sign in|Sign up|Get started)$/i.test(label)) return false;
       const r = el.getBoundingClientRect();
-      return r.width > 56 && r.height > 24;
+      return r.width > 36 && r.height >= 18;
     });
+    const genericLogoutFeature = isGenericWebHost &&
+      ['退出登录', '退出账号', 'Log out', 'Sign out'].some((w) => genericBodyText.includes(w));
     const genericSubstantial = isGenericWebHost &&
       genericBodyText.replace(/\s+/g, '').length > 160 &&
       document.querySelectorAll('a, button, [role="button"]').length >= 4;
@@ -2337,12 +2339,14 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     const genericWebAuthed = isGenericWebHost &&
       document.readyState === 'complete' &&
       !genericLoginPath &&
+      !isAuthSuccessPath &&
       !hasVisibleLoginInput() &&
       (hasChatComposer ||
         ((genericAccountFeature || genericSubstantial) && !genericProminentLoginBtn));
     const manualConfirmEligible = isGenericWebHost &&
       document.readyState === 'complete' &&
       !genericLoginPath &&
+      !isAuthSuccessPath &&
       !hasVisibleLoginInput() &&
       genericSubstantial;
     window.__maamAuthDiag = [
@@ -2357,6 +2361,12 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       'genericAuthed=' + (genericWebAuthed ? 1 : 0),
       'manualEligible=' + (manualConfirmEligible ? 1 : 0)
     ].join(' ');
+    if (isGenericWebHost && isAuthSuccessPath) {
+      return makeLoading();
+    }
+    if (isGenericWebHost && genericProminentLoginBtn && !genericLogoutFeature && !window.__maamApiEmail) {
+      return makeLoading();
+    }
     if (!hasChatComposer) {
       const ac = window.__maamAuthCheck;
       if (ac && ac.status === 'invalid' && isGenericWebHost &&

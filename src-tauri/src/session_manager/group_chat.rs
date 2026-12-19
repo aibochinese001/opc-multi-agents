@@ -3084,7 +3084,11 @@ impl SessionManager {
         .ok()
         .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
         .unwrap_or_default();
-      let adapter = site_adapters::resolve_adapter_for_host(&app_data_dir, &host);
+      let adapter = site_adapters::resolve_adapter_for_provider_host(
+        &app_data_dir,
+        member_key.provider_id.as_str(),
+        &host,
+      );
       let is_hark = host.contains("hark.com");
 
       let sync_js = build_group_sync_latest_js(&adapter, &prompt, match_original || member_key.provider_id.is_muse());
@@ -3479,7 +3483,11 @@ impl SessionManager {
       return;
     };
     let cur_host = cur_url.host_str().unwrap_or("");
-    let adapter = site_adapters::resolve_adapter_for_host(&app_data_dir, cur_host);
+    let adapter = site_adapters::resolve_adapter_for_provider_host(
+      &app_data_dir,
+      member_key.provider_id.as_str(),
+      cur_host,
+    );
     if adapter.thread_url_patterns.is_empty() {
       return;
     }

@@ -184,8 +184,10 @@ impl SessionManager {
         provider_id: provider_id.clone(),
         uuid: uuid.clone(),
       };
-      if let Some(&eligible) = locked.manual_confirm_eligible.get(&key) {
-        if !eligible {
+      // Eligibility is a snapshot of the last probe; expire it so a
+      // long-closed page cannot be confirmed from stale state.
+      if let Some(&(eligible, recorded_ms)) = locked.manual_confirm_eligible.get(&key) {
+        if !eligible || now_ms().saturating_sub(recorded_ms) > 15 * 60 * 1000 {
           return Err("当前页面不满足手动确认条件（需在主域名、非登录页且无登录表单）".to_string());
         }
       }

@@ -189,7 +189,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if (window.__maamNetHooked) return;
                 window.__maamNetHooked = true;
                 const initHost = (location.hostname || '').toLowerCase();
-                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn') || initHost === 'x.com' || initHost.endsWith('.x.com') || initHost === 'grok.com' || initHost.endsWith('.grok.com') || initHost === 'yuanbao.tencent.com' || initHost === 'qianwen.com' || initHost.endsWith('.qianwen.com') || initHost === 'workbuddy.cn' || initHost.endsWith('.workbuddy.cn') || initHost === 'workbuddy.ai' || initHost.endsWith('.workbuddy.ai') || initHost === 'qoder.com' || initHost.endsWith('.qoder.com') || initHost === 'qoder.cn' || initHost.endsWith('.qoder.cn');
+                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn') || initHost === 'x.com' || initHost.endsWith('.x.com') || initHost === 'twitter.com' || initHost.endsWith('.twitter.com') || initHost === 'grok.com' || initHost.endsWith('.grok.com') || initHost === 'yuanbao.tencent.com' || initHost === 'qianwen.com' || initHost.endsWith('.qianwen.com') || initHost === 'workbuddy.cn' || initHost.endsWith('.workbuddy.cn') || initHost === 'workbuddy.ai' || initHost.endsWith('.workbuddy.ai') || initHost === 'qoder.com' || initHost.endsWith('.qoder.com') || initHost === 'qoder.cn' || initHost.endsWith('.qoder.cn');
                 const setQuota = (text, pct) => {
                   if (!text) return;
                   const cleanPct = typeof pct === 'number' && Number.isFinite(pct)
@@ -725,7 +725,7 @@ class AccountWebActivity : AppCompatActivity() {
                 const customBase = isCustom ? baseDomain(customHost) : '';
                 const isPrimary = isCustom
                   ? (matchesDomain(host, customHost) || matchesDomain(host, customBase))
-                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'cue.cn' || host.endsWith('.cue.cn') || host === 'manus.cn' || host.endsWith('.manus.cn') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'lightvela.com' || host.endsWith('.lightvela.com') || host === 'lightvela.ai' || host.endsWith('.lightvela.ai') || host === 'instinct.com' || host.endsWith('.instinct.com') || host === 'lingguang.com' || host.endsWith('.lingguang.com') || host === 'today.ai' || host.endsWith('.today.ai') || host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'grok.com' || host.endsWith('.grok.com') || host === 'yuanbao.tencent.com' || host === 'qianwen.com' || host.endsWith('.qianwen.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn'));
+                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'cue.cn' || host.endsWith('.cue.cn') || host === 'manus.cn' || host.endsWith('.manus.cn') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'lightvela.com' || host.endsWith('.lightvela.com') || host === 'lightvela.ai' || host.endsWith('.lightvela.ai') || host === 'instinct.com' || host.endsWith('.instinct.com') || host === 'lingguang.com' || host.endsWith('.lingguang.com') || host === 'today.ai' || host.endsWith('.today.ai') || host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com') || host === 'grok.com' || host.endsWith('.grok.com') || host === 'yuanbao.tencent.com' || host === 'qianwen.com' || host.endsWith('.qianwen.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn'));
                 const isExternalLoginHost =
                   host === 'meta.com' || host.endsWith('.meta.com') ||
                   host === 'facebook.com' || host.endsWith('.facebook.com') ||
@@ -1133,14 +1133,13 @@ class AccountWebActivity : AppCompatActivity() {
                   host === 'lightvela.ai' || host.endsWith('.lightvela.ai') ||
                   host === 'lingguang.com' || host.endsWith('.lingguang.com') ||
                   host === 'today.ai' || host.endsWith('.today.ai') ||
-                  host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'grok.com' || host.endsWith('.grok.com') ||
+                  host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com') || host === 'grok.com' || host.endsWith('.grok.com') ||
                   host === 'yuanbao.tencent.com' ||
                   host === 'qianwen.com' || host.endsWith('.qianwen.com') ||
                   host === 'manus.im' || host.endsWith('.manus.im') ||
-                  host === 'x.com' || host.endsWith('.x.com') ||
-                  host === 'grok.com' || host.endsWith('.grok.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn');
+                  host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn');
                 const genericLoginPath = !isAuthSuccessPath && /^\/(login|signin|sign-in|signup|auth|sso|verify-phone)(?:\/|$)/.test(path);
-                if (isGenericWebHost && !hasChatComposer && !hasVisibleLoginInput() && !genericLoginPath) {
+                if (isGenericWebHost && !genericLoginPath) {
                   const hasAccountFeature =
                     ['退出登录', '退出账号', '我的账号', '我的账户', '个人中心', '控制台', '工作台', '新建任务', '新建对话', '历史记录', '任务列表', '我的智能体', '账号设置', '账户设置', 'Log out', 'Sign out', 'My account', 'New task', 'New chat', 'History', 'Settings']
                       .some((w) => bodyText.includes(w)) ||
@@ -1157,20 +1156,31 @@ class AccountWebActivity : AppCompatActivity() {
                   const prominentLoginBtn = Array.from(document.querySelectorAll('button, a, [role="button"]')).some((el) => {
                     if (!isReallyVisible(el)) return false;
                     const label = ((el.innerText || el.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
-                    if (!/^(?:登录|立即登录|登录\/注册|注册|免费注册|Log in|Sign in|Sign up|Get started)$/i.test(label)) return false;
+                    if (!/^(?:登录|立即登录|登录\/注册|注册\/登录|登录账号|账号登录|免费登录|微信登录|手机号登录|注册|免费注册|Log in|Sign in|Sign up|Get started)$/i.test(label)) return false;
                     const r = el.getBoundingClientRect();
-                    return r.width > 56 && r.height > 24;
+                    return r.width > 36 && r.height >= 18;
                   });
                   const substantial = bodyText.replace(/\s+/g, '').length > 160 &&
                     document.querySelectorAll('a, button, [role="button"]').length >= 4;
+                  const logoutFeature =
+                    ['退出登录', '退出账号', 'Log out', 'Sign out'].some((w) => bodyText.includes(w));
                   window.__maamAuthDiag = 'host=' + host + ' path=' + path +
                     ' composer=' + (hasChatComposer ? 1 : 0) +
                     ' loginInput=' + (hasVisibleLoginInput() ? 1 : 0) +
                     ' feature=' + (hasAccountFeature ? 1 : 0) +
                     ' substantial=' + (substantial ? 1 : 0) +
                     ' loginBtn=' + (prominentLoginBtn ? 1 : 0) +
-                    ' manualEligible=' + ((substantial && !genericLoginPath && !hasVisibleLoginInput()) ? 1 : 0);
-                  if (!((hasAccountFeature || substantial) && !prominentLoginBtn)) {
+                    ' manualEligible=' + ((substantial && !genericLoginPath && !isAuthSuccessPath && !hasVisibleLoginInput()) ? 1 : 0);
+                  // Callback/success pages are transient; a guest
+                  // composer next to a login button is not logged in.
+                  // Strong identity evidence overrides the button.
+                  if (isAuthSuccessPath) {
+                    return makeLoading();
+                  }
+                  if (prominentLoginBtn && !logoutFeature && !window.__maamApiEmail) {
+                    return makeLoading();
+                  }
+                  if (!hasChatComposer && !((hasAccountFeature || substantial) && !prominentLoginBtn)) {
                     return makeLoading();
                   }
                 }

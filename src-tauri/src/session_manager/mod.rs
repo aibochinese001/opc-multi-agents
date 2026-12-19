@@ -558,7 +558,7 @@ pub(crate) struct InnerState {
   #[cfg_attr(not(desktop), allow(dead_code))]
   account_cooldown_until_ms: HashMap<AccountKey, u64>,
   account_page_errors: HashMap<AccountKey, String>,
-  manual_confirm_eligible: HashMap<AccountKey, bool>,
+  manual_confirm_eligible: HashMap<AccountKey, (bool, u64)>,
   keepalive_last_probe_ms: HashMap<AccountKey, u64>,
   cookie_identity_hints: HashMap<AccountKey, String>,
   recent_synced_cookie_keys: HashMap<AccountKey, u64>,
