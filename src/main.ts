@@ -3797,8 +3797,14 @@ function renderGroupAvatarGrid(
 
 
 function renderAppLogoSvg(className: string): string {
-  return `<svg class="${className}" viewBox="0 0 512 512" aria-label="${tHtml("智能组织引擎")}" role="img"><rect x="20" y="20" width="472" height="472" rx="112" fill="#071A3D"/><circle cx="256" cy="256" r="150" fill="#22D3EE" opacity="0.16"/><path d="M402.7 242.6 A177 77 -24 1 1 364.1 156" fill="none" stroke="#22D3EE" stroke-width="20" stroke-linecap="round"/><circle cx="417.7" cy="184" r="23" fill="#22D3EE" opacity="0.35"/><circle cx="417.7" cy="184" r="13" fill="#F0FDFF"/><polygon points="256,152 346.1,204 346.1,308 256,360 165.9,308 165.9,204" fill="none" stroke="#22D3EE" stroke-width="24" stroke-linejoin="round"/><polygon points="256,198 306.2,227 306.2,285 256,314 205.8,285 205.8,227" fill="#0EA5E9" opacity="0.92"/><circle cx="256" cy="256" r="36" fill="#22D3EE" opacity="0.45"/><circle cx="256" cy="256" r="17" fill="#F0FDFF"/></svg>`;
-
+  const label = tHtml("智能组织引擎");
+  if (effectiveTheme() === "light") {
+    // 日间主题：单色剪影版（几何与 src-tauri/icons/icon-mono.svg 一致，
+    // 描边略加粗，保证 22-26px 小尺寸下清晰）。
+    return `<svg class="${className}" viewBox="0 0 512 512" aria-label="${label}" role="img"><path d="M402.7 242.6 A177 77 -24 1 1 364.1 156" fill="none" stroke="#111827" stroke-width="26" stroke-linecap="round"/><circle cx="417.7" cy="184" r="23" fill="#111827" opacity="0.35"/><circle cx="417.7" cy="184" r="15" fill="#111827"/><polygon points="256,152 346.1,204 346.1,308 256,360 165.9,308 165.9,204" fill="none" stroke="#111827" stroke-width="30" stroke-linejoin="round"/><circle cx="256" cy="256" r="36" fill="#111827" opacity="0.45"/><circle cx="256" cy="256" r="19" fill="#111827"/></svg>`;
+  }
+  // 深色夜间主题：彩色版（深海军蓝底 + 电光青核心）。
+  return `<svg class="${className}" viewBox="0 0 512 512" aria-label="${label}" role="img"><rect x="20" y="20" width="472" height="472" rx="112" fill="#071A3D"/><circle cx="256" cy="256" r="150" fill="#22D3EE" opacity="0.16"/><path d="M402.7 242.6 A177 77 -24 1 1 364.1 156" fill="none" stroke="#22D3EE" stroke-width="20" stroke-linecap="round"/><circle cx="417.7" cy="184" r="23" fill="#22D3EE" opacity="0.35"/><circle cx="417.7" cy="184" r="13" fill="#F0FDFF"/><polygon points="256,152 346.1,204 346.1,308 256,360 165.9,308 165.9,204" fill="none" stroke="#22D3EE" stroke-width="24" stroke-linejoin="round"/><polygon points="256,198 306.2,227 306.2,285 256,314 205.8,285 205.8,227" fill="#0EA5E9" opacity="0.92"/><circle cx="256" cy="256" r="36" fill="#22D3EE" opacity="0.45"/><circle cx="256" cy="256" r="17" fill="#F0FDFF"/></svg>`;
 }
 
 function normalizeCloudProviderUi(provider?: CloudSyncProvider | null): "self_hosted" | "webdav" {
