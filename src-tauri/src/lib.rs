@@ -2430,6 +2430,20 @@ async fn account_upload_avatar(
 }
 
 #[tauri::command]
+async fn account_submit_feedback(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  contact: String,
+  content: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以提交意见反馈".to_string());
+  }
+  mgr.account_submit_feedback(&app, contact, content).await
+}
+
+#[tauri::command]
 async fn account_list_devices(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3628,6 +3642,7 @@ pub fn run() {
       account_auth,
       account_refresh_profile,
       account_upload_avatar,
+      account_submit_feedback,
       account_list_devices,
       account_revoke_device,
       account_logout,
