@@ -9961,6 +9961,11 @@ body,
   justify-content: center;
   padding: 24px;
   background: rgba(15, 23, 42, 0.42);
+  cursor: pointer;
+}
+
+.wx-desktop > .inline-modal .modal-card {
+  cursor: auto;
 }
 
 .wx-desktop > .inline-modal .modal-card {
