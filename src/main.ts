@@ -8082,6 +8082,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <span>${tHtml("保活优先（钉住后不被空闲回收/冻结，适合重要账号）")}</span>
             </label>
             ${renderAccountHealthHtml(currentAcc)}
+            ${currentAcc.authState !== "authenticated" && ["instinct", "lightvela", "lingguang", "today", "yuanbao", "qianwen", "manus", "grok", "workbuddy", "qoder"].includes(currentAcc.providerId) ? `
+              <div class="account-manual-confirm" style="margin-top:8px;">
+                <button id="modal-manual-confirm-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("我已登录，手动确认")}</button>
+                <div class="modal-hint">${tHtml("已在账号页完成登录但状态仍显示待登录时使用；需停留在主域名非登录页，之后探针明确判定退出时会推翻。")}</div>
+              </div>
+            ` : ""}
           ` : ""}
           ${cookieInfo ? `<div class="cookie-detail-box ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.detailText)}</span></div>` : ""}
           ${isBatch ? `
@@ -20227,6 +20233,29 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   
 
   
+
+  document.querySelector("#modal-manual-confirm-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "rename" || modal.saving) return;
+    const currentModal = modal;
+    currentModal.saving = true;
+    currentModal.error = undefined;
+    render();
+    try {
+      await callCommand("confirm_account_logged_in", {
+        providerId: currentModal.account.providerId,
+        uuid: currentModal.account.uuid,
+      });
+      if (modal === currentModal) {
+        await setModal({ kind: "none" });
+      }
+    } catch (err) {
+      currentModal.error = err instanceof Error ? err.message : String(err);
+      if (modal === currentModal) render();
+    } finally {
+      currentModal.saving = false;
+      if (modal === currentModal) render();
+    }
+  });
 
   document.querySelector("#modal-avatar-upload-btn")?.addEventListener("click", () => {
     if (modal.kind !== "rename" || modal.saving) return;

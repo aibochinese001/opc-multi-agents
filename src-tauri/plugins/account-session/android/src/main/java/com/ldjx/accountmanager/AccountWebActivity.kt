@@ -725,7 +725,7 @@ class AccountWebActivity : AppCompatActivity() {
                 const customBase = isCustom ? baseDomain(customHost) : '';
                 const isPrimary = isCustom
                   ? (matchesDomain(host, customHost) || matchesDomain(host, customBase))
-                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'cue.cn' || host.endsWith('.cue.cn') || host === 'manus.cn' || host.endsWith('.manus.cn') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'lightvela.com' || host.endsWith('.lightvela.com') || host === 'lightvela.ai' || host.endsWith('.lightvela.ai') || host === 'instinct.com' || host.endsWith('.instinct.com') || host === 'lingguang.com' || host.endsWith('.lingguang.com') || host === 'today.ai' || host.endsWith('.today.ai') || host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'grok.com' || host.endsWith('.grok.com') || host === 'yuanbao.tencent.com' || host === 'qianwen.com' || host.endsWith('.qianwen.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn')));
+                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'cue.cn' || host.endsWith('.cue.cn') || host === 'manus.cn' || host.endsWith('.manus.cn') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'lightvela.com' || host.endsWith('.lightvela.com') || host === 'lightvela.ai' || host.endsWith('.lightvela.ai') || host === 'instinct.com' || host.endsWith('.instinct.com') || host === 'lingguang.com' || host.endsWith('.lingguang.com') || host === 'today.ai' || host.endsWith('.today.ai') || host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'grok.com' || host.endsWith('.grok.com') || host === 'yuanbao.tencent.com' || host === 'qianwen.com' || host.endsWith('.qianwen.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn'));
                 const isExternalLoginHost =
                   host === 'meta.com' || host.endsWith('.meta.com') ||
                   host === 'facebook.com' || host.endsWith('.facebook.com') ||
@@ -746,26 +746,45 @@ class AccountWebActivity : AppCompatActivity() {
                     localStorage.removeItem('__maam_cached_quota__');
                     localStorage.removeItem('__maam_cached_quota_detail_v2__');
                   } catch (_) {}
-                  return JSON.stringify({ auth: false, loggedOut: true, typed, email: '' });
+                  return JSON.stringify({ auth: false, loggedOut: true, typed, email: '', authDiag: window.__maamAuthDiag || '' });
                 };
-                const makeLoading = () => JSON.stringify({ auth: false, loggedOut: false, typed, email: '' });
+                const makeLoading = () => JSON.stringify({ auth: false, loggedOut: false, typed, email: '', authDiag: window.__maamAuthDiag || '' });
                 if (document.readyState === 'loading') {
                   return makeLoading();
                 }
                 const loginInputs = document.querySelectorAll('input[type="email"], input[type="password"], input[type="tel"], input[autocomplete="one-time-code"], input[placeholder*="邮箱"], input[placeholder*="手机"], input[placeholder*="验证码"], input[placeholder*="email" i], input[placeholder*="phone" i]');
+                const isReallyVisible = (el) => {
+                  if (!el || !el.isConnected) return false;
+                  const r = el.getBoundingClientRect();
+                  if (r.width <= 4 || r.height <= 4) return false;
+                  if (r.bottom <= 0 || r.right <= 0 || r.top >= window.innerHeight || r.left >= window.innerWidth) return false;
+                  let node = el;
+                  while (node && node !== document.body) {
+                    try {
+                      const st = getComputedStyle(node);
+                      if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || parseFloat(st.opacity || '1') === 0) return false;
+                    } catch (_) { break; }
+                    node = node.parentElement;
+                  }
+                  return true;
+                };
                 const hasVisibleLoginInput = () => {
                   for (const inp of loginInputs) {
                     if (inp.disabled || inp.readOnly) continue;
                     const r = inp.getBoundingClientRect();
-                    if (r.width > 20 && r.height > 15) return true;
+                    if (r.width > 20 && r.height > 15 && isReallyVisible(inp)) return true;
                   }
                   return false;
                 };
-                const hasChatComposer = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).some((el) => {
+                const hasChatComposer = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="textbox"]')).some((el) => {
                   if (el.disabled || el.readOnly) return false;
+                  if (el.getAttribute && el.getAttribute('aria-readonly') === 'true') return false;
                   const r = el.getBoundingClientRect();
-                  return r.width > 120 && r.height > 20;
+                  return r.width > 60 && r.height > 16 && isReallyVisible(el);
                 });
+                window.__maamAuthDiag = 'host=' + host + ' path=' + path +
+                  ' composer=' + (hasChatComposer ? 1 : 0) +
+                  ' loginInput=' + (hasVisibleLoginInput() ? 1 : 0);
                 if (isExternalLoginHost) {
                   if (/^\/(login|signin|signup|auth)\b/.test(path) || hasVisibleLoginInput()) {
                     return makeLoggedOut();
@@ -786,7 +805,8 @@ class AccountWebActivity : AppCompatActivity() {
                     return makeLoading();
                   }
                 }
-                if (/^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
+                const isAuthSuccessPath = /(?:login|signin|sign-in|auth)[-_/]?(?:success|callback|complete|done)|\/oauth[-_/]?callback|\/callback(?:\/|$)/.test(path);
+                if (!isAuthSuccessPath && /^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
                   return makeLoggedOut();
                 }
                 const bodyText = (document.body && document.body.innerText) || '';
@@ -1119,12 +1139,38 @@ class AccountWebActivity : AppCompatActivity() {
                   host === 'manus.im' || host.endsWith('.manus.im') ||
                   host === 'x.com' || host.endsWith('.x.com') ||
                   host === 'grok.com' || host.endsWith('.grok.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn');
-                if (isGenericWebHost && !hasChatComposer && !hasVisibleLoginInput() && !/(login|signin)/.test(path)) {
+                const genericLoginPath = !isAuthSuccessPath && /^\/(login|signin|sign-in|signup|auth|sso|verify-phone)(?:\/|$)/.test(path);
+                if (isGenericWebHost && !hasChatComposer && !hasVisibleLoginInput() && !genericLoginPath) {
                   const hasAccountFeature =
-                    ['退出登录', '我的账号', '个人中心', '控制台', 'Log out', 'Sign out', 'My account']
+                    ['退出登录', '退出账号', '我的账号', '我的账户', '个人中心', '控制台', '工作台', '新建任务', '新建对话', '历史记录', '任务列表', '我的智能体', '账号设置', '账户设置', 'Log out', 'Sign out', 'My account', 'New task', 'New chat', 'History', 'Settings']
                       .some((w) => bodyText.includes(w)) ||
-                    Boolean(document.querySelector('[class*="avatar" i] img, img[alt*="avatar" i], [data-testid*="avatar" i]'));
-                  if (!hasAccountFeature) {
+                    Array.from(document.querySelectorAll('[class*="avatar" i] img, img[alt*="avatar" i], [data-testid*="avatar" i], [class*="avatar" i][role="img"], [role="img"][aria-label*="avatar" i]'))
+                      .some((el) => isReallyVisible(el)) ||
+                    Array.from(document.querySelectorAll('[class*="avatar" i]')).slice(0, 40)
+                      .some((el) => {
+                        if (!isReallyVisible(el)) return false;
+                        try {
+                          const bg = getComputedStyle(el).backgroundImage || '';
+                          return bg.includes('url(') && !/default|placeholder|guest/i.test(bg);
+                        } catch (_) { return false; }
+                      });
+                  const prominentLoginBtn = Array.from(document.querySelectorAll('button, a, [role="button"]')).some((el) => {
+                    if (!isReallyVisible(el)) return false;
+                    const label = ((el.innerText || el.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
+                    if (!/^(?:登录|立即登录|登录\/注册|注册|免费注册|Log in|Sign in|Sign up|Get started)$/i.test(label)) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 56 && r.height > 24;
+                  });
+                  const substantial = bodyText.replace(/\s+/g, '').length > 160 &&
+                    document.querySelectorAll('a, button, [role="button"]').length >= 4;
+                  window.__maamAuthDiag = 'host=' + host + ' path=' + path +
+                    ' composer=' + (hasChatComposer ? 1 : 0) +
+                    ' loginInput=' + (hasVisibleLoginInput() ? 1 : 0) +
+                    ' feature=' + (hasAccountFeature ? 1 : 0) +
+                    ' substantial=' + (substantial ? 1 : 0) +
+                    ' loginBtn=' + (prominentLoginBtn ? 1 : 0) +
+                    ' manualEligible=' + ((substantial && !genericLoginPath && !hasVisibleLoginInput()) ? 1 : 0);
+                  if (!((hasAccountFeature || substantial) && !prominentLoginBtn)) {
                     return makeLoading();
                   }
                 }

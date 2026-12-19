@@ -519,7 +519,16 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         ],
         is_custom: false,
       },
-      allowed_hosts: vec!["todayai.cn".to_string(), "today.ai".to_string()],
+      // WeChat login jumps through qq.com/tencent.com QR auth; without
+      // these hosts the popup is treated as an external link.
+      allowed_hosts: vec![
+        "todayai.cn".to_string(),
+        "today.ai".to_string(),
+        "qq.com".to_string(),
+        "tencent.com".to_string(),
+        "gtimg.com".to_string(),
+        "qpic.cn".to_string(),
+      ],
     },
     // Yuanbao (Tencent): web chat at yuanbao.tencent.com, WeChat/QQ
     // login. WebView-isolated like LightVela.

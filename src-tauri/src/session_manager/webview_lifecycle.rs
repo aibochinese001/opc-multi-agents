@@ -1609,7 +1609,12 @@ impl SessionManager {
               (captcha || allowed.some(domain => domain === '*' || matches(host, domain)))) return;
           event.preventDefault();
           event.stopImmediatePropagation();
-          window.open(url.href, '_blank', 'noopener,noreferrer');
+          const loginDomains = ['qq.com', 'tencent.com', 'alipay.com', 'taobao.com', 'accounts.google.com', 'appleid.apple.com', 'github.com', 'auth.alipay.com', 'open.weixin.qq.com', 'weixin.qq.com'];
+          if (loginDomains.some(domain => matches(host, domain))) {
+            window.open(url.href, '_blank');
+          } else {
+            window.open(url.href, '_blank', 'noopener,noreferrer');
+          }
         }}
         window.addEventListener('click', openExternal, true);
         window.addEventListener('auxclick', openExternal, true);
@@ -4049,6 +4054,8 @@ impl SessionManager {
       let mut consecutive_page_error: u8 = 0;
       let mut stale_session_reset_done = false;
       let mut has_confirmed_auth = false;
+      let mut last_probe_diag = String::new();
+      let mut last_probe_diag_log_ms: u64 = 0;
       let mut meta_center_probed = false;
       let mut next_delay_ms: Option<u64> = None;
       loop {
@@ -4145,6 +4152,32 @@ impl SessionManager {
           next_delay_ms = Some(if tick_count < 6 { 800 } else { 6500 });
           continue;
         };
+
+        if !probe.auth_diag.is_empty() {
+          let eligible = probe.auth_diag.contains("manualEligible=1");
+          {
+            let mut locked = mgr.inner.lock().await;
+            locked.manual_confirm_eligible.insert(key.clone(), eligible);
+          }
+          let now_diag_ms = now_ms();
+          if probe.auth_diag != last_probe_diag
+            && now_diag_ms.saturating_sub(last_probe_diag_log_ms) >= 20_000
+          {
+            last_probe_diag = probe.auth_diag.clone();
+            last_probe_diag_log_ms = now_diag_ms;
+            let app_data_dir = mgr.inner.lock().await.app_data_dir.clone();
+            super::keepalive::append_auth_event_log(
+              &app_data_dir,
+              key.provider_id.as_str(),
+              &key.uuid,
+              "probe_diag",
+              &format!(
+                "{} auth={} loggedOut={}",
+                probe.auth_diag, probe.is_auth as u8, probe.logged_out as u8
+              ),
+            );
+          }
+        }
 
         if let Some(idx) = probe.pending_hotkey {
           let mgr_hotkey = Arc::clone(&mgr);
@@ -4337,6 +4370,14 @@ impl SessionManager {
     let inner_json = serde_json::from_str::<String>(&raw).ok()?;
     let val = serde_json::from_str::<serde_json::Value>(&inner_json).ok()?;
     let is_auth = val.get("auth").and_then(|v| v.as_bool()).unwrap_or(false);
+    let auth_diag = val
+      .get("authDiag")
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .trim()
+      .chars()
+      .take(300)
+      .collect::<String>();
     let logged_out = val.get("loggedOut").and_then(|v| v.as_bool()).unwrap_or(false);
     let stale_session = val.get("staleSession").and_then(|v| v.as_bool()).unwrap_or(false);
     let page_error = val
@@ -4397,6 +4438,7 @@ impl SessionManager {
 
     Some(DesktopProbeResult {
       is_auth,
+      auth_diag,
       logged_out,
       stale_session,
       page_error,

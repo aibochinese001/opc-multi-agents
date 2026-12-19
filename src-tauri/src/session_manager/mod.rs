@@ -558,6 +558,7 @@ pub(crate) struct InnerState {
   #[cfg_attr(not(desktop), allow(dead_code))]
   account_cooldown_until_ms: HashMap<AccountKey, u64>,
   account_page_errors: HashMap<AccountKey, String>,
+  manual_confirm_eligible: HashMap<AccountKey, bool>,
   keepalive_last_probe_ms: HashMap<AccountKey, u64>,
   cookie_identity_hints: HashMap<AccountKey, String>,
   recent_synced_cookie_keys: HashMap<AccountKey, u64>,
@@ -1595,6 +1596,7 @@ impl SessionManager {
         account_last_assigned_ms: HashMap::new(),
         account_cooldown_until_ms: HashMap::new(),
         account_page_errors: HashMap::new(),
+        manual_confirm_eligible: HashMap::new(),
         keepalive_last_probe_ms: HashMap::new(),
         cookie_identity_hints: HashMap::new(),
         recent_synced_cookie_keys: HashMap::new(),
@@ -4522,6 +4524,7 @@ impl SessionManager {
 #[cfg(desktop)]
 struct DesktopProbeResult {
   is_auth: bool,
+  auth_diag: String,
   logged_out: bool,
   stale_session: bool,
   page_error: String,

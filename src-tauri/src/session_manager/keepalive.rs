@@ -156,6 +156,67 @@ impl SessionManager {
     Ok(snap)
   }
 
+  /// Manual login confirmation for generic web providers whose pages
+  /// expose no reliable auth signal. The probe watcher records
+  /// eligibility (primary host, off the login path, no visible login
+  /// input, substantial page); on platforms without that record the
+  /// user's explicit assertion stands. A later probe that clearly
+  /// reports logged-out still overrides this state through the normal
+  /// apply_logged_out_state path.
+  pub async fn confirm_account_logged_in(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    const GENERIC: &[&str] = &[
+      "instinct", "lightvela", "lingguang", "today", "yuanbao", "qianwen",
+      "manus", "grok", "workbuddy", "qoder",
+    ];
+    if !provider_id.is_custom() && !GENERIC.contains(&provider_id.as_str()) {
+      return Err("该服务有专用登录判定，无需手动确认".to_string());
+    }
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let key = AccountKey {
+        provider_id: provider_id.clone(),
+        uuid: uuid.clone(),
+      };
+      if let Some(&eligible) = locked.manual_confirm_eligible.get(&key) {
+        if !eligible {
+          return Err("当前页面不满足手动确认条件（需在主域名、非登录页且无登录表单）".to_string());
+        }
+      }
+      let idx = locked
+        .store
+        .accounts
+        .iter()
+        .position(|a| a.provider_id == provider_id && a.uuid == uuid)
+        .ok_or_else(|| "未找到对应的账号记录".to_string())?;
+      let acc = &mut locked.store.accounts[idx];
+      acc.auth_state = AuthState::Authenticated;
+      acc.last_session_verified_at_ms = now_ms();
+      acc.last_auth_event = "manual_confirm".to_string();
+      if acc.auto_alias && (acc.alias == "待登录账号" || acc.alias.trim().is_empty()) {
+        acc.alias = "已登录账号".to_string();
+      }
+      locked.account_page_errors.remove(&key);
+      locked.persist_metadata()?;
+      append_auth_event_log(
+        &locked.app_data_dir,
+        provider_id.as_str(),
+        &uuid,
+        "manual_confirm",
+        "user_asserted_logged_in",
+      );
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
   /// Cold-account session probe. Runs every 30 minutes; an account is due
   /// when it has not been verified for over 8 hours. Never-verified
   /// accounts are staggered by uuid hash across the first 16 ticks so a
