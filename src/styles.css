@@ -15266,8 +15266,30 @@ body.wx-split-dragging {
 .about-entry-row {
   display: flex;
   justify-content: center;
+  gap: 4px;
   flex-shrink: 0;
   padding-top: 2px;
+}
+
+.feedback-modal-card {
+  width: min(520px, 100%);
+}
+
+.feedback-modal-card .modal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--wx-text, var(--text-main));
+}
+
+.feedback-textarea {
+  min-height: 132px;
+}
+
+.feedback-count-hint {
+  text-align: right;
 }
 
 .about-entry-btn {

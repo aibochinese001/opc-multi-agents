@@ -399,6 +399,13 @@ type ModalMode =
   | { kind: "delete-group"; group: GroupChatRecord }
   | { kind: "about" }
   | {
+      kind: "feedback";
+      contactDraft: string;
+      contentDraft: string;
+      error?: string;
+      submitting?: boolean;
+    }
+  | {
       kind: "settings";
       tab: SettingsTab;
       minimizeToTray: boolean;
@@ -2282,8 +2289,14 @@ function renderAboutSectionHtml(): string {
   `;
 }
 
-function renderAboutEntryHtml(btnId: string): string {
-  return `<div class="about-entry-row"><button id="${btnId}" class="about-entry-btn" type="button">${tHtml("关于")}</button></div>`;
+function renderAboutEntryHtml(btnId: string, feedbackBtnId: string): string {
+  return `<div class="about-entry-row"><button id="${btnId}" class="about-entry-btn" type="button">${tHtml("关于")}</button><button id="${feedbackBtnId}" class="about-entry-btn" type="button">${tHtml("意见反馈")}</button></div>`;
+}
+
+// Feedback opens as a child modal over the settings modal (return stack,
+// like about); from the desktop rail panel it opens standalone.
+function openFeedbackModal(): void {
+  void setModal({ kind: "feedback", contactDraft: "", contentDraft: "" });
 }
 
 function formatDevicePlatformTag(raw: string): string {
@@ -4544,7 +4557,7 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
     <div class="rail-settings-panel" role="dialog" aria-label="${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}">
       <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}</div>
       ${bodyHtml}
-      ${renderAboutEntryHtml("rail-about-entry-btn")}
+      ${renderAboutEntryHtml("rail-about-entry-btn", "rail-feedback-entry-btn")}
     </div>
   `;
 }
@@ -7115,6 +7128,9 @@ function isModalCloseBlocked(m: ModalMode): boolean {
   if (m.kind === "settings") {
     return Boolean(m.saving || m.bridgeSaving || m.imSaving || m.pickingDownloadDirectory);
   }
+  if (m.kind === "feedback") {
+    return Boolean(m.submitting);
+  }
   if (m.kind === "sync") {
     return Boolean(
       m.lanShareBusy ||
@@ -7216,6 +7232,9 @@ function modalHasUnsavedDraft(m: ModalMode): boolean {
       m.nameDraft.trim() || m.shortNameDraft.trim() || m.entryUrlDraft.trim() || m.allowedHostsDraft.trim()
     );
   }
+  if (m.kind === "feedback") {
+    return Boolean(m.contactDraft.trim() || m.contentDraft.trim());
+  }
   if (m.kind === "brain") {
     return Boolean(
       m.mcpNameDraft.trim() ||
@@ -7283,7 +7302,8 @@ async function setModal(
     // unsaved settings drafts survive the detour).
     const isChildModal =
       (modal.kind === "cue-auth" && next.kind === "media-preview") ||
-      (modal.kind === "settings" && next.kind === "about");
+      (modal.kind === "settings" &&
+        (next.kind === "about" || next.kind === "feedback"));
     if (isChildModal) {
       modalReturnStack.push(modal);
     } else if (next.kind === "none") {
@@ -7301,7 +7321,7 @@ async function setModal(
     cueDirectSending = false;
   }
   if (next.kind !== prevKind) {
-    if (prevKind === "settings" && modal.kind === "settings" && next.kind !== "settings" && next.kind !== "about") {
+    if (prevKind === "settings" && modal.kind === "settings" && next.kind !== "settings" && next.kind !== "about" && next.kind !== "feedback") {
       imQrPollSeq += 1;
       stopImStatusPolling();
       const savedZoom = clampUiZoomPercent(snapshot?.settings?.uiZoomPercent);
@@ -8200,7 +8220,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 <div class="settings-tab-body" role="tabpanel">
                   ${tabBodyHtml}
                 </div>
-                ${renderAboutEntryHtml("settings-about-entry-btn")}
+                ${renderAboutEntryHtml("settings-about-entry-btn", "settings-feedback-entry-btn")}
                 ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
                 <div class="settings-content-footer">
                   <span class="modal-hint">${tHtml("外观与主题即时生效；其余选项点「保存」应用")}</span>
@@ -8232,7 +8252,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="settings-tab-body" role="tabpanel">
             ${tabBodyHtml}
           </div>
-          ${renderAboutEntryHtml("settings-about-entry-btn")}
+          ${renderAboutEntryHtml("settings-about-entry-btn", "settings-feedback-entry-btn")}
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
@@ -9427,6 +9447,43 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${renderAboutSectionHtml()}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "feedback") {
+    const fb = modal;
+    // Mirror the backend credential resolution: cloud account login, or a
+    // self-hosted sync login carrying a token. When neither holds, prompt
+    // to sign in first and keep submit disabled (the backend also rejects).
+    const loggedIn =
+      Boolean(state.cloudAccount?.loggedIn) ||
+      (state.settings.webdav?.provider === "self_hosted" &&
+        Boolean(state.settings.webdav.url?.trim()) &&
+        Boolean(state.settings.webdav.authToken?.trim()));
+    const submitting = Boolean(fb.submitting);
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="${tHtml("意见反馈")}">
+        <div class="modal-card feedback-modal-card">
+          <div class="modal-title">${tHtml("意见反馈")}</div>
+          <div class="modal-desc">${tHtml("欢迎提出问题、建议或想法，我们会认真查看每一条反馈。")}</div>
+          ${loggedIn ? "" : `<div class="update-hint-box" role="alert">${tHtml("请先登录账号后再提交意见反馈。")}</div>`}
+          <div class="account-form-grid">
+            <label class="modal-field">
+              <span>${tHtml("联系方式（选填）")}</span>
+              <input id="feedback-contact-input" class="modal-input" maxlength="128" autocomplete="off" placeholder="${tHtml("微信 / 邮箱 / 手机号，方便我们回复你")}" value="${escapeHtml(fb.contactDraft)}" ${submitting ? "disabled" : ""} />
+            </label>
+            <label class="modal-field">
+              <span>${tHtml("意见内容")}</span>
+              <textarea id="feedback-content-input" class="modal-textarea feedback-textarea" rows="6" maxlength="2000" placeholder="${tHtml("请描述你遇到的问题或建议…")}" ${submitting ? "disabled" : ""}>${escapeHtml(fb.contentDraft)}</textarea>
+            </label>
+            <div class="modal-hint feedback-count-hint"><span id="feedback-count">${fb.contentDraft.length}</span> / 2000</div>
+          </div>
+          ${fb.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(fb.error))}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button" ${submitting ? "disabled" : ""}>${tHtml("取消")}</button>
+            <button id="modal-confirm-btn" class="btn primary" type="button" ${submitting || !loggedIn || !fb.contentDraft.trim() ? "disabled" : ""}>${submitting ? tHtml("提交中...") : tHtml("提交反馈")}</button>
           </div>
         </div>
       </div>
@@ -17049,6 +17106,15 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     if (modal.kind !== "settings" || modal.saving) return;
     void setModal({ kind: "about" });
   });
+  document.querySelector("#rail-feedback-entry-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    desktopRailSettingsPanel = null;
+    openFeedbackModal();
+  });
+  document.querySelector("#settings-feedback-entry-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings" || modal.saving) return;
+    openFeedbackModal();
+  });
   document.querySelector("#rail-settings-backdrop")?.addEventListener("click", () => {
     desktopRailSettingsPanel = null;
     rerenderPreservingScroll();
@@ -20993,6 +21059,40 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     render();
   });
 
+  document
+    .querySelector<HTMLInputElement>("#feedback-contact-input")
+    ?.addEventListener("input", (ev) => {
+      if (modal.kind !== "feedback") return;
+      modal.contactDraft = (ev.currentTarget as HTMLInputElement).value;
+      if (modal.error) {
+        modal.error = undefined;
+        document.querySelector("#modal-error-box")?.remove();
+      }
+    });
+
+  document
+    .querySelector<HTMLTextAreaElement>("#feedback-content-input")
+    ?.addEventListener("input", (ev) => {
+      if (modal.kind !== "feedback") return;
+      modal.contentDraft = (ev.currentTarget as HTMLTextAreaElement).value;
+      if (modal.error) {
+        modal.error = undefined;
+        document.querySelector("#modal-error-box")?.remove();
+      }
+      const countEl = document.querySelector("#feedback-count");
+      if (countEl) countEl.textContent = String(modal.contentDraft.length);
+      const confirmBtn =
+        document.querySelector<HTMLButtonElement>("#modal-confirm-btn");
+      if (confirmBtn && !modal.submitting) {
+        const loggedIn =
+          Boolean(state.cloudAccount?.loggedIn) ||
+          (state.settings.webdav?.provider === "self_hosted" &&
+            Boolean(state.settings.webdav.url?.trim()) &&
+            Boolean(state.settings.webdav.authToken?.trim()));
+        confirmBtn.disabled = !loggedIn || !modal.contentDraft.trim();
+      }
+    });
+
   document.querySelector("#modal-cancel-btn")?.addEventListener("click", async () => {
     await requestCloseCurrentModal();
   });
@@ -21409,6 +21509,43 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       }
       if (saved && modal === currentModal) {
         await setModal({ kind: "none" });
+      }
+    } else if (currentModal.kind === "feedback") {
+      if (currentModal.submitting) return;
+      const content = currentModal.contentDraft.trim();
+      if (!content) {
+        currentModal.error = t("请填写意见内容");
+        render();
+        return;
+      }
+      if (content.length > 2000) {
+        currentModal.error = t("意见内容不能超过 2000 字");
+        render();
+        return;
+      }
+      currentModal.error = undefined;
+      currentModal.submitting = true;
+      render();
+      let submitted = false;
+      try {
+        await invoke("account_submit_feedback", {
+          contact: currentModal.contactDraft.trim(),
+          content,
+        });
+        submitted = true;
+      } catch (err) {
+        currentModal.error = String(err);
+      } finally {
+        currentModal.submitting = false;
+        if (modal === currentModal && !submitted) {
+          render();
+        }
+      }
+      if (submitted && modal === currentModal) {
+        currentModal.contactDraft = "";
+        currentModal.contentDraft = "";
+        await closeCurrentModal();
+        showInlineNotice(t("感谢反馈，我们已收到你的意见。"));
       }
     } else if (currentModal.kind === "settings") {
       if (currentModal.saving || currentModal.pickingDownloadDirectory) return;
@@ -21884,6 +22021,7 @@ const INPUT_FORM_MODAL_KINDS: ReadonlySet<ModalMode["kind"]> = new Set([
   "settings",
   "custom-provider",
   "group",
+  "feedback",
 ]);
 
 function shouldDeferStateChangedWhileModalOpen(
