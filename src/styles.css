@@ -15148,14 +15148,32 @@ body.wx-split-dragging {
   color: var(--wx-text, var(--text-main));
   font-size: 13.5px;
   font-weight: 600;
-  padding: 11px 10px;
+  padding: 10px;
   border-radius: 10px;
   cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 56px;
+  background: #fff;
+}
+
+.pay-method-icon {
+  height: 34px;
+  max-width: 82%;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+}
+
+.pay-method-fallback {
+  color: #1f2937;
 }
 
 .pay-method-btn.active {
   border-color: var(--primary, #2563eb);
-  background: color-mix(in srgb, var(--primary, #2563eb) 10%, transparent);
+  background: #fff;
+  box-shadow: 0 0 0 2px var(--primary, #2563eb) inset;
   color: var(--primary, #2563eb);
 }
 
