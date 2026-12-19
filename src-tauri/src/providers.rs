@@ -31,6 +31,10 @@ impl ProviderId {
     Self("gemini".to_string())
   }
 
+  pub fn lightvela() -> Self {
+    Self("lightvela".to_string())
+  }
+
   pub fn api() -> Self {
     Self("api".to_string())
   }
@@ -67,6 +71,11 @@ impl ProviderId {
     self.0 == "gemini"
   }
 
+  #[allow(dead_code)]
+  pub fn is_lightvela(&self) -> bool {
+    self.0 == "lightvela"
+  }
+
   pub fn is_api(&self) -> bool {
     self.0 == "api"
   }
@@ -83,7 +92,7 @@ impl ProviderId {
   pub fn is_builtin(&self) -> bool {
     matches!(
       self.as_str(),
-      "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "instinct" | "grok"
+      "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "instinct" | "grok" | "lightvela"
     )
   }
 
@@ -390,6 +399,40 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "googleusercontent.com".to_string(),
         "lh3.googleusercontent.com".to_string(),
         "content-push.googleapis.com".to_string(),
+      ],
+    },
+    // LightVela (Tencent Lighthouse personal cloud agent): no public chat
+    // API, so it runs as a WebView-isolated account like custom sites.
+    // Login (WeChat / QQ / phone) happens on lightvela.com; the console
+    // chat page lives on the same domain after sign-in.
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::lightvela(),
+        name: "LightVela · 腾讯轻量云".to_string(),
+        short_name: "LightVela".to_string(),
+        enabled: true,
+        status_text: "网页隔离".to_string(),
+        entry_url: "https://lightvela.com/subscribe".to_string(),
+        homepage_url: "https://lightvela.com/".to_string(),
+        callback_origins: vec![
+          "https://lightvela.com".to_string(),
+          "https://lightvela.ai".to_string(),
+        ],
+        verified_methods: vec![
+          "wechat".to_string(),
+          "qq".to_string(),
+          "phone".to_string(),
+          "cookie".to_string(),
+        ],
+        is_custom: false,
+      },
+      allowed_hosts: vec![
+        "lightvela.com".to_string(),
+        "lightvela.ai".to_string(),
+        "qq.com".to_string(),
+        "tencent.com".to_string(),
+        "gtimg.com".to_string(),
+        "qpic.cn".to_string(),
       ],
     },
   ]
