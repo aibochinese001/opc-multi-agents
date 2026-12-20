@@ -6,10 +6,123 @@ use crate::storage::{DirectApprovalOption, DirectApprovalRequest, GroupMediaAtta
 use base64::Engine as _;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const HARK_API_BASE: &str = "https://app.hark.com/api";
+
+// 主会话 conversationId 的进程内缓存：无绑定会话时不必每轮先 GET
+// /conversations/main。协议层拿不到账号 id，以 session cookie 的指纹
+// （只存哈希，不存 cookie 本身）区分账号；10 分钟过期，发送被拒
+// (400/404/422) 或登录失效时立即失效并回源重取。绑定会话的 cid 不入
+// 此缓存——它未必是主会话。
+const HARK_MAIN_CID_CACHE_TTL: Duration = Duration::from_secs(600);
+static HARK_MAIN_CID_CACHE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
+
+fn hark_cookie_fingerprint(cookie_header: &str) -> String {
+  use sha2::Digest as _;
+  let mut session_parts: Vec<String> = Vec::new();
+  for part in cookie_header.split(';') {
+    if let Some((name, value)) = part.trim().split_once('=') {
+      let name = name.trim();
+      if name.ends_with("session_token") || name.contains("better-auth") {
+        session_parts.push(format!("{name}={}", value.trim()));
+      }
+    }
+  }
+  let material = if session_parts.is_empty() {
+    cookie_header.trim().to_string()
+  } else {
+    session_parts.join(";")
+  };
+  format!("{:x}", sha2::Sha256::digest(material.as_bytes()))
+}
+
+fn cached_hark_main_cid(cookie_header: &str) -> Option<String> {
+  let key = hark_cookie_fingerprint(cookie_header);
+  let mut guard = HARK_MAIN_CID_CACHE
+    .get_or_init(|| Mutex::new(HashMap::new()))
+    .lock()
+    .ok()?;
+  match guard.get(&key) {
+    Some((cid, stored_at)) if stored_at.elapsed() < HARK_MAIN_CID_CACHE_TTL => Some(cid.clone()),
+    Some(_) => {
+      guard.remove(&key);
+      None
+    }
+    None => None,
+  }
+}
+
+fn store_hark_main_cid(cookie_header: &str, cid: &str) {
+  if cid.trim().is_empty() {
+    return;
+  }
+  if let Ok(mut guard) = HARK_MAIN_CID_CACHE
+    .get_or_init(|| Mutex::new(HashMap::new()))
+    .lock()
+  {
+    guard.retain(|_, (_, stored_at)| stored_at.elapsed() < HARK_MAIN_CID_CACHE_TTL);
+    if guard.len() >= 64 {
+      guard.clear();
+    }
+    guard.insert(
+      hark_cookie_fingerprint(cookie_header),
+      (cid.to_string(), Instant::now()),
+    );
+  }
+}
+
+fn invalidate_hark_main_cid(cookie_header: &str) {
+  if let Ok(mut guard) = HARK_MAIN_CID_CACHE
+    .get_or_init(|| Mutex::new(HashMap::new()))
+    .lock()
+  {
+    guard.remove(&hark_cookie_fingerprint(cookie_header));
+  }
+}
+
+// 轮询间隔：首轮在发送后立即执行（循环不带前置 sleep）；等待首字 /
+// 刚出字的前几秒加密轮询，之后回到原 300ms（已出字）/450ms（未出字）
+// 稳态，避免长生成全程高频打 /sync/poll。
+fn hark_poll_sleep_ms(elapsed: Duration, has_partial: bool) -> u64 {
+  if has_partial {
+    if elapsed < Duration::from_secs(6) {
+      150
+    } else {
+      300
+    }
+  } else if elapsed < Duration::from_secs(6) {
+    150
+  } else if elapsed < Duration::from_secs(15) {
+    300
+  } else {
+    450
+  }
+}
+
+// 审批恢复的「未变化」放行（原为一律等满 15s）：
+// - 已见终态状态（completed 等）且连续 2 轮未变化：服务端已收尾，
+//   等待纯属浪费，提前放行；
+// - 已有部分内容且连续 8 轮、至少 6s 未变化且未见活跃状态：大概率
+//   恢复后无新生成，提前以现有内容收尾。代价是恢复重启超过 6s 且
+//   期间不报活跃状态的慢生成会被截断，故无部分内容时仍守 15s；
+// - 其余情况保持原 15s 安全线，240s 硬超时 / 90s idle 不变。
+fn hark_resume_allow_unchanged(
+  elapsed: Duration,
+  unchanged_polls: u32,
+  has_partial: bool,
+  has_terminal: bool,
+) -> bool {
+  if elapsed >= Duration::from_secs(15) {
+    return true;
+  }
+  if has_terminal && unchanged_polls >= 2 && elapsed >= Duration::from_secs(3) {
+    return true;
+  }
+  has_partial && unchanged_polls >= 8 && elapsed >= Duration::from_secs(6)
+}
 
 #[derive(Debug, Clone)]
 pub struct HarkAccountStatus {
@@ -1272,6 +1385,7 @@ async fn poll_hark_reply(
 ) -> ProtocolOutcome<ProtocolReply> {
   let mut last_emitted = String::new();
   let mut saw_change = pre_texts.is_none();
+  let mut unchanged_polls: u32 = 0;
   let started_at = Instant::now();
   let hard_deadline = started_at + Duration::from_secs(240);
   let mut idle_deadline = started_at + Duration::from_secs(90);
@@ -1286,6 +1400,7 @@ async fn poll_hark_reply(
       ("first", "1".to_string()),
     ];
 
+    let mut poll_ok = false;
     if let Ok(poll_resp) = client
       .get(format!("{HARK_API_BASE}/sync/poll"))
       .query(&query)
@@ -1294,6 +1409,7 @@ async fn poll_hark_reply(
       .await
     {
       if poll_resp.status().is_success() {
+        poll_ok = true;
         if let Ok(poll_json) = poll_resp.json::<Value>().await {
           if let Some(frames) = poll_json.get("frames").and_then(|v| v.as_array()) {
             for fr in frames {
@@ -1308,7 +1424,39 @@ async fn poll_hark_reply(
       }
     }
 
-    let allow_unchanged = started_at.elapsed() >= Duration::from_secs(15);
+    // 只有成功轮询才算「未变化」：网络失败时状态未知，不能
+    // 靠失败轮次凑满放行条件而截断恢复中的生成。
+    if poll_ok && pre_texts.is_some() && !saw_change {
+      unchanged_polls = unchanged_polls.saturating_add(1);
+    }
+    let allow_unchanged = if pre_texts.is_some() {
+      let mut has_partial = false;
+      let mut has_terminal = false;
+      for m in messages.values() {
+        if m.role.eq_ignore_ascii_case("assistant") && !before_ids.contains(&m.id) {
+          if !m.content.trim().is_empty() {
+            has_partial = true;
+          }
+          let low = m.job_status.to_ascii_lowercase();
+          if !m.is_streaming
+            && matches!(
+              low.as_str(),
+              "completed" | "complete" | "done" | "succeeded" | "success" | "finished"
+            )
+          {
+            has_terminal = true;
+          }
+        }
+      }
+      hark_resume_allow_unchanged(
+        started_at.elapsed(),
+        unchanged_polls,
+        has_partial,
+        has_terminal,
+      )
+    } else {
+      false
+    };
     let guard = pre_texts
       .as_ref()
       .map(|pt| (pt, &mut saw_change, allow_unchanged));
@@ -1341,11 +1489,62 @@ async fn poll_hark_reply(
       }
     }
 
-    let sleep_ms = if !last_emitted.is_empty() { 300 } else { 450 };
-    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+    tokio::time::sleep(Duration::from_millis(hark_poll_sleep_ms(
+      started_at.elapsed(),
+      !last_emitted.is_empty(),
+    )))
+    .await;
   }
 
   ProtocolOutcome::FallbackWebView("Hark 协议拉取回复超时，切换 WebView 兜底".to_string())
+}
+
+// 发送前的快照轮询：收集已有消息 id 作为 before_ids。不能省——
+// evaluate 会把最长的已完成 assistant 消息当作本轮回复，没有
+// before_ids 排除就会把上一轮旧回复误报为新回复；代码里也没有
+// 证据表明服务端会把我们自拟的 responseMessageId 回显为消息 id，
+// 无法靠它区分新旧。它与附件上传只共同依赖 cid，可并行（见下）。
+async fn fetch_hark_pre_send_snapshot(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  cid: &str,
+  manager_id: &str,
+) -> (HashMap<String, HarkMsgState>, HashSet<String>) {
+  let ignored_ids = HashSet::new();
+  let mut messages: HashMap<String, HarkMsgState> = HashMap::new();
+  let mut before_ids: HashSet<String> = HashSet::new();
+  if let Ok(pre_resp) = client
+    .get(format!("{HARK_API_BASE}/sync/poll"))
+    .query(&[
+      ("conversationId", cid),
+      ("manager", manager_id),
+      ("v", "2"),
+      ("mode", "in_tab"),
+      ("dial", "initial"),
+      ("first", "1"),
+    ])
+    .headers(hark_headers(cookie_header))
+    .send()
+    .await
+  {
+    if pre_resp.status().is_success() {
+      if let Ok(pre_json) = pre_resp.json::<Value>().await {
+        if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
+          for fr in frames {
+            if let Some(raw_str) = fr.as_str() {
+              apply_hark_frame_with_ctx(raw_str, cid, &ignored_ids, &mut messages);
+            } else if fr.is_object() {
+              apply_hark_frame_val_with_ctx(fr, cid, &ignored_ids, &mut messages);
+            }
+          }
+        }
+        for id in messages.keys() {
+          before_ids.insert(id.clone());
+        }
+      }
+    }
+  }
+  (messages, before_ids)
 }
 
 pub async fn send_and_poll_reply(
@@ -1367,13 +1566,24 @@ pub async fn send_and_poll_reply(
   };
   let tz = timezone.filter(|s| !s.trim().is_empty()).unwrap_or("Asia/Shanghai");
 
+  // cid 来源：绑定会话 > 缓存的主会话 > 回源取主会话。绑定/缓存的
+  // cid 可能已失效，发送被拒时回源重取主会话重试一次（原绑定重试
+  // 逻辑推广到缓存）；刚回源取到的 cid 被拒则不再重试。
   let bound_cid = bound_thread_url.and_then(parse_hark_cid_from_thread_url);
-  let mut cid = if let Some(ref c) = bound_cid {
-    c.clone()
+  let (mut cid, mut retry_with_fresh_main, mut is_main_cid) = if let Some(c) = bound_cid {
+    (c, true, false)
+  } else if let Some(c) = cached_hark_main_cid(cookie_header) {
+    (c, true, true)
   } else {
     match fetch_main_hark_conversation(&client, cookie_header, tz).await {
-      ProtocolOutcome::Ok(c) => c,
-      ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+      ProtocolOutcome::Ok(c) => {
+        store_hark_main_cid(cookie_header, &c);
+        (c, false, true)
+      }
+      ProtocolOutcome::NeedsAuth(m) => {
+        invalidate_hark_main_cid(cookie_header);
+        return ProtocolOutcome::NeedsAuth(m);
+      }
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
       ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
     }
@@ -1383,70 +1593,50 @@ pub async fn send_and_poll_reply(
   let mut before_ids: HashSet<String> = HashSet::new();
   let ignored_ids = HashSet::new();
   let manager_id = Uuid::new_v4().hyphenated().to_string();
-
-  if let Ok(pre_resp) = client
-    .get(format!("{HARK_API_BASE}/sync/poll"))
-    .query(&[
-      ("conversationId", cid.as_str()),
-      ("manager", manager_id.as_str()),
-      ("v", "2"),
-      ("mode", "in_tab"),
-      ("dial", "initial"),
-      ("first", "1"),
-    ])
-    .headers(hark_headers(cookie_header))
-    .send()
-    .await
-  {
-    if pre_resp.status().is_success() {
-      if let Ok(pre_json) = pre_resp.json::<Value>().await {
-        if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
-          for fr in frames {
-            if let Some(raw_str) = fr.as_str() {
-              apply_hark_frame_with_ctx(raw_str, &cid, &ignored_ids, &mut messages);
-            } else if fr.is_object() {
-              apply_hark_frame_val_with_ctx(fr, &cid, &ignored_ids, &mut messages);
-            }
-          }
-        }
-        for id in messages.keys() {
-          before_ids.insert(id.clone());
-        }
-      }
-    }
-  }
-
-  let mut used_bound = bound_cid.is_some();
   let mut response_message_id = Uuid::new_v4().hyphenated().to_string();
   let mut send_ok = false;
   let mut last_send_err = String::new();
 
   for attempt in 0..2 {
     if attempt > 0 {
-      if !used_bound {
-        break;
-      }
       cid = match fetch_main_hark_conversation(&client, cookie_header, tz).await {
-        ProtocolOutcome::Ok(c) => c,
-        ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+        ProtocolOutcome::Ok(c) => {
+          store_hark_main_cid(cookie_header, &c);
+          c
+        }
+        ProtocolOutcome::NeedsAuth(m) => {
+          invalidate_hark_main_cid(cookie_header);
+          return ProtocolOutcome::NeedsAuth(m);
+        }
         ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
         ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
       };
-      used_bound = false;
+      retry_with_fresh_main = false;
+      is_main_cid = true;
       response_message_id = Uuid::new_v4().hyphenated().to_string();
     }
 
-    let uploaded_atts = if attachments.is_empty() {
-      Vec::new()
-    } else {
-      match upload_hark_attachments(&client, cookie_header, &cid, attachments).await {
-        Ok(list) => list,
-        Err(e) => {
-          if let Some(rest) = e.strip_prefix("NEEDS_AUTH:") {
-            return ProtocolOutcome::NeedsAuth(rest.to_string());
-          }
-          return ProtocolOutcome::FallbackWebView(e);
+    // 快照轮询与附件上传互不依赖（只共同需要 cid），并行执行；
+    // 重试换 cid 时两者都按新 cid 重做，不再沿用旧会话的快照。
+    let (snapshot, uploaded_result) = tokio::join!(
+      fetch_hark_pre_send_snapshot(&client, cookie_header, &cid, &manager_id),
+      async {
+        if attachments.is_empty() {
+          Ok(Vec::new())
+        } else {
+          upload_hark_attachments(&client, cookie_header, &cid, attachments).await
         }
+      }
+    );
+    (messages, before_ids) = snapshot;
+    let uploaded_atts = match uploaded_result {
+      Ok(list) => list,
+      Err(e) => {
+        if let Some(rest) = e.strip_prefix("NEEDS_AUTH:") {
+          invalidate_hark_main_cid(cookie_header);
+          return ProtocolOutcome::NeedsAuth(rest.to_string());
+        }
+        return ProtocolOutcome::FallbackWebView(e);
       }
     };
 
@@ -1487,9 +1677,14 @@ pub async fn send_and_poll_reply(
       }
     }
     if status == 401 || status == 403 {
+      invalidate_hark_main_cid(cookie_header);
       return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
     }
     if send_resp.status().is_success() {
+      if is_main_cid {
+        // 发送成功刷新主会话缓存的 TTL。
+        store_hark_main_cid(cookie_header, &cid);
+      }
       send_ok = true;
       break;
     }
@@ -1505,8 +1700,11 @@ pub async fn send_and_poll_reply(
     } else {
       format!("Hark 发送返回 HTTP {status}: {body_snip}")
     };
-    if !(used_bound && matches!(status, 400 | 404 | 422)) {
+    if !(attempt == 0 && retry_with_fresh_main && matches!(status, 400 | 404 | 422)) {
       break;
+    }
+    if is_main_cid {
+      invalidate_hark_main_cid(cookie_header);
     }
   }
 
@@ -2493,5 +2691,101 @@ mod tests {
       }
       _ => panic!("expected Complete for attachment-only message"),
     }
+  }
+
+  #[test]
+  fn hark_poll_sleep_schedule_ramps_to_steady_state() {
+    assert_eq!(hark_poll_sleep_ms(Duration::from_millis(0), false), 150);
+    assert_eq!(hark_poll_sleep_ms(Duration::from_secs(5), false), 150);
+    assert_eq!(hark_poll_sleep_ms(Duration::from_secs(6), false), 300);
+    assert_eq!(hark_poll_sleep_ms(Duration::from_secs(15), false), 450);
+    assert_eq!(hark_poll_sleep_ms(Duration::from_secs(60), false), 450);
+    assert_eq!(hark_poll_sleep_ms(Duration::from_millis(0), true), 150);
+    assert_eq!(hark_poll_sleep_ms(Duration::from_secs(6), true), 300);
+    assert_eq!(hark_poll_sleep_ms(Duration::from_secs(60), true), 300);
+  }
+
+  #[test]
+  fn hark_resume_unchanged_tiers() {
+    // 终态 + 2 轮未变化 + 至少 3s 即可放行，不必等满 15s；
+    // 3s 内不放行——审批前消息可能自带 completed 状态，
+    // 恢复生成尚未启动时不能误判收尾。
+    assert!(hark_resume_allow_unchanged(Duration::from_secs(3), 2, true, true));
+    assert!(!hark_resume_allow_unchanged(Duration::from_secs(3), 1, true, true));
+    assert!(!hark_resume_allow_unchanged(Duration::from_secs(1), 9, true, true));
+    // 有部分内容：至少 6s 且 8 轮未变化。
+    assert!(hark_resume_allow_unchanged(Duration::from_secs(6), 8, true, false));
+    assert!(!hark_resume_allow_unchanged(Duration::from_secs(6), 7, true, false));
+    assert!(!hark_resume_allow_unchanged(Duration::from_secs(5), 20, true, false));
+    // 无部分内容、无终态：守原 15s 安全线。
+    assert!(!hark_resume_allow_unchanged(Duration::from_secs(14), 40, false, false));
+    assert!(hark_resume_allow_unchanged(Duration::from_secs(15), 1, false, false));
+  }
+
+  #[test]
+  fn hark_main_cid_cache_keyed_by_session_fingerprint() {
+    let cookie_a = "__Secure-better-auth.session_token=tok-a.sig; other=1";
+    let cookie_a_other_changed = "__Secure-better-auth.session_token=tok-a.sig; other=2";
+    let cookie_b = "__Secure-better-auth.session_token=tok-b.sig; other=1";
+    assert_eq!(
+      hark_cookie_fingerprint(cookie_a),
+      hark_cookie_fingerprint(cookie_a_other_changed)
+    );
+    assert_ne!(
+      hark_cookie_fingerprint(cookie_a),
+      hark_cookie_fingerprint(cookie_b)
+    );
+    assert_eq!(cached_hark_main_cid(cookie_a), None);
+    store_hark_main_cid(cookie_a, "cid-main-a");
+    assert_eq!(cached_hark_main_cid(cookie_a_other_changed).as_deref(), Some("cid-main-a"));
+    assert_eq!(cached_hark_main_cid(cookie_b), None);
+    invalidate_hark_main_cid(cookie_a);
+    assert_eq!(cached_hark_main_cid(cookie_a), None);
+  }
+
+  #[test]
+  fn hark_resume_guard_defers_until_unchanged_allowed() {
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "m1".to_string(),
+      HarkMsgState {
+        id: "m1".to_string(),
+        role: "assistant".to_string(),
+        content: "审批前的内容".to_string(),
+        is_streaming: false,
+        job_status: "completed".to_string(),
+        error: None,
+        artifacts: Vec::new(),
+        attachments: Vec::new(),
+        pending_approval: None,
+      },
+    );
+    let pre_texts: HashMap<String, String> =
+      HashMap::from([("m1".to_string(), "审批前的内容".to_string())]);
+    let hard = Instant::now() + Duration::from_secs(60);
+    let mut idle = hard;
+    let mut emitted = String::new();
+    let mut saw_change = false;
+    let deferred = evaluate_hark_poll_state_inner(
+      &msgs,
+      &HashSet::new(),
+      &mut emitted,
+      &None,
+      &mut idle,
+      hard,
+      Some((&pre_texts, &mut saw_change, false)),
+    );
+    assert!(deferred.is_none());
+    assert!(!saw_change);
+    let allowed = evaluate_hark_poll_state_inner(
+      &msgs,
+      &HashSet::new(),
+      &mut emitted,
+      &None,
+      &mut idle,
+      hard,
+      Some((&pre_texts, &mut saw_change, true)),
+    );
+    assert!(matches!(allowed, Some(HarkPollDecision::Complete(ref txt, _)) if txt == "审批前的内容"));
   }
 }
