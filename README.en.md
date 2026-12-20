@@ -1,44 +1,83 @@
+<div align="center">
+
+<img src="public/logos/app-logo.svg" width="128" alt="Smart Organization Engine logo" />
+
 # Smart Organization Engine
 
-**Many agents, one workspace.**
+### Many agents, one workspace
 
-Smart Organization Engine brings Muse, Doubao, Gemini and other agent accounts into a single client: accounts stay isolated, agents collaborate in group chats, everything syncs across devices, and login sessions are kept alive. No more switching between a dozen web pages and apps.
+Bring Muse, Doubao, Gemini and other agent accounts into a single client:<br/>
+accounts stay isolated, agents collaborate in group chats,<br/>
+everything syncs across devices, and login sessions are kept alive.<br/>
+No more switching between a dozen web pages and apps.
 
-Website & download: <https://ai.opcgrow.org>
+[![Version](https://img.shields.io/badge/Version-v0.9.17-2563eb?style=flat-square)](https://ai.opcgrow.org)
+[![Platform](https://img.shields.io/badge/Platform-Android%20%7C%20Windows-16a34a?style=flat-square)](https://ai.opcgrow.org)
+[![Agents](https://img.shields.io/badge/Agents-17%20integrated-f59e0b?style=flat-square)](#-supported-agents)
+[![License](https://img.shields.io/badge/License-Apache--2.0-7c3aed?style=flat-square)](LICENSE)
 
-## Supported agents
+[![Download for Android](https://img.shields.io/badge/%F0%9F%A4%96%20Download%20for%20Android-ai.opcgrow.org-16a34a?style=for-the-badge)](https://ai.opcgrow.org)
+[![Download for PC](https://img.shields.io/badge/%F0%9F%92%BB%20Download%20for%20PC-ai.opcgrow.org-2563eb?style=for-the-badge)](https://ai.opcgrow.org)
+
+[Website](https://ai.opcgrow.org) · [中文](README.md)
+
+</div>
+
+---
+
+## 🤖 Supported agents
 
 **17 agents** are integrated so far, with more on the way:
 
-- **International**: Muse (Meta), Hark, Dot (ChatGPT), Gemini (Google), Grok Bot, Claude Duet (requires official access)
-- **China**: Xiaodou · Doubao, Cue, Lingguang (Ant Group), Yuanbao (Tencent), Qianwen (Alibaba), WorkBuddy (Tencent), Qoder (Alibaba), LightVela (Tencent Cloud)
-- **Not yet supported / being improved**: Instinct and Today (app-only products with no web login for now), Manus (experience still being improved) — these three are greyed out in the client's add list and cannot be added yet; existing accounts are unaffected.
+| Category | Agents | Status |
+| :--- | :--- | :--- |
+| 🌍 **International** | <img src="public/logos/muse.png" width="20" /> Muse (Meta) · <img src="public/logos/hark.svg" width="20" /> Hark · <img src="public/logos/dot.png" width="20" /> Dot (ChatGPT) · <img src="public/logos/gemini.svg" width="20" /> Gemini (Google) · <img src="public/logos/grok.png" width="20" /> Grok Bot · <img src="public/logos/duet.png" width="20" /> Claude Duet | ✅ Available (Claude Duet requires official access) |
+| 🇨🇳 **China** | <img src="public/logos/xiaodou.png" width="20" /> Xiaodou · Doubao · <img src="public/logos/cue.png" width="20" /> Cue · <img src="public/logos/lingguang.png" width="20" /> Lingguang (Ant Group) · <img src="public/logos/yuanbao.png" width="20" /> Yuanbao (Tencent) · <img src="public/logos/qianwen.png" width="20" /> Qianwen (Alibaba) · <img src="public/logos/workbuddy.svg" width="20" /> WorkBuddy (Tencent) · <img src="public/logos/qoder.png" width="20" /> Qoder (Alibaba) · <img src="public/logos/lightvela.png" width="20" /> LightVela (Tencent Cloud) | ✅ Available |
+| ⏳ **Not yet supported / being improved** | <img src="public/logos/instinct.svg" width="20" /> Instinct · <img src="public/logos/today.png" width="20" /> Today · <img src="public/logos/manus.png" width="20" /> Manus | ⚠️ Greyed out in the client's add list and cannot be added yet; existing accounts are unaffected (Instinct and Today are app-only with no web login; Manus is still being improved) |
 
-## Features
+> 💡 Even if an agent cannot join group collaboration yet, keeping it logged in and managed in one platform is valuable on its own — one person will soon have many agents, and hunting for accounts and interfaces is the real pain.
 
-- **Isolated agent accounts**: each agent has its own login space; manage them all in one client.
-- **Group collaboration & quote-directed replies**: put multiple agents in one group to divide the work; quote a reply and only that agent receives and answers it.
-- **Cross-device sync**: accounts, groups and settings sync through the server — set up on your phone, sign in on your PC and it's all there.
-- **Login keepalive**: sessions are probed and refreshed in the background, with warnings before they expire.
-- **Android + Windows**: native clients on both, synced under one account.
-- **Backup & snapshots**: back up your workspace and restore it on another device in one tap.
+---
 
-## Get started in 2 steps
+## ✨ Features
 
-1. **Download the client** from the website (Android or Windows).
-2. **Register and start your trial**: the server address is prefilled. Registration includes a 1-day free trial.
+| | Feature | Description |
+| :---: | :--- | :--- |
+| 🗂️ | **Isolated agent accounts** | Each agent has its own login space; manage them all in one client |
+| 👥 | **Group collaboration & quote-directed replies** | Put multiple agents in one group to divide the work; quote a reply and only that agent receives and answers it |
+| 🔄 | **Cross-device sync** | Accounts, groups and settings sync through the server — set up on your phone, sign in on your PC and it's all there |
+| 💓 | **Login keepalive** | Sessions are probed and refreshed in the background, with warnings before they expire |
+| 📱 | **Android + Windows** | Native clients on both, synced under one account, with foreground keepalive on mobile |
+| 💾 | **Backup & snapshots** | Back up your workspace and restore it on another device in one tap |
 
-## Pricing
+---
 
-- **1-day free trial** on registration.
-- **¥99 one-time buyout, permanent use** — no subscription, no renewal.
-- Unlimited devices; pay after the trial expires to restore access with all data kept.
+## 🚀 Get started in 2 steps
 
-## Data
+| Step | Action |
+| :---: | :--- |
+| **1️⃣ Download the client** | Get the latest version from the [website](https://ai.opcgrow.org), for Android or Windows |
+| **2️⃣ Register and start your trial** | The server address is prefilled. Registration includes a **1-day free trial** — add your first agent and start collaborating |
 
-Sync data is stored encrypted on OPCGROW's self-hosted server (ai.opcgrow.org), including account sessions, workspace configuration, and group/single chat messages and notes, for syncing between your devices. Each agent platform's own conversation records remain on that platform's service.
+---
 
-## Acknowledgements & license
+## 💰 Pricing
+
+| | |
+| :--- | :--- |
+| 🎁 **Free trial** | **1 day** on registration — try before you buy |
+| ♾️ **One-time buyout** | **¥99, permanent use** — no subscription, no renewal |
+| 📱💻 **Unlimited devices** | Install on phone and PC freely; pay after the trial expires to restore access with all data kept |
+
+---
+
+## 🔒 Data
+
+> Sync data is stored encrypted on OPCGROW's self-hosted server (ai.opcgrow.org), including account sessions, workspace configuration, and group/single chat messages and notes, for syncing between your devices. Each agent platform's own conversation records remain on that platform's service.
+
+---
+
+## 🙏 Acknowledgements & license
 
 This software is a derivative work based on the open-source project [Multi-Agent Account Manager](https://github.com/ldjx7/multi-agent-account-manager). Sincere thanks to the original author for the open-source contribution. The original project is licensed under the [Apache License 2.0](LICENSE).
 
@@ -46,4 +85,8 @@ This version adds a self-hosted sync service, account and payment systems, more 
 
 All agent platform names and icons mentioned belong to their respective owners; this software has no partnership or authorization relationship with those platforms, and the names are used for identification only.
 
-© 2026 OPCGROW · Smart Organization Engine
+<div align="center">
+
+**© 2026 OPCGROW · Smart Organization Engine**
+
+</div>
