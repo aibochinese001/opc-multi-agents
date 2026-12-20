@@ -679,8 +679,14 @@ async fn exchange_and_fetch_profile(
                 .find(|e| e.get("verified").and_then(|v| v.as_bool()) == Some(true))
             });
           if let Some(entry) = pick {
-            email = clean_email(entry.get("email").and_then(|v| v.as_str())).or(email);
-            email_verified = email.is_some();
+            // Verified only if the verified entry itself carries the
+            // address; never bless the public profile email by fallback.
+            if let Some(verified_email) =
+              clean_email(entry.get("email").and_then(|v| v.as_str()))
+            {
+              email = Some(verified_email);
+              email_verified = true;
+            }
           }
         }
       }
@@ -1353,7 +1359,7 @@ fn unbind_oauth(state: &AppState, headers: &HeaderMap, raw_provider: &str) -> Re
   }
   let (email, pwd_set): (Option<String>, i64) = conn
     .query_row(
-      "SELECT email, password_set FROM users WHERE id = ?1",
+      "SELECT CASE WHEN email_verified != 0 THEN email END, password_set FROM users WHERE id = ?1",
       params![authed.user_id],
       |r| Ok((r.get(0)?, r.get(1)?)),
     )
