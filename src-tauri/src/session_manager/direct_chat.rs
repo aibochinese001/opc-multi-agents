@@ -544,6 +544,36 @@ impl SessionManager {
     }
   }
 
+  /// Derive the fresh-only prompt variant for a Muse direct chat whose
+  /// server session is bound (see
+  /// protocol_muse::send_direct_session_stream_reply): the same prompt
+  /// the caller assembled, with the history-spliced segment swapped
+  /// back to just the new message. Context injections wrap the spliced
+  /// prompt verbatim, so they survive the swap untouched; if a future
+  /// injection format breaks that invariant, this degrades to sending
+  /// the spliced prompt into the bound session (redundant context,
+  /// still correct) rather than dropping injections.
+  pub(super) fn muse_fresh_prompt_from(
+    ctx_prompt: &Option<String>,
+    history_ctx: &Option<String>,
+    base: &str,
+  ) -> Option<String> {
+    match (ctx_prompt, history_ctx) {
+      (Some(ctx), Some(hist)) => {
+        if ctx.contains(hist.as_str()) {
+          Some(ctx.replacen(hist.as_str(), base, 1))
+        } else {
+          eprintln!(
+            "[muse-direct-session] history segment not found verbatim in assembled prompt; bound session will receive the history-spliced prompt"
+          );
+          Some(ctx.clone())
+        }
+      }
+      (Some(ctx), None) => Some(ctx.clone()),
+      (None, _) => None,
+    }
+  }
+
   pub async fn refresh_lightweight_account_status(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1407,7 +1437,7 @@ impl SessionManager {
         crate::extensions::verify_remote_control_sync_access(app, &sync_url).await?;
       }
     }
-    let (remote_target_device_id, proxy_url, timezone, external_agent, brain_targets, bound_thread_url, last_remote_event_id, context_prompt, user_msg_id, assistant_msg_id, snap) = {
+    let (remote_target_device_id, proxy_url, timezone, external_agent, brain_targets, bound_thread_url, last_remote_event_id, context_prompt, muse_fresh_prompt, user_msg_id, assistant_msg_id, snap) = {
       let mut locked = self.inner.lock().await;
       let (alias, proxy_url, timezone, external_agent, brain_targets, active_cue_agent, remote_target_dev) = if provider_id.is_external() {
         let (alias, ext_opt, target_dev, brain_targets) =
@@ -1593,20 +1623,27 @@ impl SessionManager {
       }
       let bound_thread = locked.store.cue_direct_chats[pos].thread_url.clone();
       let last_remote_event_id = locked.store.cue_direct_chats[pos].last_remote_event_id.clone();
+      let mut muse_history_ctx: Option<String> = None;
+      let mut muse_fresh_base: Option<String> = None;
       let mut ctx_prompt = if key.provider_id.is_muse() || key.provider_id.is_external() {
         let base_p = if content.is_empty() && !atts.is_empty() {
           "请查看并处理我上传的附件。"
         } else {
           content.as_str()
         };
-        Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages, base_p)
+        let built = Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages, base_p)
           .or_else(|| {
             if content.is_empty() && !atts.is_empty() {
               Some(base_p.to_string())
             } else {
               None
             }
-          })
+          });
+        if key.provider_id.is_muse() {
+          muse_history_ctx = built.clone();
+          muse_fresh_base = Some(base_p.to_string());
+        }
+        built
       } else if key.provider_id.is_cue() {
         active_cue_agent
           .as_ref()
@@ -1650,6 +1687,9 @@ impl SessionManager {
         });
         ctx_prompt = Some(format!("{base_user}\n\n{attach_note}"));
       }
+      let muse_fresh_prompt = muse_fresh_base
+        .as_deref()
+        .and_then(|base| Self::muse_fresh_prompt_from(&ctx_prompt, &muse_history_ctx, base));
       let sync_user_msg = Self::sanitize_sync_message_for_event(&user_msg);
       let msgs = &mut locked.store.cue_direct_chats[pos].messages;
       msgs.push(user_msg);
@@ -1696,7 +1736,7 @@ impl SessionManager {
         );
       }
       let snap = Self::snapshot_from_locked(&locked);
-      (remote_target_dev, proxy_url, timezone, external_agent, brain_targets, bound_thread, last_remote_event_id, ctx_prompt, user_msg_id, assistant_id, snap)
+      (remote_target_dev, proxy_url, timezone, external_agent, brain_targets, bound_thread, last_remote_event_id, ctx_prompt, muse_fresh_prompt, user_msg_id, assistant_id, snap)
     };
     if key.provider_id.is_cue() {
       self.cancel_group_cue_watcher_for_account(&key.uuid);
@@ -1717,6 +1757,7 @@ impl SessionManager {
         bound_thread_url,
         last_remote_event_id,
         context_prompt,
+        muse_fresh_prompt,
         Some(user_msg_id),
         assistant_msg_id,
         true,
@@ -1755,6 +1796,7 @@ impl SessionManager {
       bound_thread_url,
       last_remote_event_id,
       context_prompt,
+      None,
       user_msg_id,
       assistant_msg_id,
       allow_read_followup,
@@ -2144,6 +2186,7 @@ impl SessionManager {
     bound_thread_url: Option<String>,
     last_remote_event_id: Option<String>,
     context_prompt: Option<String>,
+    muse_fresh_prompt: Option<String>,
     user_msg_id: Option<String>,
     assistant_msg_id: String,
     allow_read_followup: bool,
@@ -2773,11 +2816,14 @@ impl SessionManager {
             .await
           } else if key.provider_id.is_muse() {
             let prompt_to_send = context_prompt.as_deref().unwrap_or(&content);
+            let fresh_prompt = muse_fresh_prompt.as_deref().unwrap_or(prompt_to_send);
             mgr
-              .send_muse_protocol_with_tracking(
+              .send_muse_direct_session_with_tracking(
                 &key,
+                bound_thread_url.as_deref(),
                 proxy_url.as_ref(),
                 &cookie_header,
+                fresh_prompt,
                 prompt_to_send,
                 &attachments,
                 Some(prog_tx.clone()),
@@ -3287,7 +3333,7 @@ impl SessionManager {
         crate::extensions::verify_remote_control_sync_access(app, &sync_url).await?;
       }
     }
-    let (remote_target_device_id, proxy_url, timezone, external_agent, brain_targets, content, retry_atts, bound_thread_url, last_remote_event_id, context_prompt, retry_user_id, snap) = {
+    let (remote_target_device_id, proxy_url, timezone, external_agent, brain_targets, content, retry_atts, bound_thread_url, last_remote_event_id, context_prompt, muse_fresh_prompt, retry_user_id, snap) = {
       let mut locked = self.inner.lock().await;
       let (proxy_url, timezone, external_agent, brain_targets, remote_target_dev) = if provider_id.is_external() {
         let (_alias, ext_opt, target_dev, brain_targets) =
@@ -3405,20 +3451,27 @@ impl SessionManager {
       } else {
         None
       };
+      let mut muse_history_ctx: Option<String> = None;
+      let mut muse_fresh_base: Option<String> = None;
       let mut ctx_prompt = if key.provider_id.is_muse() || key.provider_id.is_external() {
         let base_p = if prompt.is_empty() && !retry_atts.is_empty() {
           "请查看并处理我上传的附件。"
         } else {
           prompt.as_str()
         };
-        Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages[..msg_idx], base_p)
+        let built = Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages[..msg_idx], base_p)
           .or_else(|| {
             if prompt.is_empty() && !retry_atts.is_empty() {
               Some(base_p.to_string())
             } else {
               None
             }
-          })
+          });
+        if key.provider_id.is_muse() {
+          muse_history_ctx = built.clone();
+          muse_fresh_base = Some(base_p.to_string());
+        }
+        built
       } else if key.provider_id.is_cue() {
         cue_role_prof
           .as_ref()
@@ -3471,6 +3524,9 @@ impl SessionManager {
           return Err("远程控电脑单次附件请控制在 900KB 以内".to_string());
         }
       }
+      let muse_fresh_prompt = muse_fresh_base
+        .as_deref()
+        .and_then(|base| Self::muse_fresh_prompt_from(&ctx_prompt, &muse_history_ctx, base));
       let bound_thread = locked.store.cue_direct_chats[pos].thread_url.clone();
       let last_remote_event_id = locked.store.cue_direct_chats[pos].last_remote_event_id.clone();
       let target_msg = &mut locked.store.cue_direct_chats[pos].messages[msg_idx];
@@ -3509,7 +3565,7 @@ impl SessionManager {
         );
       }
       let snap = Self::snapshot_from_locked(&locked);
-      (remote_target_dev, proxy_url, timezone, external_agent, brain_targets, prompt, retry_atts, bound_thread, last_remote_event_id, ctx_prompt, retry_user_id, snap)
+      (remote_target_dev, proxy_url, timezone, external_agent, brain_targets, prompt, retry_atts, bound_thread, last_remote_event_id, ctx_prompt, muse_fresh_prompt, retry_user_id, snap)
     };
     if key.provider_id.is_cue() {
       self.cancel_group_cue_watcher_for_account(&key.uuid);
@@ -3530,6 +3586,7 @@ impl SessionManager {
         bound_thread_url,
         last_remote_event_id,
         context_prompt,
+        muse_fresh_prompt,
         Some(retry_user_id),
         msg_id.to_string(),
         true,

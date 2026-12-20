@@ -1742,6 +1742,64 @@ impl SessionManager {
     res
   }
 
+  /// Direct-chat send with server-session reuse (see
+  /// protocol_muse::send_direct_session_stream_reply). Separate from
+  /// send_muse_protocol_with_tracking, which IM-bridge and other
+  /// no-binding callers keep using unchanged.
+  #[allow(clippy::too_many_arguments)]
+  async fn send_muse_direct_session_with_tracking(
+    &self,
+    key: &AccountKey,
+    bound_thread_url: Option<&str>,
+    proxy_url: Option<&Url>,
+    cookie_header: &str,
+    prompt_fresh: &str,
+    prompt_with_history: &str,
+    attachments: &[crate::protocol_client::DirectUploadAttachment],
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
+  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+    let base_key = base_account_key(key);
+    {
+      let mut locked = self.inner.lock().await;
+      *locked
+        .in_flight_protocol_muse
+        .entry(base_key.clone())
+        .or_insert(0) += 1;
+      locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
+    }
+    let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
+      enabled: &self.auto_approve,
+      max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
+      pick_decision: &pick_muse_auto_approve_decision,
+    };
+    let res = crate::protocol_muse::send_direct_session_stream_reply(
+      proxy_url,
+      cookie_header,
+      bound_thread_url,
+      prompt_fresh,
+      prompt_with_history,
+      attachments,
+      progress_tx,
+      Some(&muse_auto),
+      checkpoint,
+    )
+    .await;
+    let mut locked = self.inner.lock().await;
+    if let Some(cnt) = locked.in_flight_protocol_muse.get_mut(&base_key) {
+      *cnt = cnt.saturating_sub(1);
+      if *cnt == 0 {
+        locked.in_flight_protocol_muse.remove(&base_key);
+      }
+    }
+    let now = now_ms();
+    locked.recent_muse_activity_ms.insert(base_key, now);
+    locked
+      .recent_muse_activity_ms
+      .retain(|_, ts| now.saturating_sub(*ts) <= 300_000);
+    res
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(crate) async fn send_muse_side_chat_with_tracking(
     &self,
