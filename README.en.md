@@ -62,13 +62,22 @@ No more switching between a dozen web pages and apps.
 
 ---
 
-## 💰 Pricing
+## 💰 The software is free and open source; the fee is for hosted service
 
-| | |
+**To be clear: the software itself is free and open source. We do not sell the software.**
+
+Smart Organization Engine is a derivative of the open-source project [Multi-Agent Account Manager](https://github.com/ldjx7/multi-agent-account-manager), with sincere thanks to its original author. This repository remains open source under the [Apache License 2.0](LICENSE): the client is free to download, and the source is free to inspect, use and self-host. Ongoing software updates and improvements are not conditioned on buying our hosted service.
+
+**¥99 for 3 years (regular ¥280) is not a software fee. It pays for OPCGROW's self-built account and data-management hosting service**, covering the server, storage, bandwidth, security and day-to-day operations we actually provide. During the service period it includes:
+
+| Hosted service | Details |
 | :--- | :--- |
-| 🎁 **Free trial** | **1 day** on registration — try before you buy |
-| 🎉 **3-year special** | **¥99 for 3 years** (regular ¥280), including ongoing updates and improvements, cloud sync and data-security management; renewable at expiry |
-| 📱💻 **Unlimited devices** | Install on phone and PC freely; pay after the trial expires to restore access with all data kept |
+| ☁️ **Account & multi-device sync** | OPCGROW-hosted accounts syncing across phone, PC and more, with unlimited devices |
+| 🔐 **Encrypted data hosting** | Workspace configuration and sync data stored encrypted on OPCGROW's self-built servers, with data-security management |
+| 🛠️ **Operations & maintenance** | Server operation, storage and bandwidth, incident handling and ongoing hosted-service maintenance |
+| 🎁 **Free trial** | **1 day** of hosted service on registration — try it before deciding; renewable at expiry |
+
+You may also self-host from this repository under the Apache License 2.0 instead of using OPCGROW hosting. Paying only determines whether you use our hosted account and data-management service; it does not change the free, open-source nature of the software.
 
 ---
 
@@ -82,7 +91,7 @@ No more switching between a dozen web pages and apps.
 
 This software is a derivative work based on the open-source project [Multi-Agent Account Manager](https://github.com/ldjx7/multi-agent-account-manager). Sincere thanks to the original author for the open-source contribution. The original project is licensed under the [Apache License 2.0](LICENSE).
 
-This version adds a self-hosted sync service, account and payment systems, more agent platform integrations and login keepalive, with branding and UI adjustments. The original license and copyright notices are preserved in this repository.
+This version adds a sync service, account system, more agent platform integrations and login keepalive, with branding and UI adjustments; that code is likewise open source in this repository. OPCGROW charges only for the account and data-management hosting service running on its own servers — not for the software itself, and not for the original project or its open-source work. The original license and copyright notices are preserved in this repository.
 
 All agent platform names and icons mentioned belong to their respective owners; this software has no partnership or authorization relationship with those platforms, and the names are used for identification only.
 
