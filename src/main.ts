@@ -2917,6 +2917,15 @@ function cloudAccountDisplayName(acct?: { username?: string; nickname?: string }
   return acct?.nickname?.trim() || acct?.username?.trim() || "";
 }
 
+// Avatar with initial-letter fallback: the initial sits behind the image, and
+// a capture-phase error listener (registered at startup) removes a failed
+// <img> so no broken-image glyph ever shows.
+function renderAccountAvatarInner(avatarUrl: string | undefined, initial: string): string {
+  const fallback = `<span class="account-avatar-initial">${escapeHtml(initial)}</span>`;
+  if (!avatarUrl) return fallback;
+  return `${fallback}<img class="account-avatar-img" src="${escapeHtml(avatarUrl)}" alt="" />`;
+}
+
 // Session draft of the server-address field: once the user edits or clears
 // it, reopening the account modal in this session must not refill it.
 let accountServerUrlSessionDraft: string | null = null;
@@ -10357,45 +10366,54 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="modal-card account-modal-card">
           <div class="modal-title user-center-title">${tHtml("用户中心")}</div>
           <div class="account-profile-banner">
-            <div class="account-banner-avatar">${acct?.avatarUrl ? `<img src="${escapeHtml(acct.avatarUrl)}" alt="" />` : escapeHtml(initial)}</div>
-            <div class="account-banner-main">
-              <div class="account-banner-title-row">
-                <span class="account-banner-name">${escapeHtml(displayName)}</span>
-                ${
-                  showProUi
-                    ? `<span class="account-pro-badge ${isPro ? "is-pro" : "is-free"}">${isPro ? tHtml("Pro 会员") : tHtml("免费版")}</span>`
-                    : ""
-                }
-                ${(() => {
-                  const commerce = commerceStatusOf(state);
-                  if (!commerce) return "";
-                  const badge = `<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span>`;
-                  const knownPrice = formatPriceCents(aModal.payConfig?.priceCents);
-                  const btnLabel =
-                    commerce.plan === "buyout"
-                      ? tHtml("续费 3 年")
-                      : commerce.expired || !knownPrice
-                        ? tHtml("立即开通")
-                        : tHtml("¥{0} 开通 3 年", knownPrice);
-                  return `${badge}<button id="account-buy-btn" class="btn primary account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${btnLabel}</button><button id="account-export-btn" class="btn account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("导出数据")}</button>${commerce.notice ? `<div class="modal-hint">${escapeHtml(commerce.notice)}</div>` : ""}`;
-                })()}
-              </div>
-              <div class="account-banner-sub">
-                ${escapeHtml(
-                  [
-                    nickname && nickname !== uname ? t("用户名：{0}", uname) : "",
-                    boundEmail ? t("邮箱：{0}", boundEmail) : "",
-                    acct?.isOfficial ? t("官方服务") : acct?.serverUrl || "",
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")
-                )}
-                ${showProUi && expLabel ? ` · ${tHtml("到期：{0}", expLabel)}` : ""}
+            <div class="account-banner-top">
+              <div class="account-banner-avatar">${renderAccountAvatarInner(acct?.avatarUrl, initial)}</div>
+              <div class="account-banner-main">
+                <div class="account-banner-title-row">
+                  <span class="account-banner-name">${escapeHtml(displayName)}</span>
+                  ${
+                    showProUi
+                      ? `<span class="account-pro-badge ${isPro ? "is-pro" : "is-free"}">${isPro ? tHtml("Pro 会员") : tHtml("免费版")}</span>`
+                      : ""
+                  }
+                  ${(() => {
+                    const commerce = commerceStatusOf(state);
+                    if (!commerce) return "";
+                    return `<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span>`;
+                  })()}
+                </div>
+                <div class="account-banner-sub">
+                  ${escapeHtml(
+                    [
+                      nickname && nickname !== uname ? t("用户名：{0}", uname) : "",
+                      boundEmail ? t("邮箱：{0}", boundEmail) : "",
+                      acct?.isOfficial ? t("官方服务") : acct?.serverUrl || "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")
+                  )}
+                  ${showProUi && expLabel ? ` · ${tHtml("到期：{0}", expLabel)}` : ""}
+                </div>
               </div>
             </div>
-            <button id="account-avatar-upload-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("上传头像")}</button>
-            <input id="account-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
-            <button id="account-refresh-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${aModal.devicesBusy ? tHtml("刷新中") : tHtml("刷新")}</button>
+            <div class="account-banner-actions">
+              ${(() => {
+                const commerce = commerceStatusOf(state);
+                if (!commerce) return "";
+                const knownPrice = formatPriceCents(aModal.payConfig?.priceCents);
+                const btnLabel =
+                  commerce.plan === "buyout"
+                    ? tHtml("续费 3 年")
+                    : commerce.expired || !knownPrice
+                      ? tHtml("立即开通")
+                      : tHtml("¥{0} 开通 3 年", knownPrice);
+                return `<button id="account-buy-btn" class="btn primary account-buy-btn account-banner-action-btn" type="button" ${anyBusy ? "disabled" : ""}>${btnLabel}</button><button id="account-export-btn" class="btn account-buy-btn account-banner-action-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("导出数据")}</button>`;
+              })()}
+              <button id="account-avatar-upload-btn" class="mini-btn account-banner-action-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("上传头像")}</button>
+              <input id="account-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+              <button id="account-refresh-btn" class="mini-btn account-banner-action-btn" type="button" ${anyBusy ? "disabled" : ""}>${aModal.devicesBusy ? tHtml("刷新中") : tHtml("刷新")}</button>
+            </div>
+            ${commerce?.notice ? `<div class="modal-hint account-banner-notice">${escapeHtml(commerce.notice)}</div>` : ""}
           </div>
 
           <div class="account-panel-section">
@@ -11588,7 +11606,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
           }
           return `
             <button id="open-account-btn" class="me-profile-card is-clickable" type="button">
-              <div class="me-profile-avatar">${acct?.avatarUrl ? `<img src="${escapeHtml(acct.avatarUrl)}" alt="" />` : escapeHtml(initial)}</div>
+              <div class="me-profile-avatar">${renderAccountAvatarInner(acct?.avatarUrl, initial)}</div>
               <div class="me-profile-meta">
                 <div class="me-profile-title-row">
                   <span class="me-profile-name">${escapeHtml(acctName)}</span>
@@ -11597,17 +11615,19 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
                       ? `<span class="account-pro-badge ${isPro ? "is-pro" : "is-free"}">${isPro ? "PRO" : tHtml("免费版")}</span>`
                       : ""
                   }
+                </div>
+                <div class="me-profile-meta-row">
                   ${(() => {
                     const commerce = commerceStatusOf(state);
                     if (!commerce) return "";
                     return `<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span>`;
                   })()}
+                  <span class="me-profile-sub">${
+                    showProUi && isPro && expLabel
+                      ? tHtml("Pro 到期：{0} · {1} 个 AI 账号", expLabel, state.accounts.length)
+                      : tHtml("{0} · {1} 个账号 · {2} 个群聊", acct?.isOfficial ? t("官方服务") : t("自建服务"), state.accounts.length, state.groupChats.length)
+                  }</span>
                 </div>
-                <div class="me-profile-sub">${
-                  showProUi && isPro && expLabel
-                    ? tHtml("Pro 到期：{0} · {1} 个 AI 账号", expLabel, state.accounts.length)
-                    : tHtml("{0} · {1} 个账号 · {2} 个群聊", acct?.isOfficial ? t("官方服务") : t("自建服务"), state.accounts.length, state.groupChats.length)
-                }</div>
               </div>
               <span class="me-cell-arrow">›</span>
             </button>
@@ -25128,6 +25148,14 @@ async function bootstrap(): Promise<void> {
   
 
   window.addEventListener("pagehide", () => persistMobileUiState());
+  document.addEventListener(
+    "error",
+    (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.classList?.contains("account-avatar-img")) target.remove();
+    },
+    true
+  );
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       persistMobileUiState();
