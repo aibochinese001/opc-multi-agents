@@ -13266,7 +13266,7 @@ body.wx-col-resizing * {
   flex: 0 0 50px;
   padding: 0 14px 0 var(--wx-topbar-pl, 14px);
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
   z-index: 4;
@@ -13345,6 +13345,11 @@ body.wx-col-resizing * {
   }
   .glass-topbar {
     grid-template-columns: 1fr auto;
+  }
+}
+@media (max-width: 1080px) {
+  .yunzhi-topbar-chip {
+    display: none;
   }
 }
 

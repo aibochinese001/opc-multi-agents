@@ -4767,6 +4767,8 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
         <span class="glass-topbar-title">${tHtml("智能组织引擎")}</span>
       </div>
       <div class="glass-topbar-right">
+        <button class="lg-topbar-chip yunzhi-topbar-chip" data-yunzhi-url="https://it.yunzhi.dev/ide" title="${tHtml("IDE 集成开发")}" type="button">${tHtml("IDE 集成开发")}</button>
+        <button class="lg-topbar-chip yunzhi-topbar-chip" data-yunzhi-url="https://it.yunzhi.dev/merchant" title="${tHtml("商家工作坊")}" type="button">${tHtml("商家工作坊")}</button>
         
         <div class="glass-seg-pill" data-lg-lens="theme-seg" role="group" aria-label="${tHtml("主题切换")}">
           <button class="glass-seg-btn icon-pill ${themeMode === "light" ? "active" : ""}" data-appearance-theme="light" title="${tHtml("白天")}" type="button">${ICON_THEME_LIGHT}</button>
