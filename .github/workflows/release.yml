@@ -32,9 +32,21 @@ jobs:
           - name: Windows
             runner: windows-2025
             targets: x86_64-pc-windows-msvc
+            test_target: x86_64-pc-windows-msvc
             build: --target x86_64-pc-windows-msvc --bundles nsis
             artifact: windows-x64-nsis
             path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          # macOS universal (Apple Silicon + Intel in one dmg). No Apple
+          # Developer account: the bundle is unsigned / not notarized,
+          # first launch needs right-click > Open. sing-box sidecar is
+          # fetched for both arches and lipo-merged by fetch-sing-box.mjs.
+          - name: macOS
+            runner: macos-14
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            test_target: aarch64-apple-darwin
+            build: --target universal-apple-darwin --bundles dmg
+            artifact: macos-universal-dmg
+            path: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
     steps:
       - uses: actions/checkout@v7
         with:
@@ -111,7 +123,7 @@ jobs:
           DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
-        run: cargo test --release --locked --manifest-path src-tauri/Cargo.toml --target ${{ matrix.targets }}
+        run: cargo test --release --locked --manifest-path src-tauri/Cargo.toml --target ${{ matrix.test_target }}
       - env:
           DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
@@ -359,6 +371,10 @@ jobs:
         with:
           name: android-universal-release
           path: ${{ runner.temp }}/artifacts/android
+      - uses: actions/download-artifact@v7
+        with:
+          name: macos-universal-dmg
+          path: ${{ runner.temp }}/artifacts/macos
       - name: Prepare release assets and latest.json
         run: |
           pub_dir="$RUNNER_TEMP/publish"
@@ -366,8 +382,9 @@ jobs:
 
           win_exe=$(find "$RUNNER_TEMP/artifacts/windows" -name '*-setup.exe' -type f | head -n 1)
           android_apk=$(find "$RUNNER_TEMP/artifacts/android" -name '*-release.apk' -type f | head -n 1)
+          mac_dmg=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.dmg' -type f | head -n 1)
 
-          if [ -z "$win_exe" ] || [ -z "$android_apk" ]; then
+          if [ -z "$win_exe" ] || [ -z "$android_apk" ] || [ -z "$mac_dmg" ]; then
             echo "Missing required build artifact(s)" >&2
             exit 1
           fi
@@ -383,13 +400,17 @@ jobs:
 
           win_name="smart-organization-engine-windows-x64-setup-v${version}.exe"
           apk_name="smart-organization-engine-android-release-v${version}.apk"
+          mac_name="smart-organization-engine-macos-universal-v${version}.dmg"
           cp "$win_exe" "$pub_dir/$win_name"
           cp "$android_apk" "$pub_dir/$apk_name"
+          cp "$mac_dmg" "$pub_dir/$mac_name"
 
           win_sha=$(sha256sum "$pub_dir/$win_name" | awk '{print $1}')
           win_size=$(stat -c%s "$pub_dir/$win_name")
           apk_sha=$(sha256sum "$pub_dir/$apk_name" | awk '{print $1}')
           apk_size=$(stat -c%s "$pub_dir/$apk_name")
+          mac_sha=$(sha256sum "$pub_dir/$mac_name" | awk '{print $1}')
+          mac_size=$(stat -c%s "$pub_dir/$mac_name")
 
           base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
           pub_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -414,6 +435,10 @@ jobs:
             --arg apk_name "$apk_name" \
             --arg apk_sha "$apk_sha" \
             --argjson apk_size "$apk_size" \
+            --arg mac_url "${base_url}/${mac_name}" \
+            --arg mac_name "$mac_name" \
+            --arg mac_sha "$mac_sha" \
+            --argjson mac_size "$mac_size" \
             '{
               version: $version,
               notes: $notes,
@@ -431,7 +456,12 @@ jobs:
                   sha256: $apk_sha,
                   filename: $apk_name,
                   size: $apk_size
-
+                },
+                macos: {
+                  url: $mac_url,
+                  sha256: $mac_sha,
+                  filename: $mac_name,
+                  size: $mac_size
                 }
               }
             }' > "$pub_dir/latest.json"
@@ -442,6 +472,8 @@ jobs:
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
           echo "RELEASE_WIN_NAME=$win_name" >> "$GITHUB_ENV"
           echo "RELEASE_APK_NAME=$apk_name" >> "$GITHUB_ENV"
+          echo "RELEASE_MAC_SHA=$mac_sha" >> "$GITHUB_ENV"
+          echo "RELEASE_MAC_NAME=$mac_name" >> "$GITHUB_ENV"
           printf '%s\n' "$notes" > "$pub_dir/release-notes.txt"
       - name: Create or update GitHub Release
         env:
@@ -451,6 +483,7 @@ jobs:
           files=(
             "$pub_dir/$RELEASE_WIN_NAME"
             "$pub_dir/$RELEASE_APK_NAME"
+            "$pub_dir/$RELEASE_MAC_NAME"
             "$pub_dir/latest.json"
           )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
@@ -502,6 +535,7 @@ jobs:
           }
           upload "$pub_dir/$RELEASE_APK_NAME" "$RELEASE_APK_NAME" "$RELEASE_APK_SHA"
           upload "$pub_dir/$RELEASE_WIN_NAME" "$RELEASE_WIN_NAME" "$RELEASE_WIN_SHA"
+          upload "$pub_dir/$RELEASE_MAC_NAME" "$RELEASE_MAC_NAME" "$RELEASE_MAC_SHA"
           latest_sha=$(sha256sum "$pub_dir/latest.json" | awk '{print $1}')
           upload "$pub_dir/latest.json" "latest.json" "$latest_sha"
           jq -n \
@@ -509,8 +543,10 @@ jobs:
             --arg changelog "$(cat "$pub_dir/release-notes.txt")" \
             --arg androidSha256 "$RELEASE_APK_SHA" \
             --arg windowsSha256 "$RELEASE_WIN_SHA" \
+            --arg macosSha256 "$RELEASE_MAC_SHA" \
             '{version: $version, changelog: $changelog,
-              androidSha256: $androidSha256, windowsSha256: $windowsSha256}' \
+              androidSha256: $androidSha256, windowsSha256: $windowsSha256,
+              macosSha256: $macosSha256}' \
             > "$RUNNER_TEMP/finalize.json"
           curl -fsS -X POST \
             -H "Authorization: Bearer ${oidc_token}" \

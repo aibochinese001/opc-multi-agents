@@ -7,11 +7,11 @@ settings, so the landing page and the in-client update check point at
 
 ## How it works
 
-1. `.github/workflows/release.yml` publish job builds the APK + Windows
+1. `.github/workflows/release.yml` publish job builds the APK + Windows + macOS (universal dmg)
    installer and creates the GitHub Release as before.
 2. The same job then requests a GitHub Actions OIDC token
    (audience `ai.opcgrow.org-release-sync`, `id-token: write`) and
-   `PUT`s the APK, installer and `latest.json` to
+   `PUT`s the APK, installer, dmg and `latest.json` to
    `https://ai.opcgrow.org/release-sync/v<version>/<filename>` with an
    `X-Content-Sha256` header, then `POST`s `.../finalize` with the
    changelog and file hashes. No shared secret exists anywhere.
@@ -24,7 +24,8 @@ settings, so the landing page and the in-client update check point at
 4. Finalize re-checks both installers, writes a per-version
    `index.html`, copies `latest.json` to `downloads/latest.json`,
    updates the commerce DB settings (`latest_version`, `download_url`,
-   `download_url_android`, `download_url_windows`, `update_changelog`)
+   `download_url_android`, `download_url_windows`,
+   `download_url_macos`, `update_changelog`)
    and prunes version directories beyond the newest 5.
 
 Only the exact expected filenames for that version are accepted, file

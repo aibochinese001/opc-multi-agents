@@ -2,7 +2,7 @@
 """Release download sync endpoint for ai.opcgrow.org.
 
 GitHub Actions (release.yml publish job, tag builds only) uploads the
-Android APK, Windows installer and latest.json here using a GitHub
+Android APK, Windows installer, macOS dmg and latest.json here using a GitHub
 Actions OIDC token. This service verifies the JWT against GitHub's
 JWKS (no shared secret to store or rotate), writes the files under
 <downloads-root>/v<version>/, updates the commerce settings in the
@@ -64,6 +64,7 @@ def expected_filenames(version: str) -> dict[str, str]:
     return {
         "android": f"smart-organization-engine-android-release-v{version}.apk",
         "windows": f"smart-organization-engine-windows-x64-setup-v{version}.exe",
+        "macos": f"smart-organization-engine-macos-universal-v{version}.dmg",
         "latest": "latest.json",
     }
 
@@ -190,6 +191,8 @@ def update_settings(version: str, changelog: str, db_path: Path = DB_PATH,
             f"{public_base}/downloads/v{version}/{names['android']}",
         "download_url_windows":
             f"{public_base}/downloads/v{version}/{names['windows']}",
+        "download_url_macos":
+            f"{public_base}/downloads/v{version}/{names['macos']}",
     }
     now_ms = int(time.time() * 1000)
     conn = sqlite3.connect(str(db_path), timeout=30)
@@ -201,7 +204,12 @@ def update_settings(version: str, changelog: str, db_path: Path = DB_PATH,
                 ("download_url", urls["download_url"]),
                 ("download_url_android", urls["download_url_android"]),
                 ("download_url_windows", urls["download_url_windows"]),
+                ("download_url_macos", urls["download_url_macos"]),
             ]
+            if names.get("macos"):
+                urls["download_url_macos"] = (
+                    f"{public_base}/downloads/v{version}/{names['macos']}")
+                rows.append(("download_url_macos", urls["download_url_macos"]))
             if changelog.strip():
                 rows.append(("update_changelog", changelog.strip()[:4000]))
             for key, value in rows:
@@ -246,7 +254,7 @@ def write_version_index(version_dir: Path, version: str) -> None:
     names = expected_filenames(version)
     rows = "".join(
         f'<li><a href="{html.escape(names[key])}">{html.escape(names[key])}</a></li>'
-        for key in ("android", "windows", "latest")
+        for key in ("android", "windows", "macos", "latest")
         if (version_dir / names[key]).exists()
     )
     page = (
@@ -265,11 +273,11 @@ def finalize_release(version: str, changelog: str,
                      keep: int = KEEP_VERSIONS) -> dict:
     version_dir = root / f"v{version}"
     names = expected_filenames(version)
-    missing = [names[key] for key in ("android", "windows")
+    missing = [names[key] for key in ("android", "windows", "macos")
                if not (version_dir / names[key]).is_file()]
     if missing:
         raise FileNotFoundError(f"missing assets: {', '.join(missing)}")
-    for key in ("android", "windows"):
+    for key in ("android", "windows", "macos"):
         if (version_dir / names[key]).stat().st_size == 0:
             raise ValueError(f"empty asset: {names[key]}")
     write_version_index(version_dir, version)
@@ -408,7 +416,8 @@ class Handler(BaseHTTPRequestHandler):
         version_dir = DOWNLOADS_ROOT / f"v{version}"
         names = expected_filenames(version)
         for key, field in (("android", "androidSha256"),
-                           ("windows", "windowsSha256")):
+                           ("windows", "windowsSha256"),
+                           ("macos", "macosSha256")):
             want = str(body.get(field) or "").strip().lower()
             if want:
                 path = version_dir / names[key]

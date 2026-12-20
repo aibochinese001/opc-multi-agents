@@ -101,6 +101,7 @@ class StorageTest(unittest.TestCase):
         d.mkdir(parents=True)
         (d / names["android"]).write_bytes(b"apk-" + version.encode())
         (d / names["windows"]).write_bytes(b"exe-" + version.encode())
+        (d / names["macos"]).write_bytes(b"dmg-" + version.encode())
         (d / names["latest"]).write_text('{"version":"%s"}' % version)
         return d
 
@@ -130,6 +131,10 @@ class StorageTest(unittest.TestCase):
             settings["download_url_windows"],
             "https://ai.opcgrow.org/downloads/v0.9.17/"
             "smart-organization-engine-windows-x64-setup-v0.9.17.exe")
+        self.assertEqual(
+            settings["download_url_macos"],
+            "https://ai.opcgrow.org/downloads/v0.9.17/"
+            "smart-organization-engine-macos-universal-v0.9.17.dmg")
         self.assertEqual(settings["download_url"],
                          "https://ai.opcgrow.org/downloads/v0.9.17/")
         self.assertEqual(settings["update_changelog"], "- fix things")
@@ -143,6 +148,8 @@ class StorageTest(unittest.TestCase):
     def test_upload_name_allowlist(self):
         self.assertTrue(rs.valid_upload_name(
             "0.9.17", "smart-organization-engine-android-release-v0.9.17.apk"))
+        self.assertTrue(rs.valid_upload_name(
+            "0.9.17", "smart-organization-engine-macos-universal-v0.9.17.dmg"))
         self.assertFalse(rs.valid_upload_name("0.9.17", "../evil.apk"))
         self.assertFalse(rs.valid_upload_name(
             "0.9.17", "smart-organization-engine-android-release-v0.9.16.apk"))
