@@ -3,6 +3,7 @@ name: Build installers
 on:
   push:
     tags: ["v*"]
+    branches: ["mac-test"]
   workflow_dispatch:
     inputs:
       android_variant:
@@ -27,7 +28,7 @@ permissions:
 
 jobs:
   desktop:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.only_macos != true || matrix.name == 'macOS' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.only_macos != true && github.ref_name != 'mac-test') || matrix.name == 'macOS' }}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 70
@@ -142,7 +143,7 @@ jobs:
           if-no-files-found: error
 
   android:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.only_macos != true }}
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.only_macos != true && github.ref_name != 'mac-test' }}
     name: Android
     runs-on: ubuntu-24.04
     timeout-minutes: 70
