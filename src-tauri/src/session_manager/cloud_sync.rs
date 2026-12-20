@@ -5518,6 +5518,28 @@ impl SessionManager {
     Ok(snap)
   }
 
+  pub async fn account_update_nickname(
+    &self,
+    app: &AppHandle,
+    nickname: String,
+  ) -> Result<ManagerSnapshot, String> {
+    let (url, token, _dev_id) = self.resolve_logged_account_credentials().await?;
+    let profile =
+      crate::self_hosted_sync::update_nickname(app, &url, &token, nickname.trim()).await?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if let Some(saved) = profile.nickname.clone() {
+        locked.store.cloud_account.nickname = saved;
+      } else {
+        locked.store.cloud_account.nickname = nickname.trim().to_string();
+      }
+      locked.persist_metadata()?;
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
   pub async fn account_submit_feedback(
     &self,
     app: &AppHandle,

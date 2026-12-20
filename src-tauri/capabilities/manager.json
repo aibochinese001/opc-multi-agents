@@ -159,6 +159,7 @@
     "allow-account-revoke-device",
     "allow-account-logout",
     "allow-account-upload-avatar",
+    "allow-account-update-nickname",
     "allow-account-submit-feedback",
     "allow-account-web-center-token",
     "allow-account-delete-account",

@@ -597,6 +597,8 @@ type ModalMode =
       bindBusy?: boolean;
       bindCodeBusy?: boolean;
       bindCodeCooldownUntilMs?: number;
+      profileNickname?: string;
+      profileNicknameBusy?: boolean;
       bindDismissed?: boolean;
       username: string;
       password: string;
@@ -1768,6 +1770,49 @@ const BRAIN_MODEL_PRESETS: Array<{
 ];
 
 
+
+// Official brand marks for OAuth providers: GitHub mark (Simple Icons path,
+// currentColor so it follows light/dark theme), Google multicolor "G" and
+// Microsoft four squares in official brand geometry/colors. Logo-first
+// buttons per Lb: no hand-drawn approximations, no text-only buttons.
+function oauthProviderLogoHtml(provider: string, size = 32): string {
+  const attrs = `width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true" focusable="false"`;
+  if (provider === "google") {
+    return `<svg ${attrs}><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg>`;
+  }
+  if (provider === "microsoft") {
+    return `<svg ${attrs}><rect fill="#F25022" width="11.4" height="11.4"/><rect x="12.6" fill="#7FBA00" width="11.4" height="11.4"/><rect y="12.6" fill="#00A4EF" width="11.4" height="11.4"/><rect x="12.6" y="12.6" fill="#FFB900" width="11.4" height="11.4"/></svg>`;
+  }
+  return `<svg ${attrs} fill="currentColor"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>`;
+}
+
+function oauthProviderName(provider: string): string {
+  return provider === "github"
+    ? "GitHub"
+    : provider === "google"
+      ? t("谷歌账号")
+      : t("微软账号");
+}
+
+function oauthProviderLoginLabel(provider: string): string {
+  return provider === "github"
+    ? t("GitHub 授权登录")
+    : provider === "google"
+      ? t("谷歌授权登录")
+      : t("微软授权登录");
+}
+
+// Logo-first OAuth login button: large official mark, tiny caption,
+// full label kept in aria-label/title. Handlers key off the data attr.
+function oauthLoginButtonHtml(
+  provider: string,
+  dataAttr: string,
+  busy: boolean,
+  disabled: boolean
+): string {
+  const label = oauthProviderLoginLabel(provider);
+  return `<button class="btn account-oauth-btn${busy ? " is-busy" : ""}" type="button" ${dataAttr}="${escapeHtml(provider)}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}" ${disabled ? "disabled" : ""}><span class="account-oauth-logo">${oauthProviderLogoHtml(provider, 32)}</span><span class="account-oauth-caption">${escapeHtml(busy ? t("等待浏览器授权…") : oauthProviderName(provider))}</span></button>`;
+}
 
 const ICON_REFRESH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>`;
 const ICON_EDIT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
@@ -2978,6 +3023,15 @@ function snoozeBindEmail(serverUrl: string, username: string): void {
 
 function cloudAccountDisplayName(acct?: { username?: string; nickname?: string } | null): string {
   return acct?.nickname?.trim() || acct?.username?.trim() || "";
+}
+
+// Avatar with initial-letter fallback: the initial sits behind the image, and
+// a capture-phase error listener (registered at startup) removes a failed
+// <img> so no broken-image glyph ever shows.
+function renderAccountAvatarInner(avatarUrl: string | undefined, initial: string): string {
+  const fallback = `<span class="account-avatar-initial">${escapeHtml(initial)}</span>`;
+  if (!avatarUrl) return fallback;
+  return `${fallback}<img class="account-avatar-img" src="${escapeHtml(avatarUrl)}" alt="" />`;
 }
 
 // Session draft of the server-address field: once the user edits or clears
@@ -8776,17 +8830,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   ? `<div class="account-oauth-divider"><span>${tHtml("或使用授权登录（免验证码）")}</span></div>
                    <div class="account-oauth-row">
                      ${shOauthProviders
-                       .map(
-                         (provider) =>
-                           `<button class="btn account-oauth-btn" type="button" data-sh-oauth-provider="${escapeHtml(provider)}" ${busyAny ? "disabled" : ""}>${escapeHtml(
-                             shOauthBusy === provider
-                               ? t("等待浏览器授权…")
-                               : provider === "github"
-                                 ? t("GitHub 授权登录")
-                                 : provider === "google"
-                                   ? t("谷歌授权登录")
-                                   : t("微软授权登录")
-                           )}</button>`
+                       .map((provider) =>
+                         oauthLoginButtonHtml(
+                           provider,
+                           "data-sh-oauth-provider",
+                           shOauthBusy === provider,
+                           busyAny
+                         )
                        )
                        .join("")}
                    </div>
@@ -10025,7 +10075,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const aModal = modal;
     const acct = state.cloudAccount;
     const loggedIn = Boolean(acct?.loggedIn);
-    const anyBusy = aModal.busy || aModal.proBusy || aModal.devicesBusy || Boolean(aModal.revokingDeviceId) || Boolean(aModal.deleteBusy) || Boolean(aModal.totpBusy) || Boolean(aModal.bindBusy) || Boolean(aModal.pwdBusy) || Boolean(aModal.oauthBindBusy) || Boolean(aModal.oauthUnbindBusy);
+    const anyBusy = aModal.busy || aModal.proBusy || aModal.devicesBusy || Boolean(aModal.revokingDeviceId) || Boolean(aModal.deleteBusy) || Boolean(aModal.totpBusy) || Boolean(aModal.bindBusy) || Boolean(aModal.pwdBusy) || Boolean(aModal.oauthBindBusy) || Boolean(aModal.oauthUnbindBusy) || Boolean(aModal.profileNicknameBusy);
     const webdavAcct = state.settings.webdav;
     const canDeleteAccount =
       loggedIn ||
@@ -10320,10 +10370,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   : ""
               }`
               }
-              <label class="modal-field">
-                <span>${tHtml("服务器地址")}</span>
-                <input id="account-server-url-input" class="modal-input" maxlength="260" autocomplete="url" autocapitalize="none" placeholder="${tHtml("https://sync.example.com 或 http://127.0.0.1:8787")}" value="${escapeHtml(aModal.serverUrl)}" ${anyBusy ? "disabled" : ""} />
-              </label>
+              <details id="account-advanced-server" class="account-advanced-server" ${aModal.showAdvancedServer ? "open" : ""}>
+                <summary class="account-advanced-summary">${tHtml("高级设置")}</summary>
+                <label class="modal-field">
+                  <span>${tHtml("服务器地址")}</span>
+                  <input id="account-server-url-input" class="modal-input" maxlength="260" autocomplete="url" autocapitalize="none" placeholder="https://ai.opcgrow.org" value="${escapeHtml(aModal.serverUrl)}" ${anyBusy ? "disabled" : ""} />
+                </label>
+                <div class="modal-hint">${tHtml("默认使用官方服务器；自建或个人版服务器请在此填写地址。")}</div>
+              </details>
             </div>
             ${
               !isReg && aModal.totpLoginRequired
@@ -10342,17 +10396,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 ? `<div class="account-oauth-divider"><span>${tHtml("或使用授权登录（免验证码）")}</span></div>
                    <div class="account-oauth-row">
                      ${oauthProviders
-                       .map(
-                         (provider) =>
-                           `<button class="btn account-oauth-btn" type="button" data-oauth-provider="${escapeHtml(provider)}" ${anyBusy || aModal.oauthBusy ? "disabled" : ""}>${escapeHtml(
-                             aModal.oauthBusy === provider
-                               ? t("等待浏览器授权…")
-                               : provider === "github"
-                                 ? t("GitHub 授权登录")
-                                 : provider === "google"
-                                   ? t("谷歌授权登录")
-                                   : t("微软授权登录")
-                           )}</button>`
+                       .map((provider) =>
+                         oauthLoginButtonHtml(
+                           provider,
+                           "data-oauth-provider",
+                           aModal.oauthBusy === provider,
+                           Boolean(anyBusy || aModal.oauthBusy)
+                         )
                        )
                        .join("")}
                    </div>
@@ -10387,7 +10437,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const isPro = isEffectiveAccountPro(state);
     const showProUi = shouldShowProAccountUi(state);
     const expMs = acct?.planExpiresAtMs || proLicenseStatus?.expiresAtMs || 0;
-    const expLabel = formatAccountExpiryLabel(expMs);
     const maxDevs = aModal.maxDevices || acct?.maxDevices || 0;
     const devList = aModal.devices ?? [];
     const syncInd = getCloudSyncIndicator(state);
@@ -10418,51 +10467,61 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const hasPasswordState: boolean | null =
       acct?.hasPassword === true ? true : acct?.hasPassword === false ? false : null;
     const hasPassword = hasPasswordState === true;
+    const expLabel = formatAccountExpiryLabel(expMs);
 
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="${tHtml("用户中心")}">
         <div class="modal-card account-modal-card">
           <div class="modal-title user-center-title">${tHtml("用户中心")}</div>
           <div class="account-profile-banner">
-            <div class="account-banner-avatar">${acct?.avatarUrl ? `<img src="${escapeHtml(acct.avatarUrl)}" alt="" />` : escapeHtml(initial)}</div>
-            <div class="account-banner-main">
-              <div class="account-banner-title-row">
-                <span class="account-banner-name">${escapeHtml(displayName)}</span>
-                ${
-                  showProUi
-                    ? `<span class="account-pro-badge ${isPro ? "is-pro" : "is-free"}">${isPro ? tHtml("Pro 会员") : tHtml("免费版")}</span>`
-                    : ""
-                }
-                ${(() => {
-                  const commerce = commerceStatusOf(state);
-                  if (!commerce) return "";
-                  const badge = `<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span>`;
-                  const knownPrice = formatPriceCents(aModal.payConfig?.priceCents);
-                  const btnLabel =
-                    commerce.plan === "buyout"
-                      ? tHtml("续费 3 年")
-                      : commerce.expired || !knownPrice
-                        ? tHtml("立即开通")
-                        : tHtml("¥{0} 开通 3 年", knownPrice);
-                  return `${badge}<button id="account-buy-btn" class="btn primary account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${btnLabel}</button><button id="account-export-btn" class="btn account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("导出数据")}</button>${commerce.notice ? `<div class="modal-hint">${escapeHtml(commerce.notice)}</div>` : ""}`;
-                })()}
-              </div>
-              <div class="account-banner-sub">
-                ${escapeHtml(
-                  [
-                    nickname && nickname !== uname ? t("用户名：{0}", uname) : "",
-                    boundEmail ? t("邮箱：{0}", boundEmail) : "",
-                    acct?.isOfficial ? t("官方服务") : acct?.serverUrl || "",
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")
-                )}
-                ${showProUi && expLabel ? ` · ${tHtml("到期：{0}", expLabel)}` : ""}
+            <div class="account-banner-top">
+              <div class="account-banner-avatar">${renderAccountAvatarInner(acct?.avatarUrl, initial)}</div>
+              <div class="account-banner-main">
+                <div class="account-banner-title-row">
+                  <span class="account-banner-name">${escapeHtml(displayName)}</span>
+                  ${
+                    showProUi
+                      ? `<span class="account-pro-badge ${isPro ? "is-pro" : "is-free"}">${isPro ? tHtml("Pro 会员") : tHtml("免费版")}</span>`
+                      : ""
+                  }
+                  ${(() => {
+                    const commerce = commerceStatusOf(state);
+                    if (!commerce) return "";
+                    return `<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span>`;
+                  })()}
+                </div>
+                <div class="account-banner-sub">
+                  ${escapeHtml(
+                    [
+                      nickname && nickname !== uname ? t("用户名：{0}", uname) : "",
+                      boundEmail ? t("邮箱：{0}", boundEmail) : "",
+                      acct?.isOfficial ? t("官方服务") : acct?.serverUrl || "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")
+                  )}
+                  ${showProUi && expLabel ? ` · ${tHtml("到期：{0}", expLabel)}` : ""}
+                </div>
               </div>
             </div>
-            <button id="account-avatar-upload-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("上传头像")}</button>
-            <input id="account-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
-            <button id="account-refresh-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${aModal.devicesBusy ? tHtml("刷新中") : tHtml("刷新")}</button>
+            <div class="account-banner-actions">
+              ${(() => {
+                const commerce = commerceStatusOf(state);
+                if (!commerce) return "";
+                const knownPrice = formatPriceCents(aModal.payConfig?.priceCents);
+                const btnLabel =
+                  commerce.plan === "buyout"
+                    ? tHtml("续费 3 年")
+                    : commerce.expired || !knownPrice
+                      ? tHtml("立即开通")
+                      : tHtml("¥{0} 开通 3 年", knownPrice);
+                return `<button id="account-buy-btn" class="btn primary account-buy-btn account-banner-action-btn" type="button" ${anyBusy ? "disabled" : ""}>${btnLabel}</button><button id="account-export-btn" class="btn account-buy-btn account-banner-action-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("导出数据")}</button>`;
+              })()}
+              <button id="account-avatar-upload-btn" class="mini-btn account-banner-action-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("上传头像")}</button>
+              <input id="account-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+              <button id="account-refresh-btn" class="mini-btn account-banner-action-btn" type="button" ${anyBusy ? "disabled" : ""}>${aModal.devicesBusy ? tHtml("刷新中") : tHtml("刷新")}</button>
+            </div>
+            ${commerce?.notice ? `<div class="modal-hint account-banner-notice">${escapeHtml(commerce.notice)}</div>` : ""}
           </div>
 
           <div class="account-panel-section">
@@ -10471,7 +10530,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <span class="account-section-meta">${escapeHtml(acct?.isOfficial ? t("官方服务") : acct?.serverUrl || "")}</span>
             </div>
             <div class="user-center-profile-rows">
-              <div class="user-center-profile-row"><span>${tHtml("昵称")}</span><span>${escapeHtml(nickname || displayName || "-")}</span></div>
+              <div class="user-center-profile-row"><span>${tHtml("昵称")}</span><span class="account-nickname-edit"><input id="account-profile-nickname-input" class="modal-input account-nickname-input" maxlength="32" autocomplete="nickname" placeholder="${tHtml("请输入昵称")}" value="${escapeHtml(aModal.profileNickname ?? nickname)}" ${anyBusy ? "disabled" : ""} /><button id="account-profile-nickname-save-btn" class="mini-btn" type="button" ${anyBusy || !(aModal.profileNickname ?? nickname).trim() || (aModal.profileNickname ?? nickname).trim() === nickname ? "disabled" : ""}>${aModal.profileNicknameBusy ? tHtml("保存中...") : tHtml("保存")}</button></span></div>
               <div class="user-center-profile-row"><span>${tHtml("用户名")}</span><span>${escapeHtml(uname || "-")}</span></div>
               <div class="user-center-profile-row"><span>${tHtml("邮箱")}</span><span>${escapeHtml(boundEmail || t("未绑定"))}</span></div>
             </div>
@@ -10490,10 +10549,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   : tHtml("当前账号可正常使用多端同步与设备管理。")
             }</div>
             ${commerce?.notice ? `<div class="modal-hint">${escapeHtml(commerce.notice)}</div>` : ""}
-            <div class="sync-ops-row">
-              ${commerce ? `<button id="account-service-renew-btn" class="btn primary account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml(commerce.plan === "buyout" ? "续费 3 年" : "立即开通")}</button>` : ""}
-              <button id="account-service-export-btn" class="btn account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("导出数据")}</button>
-            </div>
           </div>
 
           ${
@@ -10590,6 +10645,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   const confirming = aModal.oauthUnbindConfirm === row.id;
                   return `
                     <div class="account-device-row">
+                      <span class="account-oauth-bind-logo${bound ? "" : " is-unbound"}">${oauthProviderLogoHtml(row.id, 22)}</span>
                       <div class="account-device-info">
                         <div class="account-device-name-row">
                           <span class="account-device-name">${escapeHtml(row.label)}</span>
@@ -11665,7 +11721,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
           }
           return `
             <button id="open-account-btn" class="me-profile-card is-clickable" type="button">
-              <div class="me-profile-avatar">${acct?.avatarUrl ? `<img src="${escapeHtml(acct.avatarUrl)}" alt="" />` : escapeHtml(initial)}</div>
+              <div class="me-profile-avatar">${renderAccountAvatarInner(acct?.avatarUrl, initial)}</div>
               <div class="me-profile-meta">
                 <div class="me-profile-title-row">
                   <span class="me-profile-name">${escapeHtml(acctName)}</span>
@@ -11674,17 +11730,19 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
                       ? `<span class="account-pro-badge ${isPro ? "is-pro" : "is-free"}">${isPro ? "PRO" : tHtml("免费版")}</span>`
                       : ""
                   }
+                </div>
+                <div class="me-profile-meta-row">
                   ${(() => {
                     const commerce = commerceStatusOf(state);
                     if (!commerce) return "";
                     return `<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span>`;
                   })()}
+                  <span class="me-profile-sub">${
+                    showProUi && isPro && expLabel
+                      ? tHtml("Pro 到期：{0} · {1} 个 AI 账号", expLabel, state.accounts.length)
+                      : tHtml("{0} · {1} 个账号 · {2} 个群聊", acct?.isOfficial ? t("官方服务") : t("自建服务"), state.accounts.length, state.groupChats.length)
+                  }</span>
                 </div>
-                <div class="me-profile-sub">${
-                  showProUi && isPro && expLabel
-                    ? tHtml("Pro 到期：{0} · {1} 个 AI 账号", expLabel, state.accounts.length)
-                    : tHtml("{0} · {1} 个账号 · {2} 个群聊", acct?.isOfficial ? t("官方服务") : t("自建服务"), state.accounts.length, state.groupChats.length)
-                }</div>
               </div>
               <span class="me-cell-arrow">›</span>
             </button>
@@ -15754,11 +15812,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         ? snapshot.settings.webdav.url?.trim() || ""
         : "") ||
       DEFAULT_COMMERCE_SERVER_URL;
+    const initialServerUrl =
+      opts?.serverUrl ||
+      (accountServerUrlSessionDraft !== null
+        ? accountServerUrlSessionDraft
+        : defaultUrl);
     const nextModal: Extract<ModalMode, { kind: "account" }> = {
       kind: "account",
       authTab: "login",
       loginMethod: "password",
       nickname: "",
+      profileNickname: acct?.nickname || "",
+      profileNicknameBusy: false,
       email: personallyBoundEmail(acct),
       emailCode: "",
       bindEmail: providerSourcedEmail(acct),
@@ -15767,7 +15832,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       password: "",
       confirmPassword: "",
       inviteCode: "",
-      serverUrl: opts?.serverUrl || (accountServerUrlSessionDraft !== null ? accountServerUrlSessionDraft : defaultUrl),
+      serverUrl: initialServerUrl,
       payView: Boolean(opts?.payView) || (snapshot ? isTrialExpiredAccount(snapshot) : false),
       privacyConsent: false,
       deleteView:
@@ -15813,7 +15878,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       payConfig: null,
       payMethod: "",
       payStatus: "",
-      showAdvancedServer: true,
+      showAdvancedServer:
+        initialServerUrl.trim().replace(/\/+$/, "") !==
+        DEFAULT_COMMERCE_SERVER_URL,
       proCode: "",
       busy: false,
       proBusy: false,
@@ -19222,6 +19289,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       void submitBindEmail();
     });
 
+
     document.querySelector("#account-bind-guide-btn")?.addEventListener("click", () => {
       document.querySelector<HTMLInputElement>("#account-bind-email-input")?.focus();
     });
@@ -20129,6 +20197,63 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         } finally {
           if (modal === cur) {
             cur.busy = false;
+            render();
+          }
+        }
+      });
+
+    document
+      .querySelector<HTMLDetailsElement>("#account-advanced-server")
+      ?.addEventListener("toggle", (ev) => {
+        if (modal.kind === "account") {
+          modal.showAdvancedServer = (ev.currentTarget as HTMLDetailsElement).open;
+        }
+      });
+
+    document
+      .querySelector<HTMLInputElement>("#account-profile-nickname-input")
+      ?.addEventListener("input", (ev) => {
+        if (modal.kind !== "account") return;
+        modal.profileNickname = (ev.currentTarget as HTMLInputElement).value;
+        modal.error = undefined;
+        const saveBtn = document.querySelector<HTMLButtonElement>(
+          "#account-profile-nickname-save-btn"
+        );
+        if (saveBtn) {
+          const draft = (modal.profileNickname || "").trim();
+          const current = snapshot?.cloudAccount?.nickname?.trim() || "";
+          saveBtn.disabled = !draft || draft === current;
+        }
+      });
+
+    document
+      .querySelector("#account-profile-nickname-save-btn")
+      ?.addEventListener("click", async () => {
+        const cur = modal;
+        if (cur.kind !== "account" || cur.profileNicknameBusy) return;
+        const value = (cur.profileNickname || "").trim();
+        if (!value || Array.from(value).length > 32) {
+          cur.error = t("昵称需在 1~32 个字符之间");
+          render();
+          return;
+        }
+        cur.profileNicknameBusy = true;
+        cur.error = undefined;
+        cur.hint = undefined;
+        render();
+        try {
+          snapshot = await invoke<ManagerSnapshot>("account_update_nickname", {
+            nickname: value,
+          });
+          if (modal === cur) {
+            cur.profileNickname = snapshot?.cloudAccount?.nickname || value;
+            cur.hint = t("昵称已更新");
+          }
+        } catch (err) {
+          if (modal === cur) cur.error = commerceErrorText(err);
+        } finally {
+          if (modal === cur) {
+            cur.profileNicknameBusy = false;
             render();
           }
         }
@@ -25310,6 +25435,14 @@ async function bootstrap(): Promise<void> {
   
 
   window.addEventListener("pagehide", () => persistMobileUiState());
+  document.addEventListener(
+    "error",
+    (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.classList?.contains("account-avatar-img")) target.remove();
+    },
+    true
+  );
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       persistMobileUiState();

@@ -2336,6 +2336,31 @@ pub async fn fetch_profile(
   Ok(parsed)
 }
 
+/// PUT /v1/auth/profile { nickname }. Returns the updated profile.
+pub async fn update_nickname(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  nickname: &str,
+) -> Result<SelfHostedProfileResponse, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let headers = bearer_headers(token, true)?;
+  let url = format!("{clean_base}/v1/auth/profile");
+  let body = json!({ "nickname": nickname }).to_string();
+  let (status, resp_body) =
+    cloud_http_request(app, "PUT", &url, headers, Some(body), false).await?;
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(commerce_or_message(
+      &resp_body,
+      format!("修改昵称失败（HTTP {status}）"),
+    ));
+  }
+  profile_from_body(&resp_body).ok_or_else(|| "解析昵称修改响应失败".to_string())
+}
+
 fn pay_headers(token: &str, json_body: bool) -> HashMap<String, String> {
   let mut headers = HashMap::new();
   let tok = token.trim();
