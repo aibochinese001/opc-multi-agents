@@ -37,17 +37,19 @@ After deploying, adjust `ALLOW_REGISTER` / `INVITE_CODE` or bind a custom domain
 | `SETTINGS_ENCRYPTION_KEY` | *(empty)* | Key material (PBKDF2-derived) for AES-256-GCM encryption of secrets in settings, currently the SMTP password. Empty = admin API refuses to save an SMTP password; changing it requires re-entering the password |
 | `EMAIL_DEV_ECHO_CODE` | *(empty)* | Dev only: `1` makes send-code return the code in the response instead of mailing it. Never enable in production |
 
-## Commerce (trial / buyout / epay)
+## Hosted-service commerce (trial / service period / epay)
 
 Open registration (`ALLOW_REGISTER=true`) gives new accounts a trial
 (default 1 day, admin-configurable); after expiry, sync endpoints return
 `403 trial_expired` while profile and payment endpoints stay usable, and
 login returns the same restricted error with a token in the body.
-Buyout (default ¥99) is permanent via epay: `GET /v1/pay/config`,
-`POST /v1/pay/orders`, `GET /v1/pay/orders/:id`, `GET|POST /v1/pay/notify`.
-The `first_only` personal mode is unaffected: pre-commerce users are
-grandfathered to buyout at migration and the first user is exempt from
-entitlement checks. Trial days, price, epay credentials and payment
+The software is free and open source; payment is only for an operator's
+hosted account/data-management service (server, storage, bandwidth, security
+and operations), never for the software itself. The OPCGROW hosted service is
+¥99 for a 3-year service period (regular ¥280) via epay:
+`GET /v1/pay/config`, `POST /v1/pay/orders`, `GET /v1/pay/orders/:id`,
+`GET|POST /v1/pay/notify`. The `first_only` personal/self-hosted mode is
+unaffected and the first user is exempt from entitlement checks. Trial days, price, epay credentials and payment
 methods (wxpay/alipay/ecny/usdt, each with an epay `type`) are managed in
 the `/admin` panel; the epay key is stored server-side and never echoed.
 
