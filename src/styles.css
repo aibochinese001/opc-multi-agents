@@ -17430,7 +17430,10 @@ body.wx-split-dragging {
 }
 .wx-mobile .mobile-quick-menu,
 .wx-mobile .direct-topics-popover,
-.wx-mobile .group-mention-menu,
+.wx-mobile .group-mention-menu {
+  /* width ceiling only: their tighter height caps above stay in force */
+  max-width: 88vw;
+}
 .wx-plus-menu,
 .wx-quota-popover,
 .rail-settings-panel {
