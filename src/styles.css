@@ -984,9 +984,11 @@ body,
 }
 
 .mini-quota-fill {
+  display: block;
   height: 100%;
   border-radius: 999px;
   background: var(--primary);
+  transition: width 0.3s ease, background-color 0.3s ease;
 }
 
 .mini-quota-fill.low {
@@ -1126,11 +1128,7 @@ body,
   height: 100%;
   border-radius: 999px;
   background: var(--primary);
-  transition: width 0.25s ease;
-}
-
-.quota-bar-fill.has-fill {
-  min-width: 4px;
+  transition: width 0.3s ease, background-color 0.3s ease;
 }
 
 .quota-bar-fill.extra {
@@ -8467,10 +8465,11 @@ body,
 }
 
 .wx-quota-bar {
+  display: block;
   width: 38px;
   height: 4px;
   border-radius: 999px;
-  background: rgba(148, 163, 184, 0.24);
+  background: rgba(148, 163, 184, 0.32);
   overflow: hidden;
   flex-shrink: 0;
 }
@@ -8480,6 +8479,7 @@ body,
   height: 100%;
   border-radius: 999px;
   background: #07c160;
+  transition: width 0.3s ease, background-color 0.3s ease;
 }
 
 .wx-quota-bar.low > i {
@@ -8529,6 +8529,72 @@ body,
 
 :root[data-theme="dark"] .wx-quota-strip.limited .wx-quota-text {
   color: #f87171;
+}
+
+/* Quota level stages by REMAINING percent (see quotaLevelForRemaining):
+   >=80 green, 60-79 lime, 40-59 yellow, 20-39 amber,
+   11-19 deep orange, <=10 red. */
+.level-high {
+  --quota-level: #07c160;
+  --quota-level-text: #059669;
+}
+.level-good {
+  --quota-level: #84cc16;
+  --quota-level-text: #65a30d;
+}
+.level-mid {
+  --quota-level: #eab308;
+  --quota-level-text: #a16207;
+}
+.level-warn {
+  --quota-level: #f59e0b;
+  --quota-level-text: #d97706;
+}
+.level-low {
+  --quota-level: #ea580c;
+  --quota-level-text: #ea580c;
+}
+.level-critical {
+  --quota-level: #fa5151;
+  --quota-level-text: #dc2626;
+}
+:root[data-theme="dark"] .level-high {
+  --quota-level-text: #34d399;
+}
+:root[data-theme="dark"] .level-good {
+  --quota-level-text: #a3e635;
+}
+:root[data-theme="dark"] .level-mid {
+  --quota-level-text: #facc15;
+}
+:root[data-theme="dark"] .level-warn {
+  --quota-level-text: #fbbf24;
+}
+:root[data-theme="dark"] .level-low {
+  --quota-level-text: #fb923c;
+}
+:root[data-theme="dark"] .level-critical {
+  --quota-level-text: #f87171;
+}
+
+.wx-quota-bar[class*="level-"] > i,
+.quota-bar-fill[class*="level-"],
+.mini-quota-fill[class*="level-"] {
+  background: var(--quota-level);
+}
+
+:root .wx-quota-strip[class*="level-"] .wx-quota-text,
+:root[data-theme="dark"] .wx-quota-strip[class*="level-"] .wx-quota-text {
+  color: var(--quota-level-text);
+  font-weight: 560;
+}
+
+.quota-val[class*="level-"] {
+  color: var(--quota-level-text);
+}
+
+.account-sub[class*="level-"] .quota-label-text {
+  color: var(--quota-level-text);
 }
 
 .wx-quota-text-narrow {
