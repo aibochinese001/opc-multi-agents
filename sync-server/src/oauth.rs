@@ -1144,6 +1144,27 @@ pub async fn callback_handler(
   }
 }
 
+/// Callback URLs for the admin 授权登录 tab, generated from this
+/// instance's own domain exactly the way the OAuth flow builds its
+/// redirect_uri (PUBLIC_BASE_URL when configured, otherwise the request
+/// Host / X-Forwarded-Proto), so the personal (diehao) and commercial
+/// instances each show their own domain with no hardcoded host. The
+/// displayed URL therefore always matches the redirect_uri actually
+/// sent to the provider.
+pub fn admin_callback_urls(state: &AppState, headers: &HeaderMap) -> Value {
+  let mut urls = json!({});
+  for (id, _) in OAUTH_PROVIDERS {
+    urls[id] = match redirect_uri(state, headers, id) {
+      Some(url) => json!(url),
+      None => Value::Null,
+    };
+  }
+  json!({
+    "publicBaseUrl": public_base_url(state, headers),
+    "oauthCallbackUrls": urls,
+  })
+}
+
 /// Bind-mode callback outcome: attach the authorized identity to the
 /// account that started the flow. Never steals an identity bound to
 /// another account, never replaces a different identity of the same

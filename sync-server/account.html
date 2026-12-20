@@ -1,0 +1,43 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>用户中心 · 智能组织引擎</title><link rel="icon" href="/favicon.svg">
+<style>body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b1020;color:#e8ecf8;margin:0;padding:24px}main{max-width:760px;margin:0 auto}h1{font-size:24px}.card{background:#151b33;border:1px solid #26305a;border-radius:14px;padding:18px;margin:14px 0}h2{font-size:16px;margin:0 0 12px}.row{display:flex;justify-content:space-between;gap:12px;padding:6px 0;color:#c6cee8}.row b{color:#fff;font-weight:600}input{background:#0b1020;border:1px solid #33407a;color:#fff;border-radius:8px;padding:9px 11px;margin:4px 4px 4px 0}button{background:#3b6cff;color:#fff;border:0;border-radius:8px;padding:9px 16px;cursor:pointer;margin:4px 4px 4px 0}button.ghost{background:#26305a}button.danger{background:#c0392b}.msg{color:#8fd18f;min-height:20px}.err{color:#ff8f8f}.muted{color:#8b96bd;font-size:13px;line-height:1.6}</style></head>
+<body><main><h1>用户中心</h1><div id="msg" class="msg"></div>
+<div class="card"><h2>账号信息</h2><div id="info">加载中…</div></div>
+<div class="card"><h2>绑定邮箱</h2><p class="muted">绑定后可用邮箱验证码登录。个人账号（昵称+密码）请先绑邮箱。</p>
+<input id="email" type="email" placeholder="邮箱地址"><button class="ghost" onclick="sendCode()">获取验证码</button><br>
+<input id="ecode" placeholder="6位验证码"><button onclick="bindEmail()">绑定邮箱</button></div>
+<div class="card"><h2>授权账号绑定</h2><div id="oauth">加载中…</div></div>
+<div class="card"><h2>修改密码</h2><input id="oldpw" type="password" placeholder="旧密码"><input id="newpw" type="password" placeholder="新密码（至少8位）"><button onclick="changePw()">修改密码</button></div>
+<div class="card"><h2>数据导出</h2><p class="muted">账号配置、聊天记录、使用上下文均为客户端加密密文，服务器看不到原文。导出文件为加密同步快照，请妥善保管；也可在客户端设置中导出加密备份。</p>
+<button onclick="exportData()">导出加密快照</button></div>
+<div class="card"><h2>注销账号</h2><p class="muted">注销后账号与同步密文彻底删除，不可恢复。订单匿名保留金额与时间。</p>
+<input id="delpw" type="password" placeholder="输入密码确认"><button class="danger" onclick="delAccount()">注销账号</button></div>
+</main><script>
+let token=sessionStorage.getItem('acct_token')||'';
+const $=id=>document.getElementById(id);
+function say(t,err){$('msg').textContent=t;$('msg').className=err?'msg err':'msg'}
+async function api(path,opt={}){const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...(opt.headers||{})}});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.message||d.error||('请求失败 '+r.status));return d}
+function fmt(ms){return ms?new Date(ms).toLocaleString('zh-CN'):'—'}
+async function load(){try{const p=await api('/v1/auth/profile');
+$('info').innerHTML=[['昵称',p.nickname||'—'],['用户名',p.username],['邮箱',p.email||'未绑定'],['服务状态',p.entitlementStatus||p.effectivePlan||'—'],['试用到期',fmt(p.trialExpiresAtMs)],['服务到期',fmt(p.paidUntilMs)],['数据删除日（到期宽限后）',fmt(p.dataDeletionAtMs)]].map(x=>`<div class="row"><span>${x[0]}</span><b>${x[1]}</b></div>`).join('');
+if(p.email)$('email').value=p.email;
+const bound={};(p.oauthIdentities||[]).forEach(i=>bound[i.provider]=i);
+const provs=await api('/v1/auth/oauth/providers').catch(()=>[]);
+const names={github:'GitHub',google:'谷歌',microsoft:'微软'};
+$('oauth').innerHTML=['github','google','microsoft'].map(k=>{
+ const cfg=(Array.isArray(provs)?provs:provs.providers||[]).some(x=>(x.provider||x.id||x)===k);
+ if(bound[k])return `<div class="row"><span>${names[k]}</span><span><b>已绑定 ${bound[k].email||bound[k].nickname||''}</b> <button class="ghost" onclick="unbind('${k}')">解绑</button></span></div>`;
+ return `<div class="row"><span>${names[k]}</span>${cfg?`<button onclick="bindOauth('${k}')">绑定${names[k]}</button>`:'<span class="muted">管理员未配置</span>'}</div>`}).join('');
+}catch(e){say('登录已失效，请从客户端用户中心重新进入。'+e.message,1)}}
+async function sendCode(){try{await api('/v1/auth/email/code',{method:'POST',body:JSON.stringify({email:$('email').value,purpose:'bind'})});say('验证码已发送，请查收邮箱')}catch(e){say(e.message,1)}}
+async function bindEmail(){try{await api('/v1/auth/email/bind',{method:'POST',body:JSON.stringify({email:$('email').value,code:$('ecode').value})});say('邮箱绑定成功');load()}catch(e){say(e.message,1)}}
+async function bindOauth(k){try{const d=await api('/v1/auth/oauth/bind/start',{method:'POST',body:JSON.stringify({provider:k})});location.href=d.authorizeUrl||d.url}catch(e){say(e.message,1)}}
+async function unbind(k){if(!confirm('确认解绑？'))return;try{await api('/v1/auth/oauth/unbind',{method:'POST',body:JSON.stringify({provider:k})});say('已解绑');load()}catch(e){say(e.message,1)}}
+async function changePw(){try{await api('/v1/auth/password/change',{method:'POST',body:JSON.stringify({oldPassword:$('oldpw').value,newPassword:$('newpw').value})});say('密码已修改，请重新登录客户端')}catch(e){say(e.message,1)}}
+async function exportData(){try{const d=await api('/v1/snapshot');const blob=new Blob([JSON.stringify(d,null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='smart-organization-engine-export.json';a.click();say('已导出')}catch(e){say(e.message,1)}}
+async function delAccount(){if(!confirm('注销不可恢复，确认？'))return;try{await api('/v1/auth/delete-account',{method:'POST',body:JSON.stringify({password:$('delpw').value})});sessionStorage.removeItem('acct_token');document.body.innerHTML='<main><h1>账号已注销</h1></main>'}catch(e){say(e.message,1)}}
+(async()=>{const q=new URLSearchParams(location.search);const code=q.get('code');
+if(code){try{const d=await fetch('/v1/auth/web-session/exchange',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})}).then(r=>r.json());
+if(d.token){token=d.token;sessionStorage.setItem('acct_token',token)}history.replaceState({},'',location.pathname)}catch(e){}}
+if(!token){say('请从客户端「用户中心」进入，或先在客户端登录。',1);$('info').textContent='未登录';return}load()})();
+</script></body></html>

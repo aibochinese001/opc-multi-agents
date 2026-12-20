@@ -42,6 +42,20 @@ pub enum RegisterMode {
 }
 
 impl RegisterMode {
+  /// Instance flavour for the admin panel / health: the personal
+  /// first_only instance vs the open (commercial) instance. A closed
+  /// instance is still the commercial flavour, just not registering.
+  pub fn instance_mode(self) -> &'static str {
+    match self {
+      Self::FirstOnly => "first_only",
+      Self::True | Self::False => "open",
+    }
+  }
+
+  pub fn is_personal(self) -> bool {
+    self == Self::FirstOnly
+  }
+
   pub fn parse(raw: &str) -> Self {
     match raw.trim().to_ascii_lowercase().as_str() {
       "true" | "1" | "yes" | "open" => Self::True,
@@ -304,6 +318,7 @@ impl AppState {
         CREATE INDEX IF NOT EXISTS idx_email_codes_email_created
           ON email_codes(email, created_at_ms);
 
+        CREATE TABLE IF NOT EXISTS web_sessions (code_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at_ms INTEGER NOT NULL, consumed_at_ms INTEGER);
         CREATE INDEX IF NOT EXISTS idx_feedback_created ON feedback(created_at_ms);
         CREATE INDEX IF NOT EXISTS idx_feedback_user_created ON feedback(user_id, created_at_ms);
 
@@ -664,26 +679,16 @@ fn decrypt_setting_value(stored: &str) -> String {
   }
 }
 
-// ----- TOTP two-factor authentication (RFC 6238) -----
-// Personal (first_only) instance only by default: the commercial
-// instance must not offer or enforce TOTP. TOTP_ENABLED=true/false in
-// the environment overrides the mode-derived default either way.
-// Secrets are stored through the settings AES-256-GCM mechanism
-// (encrypt_setting_value): with SETTINGS_ENCRYPTION_KEY set they are
-// ciphertext at rest; without it they degrade to plaintext base32 in
-// the DB, exactly like the legacy epay_key behaviour, and legacy
-// plaintext is migrated to ciphertext on first read once a key exists.
+// ----- TOTP two-factor authentication (RFC 6238, retired) -----
+// Authenticator-app TOTP is intentionally disabled on every instance,
+// including the personal first_only deployment. The legacy code and DB
+// columns remain only for compatibility; TOTP_ENABLED and any previously
+// stored binding must never re-enable an entry point or login challenge.
+// Account security is provided by email verification codes and
+// GitHub/Google/Microsoft OAuth instead.
 
-fn totp_instance_enabled(state: &AppState) -> bool {
-  let default = state.config.allow_register == RegisterMode::FirstOnly;
-  match std::env::var("TOTP_ENABLED") {
-    Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-      "true" | "1" | "yes" | "on" => true,
-      "false" | "0" | "no" | "off" => false,
-      _ => default,
-    },
-    Err(_) => default,
-  }
+fn totp_instance_enabled(_state: &AppState) -> bool {
+  false
 }
 
 fn totp_disabled_error() -> Response {
@@ -1457,6 +1462,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route("/v1/pay/return", get(pay_return_handler))
     .route("/v1/feedback", post(submit_feedback_handler))
     .route("/admin", get(admin_page_handler))
+    .route("/account", get(account_page_handler))
+    .route("/v1/auth/web-session", post(web_session_create_handler))
+    .route("/v1/auth/web-session/exchange", post(web_session_exchange_handler))
+    .route("/v1/admin/overview", get(admin_overview_handler))
     .route(
       "/v1/admin/settings",
       get(admin_get_settings_handler).put(admin_put_settings_handler),
@@ -1849,6 +1858,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
     "ok": true,
     "version": env!("CARGO_PKG_VERSION"),
     "allowRegister": state.config.allow_register,
+    "instanceMode": state.config.allow_register.instance_mode(),
     "registrationOpen": registration_open,
     "hasUsers": has_users,
     "requiresInviteCode": state.config.invite_code.is_some(),
@@ -5000,6 +5010,42 @@ async fn admin_totp_status_handler(
   .into_response()
 }
 
+// ----- web user center (/account) -----
+async fn account_page_handler() -> Response {
+  axum::response::Html(include_str!("../account.html")).into_response()
+}
+async fn web_session_create_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) { Ok(a) => a, Err(r) => return r };
+  let code = generate_access_token();
+  let hash = sha256_hex(code.as_bytes());
+  let exp = now_ms() as i64 + 5 * 60 * 1000;
+  if let Ok(conn) = state.db.lock() {
+    let _ = conn.execute("INSERT INTO web_sessions(code_hash,user_id,expires_at_ms) VALUES(?1,?2,?3)", params![hash, authed.user_id, exp]);
+  }
+  Json(json!({"code": code, "expiresInSeconds": 300, "path": format!("/account?code={code}")})).into_response()
+}
+#[derive(Deserialize)]
+struct WebExchangeReq { code: String }
+async fn web_session_exchange_handler(State(state): State<Arc<AppState>>, Json(req): Json<WebExchangeReq>) -> Response {
+  let hash = sha256_hex(req.code.trim().as_bytes());
+  let now = now_ms() as i64;
+  let user_id: Option<String> = {
+    let Ok(conn) = state.db.lock() else { return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙") };
+    let uid: Option<String> = conn.query_row("SELECT user_id FROM web_sessions WHERE code_hash=?1 AND consumed_at_ms IS NULL AND expires_at_ms>?2", params![hash, now], |r| r.get(0)).optional().ok().flatten();
+    if uid.is_some() { let _ = conn.execute("UPDATE web_sessions SET consumed_at_ms=?1 WHERE code_hash=?2", params![now, hash]); }
+    uid
+  };
+  let Some(user_id) = user_id else { return json_error(StatusCode::UNAUTHORIZED, "invalid_code", "链接已失效，请从客户端重新进入") };
+  let token = {
+    let Ok(conn) = state.db.lock() else { return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙") };
+    match upsert_device_session(&conn, &HashSet::new(), &user_id, Some("Web User Center"), Some("web"), None) {
+      Ok((_, t)) => t,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "session", "创建会话失败"),
+    }
+  };
+  Json(json!({"token": token})).into_response()
+}
+
 async fn admin_page_handler(State(state): State<Arc<AppState>>) -> Response {
   if !admin_enabled(&state) {
     return (
@@ -5049,6 +5095,43 @@ fn admin_settings_json(settings: &CommerceSettings) -> Value {
   })
 }
 
+/// Full admin settings payload shared by GET and PUT so both instances
+/// (personal first_only / open commercial) see the same shape: instance
+/// mode for tab visibility, and OAuth callback URLs generated from this
+/// instance's own domain (PUBLIC_BASE_URL when configured, otherwise the
+/// request Host), never a hardcoded domain.
+fn admin_settings_response(state: &AppState, headers: &HeaderMap, conn: &Connection) -> Value {
+  let mut value = admin_settings_json(&load_settings(conn));
+  value["instanceMode"] = json!(state.config.allow_register.instance_mode());
+  value["adminPasswordSet"] = json!(admin_password_hash(conn).is_some());
+  if let (Some(obj), Some(auth)) = (
+    value.as_object_mut(),
+    oauth::admin_auth_settings_json(conn).as_object().cloned(),
+  ) {
+    obj.extend(auth);
+  }
+  let callbacks = oauth::admin_callback_urls(state, headers);
+  value["publicBaseUrl"] = callbacks["publicBaseUrl"].clone();
+  value["oauthCallbackUrls"] = callbacks["oauthCallbackUrls"].clone();
+  if let Some(providers) = value["oauthProviders"].as_object_mut() {
+    for (provider, cfg) in providers.iter_mut() {
+      cfg["callbackUrl"] = callbacks["oauthCallbackUrls"][provider.as_str()].clone();
+    }
+  }
+  value["totpInstanceEnabled"] = json!(totp_instance_enabled(state));
+  value["adminTotpEnabled"] = json!(
+    totp_instance_enabled(state)
+      && load_admin_totp(conn).map(|t| t.enabled).unwrap_or(false)
+  );
+  if let (Some(obj), Some(smtp)) = (
+    value.as_object_mut(),
+    smtp_settings_json(conn, &state.config).as_object().cloned(),
+  ) {
+    obj.extend(smtp);
+  }
+  value
+}
+
 async fn admin_get_settings_handler(
   State(state): State<Arc<AppState>>,
   headers: HeaderMap,
@@ -5057,28 +5140,120 @@ async fn admin_get_settings_handler(
     return resp;
   }
   match state.db.lock() {
-    Ok(conn) => {
-      let mut value = admin_settings_json(&load_settings(&conn));
-      value["adminPasswordSet"] = json!(admin_password_hash(&conn).is_some());
-      if let (Some(obj), Some(auth)) = (
-        value.as_object_mut(),
-        oauth::admin_auth_settings_json(&conn).as_object().cloned(),
-      ) {
-        obj.extend(auth);
-      }
-      value["totpInstanceEnabled"] = json!(totp_instance_enabled(&state));
-      value["adminTotpEnabled"] =
-        json!(load_admin_totp(&conn).map(|t| t.enabled).unwrap_or(false));
-      if let (Some(obj), Some(smtp)) = (
-        value.as_object_mut(),
-        smtp_settings_json(&conn, &state.config).as_object().cloned(),
-      ) {
-        obj.extend(smtp);
-      }
-      Json(value).into_response()
-    }
+    Ok(conn) => Json(admin_settings_response(&state, &headers, &conn)).into_response(),
     Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   }
+}
+
+/// GET /v1/admin/overview (admin auth): instance mode, user/device
+/// counts with the device list (name / platform / last active), sync
+/// state (snapshot / event / blob counts and latest sync time) and the
+/// on-disk database size. Same payload on personal and commercial
+/// instances; the panel only hides commercial tabs on first_only.
+async fn admin_overview_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let scalar = |sql: &str| -> i64 {
+    conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0)
+  };
+  let scalar_opt = |sql: &str| -> Option<i64> {
+    conn
+      .query_row(sql, [], |r| r.get::<_, Option<i64>>(0))
+      .ok()
+      .flatten()
+  };
+  let user_count = scalar("SELECT COUNT(*) FROM users");
+  let disabled_user_count = scalar("SELECT COUNT(*) FROM users WHERE disabled != 0");
+  let device_count = scalar("SELECT COUNT(*) FROM devices");
+  let snapshot_count = scalar("SELECT COUNT(*) FROM snapshots");
+  let snapshot_bytes =
+    scalar("SELECT COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) FROM snapshots");
+  let snapshot_latest_ms = scalar_opt("SELECT MAX(updated_at_ms) FROM snapshots");
+  let event_count = scalar("SELECT COUNT(*) FROM events");
+  let event_latest_ms = scalar_opt("SELECT MAX(created_at_ms) FROM events");
+  let blob_count = scalar("SELECT COUNT(*) FROM blobs");
+  let blob_bytes = scalar("SELECT COALESCE(SUM(size_bytes), 0) FROM blobs");
+  let blob_latest_ms = scalar_opt("SELECT MAX(created_at_ms) FROM blobs");
+  let unread_feedback_count =
+    scalar("SELECT COUNT(*) FROM feedback WHERE read_at_ms IS NULL");
+  let last_sync_at_ms = [snapshot_latest_ms, event_latest_ms, blob_latest_ms]
+    .into_iter()
+    .flatten()
+    .max();
+  let devices: Vec<Value> = {
+    let mut stmt = match conn.prepare(
+      "SELECT d.id, d.user_id, u.username, d.name, d.platform, d.created_at_ms, d.last_seen_ms \
+       FROM devices d JOIN users u ON u.id = d.user_id \
+       ORDER BY d.last_seen_ms DESC, d.id ASC LIMIT 500",
+    ) {
+      Ok(stmt) => stmt,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
+    };
+    let rows = stmt.query_map([], |r| {
+      Ok(json!({
+        "deviceId": r.get::<_, String>(0)?,
+        "id": r.get::<_, String>(0)?,
+        "userId": r.get::<_, String>(1)?,
+        "username": r.get::<_, String>(2)?,
+        "name": r.get::<_, String>(3)?,
+        "platform": r.get::<_, String>(4)?,
+        "createdAtMs": r.get::<_, i64>(5)?,
+        "lastSeenMs": r.get::<_, i64>(6)?,
+        "lastActiveMs": r.get::<_, i64>(6)?,
+      }))
+    });
+    match rows {
+      Ok(mapped) => mapped.flatten().collect(),
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
+    }
+  };
+  let file_len = |name: &str| -> i64 {
+    std::fs::metadata(state.config.data_dir.join(name))
+      .map(|m| m.len() as i64)
+      .unwrap_or(0)
+  };
+  let db_size_bytes = file_len("sync.db");
+  let db_wal_size_bytes = file_len("sync.db-wal");
+  let db_shm_size_bytes = file_len("sync.db-shm");
+  let database_size_bytes = db_size_bytes + db_wal_size_bytes + db_shm_size_bytes;
+  Json(json!({
+    "ok": true,
+    "instanceMode": state.config.allow_register.instance_mode(),
+    "version": env!("CARGO_PKG_VERSION"),
+    "generatedAtMs": now_ms() as i64,
+    "userCount": user_count,
+    "disabledUserCount": disabled_user_count,
+    "deviceCount": device_count,
+    "devices": devices,
+    "unreadFeedbackCount": unread_feedback_count,
+    "sync": {
+      "snapshotCount": snapshot_count,
+      "snapshotBytes": snapshot_bytes,
+      "snapshotLatestAtMs": snapshot_latest_ms,
+      "eventCount": event_count,
+      "eventLatestAtMs": event_latest_ms,
+      "blobCount": blob_count,
+      "blobBytes": blob_bytes,
+      "blobLatestAtMs": blob_latest_ms,
+      "lastSyncAtMs": last_sync_at_ms,
+    },
+    "database": {
+      "sizeBytes": database_size_bytes,
+      "dbSizeBytes": db_size_bytes,
+      "walSizeBytes": db_wal_size_bytes,
+      "shmSizeBytes": db_shm_size_bytes,
+    },
+    "databaseSizeBytes": database_size_bytes,
+  }))
+  .into_response()
 }
 
 fn body_i64(body: &Value, keys: &[&str]) -> Option<i64> {
@@ -5582,20 +5757,7 @@ async fn admin_put_settings_handler(
   if let Err(resp) = oauth::apply_admin_auth_settings(&conn, &body) {
     return resp;
   }
-  let mut value = admin_settings_json(&load_settings(&conn));
-  if let (Some(obj), Some(auth)) = (
-    value.as_object_mut(),
-    oauth::admin_auth_settings_json(&conn).as_object().cloned(),
-  ) {
-    obj.extend(auth);
-  }
-  if let (Some(obj), Some(smtp)) = (
-    value.as_object_mut(),
-    smtp_settings_json(&conn, &state.config).as_object().cloned(),
-  ) {
-    obj.extend(smtp);
-  }
-  Json(value).into_response()
+  Json(admin_settings_response(&state, &headers, &conn)).into_response()
 }
 
 fn admin_user_json(
@@ -6354,10 +6516,18 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   .guide code{background:#1c2434;color:#8ec1ff;border-radius:4px;padding:1px 6px;font-size:12px;word-break:break-all}
   .guide a{color:#8ec1ff}
   .badge{display:inline-block;min-width:18px;text-align:center;background:#e5484d;color:#fff;border-radius:99px;font-size:11px;padding:1px 5px;margin-left:5px;vertical-align:1px}
+  .instance-badge{display:inline-block;background:#17304f;color:#8ec1ff;border-radius:99px;font-size:12px;padding:2px 10px;vertical-align:2px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:16px}
+  .stat{background:#0b0e14;border:1px solid #1e2533;border-radius:10px;padding:14px}
+  .stat .num{font-size:24px;font-weight:600;line-height:1.2}
+  .stat .lbl{color:#9aa3b2;font-size:12px;margin-top:4px}
+  .stat .sub{color:#7c8698;font-size:12px;margin-top:2px}
+  .secret-box{background:#0b0e14;border:1px solid #2a3347;border-radius:8px;padding:12px 14px;font-size:13px;line-height:1.9;word-break:break-all;margin-top:10px}
+  .secret-box code{background:#1c2434;color:#8ec1ff;border-radius:4px;padding:1px 6px;font-size:12px}
 </style>
 </head>
 <body>
-<header><h1>智能组织引擎 · 管理后台</h1><div class="sp"></div>
+<header><h1 id="adminTitle">智能组织引擎 · 管理后台</h1><span class="instance-badge hidden" id="instanceBadge">个人版</span><div class="sp"></div>
 <button class="ghost hidden" id="logoutBtn" onclick="logout()">退出</button></header>
 <main>
   <div id="loginCard" class="card">
@@ -6365,21 +6535,41 @@ const ADMIN_HTML: &str = r##"<!doctype html>
     <label>管理员密码（首次登录用初始令牌 ADMIN_TOKEN）</label>
     <input type="password" id="tokenInput" autocomplete="current-password" placeholder="输入管理员密码">
     <div style="margin-top:14px"><button onclick="login()">登录</button></div>
-    <p class="hint">密码仅保存在本页 sessionStorage，请求以 Bearer 方式发送。登录后可在「修改管理员密码」Tab 改为自己的密码，修改后初始令牌失效。</p>
+    <p class="hint">密码仅保存在本页 sessionStorage，请求以 Bearer 方式发送。登录后可在「安全」Tab 改为自己的密码，修改密码后初始令牌失效。账号安全使用邮箱验证码与 GitHub / 谷歌 / 微软授权登录。</p>
   </div>
   <div id="panel" class="hidden">
     <div id="msg"></div>
     <nav class="tabs">
-      <button class="tab active" data-tab="settings" onclick="switchTab('settings')">商用设置</button>
-      <button class="tab" data-tab="payment" onclick="switchTab('payment')">支付配置</button>
+      <button class="tab active" data-tab="overview" onclick="switchTab('overview')">概览</button>
+      <button class="tab" data-tab="settings" data-commercial="1" onclick="switchTab('settings')">商用设置</button>
+      <button class="tab" data-tab="payment" data-commercial="1" onclick="switchTab('payment')">支付配置</button>
       <button class="tab" data-tab="auth" onclick="switchTab('auth')">授权登录</button>
       <button class="tab" data-tab="users" onclick="switchTab('users')">用户管理</button>
-      <button class="tab" data-tab="orders" onclick="switchTab('orders')">订单</button>
+      <button class="tab" data-tab="orders" data-commercial="1" onclick="switchTab('orders')">订单</button>
       <button class="tab" data-tab="feedback" onclick="switchTab('feedback')">意见反馈<span class="badge hidden" id="feedbackTabBadge"></span></button>
       <button class="tab" data-tab="audit" onclick="switchTab('audit')">审计日志</button>
-      <button class="tab" data-tab="password" onclick="switchTab('password')">修改管理员密码</button>
+      <button class="tab" data-tab="password" onclick="switchTab('password')">安全</button>
     </nav>
-    <section class="card tab-panel" data-panel="settings">
+    <section class="card tab-panel" data-panel="overview">
+      <h2>概览 <span class="hint" id="overviewMeta"></span></h2>
+      <div class="stats">
+        <div class="stat"><div class="num" id="ovUserCount">—</div><div class="lbl">用户数</div><div class="sub" id="ovUserSub"></div></div>
+        <div class="stat"><div class="num" id="ovDeviceCount">—</div><div class="lbl">设备数</div></div>
+        <div class="stat"><div class="num" id="ovSnapshotCount">—</div><div class="lbl">快照</div><div class="sub" id="ovSnapshotSub"></div></div>
+        <div class="stat"><div class="num" id="ovEventCount">—</div><div class="lbl">同步事件</div><div class="sub" id="ovEventSub"></div></div>
+        <div class="stat"><div class="num" id="ovBlobCount">—</div><div class="lbl">Blobs</div><div class="sub" id="ovBlobSub"></div></div>
+        <div class="stat"><div class="num" id="ovDbSize">—</div><div class="lbl">数据库大小</div><div class="sub" id="ovDbSub"></div></div>
+        <div class="stat"><div class="num" id="ovLastSync" style="font-size:16px;padding-top:5px">—</div><div class="lbl">最近同步</div></div>
+        <div class="stat"><div class="num" id="ovUnreadFeedback">—</div><div class="lbl">未读反馈</div></div>
+      </div>
+      <h2>设备列表</h2>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>设备名</th><th>平台</th><th>账号</th><th>最后活跃</th><th>创建时间</th></tr></thead>
+        <tbody id="ovDevicesBody"></tbody>
+      </table></div>
+      <div style="margin-top:14px"><button class="ghost" onclick="loadOverview()">刷新概览</button></div>
+    </section>
+    <section class="card tab-panel hidden" data-panel="settings" data-commercial="1">
       <h2>商用设置</h2>
       <div class="row">
         <div><label>试用天数（新注册）</label><input type="number" id="trialDays" min="0" max="3650" step="1"></div>
@@ -6405,7 +6595,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
         <button class="ghost" onclick="loadAll()">刷新</button>
       </div>
     </section>
-    <section class="card tab-panel hidden" data-panel="payment">
+    <section class="card tab-panel hidden" data-panel="payment" data-commercial="1">
       <h2>支付配置</h2>
       <label>易支付接口地址（epay_api_url，如 https://pay.example.com）</label>
       <input type="text" id="epayApiUrl" placeholder="https://...">
@@ -6514,7 +6704,8 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       </div>
     </section>
     <section class="card tab-panel hidden" data-panel="password">
-      <h2>修改管理员密码</h2>
+      <h2>安全</h2>
+      <h2 style="font-size:14px">修改管理员密码</h2>
       <div class="row">
         <div><label>新密码（至少 8 个字符）</label><input type="password" id="newAdminPassword" autocomplete="new-password" placeholder="输入新密码"></div>
         <div><label>确认新密码</label><input type="password" id="confirmAdminPassword" autocomplete="new-password" placeholder="再次输入新密码"></div>
@@ -6529,7 +6720,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
         <tbody id="usersBody"></tbody>
       </table></div>
     </section>
-    <section class="card tab-panel hidden" data-panel="orders">
+    <section class="card tab-panel hidden" data-panel="orders" data-commercial="1">
       <h2>订单</h2>
       <div style="overflow-x:auto"><table>
         <thead><tr><th>订单号</th><th>用户</th><th>金额</th><th>方式</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
@@ -6552,10 +6743,45 @@ const $=id=>document.getElementById(id);
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function fmt(ts){return ts?new Date(ts).toLocaleString("zh-CN",{hour12:false}):"—"}
 function msg(t){$("msg").textContent=t||""}
-async function api(path,opts){
-  opts=opts||{};opts.headers=Object.assign({"Authorization":"Bearer "+token,"Content-Type":"application/json"},opts.headers||{});
+let instanceMode="open";
+let adminTotp=sessionStorage.getItem("adminTotp")||"";
+function isPersonal(){return instanceMode==="first_only"}
+function applyInstanceMode(mode){
+  if(mode)instanceMode=mode;
+  const personal=isPersonal();
+  const title=personal?"智能组织引擎 · 个人版管理后台":"智能组织引擎 · 管理后台";
+  document.title=title;$("adminTitle").textContent=title;
+  $("instanceBadge").classList.toggle("hidden",!personal);
+  document.querySelectorAll('.tab[data-commercial="1"]').forEach(b=>b.classList.toggle("hidden",personal));
+  if(personal){
+    document.querySelectorAll('.tab-panel[data-commercial="1"]').forEach(pn=>pn.classList.add("hidden"));
+    const active=document.querySelector(".tab.active");
+    if(active&&active.dataset.commercial==="1")switchTab("overview");
+  }
+}
+function fmtBytes(n){
+  n=Number(n)||0;
+  if(n<1024)return n+" B";
+  const units=["KB","MB","GB","TB"];let v=n;
+  for(const u of units){v/=1024;if(v<1024)return v.toFixed(v>=100?0:1)+" "+u}
+  return v.toFixed(1)+" PB";
+}
+async function api(path,opts,retried){
+  opts=opts||{};
+  const headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"};
+  if(adminTotp)headers["X-Admin-Totp"]=adminTotp;
+  opts.headers=Object.assign(headers,opts.headers||{});
   const r=await fetch(path,opts);const data=await r.json().catch(()=>({}));
-  if(!r.ok)throw new Error(data.message||data.error||("HTTP "+r.status));
+  if(!r.ok){
+    if((data.error==="admin_totp_required"||data.error==="invalid_totp_code")&&!retried){
+      const code=prompt("请输入管理员动态验证码（或恢复码）","");
+      if(code&&code.trim()){
+        adminTotp=code.trim();sessionStorage.setItem("adminTotp",adminTotp);
+        return api(path,opts,true);
+      }
+    }
+    const err=new Error(data.message||data.error||("HTTP "+r.status));err.code=data.error;throw err;
+  }
   return data;
 }
 async function login(){
@@ -6563,7 +6789,7 @@ async function login(){
   try{await api("/v1/admin/settings");sessionStorage.setItem("adminToken",token);show();loadAll();}
   catch(e){alert("登录失败："+e.message)}
 }
-function logout(){token="";sessionStorage.removeItem("adminToken");location.reload()}
+function logout(){token="";adminTotp="";sessionStorage.removeItem("adminToken");sessionStorage.removeItem("adminTotp");location.reload()}
 function switchTab(name){
   document.querySelectorAll(".tab").forEach(b=>b.classList.toggle("active",b.dataset.tab===name));
   document.querySelectorAll(".tab-panel").forEach(pn=>pn.classList.toggle("hidden",pn.dataset.panel!==name));
@@ -6574,10 +6800,42 @@ function switchSubTab(name){
 }
 document.querySelectorAll(".cb-url").forEach(el=>{el.textContent=location.origin+"/v1/auth/oauth/"+el.dataset.provider+"/callback"});
 document.querySelectorAll(".site-origin").forEach(el=>{el.textContent=location.origin});
+fetch("/health").then(r=>r.json()).then(d=>applyInstanceMode(d.instanceMode)).catch(()=>{});
 function show(){$("loginCard").classList.add("hidden");$("panel").classList.remove("hidden");$("logoutBtn").classList.remove("hidden")}
-async function loadAll(){try{await Promise.all([loadSettings(),loadUsers(),loadOrders(),loadFeedback(),loadAudit()]);msg("已刷新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false}))}catch(e){msg("加载失败："+e.message)}}
+async function loadAll(){
+  try{
+    const tasks=[loadOverview(),loadSettings(),loadUsers(),loadFeedback(),loadAudit()];
+    if(!isPersonal())tasks.push(loadOrders());
+    await Promise.all(tasks);
+    msg("已刷新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false}));
+  }catch(e){msg("加载失败："+e.message)}
+}
+async function loadOverview(){
+  const d=await api("/v1/admin/overview");
+  applyInstanceMode(d.instanceMode);
+  const sync=d.sync||{},db=d.database||{};
+  $("overviewMeta").textContent=(isPersonal()?"个人版（first_only）":"商用版（open）")+(d.version?" · v"+d.version:"");
+  $("ovUserCount").textContent=d.userCount==null?"—":d.userCount;
+  $("ovUserSub").textContent=d.disabledUserCount?("其中禁用 "+d.disabledUserCount):"";
+  $("ovDeviceCount").textContent=d.deviceCount==null?"—":d.deviceCount;
+  $("ovSnapshotCount").textContent=sync.snapshotCount==null?"—":sync.snapshotCount;
+  $("ovSnapshotSub").textContent=fmtBytes(sync.snapshotBytes)+(sync.snapshotLatestAtMs?" · "+fmt(sync.snapshotLatestAtMs):"");
+  $("ovEventCount").textContent=sync.eventCount==null?"—":sync.eventCount;
+  $("ovEventSub").textContent=sync.eventLatestAtMs?fmt(sync.eventLatestAtMs):"";
+  $("ovBlobCount").textContent=sync.blobCount==null?"—":sync.blobCount;
+  $("ovBlobSub").textContent=fmtBytes(sync.blobBytes)+(sync.blobLatestAtMs?" · "+fmt(sync.blobLatestAtMs):"");
+  $("ovDbSize").textContent=fmtBytes(d.databaseSizeBytes!=null?d.databaseSizeBytes:db.sizeBytes);
+  $("ovDbSub").textContent="sync.db "+fmtBytes(db.dbSizeBytes)+(db.walSizeBytes?" · WAL "+fmtBytes(db.walSizeBytes):"");
+  $("ovLastSync").textContent=sync.lastSyncAtMs?fmt(sync.lastSyncAtMs):"—";
+  $("ovUnreadFeedback").textContent=d.unreadFeedbackCount==null?"—":d.unreadFeedbackCount;
+  $("ovDevicesBody").innerHTML=(d.devices||[]).map(dev=>
+    "<tr><td>"+esc(dev.name||"—")+"</td><td>"+esc(dev.platform||"—")+"</td><td>"+esc(dev.username||"")+"</td>"+
+    "<td>"+fmt(dev.lastActiveMs||dev.lastSeenMs)+"</td><td>"+fmt(dev.createdAtMs)+"</td></tr>"
+  ).join("")||'<tr><td colspan="5">暂无设备</td></tr>';
+}
 async function loadSettings(){
   const s=await api("/v1/admin/settings");
+  applyInstanceMode(s.instanceMode);
   $("trialDays").value=s.trialDays;$("priceYuan").value=(s.priceCents/100).toFixed(2);$("originalPriceYuan").value=((s.originalPriceCents||28000)/100).toFixed(2);$("serviceYears").value=s.serviceYears||3;
   $("epayApiUrl").value=s.epayApiUrl||"";$("epayPid").value=s.epayPid||"";
   $("downloadUrlAndroid").value=s.downloadUrlAndroid||s.downloadUrl||"";
@@ -6601,6 +6859,12 @@ async function loadSettings(){
     $("oauth_"+p+"_clientSecret").placeholder=cfg.clientSecretSet?"已设置（********），留空不修改":"尚未设置";
     $("oauth_"+p+"_state").textContent=cfg.configured?"已配置完整，客户端登录页会显示该授权按钮。":"尚未配置完整（启用 + Client ID + Client Secret 缺一不可），客户端不显示该按钮。";
   }
+  const callbacks=s.oauthCallbackUrls||{};
+  document.querySelectorAll(".cb-url").forEach(el=>{
+    const cfg=(s.oauthProviders||{})[el.dataset.provider]||{};
+    el.textContent=cfg.callbackUrl||callbacks[el.dataset.provider]||(location.origin+"/v1/auth/oauth/"+el.dataset.provider+"/callback");
+  });
+  document.querySelectorAll(".site-origin").forEach(el=>{el.textContent=s.publicBaseUrl||location.origin});
   const smtp=s.smtp||{};
   $("smtp_enabled").checked=!!smtp.enabled;
   $("smtp_host").value=smtp.host||"smtp.qq.com";$("smtp_port").value=smtp.port||465;
@@ -6612,19 +6876,22 @@ async function loadSettings(){
 }
 function syncSmtpFrom(){const u=$("smtp_username").value.trim(),f=$("smtp_from");if(!f.value.trim()||f.dataset.auto==="1"){f.value=u;f.dataset.auto="1";}}
 async function saveSettings(){
-  const payMethods={};
-  for(const [m] of METHODS)payMethods[m]={enabled:$("m_"+m+"_enabled").checked,type:$("m_"+m+"_type").value.trim()};
-  const body={trialDays:parseInt($("trialDays").value,10),priceCents:Math.round(parseFloat($("priceYuan").value)*100),originalPriceCents:Math.round(parseFloat($("originalPriceYuan").value)*100),serviceYears:parseInt($("serviceYears").value,10),
-    epayApiUrl:$("epayApiUrl").value.trim(),epayPid:$("epayPid").value.trim(),
-    downloadUrlAndroid:$("downloadUrlAndroid").value.trim(),
-    downloadUrlWindows:$("downloadUrlWindows").value.trim(),
-    downloadUrlMacos:$("downloadUrlMacos").value.trim(),
-    downloadUrl:$("downloadUrlAndroid").value.trim()||$("downloadUrlWindows").value.trim(),
-    latestVersion:$("latestVersion").value.trim(),
-    changelog:$("changelog").value.trim(),
-    announcement:$("announcement").value.trim(),
-    payMethods};
-  const key=$("epayKey").value.trim();if(key)body.epayKey=key;
+  const body={};
+  if(!isPersonal()){
+    const payMethods={};
+    for(const [m] of METHODS)payMethods[m]={enabled:$("m_"+m+"_enabled").checked,type:$("m_"+m+"_type").value.trim()};
+    Object.assign(body,{trialDays:parseInt($("trialDays").value,10),priceCents:Math.round(parseFloat($("priceYuan").value)*100),originalPriceCents:Math.round(parseFloat($("originalPriceYuan").value)*100),serviceYears:parseInt($("serviceYears").value,10),
+      epayApiUrl:$("epayApiUrl").value.trim(),epayPid:$("epayPid").value.trim(),
+      downloadUrlAndroid:$("downloadUrlAndroid").value.trim(),
+      downloadUrlWindows:$("downloadUrlWindows").value.trim(),
+      downloadUrlMacos:$("downloadUrlMacos").value.trim(),
+      downloadUrl:$("downloadUrlAndroid").value.trim()||$("downloadUrlWindows").value.trim(),
+      latestVersion:$("latestVersion").value.trim(),
+      changelog:$("changelog").value.trim(),
+      announcement:$("announcement").value.trim(),
+      payMethods});
+    const key=$("epayKey").value.trim();if(key)body.epayKey=key;
+  }
   body.oauthProviders={};
   for(const p of ["github","google","microsoft"]){
     body.oauthProviders[p]={enabled:$("oauth_"+p+"_enabled").checked,clientId:$("oauth_"+p+"_clientId").value.trim()};
@@ -6662,9 +6929,9 @@ async function loadUsers(){
       '<td><span class="tag '+esc(st)+'">'+esc(STATUS_LABEL[st]||st)+"</span></td>"+
       "<td>"+fmt(u.trialExpiresAtMs)+"</td><td>"+fmt(u.paidUntilMs)+"</td><td>"+esc(u.deviceCount)+"</td><td>"+fmt(u.createdAtMs)+"</td>"+
       '<td><div class="actions">'+
-      '<button class="ghost" onclick="userAction(\''+u.userId+'\',\'grant-buyout\')">开通/续期服务</button>'+
+      (isPersonal()?"":'<button class="ghost" onclick="userAction(\''+u.userId+'\',\'grant-buyout\')">开通/续期服务</button>'+
       '<button class="ghost" onclick="extendTrial(\''+u.userId+'\')">延长试用</button>'+
-      '<button class="ghost" onclick="userAction(\''+u.userId+'\',\'revoke\')">撤销权益</button>'+
+      '<button class="ghost" onclick="userAction(\''+u.userId+'\',\'revoke\')">撤销权益</button>')+
       (u.disabled
         ?'<button class="ghost" onclick="userAction(\''+u.userId+'\',\'enable\')">启用</button>'
         :'<button class="danger" onclick="userAction(\''+u.userId+'\',\'disable\')">禁用</button>')+
