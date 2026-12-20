@@ -1,5 +1,7 @@
   use super::*;
   use crate::storage::save_store_atomic;
+  // DirectApprovalOption is imported in mod.rs only on desktop; tests use it on all targets.
+  use crate::storage::DirectApprovalOption;
 
   fn make_test_account(provider_id: ProviderId, uuid: &str, alias: &str) -> AccountRecord {
     AccountRecord {
@@ -2529,4 +2531,201 @@
       GROUP_DISPATCH_STAGGER_MS * GROUP_DISPATCH_STAGGER_MAX_STEPS as u64
     );
     assert!(group_dispatch_stagger_ms(29) <= 750);
+  }
+
+  #[test]
+  fn prompt_section_gate_and_keywords() {
+    assert!(SessionManager::mentions_note_request("把结论记一下"));
+    assert!(SessionManager::mentions_note_request("查一下笔记本"));
+    assert!(SessionManager::mentions_note_request("删除那篇笔记"));
+    assert!(SessionManager::mentions_note_request("整理笔记"));
+    assert!(SessionManager::mentions_note_request("沉淀到笔记本"));
+    assert!(SessionManager::mentions_note_request("save this to my notes"));
+    assert!(!SessionManager::mentions_note_request("继续确认"));
+    assert!(!SessionManager::mentions_note_request("我记得昨天说过"));
+    assert!(!SessionManager::mentions_note_request("整理一下思路"));
+    assert!(!SessionManager::mentions_note_request("the keynote speech"));
+    assert!(SessionManager::mentions_desktop_request("打开应用看看屏幕"));
+    assert!(SessionManager::mentions_desktop_request("帮我截图"));
+    assert!(SessionManager::mentions_desktop_request("看看 ~/Documents 文件夹"));
+    assert!(SessionManager::mentions_desktop_request("take a screenshot"));
+    assert!(!SessionManager::mentions_desktop_request("继续确认"));
+    assert!(!SessionManager::mentions_desktop_request("把结论记到笔记本"));
+
+    let section = "[全局笔记本目录]\n- 示例".to_string();
+    let hash = SessionManager::prompt_section_hash(&section);
+    // First contact / changed content / forced: include + pending hash.
+    let (included, pending) =
+      SessionManager::gate_prompt_section(Some(section.clone()), None, false);
+    assert_eq!(included.as_deref(), Some(section.as_str()));
+    assert_eq!(pending, Some(hash));
+    let (included, _) =
+      SessionManager::gate_prompt_section(Some(section.clone()), Some(hash + 1), false);
+    assert!(included.is_some());
+    let (included, _) =
+      SessionManager::gate_prompt_section(Some(section.clone()), Some(hash), true);
+    assert!(included.is_some());
+    // Delivered and unchanged, not forced: omit, nothing pending.
+    let (included, pending) =
+      SessionManager::gate_prompt_section(Some(section), Some(hash), false);
+    assert!(included.is_none());
+    assert!(pending.is_none());
+    let (included, pending) = SessionManager::gate_prompt_section(None, None, true);
+    assert!(included.is_none());
+    assert!(pending.is_none());
+  }
+
+  #[tokio::test]
+  async fn group_note_section_slimming_delivery_gated() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-note-slim-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let store_path = temp_dir.join("accounts.json");
+    let uuid = "00000000-0000-4000-8000-000000000301";
+    let mut acc = make_test_account(ProviderId::muse(), uuid, "Muse1");
+    acc.auth_state = AuthState::Authenticated;
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: uuid.to_string(),
+    };
+    let group_id = "grp-note-slim".to_string();
+    let msg = |id: &str, role: &str, content: &str, status: GroupReplyStatus| GroupChatMessage {
+      id: id.to_string(),
+      role: role.to_string(),
+      sender: if role == "assistant" { Some(key.clone()) } else { None },
+      sender_name: if role == "assistant" { "Muse1".to_string() } else { "我".to_string() },
+      content: content.to_string(),
+      created_at_ms: 100,
+      status,
+      targets: Vec::new(),
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+      note_actions: Vec::new(),
+      reply_to_id: None,
+      task: None,
+    };
+    let group = GroupChatRecord {
+      id: group_id.clone(),
+      name: "瘦身测试群".to_string(),
+      members: vec![key.clone()],
+      created_at_ms: 100,
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      commander: None,
+      thread_bindings: Vec::new(),
+      cross_member_context: false,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
+      messages: vec![
+        msg("msg-u-1", "user", "请评审", GroupReplyStatus::Done),
+        msg("msg-a-2", "assistant", "", GroupReplyStatus::Queued),
+      ],
+    };
+    let initial = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: vec![acc],
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: vec![group],
+      deleted_group_chats: Vec::new(),
+      external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      proxy_pools: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
+      settings: AppSettings::default(),
+    };
+    save_store_atomic(&store_path, &initial).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let sample_note = |id: &str, title: &str| NoteRecord {
+      id: id.to_string(),
+      title: title.to_string(),
+      content: "正文".to_string(),
+      tags: Vec::new(),
+      pinned: false,
+      source_label: None,
+      created_at_ms: 100,
+      updated_at_ms: 100,
+    };
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.settings.ai_note_access_enabled = true;
+      locked.store.notes.push(sample_note("n1", "第一篇笔记"));
+    }
+
+    let build = |content: &'static str| {
+      let mgr = &mgr;
+      let group_id = &group_id;
+      let key = &key;
+      async move {
+        mgr
+          .build_turn_prompt_for_member(group_id, key, 11, "msg-a-2", "msg-u-1", content, None, 0)
+          .await
+          .unwrap()
+      }
+    };
+
+    // First turn: full catalog. Rebuilding without a delivery record
+    // (simulating a failed send) must still include it.
+    let (_, _, p1, fp, ids) = build("请评审").await;
+    assert!(p1.contains("[全局笔记本目录]"));
+    assert!(p1.contains("第一篇笔记"));
+    let (_, _, p_retry, _, _) = build("请评审").await;
+    assert!(p_retry.contains("[全局笔记本目录]"));
+
+    // After confirmed delivery, an unchanged follow-up omits the section.
+    mgr
+      .record_group_context_delivery(&group_id, &key, "msg-a-2", 11, fp, ids)
+      .await;
+    let (_, _, p2, fp2, ids2) = build("继续确认").await;
+    assert!(!p2.contains("[全局笔记本目录]"), "p2={p2}");
+    assert!(!p2.contains("note_action"), "p2={p2}");
+
+    // Explicit note request forces the full section again.
+    let (_, _, p3, fp3, ids3) = build("把结论记一下").await;
+    assert!(p3.contains("[全局笔记本目录]"));
+    mgr
+      .record_group_context_delivery(&group_id, &key, "msg-a-2", 11, fp3, ids3)
+      .await;
+    let _ = (fp2, ids2);
+
+    // Catalog change (new note) changes the hash: full section again
+    // even without a keyword.
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.notes.push(sample_note("n2", "第二篇笔记"));
+    }
+    let (_, _, p4, _, _) = build("继续确认").await;
+    assert!(p4.contains("[全局笔记本目录]"));
+    assert!(p4.contains("第二篇笔记"));
+
+    // Direct pending commit records under the thread URL bound by the
+    // reply, so the next turn in that thread can omit the sections.
+    let direct_key = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: uuid.to_string(),
+    };
+    mgr.register_direct_section_pending(&direct_key, "direct-msg-1", "", "", Some(42), Some(43));
+    assert!(mgr.direct_section_delivered(&direct_key, "", "").is_none());
+    mgr.commit_direct_section_pending(&direct_key, "direct-msg-1", Some("https://example.test/thread/1"));
+    let delivered = mgr
+      .direct_section_delivered(&direct_key, "", "https://example.test/thread/1")
+      .expect("delivered under bound thread");
+    assert_eq!(delivered.note_hash, Some(42));
+    assert_eq!(delivered.desktop_hash, Some(43));
+    assert!(mgr.direct_section_delivered(&direct_key, "", "").is_none());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
   }

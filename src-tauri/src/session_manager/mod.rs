@@ -1280,6 +1280,38 @@ fn build_desktop_delta_payload(
   }))
 }
 
+/// Hashes of the notebook-catalog and desktop-control prompt sections
+/// already delivered into one continuing conversation thread. Tracked
+/// separately from the group-knowledge fingerprint so a note change
+/// re-sends only the notebook section, never the whole knowledge sync.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct DeliveredPromptSections {
+  pub(super) note_hash: Option<u64>,
+  pub(super) desktop_hash: Option<u64>,
+}
+
+/// Sections included in a group prompt that has been built but not yet
+/// confirmed delivered. Committed by `record_group_context_delivery`
+/// (first streamed text / protocol success), so a failed send never
+/// marks a section as delivered.
+#[derive(Debug, Clone)]
+pub(super) struct PendingGroupPromptSections {
+  pub(super) msg_id: String,
+  pub(super) view_instance_id: u64,
+  pub(super) note_hash: Option<u64>,
+  pub(super) desktop_hash: Option<u64>,
+}
+
+/// Direct-chat counterpart of `PendingGroupPromptSections`; committed
+/// when the reply reaches Done in `update_direct_reply`.
+#[derive(Debug, Clone)]
+pub(super) struct PendingDirectPromptSections {
+  pub(super) topic_id: String,
+  pub(super) thread_url: String,
+  pub(super) note_hash: Option<u64>,
+  pub(super) desktop_hash: Option<u64>,
+}
+
 pub struct SessionManager {
   #[cfg(desktop)]
   emit_throttle: Arc<std::sync::Mutex<DesktopEmitThrottle>>,
@@ -1332,6 +1364,17 @@ pub struct SessionManager {
   dot_followup_watchers: std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>,
   group_webview_interactions:
     std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<(String, Option<String>)>>>,
+  /// (group_id, member) -> (view_instance_id, bound thread_url, hashes)
+  group_section_delivered:
+    std::sync::Mutex<HashMap<(String, AccountKey), (u64, String, DeliveredPromptSections)>>,
+  group_section_pending:
+    std::sync::Mutex<HashMap<(String, AccountKey), PendingGroupPromptSections>>,
+  /// (account, topic_id, thread_url) -> delivered section hashes
+  direct_section_delivered:
+    std::sync::Mutex<HashMap<(AccountKey, String, String), DeliveredPromptSections>>,
+  /// (account, assistant_msg_id) -> sections awaiting a Done reply
+  direct_section_pending:
+    std::sync::Mutex<HashMap<(AccountKey, String), PendingDirectPromptSections>>,
   remote_tool_waiters:
     std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<RemoteToolExecResult>>>,
   #[cfg(desktop)]
@@ -1593,6 +1636,10 @@ impl SessionManager {
       group_cue_watchers: std::sync::Mutex::new(HashMap::new()),
       dot_followup_watchers: std::sync::Mutex::new(HashMap::new()),
       group_webview_interactions: std::sync::Mutex::new(HashMap::new()),
+      group_section_delivered: std::sync::Mutex::new(HashMap::new()),
+      group_section_pending: std::sync::Mutex::new(HashMap::new()),
+      direct_section_delivered: std::sync::Mutex::new(HashMap::new()),
+      direct_section_pending: std::sync::Mutex::new(HashMap::new()),
       remote_tool_waiters: std::sync::Mutex::new(HashMap::new()),
       #[cfg(desktop)]
       browser_bridge,

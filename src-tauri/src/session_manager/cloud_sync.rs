@@ -3867,7 +3867,42 @@ impl SessionManager {
             let mut ctx_prompt =
               Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages, base_p);
             if locked.store.settings.ai_note_access_enabled {
-              let note_prefix = note_agent::build_note_index_prompt(&locked.store.notes);
+              // Slimming (remote dispatch): full catalog+protocol only on
+              // the first turn, explicit note intent, or catalog change
+              // since the last confirmed delivery (committed in
+              // update_direct_reply on Done); otherwise a one-line hint.
+              let section_topic_id = locked.store.cue_direct_chats[pos]
+                .active_topic_id
+                .clone()
+                .unwrap_or_default();
+              let section_thread_url = locked.store.cue_direct_chats[pos]
+                .thread_url
+                .clone()
+                .unwrap_or_default();
+              let force_note = locked.store.cue_direct_chats[pos].messages.is_empty()
+                || Self::mentions_note_request(&clean_content);
+              let delivered = if force_note {
+                None
+              } else {
+                self.direct_section_delivered(&key, &section_topic_id, &section_thread_url)
+              };
+              let (note_section, pending_note_hash) = Self::gate_prompt_section(
+                Some(note_agent::build_note_index_prompt(&locked.store.notes)),
+                delivered.and_then(|sections| sections.note_hash),
+                force_note,
+              );
+              if pending_note_hash.is_some() {
+                self.register_direct_section_pending(
+                  &key,
+                  &assistant_msg_id,
+                  &section_topic_id,
+                  &section_thread_url,
+                  pending_note_hash,
+                  None,
+                );
+              }
+              let note_prefix =
+                note_section.unwrap_or_else(|| note_agent::NOTE_PROMPT_HINT.to_string());
               let base_user = ctx_prompt.take().unwrap_or_else(|| base_p.to_string());
               ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
             }

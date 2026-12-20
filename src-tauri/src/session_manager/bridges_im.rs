@@ -1080,6 +1080,10 @@ impl SessionManager {
   pub(crate) async fn build_bridge_note_prompt_section(
     &self,
     provider_id: &ProviderId,
+    account_uuid: &str,
+    prompt: &str,
+    history_len: usize,
+    task_id: &str,
   ) -> Option<String> {
     if provider_id.is_hark() {
       return None;
@@ -1088,7 +1092,44 @@ impl SessionManager {
     if !locked.store.settings.ai_note_access_enabled {
       return None;
     }
-    Some(note_agent::build_note_index_prompt(&locked.store.notes))
+    // Slimming: full catalog+protocol only on the first turn of the
+    // bridge conversation (no history), explicit note intent, or catalog
+    // change since the last confirmed delivery; otherwise a one-line
+    // hint. Some(hint) keeps note_action parsing enabled in the caller.
+    // Delivery is committed by commit_bridge_note_section on task success.
+    let key = AccountKey {
+      provider_id: provider_id.clone(),
+      uuid: account_uuid.to_string(),
+    };
+    let force_note = history_len == 0 || Self::mentions_note_request(prompt);
+    let delivered = if force_note {
+      None
+    } else {
+      self.direct_section_delivered(&key, "bridge", "")
+    };
+    let (section, pending_note_hash) = Self::gate_prompt_section(
+      Some(note_agent::build_note_index_prompt(&locked.store.notes)),
+      delivered.and_then(|sections| sections.note_hash),
+      force_note,
+    );
+    if pending_note_hash.is_some() {
+      self.register_direct_section_pending(&key, task_id, "bridge", "", pending_note_hash, None);
+    }
+    Some(section.unwrap_or_else(|| note_agent::NOTE_PROMPT_HINT.to_string()))
+  }
+
+  #[cfg(desktop)]
+  pub(crate) fn commit_bridge_note_section(
+    &self,
+    provider_id: &ProviderId,
+    account_uuid: &str,
+    task_id: &str,
+  ) {
+    let key = AccountKey {
+      provider_id: provider_id.clone(),
+      uuid: account_uuid.to_string(),
+    };
+    self.commit_direct_section_pending(&key, task_id, None);
   }
 
   #[cfg(desktop)]
