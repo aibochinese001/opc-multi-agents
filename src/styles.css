@@ -16629,3 +16629,124 @@ body.wx-split-dragging {
   align-items: flex-start;
   padding-top: max(12px, env(safe-area-inset-top, 0px));
 }
+
+/* ===== Mobile modal: floating secondary-level popup (not a full-screen page) =====
+   Unified container for login/register, user center, settings and every other
+   .inline-modal on mobile: inset from the screen edges on all sides, capped
+   height with internal scrolling, and one font-size step smaller than the
+   page behind it so it reads as a second level. Fullscreen direct chat
+   (.direct-fullscreen-overlay) is intentionally excluded. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) {
+  align-items: center;
+  justify-content: center;
+  padding: max(20px, env(safe-area-inset-top, 0px)) 0
+    max(20px, env(safe-area-inset-bottom, 0px));
+  background: rgba(9, 13, 26, 0.42);
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card {
+  width: min(420px, 92vw);
+  max-width: 92vw;
+  max-height: 85vh;
+  max-height: 85dvh;
+  margin: 0 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  border-radius: 20px;
+  border-bottom: 1px solid var(--glass-border);
+  padding: 18px 16px 16px;
+  gap: 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card::-webkit-scrollbar {
+  width: 5px;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.45);
+  border-radius: 999px;
+}
+
+/* Settings keeps its own internal tab-body scrolling (footer stays put). */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card.settings-modal-card {
+  overflow: hidden;
+}
+
+/* No bottom-sheet drag handle on a centered popup. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card::before {
+  content: none;
+}
+
+.wx-mobile .inline-modal.animate-in:not(.direct-fullscreen-overlay) .modal-card {
+  animation: lg-modal-pop 0.2s var(--lg-ease);
+}
+
+@keyframes lg-modal-pop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wx-mobile .inline-modal.animate-in:not(.direct-fullscreen-overlay) .modal-card {
+    animation: none !important;
+  }
+}
+
+/* One font-size step down inside mobile popups. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-title {
+  font-size: 13.5px;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-desc {
+  font-size: 11.5px;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-hint {
+  font-size: 10.5px;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-input {
+  height: 34px;
+  font-size: 12.5px;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-textarea {
+  font-size: 12.5px;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .btn {
+  height: 32px;
+  font-size: 12px;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-auth-tab,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .settings-tab-btn {
+  font-size: 12px;
+  padding: 7px 9px;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-banner-name {
+  font-size: 14px;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-section-title,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .user-center-profile-row,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .feedback-modal-card .modal-field {
+  font-size: 12px;
+}
+
+/* Keyboard open: hug the top so the popup stays visible above the keyboard. */
+:root.ios-kb-open .wx-mobile .inline-modal:not(.direct-fullscreen-overlay) {
+  align-items: flex-start;
+  padding-top: max(12px, env(safe-area-inset-top, 0px));
+}
