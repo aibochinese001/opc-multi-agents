@@ -16830,3 +16830,27 @@ body.wx-split-dragging {
 .rail-settings-panel-title {
   font-size: 13px;
 }
+
+/* Settings card is overflow:hidden with an inner tab-body scroller; on
+   mobile the account rows outside the tab body must not shrink/clip -
+   the tab body alone absorbs the height cap. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card.settings-modal-card > *:not(.settings-tab-body) {
+  flex-shrink: 0;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card.settings-modal-card .settings-tab-body {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.wx-target-popover {
+  max-width: calc(100vw - 24px);
+  max-height: min(320px, 60dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .dash-kpi-val {
+  font-size: 18px;
+}
