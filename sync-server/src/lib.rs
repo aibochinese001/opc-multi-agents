@@ -1420,6 +1420,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route("/v1/auth/oauth/providers", get(oauth::providers_handler))
     .route("/v1/auth/oauth/start", post(oauth::start_handler))
     .route("/v1/auth/oauth/poll", post(oauth::poll_handler))
+    .route("/v1/auth/oauth/bind/start", post(oauth::bind_start_handler))
+    .route("/v1/auth/oauth/unbind", post(oauth::unbind_handler))
+    .route("/v1/auth/oauth/:provider", delete(oauth::unbind_path_handler))
+    .route("/v1/auth/password/change", post(change_password_handler))
+    .route("/v1/auth/password/reset", post(reset_password_handler))
     .route(
       "/v1/auth/oauth/:provider/callback",
       get(oauth::callback_handler),
@@ -2498,32 +2503,35 @@ async fn profile_handler(State(state): State<Arc<AppState>>, headers: HeaderMap)
     Ok(a) => a,
     Err(resp) => return resp,
   };
-  let (avatar, email, nickname, totp_enabled) = {
+  let (avatar, email, nickname, totp_enabled, identities, pwd_set) = {
     let conn = match state.db.lock() {
       Ok(c) => c,
       Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
     };
-    let (email, nickname, totp_enabled) = conn
+    let (email, nickname, totp_enabled, pwd_set) = conn
       .query_row(
-        "SELECT email, nickname, totp_enabled FROM users WHERE id = ?1",
+        "SELECT email, nickname, totp_enabled, password_set FROM users WHERE id = ?1",
         params![authed.user_id],
         |r| {
           Ok((
             r.get::<_, Option<String>>(0)?,
             r.get::<_, Option<String>>(1)?,
             r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
           ))
         },
       )
       .optional()
       .ok()
       .flatten()
-      .unwrap_or((None, None, 0));
+      .unwrap_or((None, None, 0, 1));
     (
       user_avatar_url(&conn, &authed.user_id),
       email,
       nickname,
       totp_enabled != 0,
+      oauth::identities_json(&conn, &authed.user_id),
+      pwd_set != 0,
     )
   };
   let mut body = json!({
@@ -2533,6 +2541,9 @@ async fn profile_handler(State(state): State<Arc<AppState>>, headers: HeaderMap)
     "email": email,
     "nickname": nickname,
     "totpEnabled": totp_instance_enabled(&state) && totp_enabled,
+    "oauthIdentities": identities,
+    "passwordSet": pwd_set,
+    "hasPassword": pwd_set,
   });
   add_email_fields(&mut body, &email, &nickname);
   add_entitlement_fields(&mut body, &authed.entitlement);
@@ -2588,6 +2599,219 @@ async fn delete_avatar_handler(State(state): State<Arc<AppState>>, headers: Head
     );
   }
   Json(json!({ "ok": true, "avatarUrl": Value::Null })).into_response()
+}
+
+// ----- user center: change / reset password -----
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangePasswordReq {
+  old_password: Option<String>,
+  new_password: String,
+  /// Email verification code (purpose=reset_password) sent to the bound
+  /// email; alternative to oldPassword, and the only way for
+  /// OAuth-created accounts (passwordSet=false) to set a first password.
+  #[serde(alias = "code")]
+  email_code: Option<String>,
+}
+
+/// Logged-in password change. Verifies the old password or a
+/// reset_password email code, marks password_set, and revokes every
+/// other device session (the current device stays logged in).
+async fn change_password_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<ChangePasswordReq>,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  let new_password = match validate_password(&req.new_password) {
+    Ok(p) => p.to_string(),
+    Err(resp) => return resp,
+  };
+  let old_password = req
+    .old_password
+    .as_deref()
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
+    .map(ToString::to_string);
+  let email_code = req
+    .email_code
+    .as_deref()
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
+    .map(ToString::to_string);
+  if old_password.is_none() && email_code.is_none() {
+    return json_error(
+      StatusCode::BAD_REQUEST,
+      "password_verification_required",
+      "请输入旧密码或邮箱验证码",
+    );
+  }
+  let lock_key = format!("change-password:{}:{}", client_ip(&headers), authed.user_id);
+  if let Some(resp) = auth_lockout_check(&state, &lock_key) {
+    return resp;
+  }
+  let revoked_devices: Vec<String> = {
+    let conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    let row: Option<(String, Option<String>)> = conn
+      .query_row(
+        "SELECT password_hash, email FROM users WHERE id = ?1",
+        params![authed.user_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+      )
+      .optional()
+      .ok()
+      .flatten();
+    let Some((pwd_hash, email)) = row else {
+      return json_error(StatusCode::UNAUTHORIZED, "invalid_token", "账号不存在或已注销");
+    };
+    if let Some(old) = &old_password {
+      // Verified against the hash regardless of password_set, so an
+      // account conservatively backfilled as unset can still prove its
+      // real password here. 403 (not 401) so clients do not treat a
+      // typo as session expiry.
+      if !verify_password(old, &pwd_hash) {
+        auth_record_failure(&state, &lock_key);
+        return json_error(StatusCode::FORBIDDEN, "password_incorrect", "旧密码不正确");
+      }
+    } else if let Some(code) = &email_code {
+      let Some(email) = email
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(|e| e.to_ascii_lowercase())
+      else {
+        return json_error(
+          StatusCode::BAD_REQUEST,
+          "email_not_bound",
+          "当前账号未绑定邮箱，无法使用验证码修改密码",
+        );
+      };
+      if let Err(resp) = verify_email_code(&conn, &email, "reset_password", code) {
+        return resp;
+      }
+    }
+    if verify_password(&new_password, &pwd_hash) {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "same_password",
+        "新密码不能与当前密码相同",
+      );
+    }
+    if conn
+      .execute(
+        "UPDATE users SET password_hash = ?1, password_set = 1 WHERE id = ?2",
+        params![hash_password(&new_password), authed.user_id],
+      )
+      .is_err()
+    {
+      return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "修改密码失败");
+    }
+    let others: Vec<String> = conn
+      .prepare("SELECT id FROM devices WHERE user_id = ?1 AND id <> ?2")
+      .and_then(|mut stmt| {
+        let rows = stmt.query_map(params![authed.user_id, authed.device_id], |r| {
+          r.get::<_, String>(0)
+        })?;
+        Ok(rows.flatten().collect::<Vec<String>>())
+      })
+      .unwrap_or_default();
+    let _ = conn.execute(
+      "DELETE FROM devices WHERE user_id = ?1 AND id <> ?2",
+      params![authed.user_id, authed.device_id],
+    );
+    others
+  };
+  for device_id in &revoked_devices {
+    state.disconnect_device(&authed.user_id, device_id);
+  }
+  auth_record_success(&state, &lock_key);
+  Json(json!({
+    "ok": true,
+    "passwordSet": true,
+    "hasPassword": true,
+    "revokedOtherDevices": revoked_devices.len(),
+  }))
+  .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResetPasswordReq {
+  email: String,
+  #[serde(alias = "emailCode")]
+  code: String,
+  new_password: String,
+}
+
+/// Forgot-password reset: bound email + reset_password code, no session
+/// required. Revokes every device session of the account.
+async fn reset_password_handler(
+  State(state): State<Arc<AppState>>,
+  Json(req): Json<ResetPasswordReq>,
+) -> Response {
+  let email = match normalize_email(&req.email) {
+    Ok(v) => v,
+    Err(resp) => return resp,
+  };
+  let new_password = match validate_password(&req.new_password) {
+    Ok(p) => p.to_string(),
+    Err(resp) => return resp,
+  };
+  let user_id: String = {
+    let conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    let row: Option<(String, String, i64)> = conn
+      .query_row(
+        "SELECT id, password_hash, disabled FROM users WHERE email = ?1",
+        params![email],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+      )
+      .optional()
+      .ok()
+      .flatten();
+    let Some((user_id, pwd_hash, disabled)) = row else {
+      return json_error(
+        StatusCode::NOT_FOUND,
+        "email_not_registered",
+        "该邮箱尚未注册或未绑定账号",
+      );
+    };
+    if let Err(resp) = verify_email_code(&conn, &email, "reset_password", &req.code) {
+      return resp;
+    }
+    if disabled != 0 {
+      return json_error(StatusCode::FORBIDDEN, "account_disabled", "账号已被禁用，请联系管理员");
+    }
+    if verify_password(&new_password, &pwd_hash) {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "same_password",
+        "新密码不能与当前密码相同",
+      );
+    }
+    if conn
+      .execute(
+        "UPDATE users SET password_hash = ?1, password_set = 1 WHERE id = ?2",
+        params![hash_password(&new_password), user_id],
+      )
+      .is_err()
+    {
+      return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "重置密码失败");
+    }
+    let _ = conn.execute("DELETE FROM devices WHERE user_id = ?1", params![user_id]);
+    user_id
+  };
+  state.disconnect_user(&user_id);
+  Json(json!({ "ok": true, "passwordSet": true, "hasPassword": true })).into_response()
 }
 
 async fn get_snapshot_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -6593,10 +6817,11 @@ fn normalize_email_purpose(raw: &str) -> Result<&'static str, Response> {
     "register" => Ok("register"),
     "login" => Ok("login"),
     "bind" => Ok("bind"),
+    "reset_password" | "reset-password" | "password_reset" => Ok("reset_password"),
     _ => Err(json_error(
       StatusCode::BAD_REQUEST,
       "invalid_purpose",
-      "验证码用途需为 register / login / bind",
+      "验证码用途需为 register / login / bind / reset_password",
     )),
   }
 }
@@ -6812,6 +7037,20 @@ async fn send_email_code_handler(
   } else {
     None
   };
+  // reset_password: logged-in callers (user center) may only get a code
+  // for their own bound email; anonymous callers (forgot password) only
+  // for a registered email. A presented-but-invalid token is an error,
+  // not silently downgraded to anonymous.
+  let reset_user_id = if purpose == "reset_password"
+    && extract_bearer_token(&headers, None).is_some()
+  {
+    match authenticate_request(&state, &headers, None) {
+      Ok(authed) => Some(authed.user_id),
+      Err(resp) => return resp,
+    }
+  } else {
+    None
+  };
 
   let code = generate_email_code();
   let code_id = Uuid::new_v4().to_string();
@@ -6863,6 +7102,24 @@ async fn send_email_code_handler(
           );
         }
       }
+      "reset_password" => match (&owner, &reset_user_id) {
+        (Some(owner_id), Some(uid)) if owner_id == uid => {}
+        (Some(_), None) => {}
+        (None, None) => {
+          return json_error(
+            StatusCode::NOT_FOUND,
+            "email_not_registered",
+            "该邮箱尚未注册或未绑定账号",
+          );
+        }
+        _ => {
+          return json_error(
+            StatusCode::BAD_REQUEST,
+            "email_not_bound",
+            "该邮箱未绑定当前账号",
+          );
+        }
+      },
       _ => {}
     }
     // Resend cooldown per (email, purpose).
@@ -6982,6 +7239,7 @@ return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_insert", "验证码生�
   let purpose_label = match purpose {
     "register" => "注册",
     "login" => "登录",
+    "reset_password" => "重置密码",
     _ => "绑定邮箱",
   };
   let subject = format!("{purpose_label}验证码：{code}");
@@ -7254,10 +7512,14 @@ async fn put_profile_handler(
     Ok(0) => json_error(StatusCode::NOT_FOUND, "user_not_found", "账号不存在"),
     Ok(_) => {
       let (email, nickname_now) = user_email_nickname(&conn, &authed.user_id);
+      let pwd_set = oauth::password_set(&conn, &authed.user_id);
       let mut body = json!({
       "userId": authed.user_id,
       "username": authed.username,
       "avatarUrl": user_avatar_url(&conn, &authed.user_id),
+      "oauthIdentities": oauth::identities_json(&conn, &authed.user_id),
+      "passwordSet": pwd_set,
+      "hasPassword": pwd_set,
       });
       add_email_fields(&mut body, &email, &nickname_now);
       add_entitlement_fields(&mut body, &authed.entitlement);

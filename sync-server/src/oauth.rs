@@ -97,6 +97,44 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
       "#,
     )
     .map_err(|e| format!("failed to initialize oauth schema: {e}"))?;
+  // Bind-mode sessions (user center): bind_user_id NULL = login flow,
+  // non-NULL = attach the authorized identity to that existing account
+  // instead of finding/creating one.
+  let session_cols: HashSet<String> = conn
+    .prepare("PRAGMA table_info(oauth_sessions)")
+    .and_then(|mut stmt| {
+      let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+      Ok(cols.flatten().collect::<HashSet<String>>())
+    })
+    .unwrap_or_default();
+  if !session_cols.contains("bind_user_id") {
+    conn
+      .execute("ALTER TABLE oauth_sessions ADD COLUMN bind_user_id TEXT", [])
+      .map_err(|e| format!("failed to migrate oauth_sessions.bind_user_id: {e}"))?;
+  }
+  // users.password_set: 0 for OAuth-created accounts (their password_hash
+  // is a random unusable value), so profile, the unbind guard and
+  // change-password can tell whether password login actually exists.
+  // Backfill when the column is first added: accounts holding an OAuth
+  // identity are conservatively marked unset. A password-registered
+  // account that later linked OAuth therefore shows unset until its next
+  // password change; old-password verification still checks the hash
+  // regardless of this flag, so nobody is locked out by the backfill.
+  if !existing_cols.contains("password_set") {
+    conn
+      .execute(
+        "ALTER TABLE users ADD COLUMN password_set INTEGER NOT NULL DEFAULT 1",
+        [],
+      )
+      .map_err(|e| format!("failed to migrate users.password_set: {e}"))?;
+    conn
+      .execute(
+        "UPDATE users SET password_set = 0 WHERE EXISTS \
+         (SELECT 1 FROM oauth_identities WHERE oauth_identities.user_id = users.id)",
+        [],
+      )
+      .map_err(|e| format!("failed to backfill users.password_set: {e}"))?;
+  }
   Ok(())
 }
 
@@ -206,6 +244,63 @@ pub async fn providers_handler(State(state): State<Arc<AppState>>) -> Response {
   Json(json!({ "providers": providers })).into_response()
 }
 
+/// Per-provider binding state for the user center: always one entry per
+/// known provider (github/google/microsoft), bound or not, so the client
+/// can render the full list without merging /providers itself.
+pub fn identities_json(conn: &Connection, user_id: &str) -> Value {
+  let mut bound: HashMap<String, (Option<String>, Option<String>, Option<String>, i64, Option<i64>)> =
+    HashMap::new();
+  if let Ok(mut stmt) = conn.prepare(
+    "SELECT provider, email, nickname, avatar_url, created_at_ms, last_login_at_ms \
+     FROM oauth_identities WHERE user_id = ?1",
+  ) {
+    if let Ok(rows) = stmt.query_map(params![user_id], |r| {
+      Ok((
+        r.get::<_, String>(0)?,
+        r.get::<_, Option<String>>(1)?,
+        r.get::<_, Option<String>>(2)?,
+        r.get::<_, Option<String>>(3)?,
+        r.get::<_, i64>(4)?,
+        r.get::<_, Option<i64>>(5)?,
+      ))
+    }) {
+      for row in rows.flatten() {
+        bound.insert(row.0, (row.1, row.2, row.3, row.4, row.5));
+      }
+    }
+  }
+  Value::Array(
+    OAUTH_PROVIDERS
+      .iter()
+      .map(|(id, label)| {
+        let entry = bound.get(*id);
+        json!({
+          "provider": id,
+          "label": label,
+          "bound": entry.is_some(),
+          "configured": load_provider_config(conn, id).configured(),
+          "email": entry.and_then(|e| e.0.clone()),
+          "nickname": entry.and_then(|e| e.1.clone()),
+          "avatarUrl": entry.and_then(|e| e.2.clone()),
+          "boundAtMs": entry.map(|e| e.3),
+          "lastLoginAtMs": entry.and_then(|e| e.4),
+        })
+      })
+      .collect(),
+  )
+}
+
+pub fn password_set(conn: &Connection, user_id: &str) -> bool {
+  conn
+    .query_row(
+      "SELECT password_set FROM users WHERE id = ?1",
+      params![user_id],
+      |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+    .unwrap_or(true)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartReq {
@@ -220,6 +315,74 @@ pub async fn start_handler(
   State(state): State<Arc<AppState>>,
   headers: HeaderMap,
   Json(req): Json<StartReq>,
+) -> Response {
+  start_oauth(state, headers, req, None).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindStartReq {
+  provider: String,
+}
+
+/// User center: start an OAuth flow that binds the authorized identity
+/// to the currently logged-in account (no new account, no new session).
+/// The client opens authorizeUrl and polls /v1/auth/oauth/poll exactly
+/// like login; a finished bind poll returns
+/// { status: "done", auth: { ok: true, mode: "bind", provider, ... } }.
+pub async fn bind_start_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<BindStartReq>,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  let provider = req.provider.trim().to_ascii_lowercase();
+  let Some(label) = provider_label(&provider) else {
+    return json_error(StatusCode::BAD_REQUEST, "invalid_provider", "不支持的授权登录方式");
+  };
+  {
+    let conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    let already: i64 = conn
+      .query_row(
+        "SELECT COUNT(*) FROM oauth_identities WHERE user_id = ?1 AND provider = ?2",
+        params![authed.user_id, provider],
+        |r| r.get(0),
+      )
+      .unwrap_or(0);
+    if already > 0 {
+      return json_error(
+        StatusCode::CONFLICT,
+        "oauth_already_bound",
+        format!("当前账号已绑定{label}，如需更换请先解绑"),
+      );
+    }
+  }
+  start_oauth(
+    state,
+    headers,
+    StartReq {
+      provider,
+      device_id: None,
+      device_name: None,
+      platform: None,
+      privacy_consent_version: None,
+    },
+    Some(authed.user_id),
+  )
+  .await
+}
+
+async fn start_oauth(
+  state: Arc<AppState>,
+  headers: HeaderMap,
+  req: StartReq,
+  bind_user_id: Option<String>,
 ) -> Response {
   let provider = req.provider.trim().to_ascii_lowercase();
   if provider_label(&provider).is_none() {
@@ -263,7 +426,7 @@ pub async fn start_handler(
     .map(|v| v.chars().take(64).collect::<String>());
   if conn
     .execute(
-      "INSERT INTO oauth_sessions (id, provider, state_hash, poll_token_hash, code_verifier, device_id, device_name, platform, privacy_consent_version, status, created_at_ms, expires_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11)",
+      "INSERT INTO oauth_sessions (id, provider, state_hash, poll_token_hash, code_verifier, device_id, device_name, platform, privacy_consent_version, status, created_at_ms, expires_at_ms, bind_user_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11, ?12)",
       params![
         session_id,
         provider,
@@ -275,7 +438,8 @@ pub async fn start_handler(
         req.platform,
         consent,
         now,
-        now + OAUTH_SESSION_TTL_MS
+        now + OAUTH_SESSION_TTL_MS,
+        bind_user_id
       ],
     )
     .is_err()
@@ -301,6 +465,7 @@ pub async fn start_handler(
     "authorizeUrl": url,
     "pollToken": poll_token,
     "expiresInSeconds": OAUTH_SESSION_TTL_MS / 1000,
+    "mode": if bind_user_id.is_some() { "bind" } else { "login" },
   }))
   .into_response()
 }
@@ -655,6 +820,7 @@ pub async fn callback_handler(
     device_name: Option<String>,
     platform: Option<String>,
     consent: Option<String>,
+    bind_user_id: Option<String>,
   }
   let session: Option<SessionRow> = {
     let conn = match state.db.lock() {
@@ -663,7 +829,7 @@ pub async fn callback_handler(
     };
     let row = conn
       .query_row(
-        "SELECT id, code_verifier, device_id, device_name, platform, privacy_consent_version, status, expires_at_ms FROM oauth_sessions WHERE state_hash = ?1 AND provider = ?2",
+        "SELECT id, code_verifier, device_id, device_name, platform, privacy_consent_version, status, expires_at_ms, bind_user_id FROM oauth_sessions WHERE state_hash = ?1 AND provider = ?2",
         params![sha256_hex(state_token.as_bytes()), provider],
         |r| {
           Ok((
@@ -675,6 +841,7 @@ pub async fn callback_handler(
             r.get::<_, Option<String>>(5)?,
             r.get::<_, String>(6)?,
             r.get::<_, i64>(7)?,
+            r.get::<_, Option<String>>(8)?,
           ))
         },
       )
@@ -682,7 +849,7 @@ pub async fn callback_handler(
       .ok()
       .flatten();
     match row {
-      Some((id, verifier, device_id, device_name, platform, consent, status, expires))
+      Some((id, verifier, device_id, device_name, platform, consent, status, expires, bind_user_id))
         if status == "pending" && expires > now_ms() as i64 =>
       {
         let _ = conn.execute(
@@ -696,6 +863,7 @@ pub async fn callback_handler(
           device_name,
           platform,
           consent,
+          bind_user_id,
         })
       }
       _ => None,
@@ -751,8 +919,13 @@ pub async fn callback_handler(
       Err(message) => return fail(&state, &session.id, message),
     };
 
-  // Find / link / create the account, then issue a device session.
-  let outcome: Result<Value, String> = (|| {
+  // Bind mode attaches the identity to the logged-in account that
+  // started the flow; login mode finds / links / creates the account,
+  // then issues a device session.
+  let outcome: Result<Value, String> = if let Some(bind_user_id) = &session.bind_user_id {
+    bind_identity_outcome(&state, &provider, &profile, bind_user_id, &session.id)
+  } else {
+    (|| {
     let mut conn = state
       .db
       .lock()
@@ -812,7 +985,7 @@ pub async fn callback_handler(
         let pwd_hash = hash_password(&generate_access_token());
         let consent_at = session.consent.as_ref().map(|_| now);
         tx.execute(
-          "INSERT INTO users (id, username, password_hash, created_at_ms, avatar_url, plan, trial_expires_at_ms, paid_at_ms, disabled, privacy_consent_at, privacy_consent_version, email, nickname, email_verified) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?12, ?13)",
+          "INSERT INTO users (id, username, password_hash, created_at_ms, avatar_url, plan, trial_expires_at_ms, paid_at_ms, disabled, privacy_consent_at, privacy_consent_version, email, nickname, email_verified, password_set) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?12, ?13, 0)",
           params![
             new_id,
             username,
@@ -948,15 +1121,262 @@ pub async fn callback_handler(
     .map_err(|_| "保存授权结果失败".to_string())?;
     tx.commit().map_err(|_| "提交失败，请重试".to_string())?;
     Ok(body)
-  })();
+    })()
+  };
 
   match outcome {
-    Ok(_) => callback_page(
-      true,
-      "授权成功",
-      "已完成授权登录，请返回智能组织引擎客户端，正在自动登录…",
-    ),
+    Ok(_) => {
+      if session.bind_user_id.is_some() {
+        callback_page(
+          true,
+          "绑定成功",
+          "已绑定到当前账号，请返回智能组织引擎客户端查看。",
+        )
+      } else {
+        callback_page(
+          true,
+          "授权成功",
+          "已完成授权登录，请返回智能组织引擎客户端，正在自动登录…",
+        )
+      }
+    }
     Err(message) => fail(&state, &session.id, message),
+  }
+}
+
+/// Bind-mode callback outcome: attach the authorized identity to the
+/// account that started the flow. Never steals an identity bound to
+/// another account, never replaces a different identity of the same
+/// provider (unbind first), and issues no device session.
+fn bind_identity_outcome(
+  state: &AppState,
+  provider: &str,
+  profile: &OAuthProfile,
+  bind_user_id: &str,
+  session_id: &str,
+) -> Result<Value, String> {
+  let label = provider_label(provider).unwrap_or(provider);
+  let mut conn = state
+    .db
+    .lock()
+    .map_err(|_| "服务繁忙，请稍后重试".to_string())?;
+  let tx = conn
+    .transaction()
+    .map_err(|_| "服务繁忙，请稍后重试".to_string())?;
+  let now = now_ms() as i64;
+
+  let disabled: Option<i64> = tx
+    .query_row(
+      "SELECT disabled FROM users WHERE id = ?1",
+      params![bind_user_id],
+      |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten();
+  match disabled {
+    None => return Err("当前账号不存在，请重新登录后再绑定".to_string()),
+    Some(d) if d != 0 => return Err("账号已被禁用，请联系管理员".to_string()),
+    _ => {}
+  }
+
+  let owner: Option<String> = tx
+    .query_row(
+      "SELECT user_id FROM oauth_identities WHERE provider = ?1 AND provider_user_id = ?2",
+      params![provider, profile.provider_user_id],
+      |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten();
+  let already_bound = match &owner {
+    Some(owner_id) if owner_id != bind_user_id => {
+      return Err(format!("该{label}账号已绑定其他账号，无法重复绑定"));
+    }
+    Some(_) => true,
+    None => false,
+  };
+  if !already_bound {
+    let other: i64 = tx
+      .query_row(
+        "SELECT COUNT(*) FROM oauth_identities WHERE user_id = ?1 AND provider = ?2",
+        params![bind_user_id, provider],
+        |r| r.get(0),
+      )
+      .unwrap_or(0);
+    if other > 0 {
+      return Err(format!("当前账号已绑定其他{label}账号，请先解绑后再绑定"));
+    }
+    tx.execute(
+      "INSERT INTO oauth_identities (provider, provider_user_id, user_id, email, nickname, avatar_url, created_at_ms, last_login_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+      params![
+        provider,
+        profile.provider_user_id,
+        bind_user_id,
+        profile.email,
+        profile.nickname,
+        profile.avatar_url,
+        now
+      ],
+    )
+    .map_err(|_| "绑定授权账号失败".to_string())?;
+  } else {
+    let _ = tx.execute(
+      "UPDATE oauth_identities SET email = ?1, nickname = ?2, avatar_url = ?3 \
+       WHERE provider = ?4 AND provider_user_id = ?5",
+      params![
+        profile.email,
+        profile.nickname,
+        profile.avatar_url,
+        provider,
+        profile.provider_user_id
+      ],
+    );
+  }
+
+  // Fill empty profile fields from the provider, same rules as login:
+  // never overwrite, never adopt an unverified email.
+  if let Some(nickname) = &profile.nickname {
+    let _ = tx.execute(
+      "UPDATE users SET nickname = ?1 WHERE id = ?2 AND (nickname IS NULL OR nickname = '')",
+      params![nickname, bind_user_id],
+    );
+  }
+  if let Some(avatar) = &profile.avatar_url {
+    let _ = tx.execute(
+      "UPDATE users SET avatar_url = ?1 WHERE id = ?2 AND (avatar_url IS NULL OR avatar_url = '')",
+      params![avatar, bind_user_id],
+    );
+  }
+  if profile.email_verified {
+    if let Some(email) = &profile.email {
+      let _ = tx.execute(
+        "UPDATE users SET email = ?1, email_verified = 1 WHERE id = ?2 AND (email IS NULL OR email = '' OR email = ?1)",
+        params![email, bind_user_id],
+      );
+    }
+  }
+
+  let body = json!({
+    "ok": true,
+    "mode": "bind",
+    "provider": provider,
+    "alreadyBound": already_bound,
+    "identity": {
+      "provider": provider,
+      "label": label,
+      "bound": true,
+      "email": profile.email,
+      "nickname": profile.nickname,
+      "avatarUrl": profile.avatar_url,
+    },
+    "oauthIdentities": identities_json(&tx, bind_user_id),
+  });
+  tx.execute(
+    "UPDATE oauth_sessions SET status = 'done', result_json = ?1 WHERE id = ?2",
+    params![body.to_string(), session_id],
+  )
+  .map_err(|_| "保存绑定结果失败".to_string())?;
+  tx.commit().map_err(|_| "提交失败，请重试".to_string())?;
+  Ok(body)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnbindReq {
+  provider: String,
+}
+
+pub async fn unbind_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<UnbindReq>,
+) -> Response {
+  unbind_oauth(&state, &headers, &req.provider)
+}
+
+pub async fn unbind_path_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(provider): Path<String>,
+) -> Response {
+  unbind_oauth(&state, &headers, &provider)
+}
+
+/// User center unbind. Refuses to remove the last usable login method:
+/// password (only when actually set), bound email (only while email
+/// codes can be delivered) and each bound OAuth identity count as one.
+fn unbind_oauth(state: &AppState, headers: &HeaderMap, raw_provider: &str) -> Response {
+  let authed = match authenticate_request(state, headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  let provider = raw_provider.trim().to_ascii_lowercase();
+  let Some(label) = provider_label(&provider) else {
+    return json_error(StatusCode::BAD_REQUEST, "invalid_provider", "不支持的授权登录方式");
+  };
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let bound: i64 = conn
+    .query_row(
+      "SELECT COUNT(*) FROM oauth_identities WHERE user_id = ?1 AND provider = ?2",
+      params![authed.user_id, provider],
+      |r| r.get(0),
+    )
+    .unwrap_or(0);
+  if bound == 0 {
+    return json_error(
+      StatusCode::NOT_FOUND,
+      "oauth_not_bound",
+      format!("当前账号尚未绑定{label}"),
+    );
+  }
+  let (email, pwd_set): (Option<String>, i64) = conn
+    .query_row(
+      "SELECT email, password_set FROM users WHERE id = ?1",
+      params![authed.user_id],
+      |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or((None, 1));
+  let oauth_count: i64 = conn
+    .query_row(
+      "SELECT COUNT(*) FROM oauth_identities WHERE user_id = ?1",
+      params![authed.user_id],
+      |r| r.get(0),
+    )
+    .unwrap_or(0);
+  let mut methods = oauth_count;
+  if pwd_set != 0 {
+    methods += 1;
+  }
+  if email.as_deref().map(str::trim).filter(|e| !e.is_empty()).is_some()
+    && email_auth_ready(state, &conn)
+  {
+    methods += 1;
+  }
+  if methods <= 1 {
+    return json_error(
+      StatusCode::CONFLICT,
+      "last_login_method",
+      "解绑后将没有任何登录方式，请先设置密码、绑定邮箱或绑定其他授权账号",
+    );
+  }
+  match conn.execute(
+    "DELETE FROM oauth_identities WHERE user_id = ?1 AND provider = ?2",
+    params![authed.user_id, provider],
+  ) {
+    Ok(_) => Json(json!({
+      "ok": true,
+      "provider": provider,
+      "oauthIdentities": identities_json(&conn, &authed.user_id),
+    }))
+    .into_response(),
+    Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "解绑失败，请稍后重试"),
   }
 }
 

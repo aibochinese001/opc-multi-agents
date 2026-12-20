@@ -56,9 +56,9 @@ the `/admin` panel; the epay key is stored server-side and never echoed.
 
 Enabled by default only when `ALLOW_REGISTER=first_only` (see `TOTP_ENABLED`); commercial instances return `403 totp_disabled` for all TOTP endpoints and never gate login. User endpoints (Bearer): `POST /v1/auth/totp/setup` (pending secret + otpauth URL + 8 one-time recovery codes), `POST /v1/auth/totp/enable` `{totpCode}`, `POST /v1/auth/totp/disable` `{password, totpCode}`, `GET /v1/auth/totp/status`. Login with TOTP enabled: without `totpCode` returns `401 {error:"totp_required", totpRequired:true}` and no token; `totpCode` accepts a 6-digit RFC 6238 code (SHA-1, 30s, +/-1 step) or a recovery code (consumed on use). Admin TOTP is optional and unbound by default: `POST /v1/admin/totp/setup|enable|disable`, `GET /v1/admin/totp/status`; once enabled every `/v1/admin/*` call must carry `X-Admin-Totp` (missing -> `401 admin_totp_required`).
 
-## Email verification codes (register / login / bind)
+## Email verification codes (register / login / bind / reset_password)
 
-`POST /v1/auth/email/code` `{email, purpose: register|login|bind}` sends a
+`POST /v1/auth/email/code` `{email, purpose: register|login|bind|reset_password}` sends a
 6-digit code (10 min TTL, 60s resend cooldown, 10/day per email, 5 verify
 attempts; only a salted PBKDF2 hash is stored). `bind` requires a session.
 Register accepts `email` + `nickname` + `emailCode`; once SMTP is
@@ -72,3 +72,30 @@ updates the nickname. SMTP (host/port/username/password/from/security
 send (`POST /v1/admin/smtp/test`); until it is configured, send-code
 returns `503 smtp_not_configured` instead of pretending success.
 `GET /health` reports `emailAuth.{smtpConfigured,devEchoCode,emailRequiredForRegister}`.
+
+## User center (OAuth binding state, bind/unbind, password)
+
+`GET /v1/auth/profile` (Bearer) additionally returns `oauthIdentities`
+(one entry per provider `github|google|microsoft`:
+`{provider,label,bound,configured,email,nickname,avatarUrl,boundAtMs,lastLoginAtMs}`)
+and `passwordSet`/`hasPassword` (false for OAuth-created accounts, whose
+stored password hash is random and unusable). Bind an authorized account
+to the logged-in user: `POST /v1/auth/oauth/bind/start` `{provider}`
+(Bearer) returns `{authorizeUrl,pollToken,expiresInSeconds,mode:"bind"}`;
+open the URL and poll `POST /v1/auth/oauth/poll` as with login — a
+finished bind returns `{status:"done",auth:{ok:true,mode:"bind",provider,alreadyBound,identity,oauthIdentities}}`
+and issues no session. Binding an identity already attached to another
+account, or a second identity of the same provider, is rejected in the
+callback. Unbind: `POST /v1/auth/oauth/unbind` `{provider}` (or
+`DELETE /v1/auth/oauth/:provider`); it refuses with
+`409 last_login_method` when no other usable login method would remain
+(password only if set, bound email only while codes are deliverable,
+each other OAuth identity). Change password while logged in:
+`POST /v1/auth/password/change` `{oldPassword?,emailCode?,newPassword}`
+— old password or a `reset_password` code sent to the bound email
+(the only way for OAuth-created accounts to set a first password);
+other device sessions are revoked. Forgot password:
+`POST /v1/auth/email/code` `{email,purpose:"reset_password"}` (anonymous:
+registered emails only; with a session: own bound email only), then
+`POST /v1/auth/password/reset` `{email,code,newPassword}`, which revokes
+all device sessions.
