@@ -25,6 +25,10 @@ pub enum CommanderPlan {
   Dispatch {
     summary: String,
     tasks: Vec<CommanderDispatch>,
+    /// Visible note when parsed tasks were dropped (duplicate member,
+    /// over the per-round cap, or unmatched member). Callers must surface
+    /// it in the commander bubble; dropping must never be silent.
+    dropped_note: Option<String>,
   },
   FinalAnswer(String),
 }
@@ -45,6 +49,41 @@ struct DispatchItem {
 }
 
 const MAX_DISPATCHES_PER_ROUND: usize = 6;
+
+/// Clip to `max_chars`, appending an explicit omission marker when the
+/// text was actually truncated so the receiving agent knows content is
+/// missing instead of treating the clip as the complete text.
+pub fn clip_with_marker(text: &str, max_chars: usize) -> String {
+  let trimmed = text.trim();
+  if trimmed.chars().count() <= max_chars {
+    return trimmed.to_string();
+  }
+  let clipped: String = trimmed.chars().take(max_chars).collect();
+  format!("{clipped}…（已截断，后续内容省略）")
+}
+
+fn dropped_tasks_note(duplicate: usize, over_limit: usize, unmatched: usize) -> Option<String> {
+  let mut parts: Vec<String> = Vec::new();
+  if duplicate > 0 {
+    parts.push(format!("{duplicate} 条为同一成员的重复任务"));
+  }
+  if over_limit > 0 {
+    parts.push(format!(
+      "{over_limit} 条超过每轮最多 {MAX_DISPATCHES_PER_ROUND} 条派单上限"
+    ));
+  }
+  if unmatched > 0 {
+    parts.push(format!("{unmatched} 条未匹配到可派单成员"));
+  }
+  if parts.is_empty() {
+    None
+  } else {
+    Some(format!(
+      "⚠ 未派发：{}，已跳过（如仍需执行，请在下一轮重新派单）。",
+      parts.join("；")
+    ))
+  }
+}
 
 pub fn slot_label(index: usize) -> String {
   if index < 26 {
@@ -136,8 +175,8 @@ pub fn build_worker_task_instruction(
   subtask: &str,
   is_hark: bool,
 ) -> String {
-  let goal_clip: String = user_goal.trim().chars().take(1200).collect();
-  let task_clip: String = subtask.trim().chars().take(3000).collect();
+  let goal_clip = clip_with_marker(user_goal, 1200);
+  let task_clip = clip_with_marker(subtask, 3000);
   if is_hark {
     format!(
       "整体需求：\n{goal_clip}\n\n请你重点完成下面这一部分任务：\n{task_clip}\n\n请直接输出完整、清晰的结果。"
@@ -156,7 +195,7 @@ pub fn build_commander_synthesis_instruction(
   results: &[(String, String, Result<String, String>)],
   is_hark: bool,
 ) -> String {
-  let goal_clip: String = user_goal.trim().chars().take(1000).collect();
+  let goal_clip = clip_with_marker(user_goal, 1000);
   let mut parts = Vec::with_capacity(results.len());
   for (slot, label, res) in results {
     let header = if is_hark {
@@ -171,7 +210,7 @@ pub fn build_commander_synthesis_instruction(
     };
     match res {
       Ok(txt) => {
-        let body: String = txt.trim().chars().take(2800).collect();
+        let body = clip_with_marker(txt, 2800);
         parts.push(format!("{header}\n{body}"));
       }
       Err(err) => {
@@ -437,13 +476,21 @@ pub fn parse_commander_plan(
   // Strategy 1: Structured JSON ```dispatch``` / ```json``` block
   if let Some((lead_text, json_block)) = extract_dispatch_fenced_block(trimmed) {
     if let Ok(env) = serde_json::from_str::<DispatchEnvelope>(json_block) {
+      let mut dropped_duplicate = 0usize;
+      let mut dropped_over_limit = 0usize;
+      let mut dropped_unmatched = 0usize;
       for item in env.tasks {
         let inst = item.task.trim().to_string();
         if inst.is_empty() {
           continue;
         }
-        if let Some(w) = match_worker(&item.member, workers, commander_key, true) {
-          if !seen_keys.contains(&w.key) {
+        match match_worker(&item.member, workers, commander_key, true) {
+          Some(w) if seen_keys.contains(&w.key) => dropped_duplicate += 1,
+          Some(w) if tasks.len() >= MAX_DISPATCHES_PER_ROUND => {
+            let _ = w;
+            dropped_over_limit += 1;
+          }
+          Some(w) => {
             seen_keys.push(w.key.clone());
             tasks.push(CommanderDispatch {
               target_member: w.key.clone(),
@@ -452,10 +499,8 @@ pub fn parse_commander_plan(
               target_display_tag: w.display_tag.clone(),
               instruction: inst,
             });
-            if tasks.len() >= MAX_DISPATCHES_PER_ROUND {
-              break;
-            }
           }
+          None => dropped_unmatched += 1,
         }
       }
       if !tasks.is_empty() {
@@ -466,7 +511,15 @@ pub fn parse_commander_plan(
           .filter(|s| !s.is_empty())
           .unwrap_or(lead_text)
           .to_string();
-        return CommanderPlan::Dispatch { summary, tasks };
+        return CommanderPlan::Dispatch {
+          summary,
+          tasks,
+          dropped_note: dropped_tasks_note(
+            dropped_duplicate,
+            dropped_over_limit,
+            dropped_unmatched,
+          ),
+        };
       }
       if commander_key.provider_id.is_dot() {
         return CommanderPlan::FinalAnswer(env.summary.unwrap_or_else(|| lead_text.to_string()));
@@ -477,6 +530,11 @@ pub fn parse_commander_plan(
   // Strategy 2: Inline slot / collaborator / alias directives (including markdown & multi-line continuation)
   let mut summary_lines: Vec<String> = Vec::new();
   let mut active_directive_open = false;
+  // Continuation lines of a dropped directive are swallowed with it
+  // instead of leaking into the summary or the previous task.
+  let mut dropped_directive_open = false;
+  let mut dropped_duplicate = 0usize;
+  let mut dropped_over_limit = 0usize;
   let mut in_code_fence = false;
 
   for line in trimmed.lines() {
@@ -484,6 +542,7 @@ pub fn parse_commander_plan(
     if l.starts_with("```") {
       in_code_fence = !in_code_fence;
       active_directive_open = false;
+      dropped_directive_open = false;
       summary_lines.push(l.to_string());
       continue;
     }
@@ -493,12 +552,20 @@ pub fn parse_commander_plan(
     }
     if l.is_empty() {
       active_directive_open = false;
+      dropped_directive_open = false;
       continue;
     }
 
     if let Some((w, body)) = parse_directive_line(l, workers, commander_key) {
       active_directive_open = false;
-      if !seen_keys.contains(&w.key) && tasks.len() < MAX_DISPATCHES_PER_ROUND {
+      dropped_directive_open = false;
+      if seen_keys.contains(&w.key) {
+        dropped_duplicate += 1;
+        dropped_directive_open = true;
+      } else if tasks.len() >= MAX_DISPATCHES_PER_ROUND {
+        dropped_over_limit += 1;
+        dropped_directive_open = true;
+      } else {
         seen_keys.push(w.key.clone());
         tasks.push(CommanderDispatch {
           target_member: w.key.clone(),
@@ -509,6 +576,10 @@ pub fn parse_commander_plan(
         });
         active_directive_open = true;
       }
+      continue;
+    }
+
+    if dropped_directive_open {
       continue;
     }
 
@@ -533,6 +604,7 @@ pub fn parse_commander_plan(
     return CommanderPlan::Dispatch {
       summary: summary_lines.join("\n"),
       tasks,
+      dropped_note: dropped_tasks_note(dropped_duplicate, dropped_over_limit, 0),
     };
   }
 
@@ -700,7 +772,7 @@ mod tests {
 }
 ```"#;
 
-    let CommanderPlan::Dispatch { summary, tasks } = parse_commander_plan(reply, &workers, &cmd) else {
+    let CommanderPlan::Dispatch { summary, tasks, .. } = parse_commander_plan(reply, &workers, &cmd) else {
       panic!("expected dispatch");
     };
     assert_eq!(summary, "我将把任务拆分为两块并行推进。");
@@ -724,7 +796,7 @@ mod tests {
     ];
 
     let reply = "分工如下：\n- @检索员：整理 2026 Q4 关键数据\n@翻译官: 把摘要译成地道英文";
-    let CommanderPlan::Dispatch { summary, tasks } = parse_commander_plan(reply, &workers, &cmd) else {
+    let CommanderPlan::Dispatch { summary, tasks, .. } = parse_commander_plan(reply, &workers, &cmd) else {
       panic!("expected inline dispatch");
     };
     assert_eq!(summary, "分工如下：");
@@ -754,7 +826,7 @@ mod tests {
 
 请按分工推进。"#;
 
-    let CommanderPlan::Dispatch { summary, tasks } = parse_commander_plan(reply, &workers, &cmd) else {
+    let CommanderPlan::Dispatch { summary, tasks, .. } = parse_commander_plan(reply, &workers, &cmd) else {
       panic!("expected slot dispatch");
     };
     assert_eq!(tasks.len(), 2);
@@ -863,6 +935,47 @@ mod tests {
     assert_eq!(tasks[1].target_member, w3);
     assert_eq!(tasks[1].target_display_tag, "我的研究号(Hark)");
     assert_eq!(tasks[1].instruction, "查资料");
+  }
+
+  #[test]
+  fn parse_commander_plan_reports_dropped_duplicate_and_over_limit_tasks() {
+    let cmd = mk(ProviderId::muse(), "1");
+    let workers: Vec<CommanderWorker> = (0..8)
+      .map(|i| {
+        cw(
+          mk(ProviderId::hark(), &format!("{}", i + 2)),
+          &slot_label(i),
+          &format!("成员{}", i + 1),
+          "Hark",
+          None,
+        )
+      })
+      .collect();
+    let mut reply = String::from("分工如下：\n@成员1: 第一件\n@成员1: 重复件\n");
+    for i in 2..=8 {
+      reply.push_str(&format!("@成员{i}: 任务{i}\n"));
+    }
+    let CommanderPlan::Dispatch {
+      tasks,
+      dropped_note,
+      ..
+    } = parse_commander_plan(&reply, &workers, &cmd)
+    else {
+      panic!("expected dispatch");
+    };
+    assert_eq!(tasks.len(), MAX_DISPATCHES_PER_ROUND);
+    let note = dropped_note.expect("dropped tasks must be annotated");
+    assert!(note.contains("未派发"), "{note}");
+    assert!(note.contains("1 条为同一成员的重复任务"), "{note}");
+    assert!(note.contains("2 条超过每轮最多 6 条派单上限"), "{note}");
+  }
+
+  #[test]
+  fn clip_with_marker_marks_only_actual_truncation() {
+    assert_eq!(clip_with_marker("短文本", 10), "短文本");
+    let clipped = clip_with_marker(&"长".repeat(20), 5);
+    assert!(clipped.starts_with(&"长".repeat(5)), "{clipped}");
+    assert!(clipped.contains("已截断"), "{clipped}");
   }
 
   #[test]
