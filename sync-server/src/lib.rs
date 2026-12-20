@@ -6744,7 +6744,6 @@ function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;",
 function fmt(ts){return ts?new Date(ts).toLocaleString("zh-CN",{hour12:false}):"—"}
 function msg(t){$("msg").textContent=t||""}
 let instanceMode="open";
-let adminTotp=sessionStorage.getItem("adminTotp")||"";
 function isPersonal(){return instanceMode==="first_only"}
 function applyInstanceMode(mode){
   if(mode)instanceMode=mode;
@@ -6769,17 +6768,9 @@ function fmtBytes(n){
 async function api(path,opts,retried){
   opts=opts||{};
   const headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"};
-  if(adminTotp)headers["X-Admin-Totp"]=adminTotp;
   opts.headers=Object.assign(headers,opts.headers||{});
   const r=await fetch(path,opts);const data=await r.json().catch(()=>({}));
   if(!r.ok){
-    if((data.error==="admin_totp_required"||data.error==="invalid_totp_code")&&!retried){
-      const code=prompt("请输入管理员动态验证码（或恢复码）","");
-      if(code&&code.trim()){
-        adminTotp=code.trim();sessionStorage.setItem("adminTotp",adminTotp);
-        return api(path,opts,true);
-      }
-    }
     const err=new Error(data.message||data.error||("HTTP "+r.status));err.code=data.error;throw err;
   }
   return data;
@@ -6789,7 +6780,7 @@ async function login(){
   try{await api("/v1/admin/settings");sessionStorage.setItem("adminToken",token);show();loadAll();}
   catch(e){alert("登录失败："+e.message)}
 }
-function logout(){token="";adminTotp="";sessionStorage.removeItem("adminToken");sessionStorage.removeItem("adminTotp");location.reload()}
+function logout(){token="";sessionStorage.removeItem("adminToken");location.reload()}
 function switchTab(name){
   document.querySelectorAll(".tab").forEach(b=>b.classList.toggle("active",b.dataset.tab===name));
   document.querySelectorAll(".tab-panel").forEach(pn=>pn.classList.toggle("hidden",pn.dataset.panel!==name));
