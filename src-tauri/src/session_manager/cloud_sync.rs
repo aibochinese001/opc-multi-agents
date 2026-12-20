@@ -4349,6 +4349,8 @@ impl SessionManager {
         exempt: auth.exempt.unwrap_or(false),
         email: auth.email.clone().unwrap_or_default(),
         nickname: auth.nickname.clone().unwrap_or_default(),
+        bindings: auth.bindings.clone().unwrap_or_default(),
+        has_password: auth.has_password,
       };
       let _ = locked.persist_metadata();
       let snap = Self::snapshot_from_locked(&locked);
@@ -4423,6 +4425,8 @@ impl SessionManager {
         exempt: auth.exempt.unwrap_or(false),
         email: auth.email.clone().unwrap_or_default(),
         nickname: auth.nickname.clone().unwrap_or_default(),
+        bindings: auth.bindings.clone().unwrap_or_default(),
+        has_password: auth.has_password,
       };
       locked.store.settings.webdav = next.clone();
       if let Err(err) = locked.persist_metadata() {
@@ -4690,6 +4694,12 @@ impl SessionManager {
       if let Some(nickname) = profile.nickname.clone() {
         locked.store.cloud_account.nickname = nickname;
       }
+      if let Some(bindings) = profile.bindings.clone() {
+        locked.store.cloud_account.bindings = bindings;
+      }
+      if profile.has_password.is_some() {
+        locked.store.cloud_account.has_password = profile.has_password;
+      }
       if !profile.username.trim().is_empty() {
         locked.store.cloud_account.username = profile.username.clone();
       }
@@ -4703,6 +4713,120 @@ impl SessionManager {
     Ok(snap)
   }
 
+
+  /// Apply binding state from a server profile response to the local
+  /// session. Only `bindings` / `hasPassword` are taken here: a bind or
+  /// unbind response must never switch the signed-in identity, however
+  /// the server shapes it. Returns true when anything changed.
+  async fn apply_account_bindings(
+    &self,
+    profile: &crate::self_hosted_sync::SelfHostedProfileResponse,
+  ) -> bool {
+    if profile.bindings.is_none() && profile.has_password.is_none() {
+      return false;
+    }
+    let mut locked = self.inner.lock().await;
+    if !locked.store.cloud_account.is_logged_in() {
+      return false;
+    }
+    if let Some(bindings) = profile.bindings.clone() {
+      locked.store.cloud_account.bindings = bindings;
+    }
+    if profile.has_password.is_some() {
+      locked.store.cloud_account.has_password = profile.has_password;
+    }
+    let _ = locked.persist_metadata();
+    true
+  }
+
+  /// Bind a third-party identity (Google / GitHub / Microsoft) to the
+  /// signed-in account via the browser authorization flow, then refresh
+  /// the profile so the user center shows the server-reported state.
+  pub async fn account_oauth_bind(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    provider: String,
+  ) -> Result<ManagerSnapshot, String> {
+    if !matches!(provider.as_str(), "github" | "google" | "microsoft") {
+      return Err("不支持的授权绑定方式".to_string());
+    }
+    let (url, token, _dev_id) = self.resolve_logged_account_credentials().await?;
+    let (clean_url, start) =
+      crate::self_hosted_sync::oauth_bind_start(app, &url, &token, &provider).await?;
+    crate::updater::open_external_url(app, &start.authorize_url).await?;
+    let profile =
+      crate::self_hosted_sync::oauth_bind_poll(app, &clean_url, &start.poll_token).await?;
+    self.apply_account_bindings(&profile).await;
+    // Server-reported profile is authoritative; a refresh failure keeps
+    // the binding state the poll already delivered.
+    let snap = match self.account_refresh_profile(app).await {
+      Ok(snap) => snap,
+      Err(_) => self.get_snapshot().await,
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  /// Unbind a third-party identity. When the server answers without a
+  /// profile, drop the binding locally and refresh best-effort.
+  pub async fn account_oauth_unbind(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    provider: String,
+  ) -> Result<ManagerSnapshot, String> {
+    if !matches!(provider.as_str(), "github" | "google" | "microsoft") {
+      return Err("不支持的授权绑定方式".to_string());
+    }
+    let (url, token, _dev_id) = self.resolve_logged_account_credentials().await?;
+    let profile = crate::self_hosted_sync::oauth_unbind(app, &url, &token, &provider).await?;
+    if !self.apply_account_bindings(&profile).await {
+      let mut locked = self.inner.lock().await;
+      locked
+        .store
+        .cloud_account
+        .bindings
+        .retain(|b| b.provider != provider);
+      let _ = locked.persist_metadata();
+    }
+    let snap = match self.account_refresh_profile(app).await {
+      Ok(snap) => snap,
+      Err(_) => self.get_snapshot().await,
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  /// Change the account password (or set the first one for OAuth-only
+  /// accounts, where `current_password` is empty). The local session
+  /// token stays valid; other devices are the server's call.
+  pub async fn account_change_password(
+    &self,
+    app: &AppHandle,
+    current_password: String,
+    new_password: String,
+  ) -> Result<ManagerSnapshot, String> {
+    if new_password.chars().count() < 6 || new_password.len() > 256 {
+      return Err("新密码长度需为 6~256 个字符".to_string());
+    }
+    let (url, token, _dev_id) = self.resolve_logged_account_credentials().await?;
+    let profile = crate::self_hosted_sync::change_password(
+      app,
+      &url,
+      &token,
+      &current_password,
+      &new_password,
+    )
+    .await?;
+    self.apply_account_bindings(&profile).await;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.store.cloud_account.has_password = Some(true);
+      let _ = locked.persist_metadata();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
 
   async fn resolve_account_server_and_device(
     &self,
@@ -4875,6 +4999,8 @@ impl SessionManager {
           exempt: auth.exempt.unwrap_or(false),
           email: auth.email.clone().unwrap_or_default(),
           nickname: auth.nickname.clone().unwrap_or_default(),
+          bindings: auth.bindings.clone().unwrap_or_default(),
+          has_password: auth.has_password,
         };
         locked.persist_metadata()?;
         Self::snapshot_from_locked(&locked)
@@ -4910,6 +5036,8 @@ impl SessionManager {
         exempt: auth.exempt.unwrap_or(false),
         email: auth.email.clone().unwrap_or_default(),
         nickname: auth.nickname.clone().unwrap_or_default(),
+        bindings: auth.bindings.clone().unwrap_or_default(),
+        has_password: auth.has_password,
       };
 
       let (can_link_webdav, identity_changed) = {
@@ -5093,6 +5221,12 @@ impl SessionManager {
       if let Some(nickname) = resp.nickname.clone() {
         locked.store.cloud_account.nickname = nickname;
       }
+      if let Some(bindings) = resp.bindings.clone() {
+        locked.store.cloud_account.bindings = bindings;
+      }
+      if resp.has_password.is_some() {
+        locked.store.cloud_account.has_password = resp.has_password;
+      }
       let _ = locked.persist_metadata();
       Self::snapshot_from_locked(&locked)
     };
@@ -5166,6 +5300,12 @@ impl SessionManager {
             }
             if let Some(nickname) = profile.nickname.clone() {
               locked.store.cloud_account.nickname = nickname;
+            }
+            if let Some(bindings) = profile.bindings.clone() {
+              locked.store.cloud_account.bindings = bindings;
+            }
+            if profile.has_password.is_some() {
+              locked.store.cloud_account.has_password = profile.has_password;
             }
             let _ = locked.persist_metadata();
             Self::snapshot_from_locked(&locked)

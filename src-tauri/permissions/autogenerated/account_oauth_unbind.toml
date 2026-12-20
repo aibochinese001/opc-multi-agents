@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-account-oauth-unbind"
+description = "Enables the account_oauth_unbind command without any pre-configured scope."
+commands.allow = ["account_oauth_unbind"]
+
+[[permission]]
+identifier = "deny-account-oauth-unbind"
+description = "Denies the account_oauth_unbind command without any pre-configured scope."
+commands.deny = ["account_oauth_unbind"]

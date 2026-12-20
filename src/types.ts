@@ -745,6 +745,12 @@ export interface CueDirectChatRecord {
   messages: GroupChatMessage[];
 }
 
+export interface OAuthBindingInfo {
+  provider: string;
+  label?: string;
+  boundAtMs?: number;
+}
+
 export interface CloudAccountSnapshot {
   loggedIn: boolean;
   serverUrl: string;
@@ -763,6 +769,8 @@ export interface CloudAccountSnapshot {
   exempt?: boolean;
   email?: string;
   nickname?: string;
+  bindings?: OAuthBindingInfo[];
+  hasPassword?: boolean | null;
 }
 
 export interface EmailCodeResult {

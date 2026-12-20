@@ -1,7 +1,7 @@
 use crate::providers::ProviderId;
 use crate::session_manager::SessionManager;
 use crate::storage::{
-  CloudSyncProvider, GroupChatMessage, GroupChatRecord, NoteRecord, WebDavConfig,
+  CloudSyncProvider, GroupChatMessage, GroupChatRecord, NoteRecord, OAuthBinding, WebDavConfig,
 };
 use crate::sync_bundle::{
   cloud_http_request, normalize_http_sync_url, CloudSyncTestResult, MAX_SYNC_BODY_BYTES,
@@ -287,6 +287,158 @@ pub fn is_trial_expired(plan: &str, trial_expires_at_ms: u64) -> bool {
     && trial_expires_at_ms <= now_epoch_ms()
 }
 
+/// Normalize a provider id from the server profile `bindings` field.
+/// Only the three supported authorization providers are kept; common
+/// aliases fold onto them.
+fn normalize_binding_provider(raw: &str) -> Option<String> {
+  match raw.trim().to_ascii_lowercase().as_str() {
+    "google" | "gmail" => Some("google".to_string()),
+    "github" => Some("github".to_string()),
+    "microsoft" | "azure" | "microsoftonline" | "ms" => Some("microsoft".to_string()),
+    _ => None,
+  }
+}
+
+fn binding_label_of(obj: &Value) -> String {
+  for key in ["email", "label", "displayName", "name", "login", "username", "account"] {
+    if let Some(v) = obj.get(key).and_then(|v| v.as_str()).map(str::trim) {
+      if !v.is_empty() {
+        return v.to_string();
+      }
+    }
+  }
+  String::new()
+}
+
+fn binding_bound_at_ms(obj: &Value) -> u64 {
+  for key in ["boundAtMs", "boundAt", "createdAtMs", "createdAt"] {
+    let ms = parse_time_value_ms(obj.get(key));
+    if ms > 0 {
+      return ms;
+    }
+  }
+  0
+}
+
+/// Defensive parse of the profile `bindings` field. Accepted shapes:
+/// `["google", ...]`, `[{provider, email|label|name, boundAtMs}, ...]`,
+/// or `{google: true | {email, ...} | "label", ...}`. Unknown providers
+/// and explicitly unbound entries (`bound: false`) are dropped.
+pub fn parse_bindings_value(val: &Value) -> Vec<OAuthBinding> {
+  let mut out: Vec<OAuthBinding> = Vec::new();
+  let mut push = |binding: OAuthBinding, out: &mut Vec<OAuthBinding>| {
+    if let Some(existing) = out.iter_mut().find(|b| b.provider == binding.provider) {
+      if existing.label.is_empty() {
+        existing.label = binding.label;
+      }
+      if existing.bound_at_ms == 0 {
+        existing.bound_at_ms = binding.bound_at_ms;
+      }
+    } else {
+      out.push(binding);
+    }
+  };
+  match val {
+    Value::Array(items) => {
+      for item in items {
+        match item {
+          Value::String(id) => {
+            if let Some(provider) = normalize_binding_provider(id) {
+              push(
+                OAuthBinding { provider, label: String::new(), bound_at_ms: 0 },
+                &mut out,
+              );
+            }
+          }
+          Value::Object(_) => {
+            let explicitly_unbound = ["bound", "linked", "connected"]
+              .iter()
+              .any(|k| item.get(*k).and_then(|v| v.as_bool()) == Some(false));
+            if explicitly_unbound {
+              continue;
+            }
+            let raw = ["provider", "id", "type", "name"]
+              .iter()
+              .find_map(|k| item.get(*k).and_then(|v| v.as_str()))
+              .unwrap_or("");
+            if let Some(provider) = normalize_binding_provider(raw) {
+              push(
+                OAuthBinding {
+                  provider,
+                  label: binding_label_of(item),
+                  bound_at_ms: binding_bound_at_ms(item),
+                },
+                &mut out,
+              );
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    Value::Object(map) => {
+      for (key, value) in map {
+        let Some(provider) = normalize_binding_provider(key) else {
+          continue;
+        };
+        match value {
+          Value::Bool(true) => push(
+            OAuthBinding { provider, label: String::new(), bound_at_ms: 0 },
+            &mut out,
+          ),
+          Value::String(label) => push(
+            OAuthBinding { provider, label: label.trim().to_string(), bound_at_ms: 0 },
+            &mut out,
+          ),
+          Value::Object(_) => {
+            let explicitly_unbound = ["bound", "linked", "connected"]
+              .iter()
+              .any(|k| value.get(*k).and_then(|v| v.as_bool()) == Some(false));
+            if !explicitly_unbound {
+              push(
+                OAuthBinding {
+                  provider,
+                  label: binding_label_of(value),
+                  bound_at_ms: binding_bound_at_ms(value),
+                },
+                &mut out,
+              );
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+/// `bindings` present (even as null / []) means the server reports the
+/// binding state: Some(list). Absent means an older server: None, and
+/// the client keeps whatever it already knows.
+fn de_bindings_present<'de, D>(deserializer: D) -> Result<Option<Vec<OAuthBinding>>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  let v = Option::<Value>::deserialize(deserializer)?;
+  Ok(Some(match v {
+    Some(value) => parse_bindings_value(&value),
+    None => Vec::new(),
+  }))
+}
+
+fn de_opt_bool_present<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  let v = Option::<Value>::deserialize(deserializer)?;
+  Ok(match v {
+    Some(Value::Bool(b)) => Some(b),
+    _ => None,
+  })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelfHostedAuthResult {
@@ -327,6 +479,26 @@ pub struct SelfHostedAuthResult {
   pub email: Option<String>,
   #[serde(default, deserialize_with = "de_opt_string_present")]
   pub nickname: Option<String>,
+  /// Third-party bindings reported by the server profile; None when the
+  /// server does not report them (older build).
+  #[serde(default, deserialize_with = "de_bindings_present", skip_serializing)]
+  pub bindings: Option<Vec<OAuthBinding>>,
+  #[serde(
+    default,
+    rename = "oauthBindings",
+    deserialize_with = "de_bindings_present",
+    skip_serializing
+  )]
+  pub oauth_bindings: Option<Vec<OAuthBinding>>,
+  #[serde(default, deserialize_with = "de_opt_bool_present", skip_serializing)]
+  pub has_password: Option<bool>,
+  #[serde(
+    default,
+    rename = "passwordSet",
+    deserialize_with = "de_opt_bool_present",
+    skip_serializing
+  )]
+  pub password_set: Option<bool>,
   /// Trial expired: session may only be used to reach the payment flow,
   /// never to link/enable sync.
   #[serde(default, skip_serializing)]
@@ -371,6 +543,24 @@ pub struct SelfHostedDevicesResponse {
   pub email: Option<String>,
   #[serde(default, deserialize_with = "de_opt_string_present")]
   pub nickname: Option<String>,
+  #[serde(default, deserialize_with = "de_bindings_present", skip_serializing)]
+  pub bindings: Option<Vec<OAuthBinding>>,
+  #[serde(
+    default,
+    rename = "oauthBindings",
+    deserialize_with = "de_bindings_present",
+    skip_serializing
+  )]
+  pub oauth_bindings: Option<Vec<OAuthBinding>>,
+  #[serde(default, deserialize_with = "de_opt_bool_present", skip_serializing)]
+  pub has_password: Option<bool>,
+  #[serde(
+    default,
+    rename = "passwordSet",
+    deserialize_with = "de_opt_bool_present",
+    skip_serializing
+  )]
+  pub password_set: Option<bool>,
   #[serde(default)]
   pub devices: Vec<SelfHostedDeviceInfo>,
 }
@@ -415,6 +605,24 @@ pub struct SelfHostedProfileResponse {
   pub email: Option<String>,
   #[serde(default, deserialize_with = "de_opt_string_present")]
   pub nickname: Option<String>,
+  #[serde(default, deserialize_with = "de_bindings_present", skip_serializing)]
+  pub bindings: Option<Vec<OAuthBinding>>,
+  #[serde(
+    default,
+    rename = "oauthBindings",
+    deserialize_with = "de_bindings_present",
+    skip_serializing
+  )]
+  pub oauth_bindings: Option<Vec<OAuthBinding>>,
+  #[serde(default, deserialize_with = "de_opt_bool_present", skip_serializing)]
+  pub has_password: Option<bool>,
+  #[serde(
+    default,
+    rename = "passwordSet",
+    deserialize_with = "de_opt_bool_present",
+    skip_serializing
+  )]
+  pub password_set: Option<bool>,
 }
 
 
@@ -427,6 +635,12 @@ macro_rules! normalize_legacy_times {
         }
         if self.paid_at_ms == 0 {
           self.paid_at_ms = self.paid_at_legacy_ms;
+        }
+        if self.bindings.is_none() {
+          self.bindings = self.oauth_bindings.take();
+        }
+        if self.has_password.is_none() {
+          self.has_password = self.password_set;
         }
       }
     }
@@ -891,6 +1105,16 @@ fn extract_restricted_auth(
     },
     email: Some(pick_str(&["email"])),
     nickname: Some(pick_str(&["nickname"])),
+    bindings: scopes
+      .iter()
+      .find_map(|s| s.get("bindings").or_else(|| s.get("oauthBindings")))
+      .map(parse_bindings_value),
+    oauth_bindings: None,
+    has_password: scopes
+      .iter()
+      .find_map(|s| s.get("hasPassword").or_else(|| s.get("passwordSet")))
+      .and_then(|v| v.as_bool()),
+    password_set: None,
     trial_expires_at_legacy_ms: 0,
     paid_at_legacy_ms: 0,
     restricted: true,
@@ -1316,6 +1540,258 @@ pub async fn oauth_poll(
     }
   }
   Err("授权等待超时，请确认已在浏览器完成授权后重试".to_string())
+}
+
+/// Extract a profile (incl. `bindings`) from a response body that may
+/// wrap it under user/profile/account/data, or carry `bindings` alone.
+/// Returns None when the body carries no profile information at all.
+pub fn profile_from_body(body: &str) -> Option<SelfHostedProfileResponse> {
+  let val: Value = serde_json::from_str(body).ok()?;
+  profile_from_value(&val)
+}
+
+pub fn profile_from_value(val: &Value) -> Option<SelfHostedProfileResponse> {
+  let mut scopes: Vec<&Value> = Vec::new();
+  for key in ["profile", "user", "account", "data", "auth"] {
+    if let Some(inner) = val.get(key).filter(|v| v.is_object()) {
+      scopes.push(inner);
+    }
+  }
+  scopes.push(val);
+  for scope in scopes {
+    if let Ok(mut parsed) =
+      serde_json::from_value::<SelfHostedProfileResponse>((*scope).clone())
+    {
+      parsed.normalize_times();
+      let meaningful = !parsed.username.trim().is_empty()
+        || !parsed.user_id.trim().is_empty()
+        || !parsed.plan.trim().is_empty()
+        || parsed.bindings.is_some()
+        || parsed.has_password.is_some()
+        || parsed.email.is_some()
+        || parsed.nickname.is_some();
+      if meaningful {
+        return Some(parsed);
+      }
+    }
+  }
+  None
+}
+
+fn parse_oauth_start_body(body: &str) -> Result<OAuthStart, String> {
+  let parsed: Value =
+    serde_json::from_str(body).map_err(|_| "解析授权响应失败".to_string())?;
+  let authorize_url = parsed
+    .get("authorizeUrl")
+    .or_else(|| parsed.get("url"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|v| v.starts_with("https://"))
+    .ok_or_else(|| "服务端未返回授权地址".to_string())?
+    .to_string();
+  let poll_token = parsed
+    .get("pollToken")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
+    .ok_or_else(|| "服务端未返回授权会话".to_string())?
+    .to_string();
+  Ok(OAuthStart { authorize_url, poll_token })
+}
+
+/// Start binding a third-party identity to the signed-in account.
+/// Primary endpoint POST /v1/auth/oauth/bind/start (authenticated);
+/// servers that fold binding into the login start endpoint get
+/// POST /v1/auth/oauth/start with `bind: true` plus the session token,
+/// so the callback attaches to this account instead of signing in.
+pub async fn oauth_bind_start(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  provider: &str,
+) -> Result<(String, OAuthStart), String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let attempts: [(&str, Value); 2] = [
+    (
+      "/v1/auth/oauth/bind/start",
+      json!({ "provider": provider }),
+    ),
+    (
+      "/v1/auth/oauth/start",
+      json!({ "provider": provider, "bind": true, "mode": "bind" }),
+    ),
+  ];
+  let mut last_err = String::new();
+  for (idx, (path, body)) in attempts.iter().enumerate() {
+    let headers = bearer_headers(token, true)?;
+    let endpoint = format!("{clean_base}{path}");
+    let (status, resp_body) =
+      cloud_http_request(app, "POST", &endpoint, headers, Some(body.to_string()), false)
+        .await?;
+    if (200..300).contains(&status) {
+      return Ok((clean_base, parse_oauth_start_body(&resp_body)?));
+    }
+    if status == 401 {
+      return Err("登录状态已失效，请重新登录".to_string());
+    }
+    last_err = parse_error_message(&resp_body, format!("发起账号绑定失败（HTTP {status}）"));
+    // Only a missing endpoint falls through to the alternate shape;
+    // a real rejection (already bound, provider off, ...) surfaces.
+    if !matches!(status, 404 | 405) || idx + 1 == attempts.len() {
+      return Err(last_err);
+    }
+  }
+  Err(last_err)
+}
+
+/// Poll a binding authorization until it completes. Tries the bind
+/// poll endpoint first and falls back to the shared login poll; the
+/// done payload may carry a profile, an auth-shaped object, or just
+/// the updated `bindings` list.
+pub async fn oauth_bind_poll(
+  app: &AppHandle,
+  clean_base: &str,
+  poll_token: &str,
+) -> Result<SelfHostedProfileResponse, String> {
+  let mut endpoint = format!("{clean_base}/v1/auth/oauth/bind/poll");
+  let mut fell_back = false;
+  for _ in 0..150 {
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let mut headers = HashMap::new();
+    headers.insert(
+      "Content-Type".to_string(),
+      "application/json; charset=utf-8".to_string(),
+    );
+    let body = json!({ "pollToken": poll_token }).to_string();
+    let Ok((status, resp_body)) =
+      cloud_http_request(app, "POST", &endpoint, headers, Some(body), false).await
+    else {
+      continue;
+    };
+    if matches!(status, 404 | 405) && !fell_back {
+      fell_back = true;
+      endpoint = format!("{clean_base}/v1/auth/oauth/poll");
+      continue;
+    }
+    if !(200..300).contains(&status) {
+      continue;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(&resp_body) else {
+      continue;
+    };
+    match parsed.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+      "done" | "bound" | "success" | "ok" => {
+        return Ok(profile_from_value(&parsed).unwrap_or_default());
+      }
+      "error" => {
+        return Err(
+          parsed
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("账号绑定失败")
+            .to_string(),
+        );
+      }
+      "expired" => return Err("授权已超时，请重新发起绑定".to_string()),
+      _ => {
+        // Some servers answer a bare profile once binding completes,
+        // with no status field at all.
+        if parsed.get("bindings").is_some() || parsed.get("oauthBindings").is_some() {
+          if let Some(profile) = profile_from_value(&parsed) {
+            return Ok(profile);
+          }
+        }
+      }
+    }
+  }
+  Err("授权等待超时，请确认已在浏览器完成授权后重试".to_string())
+}
+
+/// Unbind a third-party identity. Primary POST /v1/auth/oauth/unbind
+/// {provider}; fallback DELETE /v1/auth/oauth/bindings/{provider}.
+/// Returns the updated profile when the server sends one.
+pub async fn oauth_unbind(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  provider: &str,
+) -> Result<SelfHostedProfileResponse, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let attempts: [(&str, String, Option<String>); 2] = [
+    (
+      "POST",
+      format!("{clean_base}/v1/auth/oauth/unbind"),
+      Some(json!({ "provider": provider }).to_string()),
+    ),
+    (
+      "DELETE",
+      format!("{clean_base}/v1/auth/oauth/bindings/{provider}"),
+      None,
+    ),
+  ];
+  let mut last_err = String::new();
+  for (idx, (method, endpoint, body)) in attempts.iter().enumerate() {
+    let headers = bearer_headers(token, body.is_some())?;
+    let (status, resp_body) =
+      cloud_http_request(app, method, endpoint, headers, body.clone(), false).await?;
+    if (200..300).contains(&status) {
+      return Ok(profile_from_body(&resp_body).unwrap_or_default());
+    }
+    if status == 401 {
+      return Err("登录状态已失效，请重新登录".to_string());
+    }
+    last_err = commerce_or_message(&resp_body, format!("解绑失败（HTTP {status}）"));
+    if !matches!(status, 404 | 405) || idx + 1 == attempts.len() {
+      return Err(last_err);
+    }
+  }
+  Err(last_err)
+}
+
+/// Change (or first set, for OAuth-only accounts) the account password.
+/// Primary POST /v1/auth/password/change; fallback
+/// POST /v1/auth/change-password. `current_password` is empty when the
+/// account has no password yet.
+pub async fn change_password(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  current_password: &str,
+  new_password: &str,
+) -> Result<SelfHostedProfileResponse, String> {
+  if new_password.chars().count() < 6 || new_password.len() > 256 {
+    return Err("新密码长度需为 6~256 个字符".to_string());
+  }
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let body = json!({
+    "currentPassword": current_password,
+    "oldPassword": current_password,
+    "newPassword": new_password,
+  })
+  .to_string();
+  let mut last_err = String::new();
+  for (idx, path) in ["/v1/auth/password/change", "/v1/auth/change-password"]
+    .iter()
+    .enumerate()
+  {
+    let headers = bearer_headers(token, true)?;
+    let endpoint = format!("{clean_base}{path}");
+    let (status, resp_body) =
+      cloud_http_request(app, "POST", &endpoint, headers, Some(body.clone()), false).await?;
+    if (200..300).contains(&status) {
+      return Ok(profile_from_body(&resp_body).unwrap_or_default());
+    }
+    if status == 401 {
+      return Err("登录状态已失效，请重新登录".to_string());
+    }
+    last_err = commerce_or_message(&resp_body, format!("修改密码失败（HTTP {status}）"));
+    if !matches!(status, 404 | 405) || idx == 1 {
+      return Err(last_err);
+    }
+  }
+  Err(last_err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2790,6 +3266,41 @@ mod tests {
     assert!(body_requires_totp(r#"{"code":"totp_required"}"#));
     assert!(!body_requires_totp(r#"{"accessToken":"x"}"#));
     assert!(!body_requires_totp("not json"));
+  }
+
+  #[test]
+  fn profile_bindings_defensive_parsing() {
+    // Array of objects (the agreed profile shape).
+    let profile = profile_from_body(
+      r#"{"username":"u1","bindings":[{"provider":"google","email":"a@example.com","boundAtMs":1700000000000},{"provider":"github","login":"octo"}],"hasPassword":true}"#,
+    )
+    .unwrap();
+    let bindings = profile.bindings.unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert_eq!(bindings[0].provider, "google");
+    assert_eq!(bindings[0].label, "a@example.com");
+    assert_eq!(bindings[0].bound_at_ms, 1700000000000);
+    assert_eq!(bindings[1].label, "octo");
+    assert_eq!(profile.has_password, Some(true));
+    // Array of provider ids + alias key.
+    let profile = profile_from_body(r#"{"oauthBindings":["microsoft","google"]}"#).unwrap();
+    assert_eq!(profile.bindings.unwrap().len(), 2);
+    // Object map shape, explicit unbound dropped.
+    let profile = profile_from_body(
+      r#"{"profile":{"bindings":{"google":{"email":"g@example.com"},"github":false,"microsoft":true}}}"#,
+    )
+    .unwrap();
+    let bindings = profile.bindings.unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert!(bindings.iter().any(|b| b.provider == "google" && b.label == "g@example.com"));
+    // Explicit empty list = reported, none bound; absent = not reported.
+    let profile = profile_from_body(r#"{"username":"u1","bindings":[]}"#).unwrap();
+    assert_eq!(profile.bindings, Some(Vec::new()));
+    let profile = profile_from_body(r#"{"username":"u1"}"#).unwrap();
+    assert_eq!(profile.bindings, None);
+    assert_eq!(profile.has_password, None);
+    // Unknown providers never surface.
+    assert!(parse_bindings_value(&json!(["gitlab", {"provider": "apple"}])).is_empty());
   }
 
   #[test]

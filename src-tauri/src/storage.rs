@@ -1782,6 +1782,21 @@ pub struct CueDirectChatRecord {
   pub messages: Vec<GroupChatMessage>,
 }
 
+/// One third-party (OAuth) identity bound to the cloud account, as
+/// reported by the server profile `bindings` field. `label` carries the
+/// display identity the server chose to expose (email / name / login),
+/// empty when the server only reports the provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthBinding {
+  #[serde(default)]
+  pub provider: String,
+  #[serde(default)]
+  pub label: String,
+  #[serde(default)]
+  pub bound_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudAccountSession {
@@ -1823,6 +1838,14 @@ pub struct CloudAccountSession {
   pub email: String,
   #[serde(default)]
   pub nickname: String,
+  /// Third-party bindings last reported by the server profile; empty
+  /// when none bound or the server does not report bindings yet.
+  #[serde(default)]
+  pub bindings: Vec<OAuthBinding>,
+  /// Whether the account has a password credential (OAuth-only accounts
+  /// may not). None = server has not reported it.
+  #[serde(default)]
+  pub has_password: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1852,6 +1875,10 @@ pub struct CloudAccountSnapshot {
   pub email: String,
   #[serde(default)]
   pub nickname: String,
+  #[serde(default)]
+  pub bindings: Vec<OAuthBinding>,
+  #[serde(default)]
+  pub has_password: Option<bool>,
 }
 
 impl CloudAccountSession {
@@ -1901,6 +1928,12 @@ impl CloudAccountSession {
       } else {
         String::new()
       },
+      bindings: if logged_in {
+        self.bindings.clone()
+      } else {
+        Vec::new()
+      },
+      has_password: if logged_in { self.has_password } else { None },
     }
   }
 }

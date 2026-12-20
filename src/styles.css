@@ -15594,6 +15594,33 @@ body.wx-split-dragging {
   white-space: nowrap;
 }
 
+.user-center-title {
+  margin-bottom: 2px;
+}
+
+.user-center-profile-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.user-center-profile-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+  color: var(--wx-text-sub, var(--text-sub));
+}
+
+.user-center-profile-row > span:last-child {
+  color: var(--wx-text, var(--text-main));
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .account-panel-section {
   padding: 10px 12px;
   border-radius: 11px;
