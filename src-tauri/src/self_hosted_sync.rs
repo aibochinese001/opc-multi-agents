@@ -1143,6 +1143,63 @@ pub async fn oauth_providers(app: &AppHandle, base_url: &str) -> Result<Vec<Stri
   Ok(out)
 }
 
+/// Unified auth-window capabilities of one server instance (personal
+/// first_only or commercial): the client renders exactly the login /
+/// register methods this server supports. `None` means the server did
+/// not report the field (older build) and the client keeps its legacy
+/// always-show behaviour; only an explicit `Some(false)` hides an entry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthCapabilities {
+  pub registration_open: Option<bool>,
+  pub allow_register: Option<String>,
+  pub has_users: Option<bool>,
+  pub requires_invite_code: Option<bool>,
+  pub email_code_available: Option<bool>,
+  pub email_required_for_register: Option<bool>,
+  pub oauth_providers: Vec<String>,
+}
+
+pub async fn auth_capabilities(
+  app: &AppHandle,
+  base_url: &str,
+) -> Result<AuthCapabilities, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let health_url = format!("{clean_base}/health");
+  let (status, body) =
+    cloud_http_request(app, "GET", &health_url, HashMap::new(), None, false).await?;
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &body,
+      format!("获取服务器认证方式失败（HTTP {status}）"),
+    ));
+  }
+  let health: Value =
+    serde_json::from_str(&body).map_err(|_| "解析服务器认证方式失败".to_string())?;
+  let bool_field = |v: &Value, key: &str| v.get(key).and_then(|b| b.as_bool());
+  let email_auth = health.get("emailAuth");
+  let email_code_available = email_auth.map(|ea| {
+    bool_field(ea, "smtpConfigured").unwrap_or(false)
+      || bool_field(ea, "devEchoCode").unwrap_or(false)
+  });
+  // OAuth providers live on their own endpoint; a failure there (older
+  // server) simply means no authorization buttons, never a hard error.
+  let oauth = oauth_providers(app, &clean_base).await.unwrap_or_default();
+  Ok(AuthCapabilities {
+    registration_open: bool_field(&health, "registrationOpen"),
+    allow_register: health
+      .get("allowRegister")
+      .and_then(|v| v.as_str())
+      .map(ToString::to_string),
+    has_users: bool_field(&health, "hasUsers"),
+    requires_invite_code: bool_field(&health, "requiresInviteCode"),
+    email_code_available,
+    email_required_for_register: email_auth
+      .and_then(|ea| bool_field(ea, "emailRequiredForRegister")),
+    oauth_providers: oauth,
+  })
+}
+
 pub struct OAuthStart {
   pub authorize_url: String,
   pub poll_token: String,

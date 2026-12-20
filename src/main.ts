@@ -532,6 +532,9 @@ type ModalMode =
       selfHostedRevokingId?: string | null;
       selfHostedLogoutBusy?: boolean;
       selfHostedPrivacyConsent?: boolean;
+      selfHostedAuthCaps?: AuthCapabilities | null;
+      selfHostedAuthCapsForUrl?: string;
+      selfHostedOauthBusy?: string;
       selfHostedTotpRequired?: boolean;
       selfHostedTotpCode?: string;
       webdavTestBusy?: boolean;
@@ -627,6 +630,10 @@ type ModalMode =
       deletePassword?: string;
       deleteAck?: boolean;
       deleteBusy?: boolean;
+      // Server-reported auth capabilities for the current serverUrl;
+      // drives which login/register entries the unified window shows.
+      authCaps?: AuthCapabilities | null;
+      authCapsForUrl?: string;
       // OAuth authorization login (only server-configured providers).
       oauthProviders?: string[];
       oauthBusy?: string;
@@ -2162,6 +2169,104 @@ async function probeTotpStatus(): Promise<TotpStatusInfo | null> {
     totpStatusCache = { key, available: false, enabled: false };
     return null;
   }
+}
+
+// Unified auth window: one login/register UI for every server (personal
+// first_only instance or commercial). The server reports its own
+// capabilities (/health + /v1/auth/oauth/providers via the
+// account_auth_capabilities command); the window renders exactly what
+// that server supports. A null field means "not reported" (older
+// server) and keeps the legacy always-show behaviour; only an explicit
+// false hides an entry, so a failed probe never locks anyone out.
+interface AuthCapabilities {
+  registrationOpen: boolean | null;
+  allowRegister: string | null;
+  hasUsers: boolean | null;
+  requiresInviteCode: boolean | null;
+  emailCodeAvailable: boolean | null;
+  emailRequiredForRegister: boolean | null;
+  oauthProviders: string[];
+}
+const authCapsCache = new Map<string, AuthCapabilities>();
+let authCapsDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+function authCapsKeyOf(serverUrl: string): string {
+  return serverUrl.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+async function probeAuthCapabilities(
+  serverUrl: string
+): Promise<AuthCapabilities | null> {
+  const key = authCapsKeyOf(serverUrl);
+  try {
+    const caps = await invoke<AuthCapabilities>("account_auth_capabilities", {
+      serverUrl: serverUrl.trim() || null,
+    });
+    if (key && caps) authCapsCache.set(key, caps);
+    return caps ?? null;
+  } catch {
+    return key ? (authCapsCache.get(key) ?? null) : null;
+  }
+}
+
+function applyAuthCapsToAccountModal(
+  cur: Extract<ModalMode, { kind: "account" }>,
+  caps: AuthCapabilities,
+  forUrl: string
+): void {
+  cur.authCaps = caps;
+  cur.authCapsForUrl = forUrl;
+  cur.oauthProviders = caps.oauthProviders || [];
+  if (caps.registrationOpen === false && cur.authTab === "register") {
+    cur.authTab = "login";
+  }
+  if (caps.emailCodeAvailable === false && cur.loginMethod === "emailCode") {
+    cur.loginMethod = "password";
+  }
+}
+
+function applyAuthCapsToSyncModal(
+  cur: Extract<ModalMode, { kind: "sync" }>,
+  caps: AuthCapabilities,
+  forUrl: string
+): void {
+  cur.selfHostedAuthCaps = caps;
+  cur.selfHostedAuthCapsForUrl = forUrl;
+  if (caps.registrationOpen === false && cur.selfHostedAuthMode === "register") {
+    cur.selfHostedAuthMode = "login";
+  }
+  if (
+    caps.emailCodeAvailable === false &&
+    cur.selfHostedLoginMethod === "emailCode"
+  ) {
+    cur.selfHostedLoginMethod = "password";
+  }
+}
+
+// Capabilities only count for the exact address they were probed from;
+// editing the server address must not keep the previous server's rules.
+function accountAuthCapsOf(
+  cur: Extract<ModalMode, { kind: "account" }>
+): AuthCapabilities | null {
+  if (!cur.authCaps) return null;
+  return authCapsKeyOf(cur.authCapsForUrl || "") === authCapsKeyOf(cur.serverUrl)
+    ? cur.authCaps
+    : null;
+}
+
+function syncAuthCapsOf(
+  cur: Extract<ModalMode, { kind: "sync" }>
+): AuthCapabilities | null {
+  if (!cur.selfHostedAuthCaps) return null;
+  return authCapsKeyOf(cur.selfHostedAuthCapsForUrl || "") ===
+    authCapsKeyOf(cur.webdavUrlDraft)
+    ? cur.selfHostedAuthCaps
+    : null;
+}
+
+function scheduleAuthCapsProbe(run: () => void): void {
+  if (authCapsDebounceTimer) clearTimeout(authCapsDebounceTimer);
+  authCapsDebounceTimer = setTimeout(run, 600);
 }
 
 function sameSyncOrigin(a: string | undefined, b: string | undefined): boolean {
@@ -8097,6 +8202,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         modal.webdavPullBusy ||
         modal.webdavAutoSaving ||
         modal.selfHostedAuthBusy ||
+        Boolean(modal.selfHostedOauthBusy) ||
         modal.selfHostedPullEventsBusy ||
         modal.selfHostedDevicesBusy ||
         modal.selfHostedLogoutBusy ||
@@ -8370,6 +8476,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         `;
               }
               if (syncModal.cloudMode === "self_hosted") {
+                const shCaps = syncAuthCapsOf(modal);
+                const shRegClosed = shCaps?.registrationOpen === false;
+                const shEmailAvail = shCaps?.emailCodeAvailable !== false;
+                const shShowInvite = shCaps?.requiresInviteCode !== false;
+                const shOauthProviders = shCaps?.oauthProviders || [];
+                const shOauthBusy = modal.selfHostedOauthBusy;
+                const shIsReg = !shRegClosed && modal.selfHostedAuthMode === "register";
                 const shLoggedIn =
                   state.settings.webdav?.provider === "self_hosted" &&
                   Boolean(state.settings.webdav?.authToken);
@@ -8467,14 +8580,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <input id="sync-webdav-url" class="modal-input" maxlength="512" placeholder="${tHtml("服务器地址（如 https://hub.example.com 或 http://127.0.0.1:8787）")}" value="${escapeHtml(modal.webdavUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
             <div class="self-hosted-auth-card">
               <div class="self-hosted-mode-tabs">
-                <button class="cloud-provider-tab ${modal.selfHostedAuthMode === "login" ? "active" : ""}" data-sh-auth-mode="login" type="button" ${busyAny ? "disabled" : ""}>${tHtml("登录已有账号")}</button>
-                <button class="cloud-provider-tab ${modal.selfHostedAuthMode === "register" ? "active" : ""}" data-sh-auth-mode="register" type="button" ${busyAny ? "disabled" : ""}>${tHtml("注册新账号")}</button>
+                <button class="cloud-provider-tab ${!shIsReg ? "active" : ""}" data-sh-auth-mode="login" type="button" ${busyAny ? "disabled" : ""}>${tHtml("登录已有账号")}</button>
+                ${shRegClosed ? "" : `<button class="cloud-provider-tab ${shIsReg ? "active" : ""}" data-sh-auth-mode="register" type="button" ${busyAny ? "disabled" : ""}>${tHtml("注册新账号")}</button>`}
               </div>
+              ${shRegClosed ? `<div class="modal-hint">${tHtml("该服务器已关闭新账号注册，请使用已有账号登录。")}</div>` : ""}
               ${
                 modal.selfHostedAuthMode === "login"
                   ? `<div class="self-hosted-mode-tabs">
                 <button class="cloud-provider-tab ${modal.selfHostedLoginMethod !== "emailCode" ? "active" : ""}" data-sh-login-method="password" type="button" ${busyAny ? "disabled" : ""}>${tHtml("密码登录")}</button>
-                <button class="cloud-provider-tab ${modal.selfHostedLoginMethod === "emailCode" ? "active" : ""}" data-sh-login-method="emailCode" type="button" ${busyAny ? "disabled" : ""}>${tHtml("邮箱验证码登录")}</button>
+                ${shEmailAvail ? `<button class="cloud-provider-tab ${modal.selfHostedLoginMethod === "emailCode" ? "active" : ""}" data-sh-login-method="emailCode" type="button" ${busyAny ? "disabled" : ""}>${tHtml("邮箱验证码登录")}</button>` : ""}
               </div>`
                   : ""
               }
@@ -8492,7 +8606,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   : ""
               }
               ${
-                modal.selfHostedAuthMode === "register" || modal.selfHostedLoginMethod === "emailCode"
+                shEmailAvail && (modal.selfHostedAuthMode === "register" || modal.selfHostedLoginMethod === "emailCode")
                   ? `<input id="sync-sh-email" class="modal-input" type="email" maxlength="254" placeholder="${tHtml("邮箱地址")}" value="${escapeHtml(modal.selfHostedEmailDraft || "")}" autocomplete="email" autocapitalize="none" spellcheck="false" ${busyAny ? "disabled" : ""} />
               <span class="email-code-row">
                 <input id="sync-sh-email-code" class="modal-input" maxlength="10" placeholder="${tHtml("邮箱验证码")}" value="${escapeHtml(modal.selfHostedEmailCodeDraft || "")}" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" ${busyAny ? "disabled" : ""} />
@@ -8501,7 +8615,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   : ""
               }
               ${
-                modal.selfHostedAuthMode === "register"
+                modal.selfHostedAuthMode === "register" && shShowInvite
                   ? `<input id="sync-sh-invite" class="modal-input" maxlength="128" placeholder="${tHtml("注册邀请码（若服务端未设置 INVITE_CODE 可留空）")}" value="${escapeHtml(modal.selfHostedInviteDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />`
                   : ""
               }
@@ -8511,7 +8625,29 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <div class="modal-hint">${tHtml("该账号已开启二次验证：输入动态码后再次点击登录。")}</div>`
                   : ""
               }
-              ${modal.selfHostedAuthMode === "register" ? renderPrivacyConsentHtml("sync-sh-privacy-consent-checkbox", Boolean(modal.selfHostedPrivacyConsent), busyAny) : ""}
+              ${modal.selfHostedAuthMode === "register" || shOauthProviders.length ? renderPrivacyConsentHtml("sync-sh-privacy-consent-checkbox", Boolean(modal.selfHostedPrivacyConsent), busyAny) : ""}
+              ${
+                shOauthProviders.length
+                  ? `<div class="account-oauth-divider"><span>${tHtml("或使用授权登录（免验证码）")}</span></div>
+                   <div class="account-oauth-row">
+                     ${shOauthProviders
+                       .map(
+                         (provider) =>
+                           `<button class="btn account-oauth-btn" type="button" data-sh-oauth-provider="${escapeHtml(provider)}" ${busyAny ? "disabled" : ""}>${escapeHtml(
+                             shOauthBusy === provider
+                               ? t("等待浏览器授权…")
+                               : provider === "github"
+                                 ? t("GitHub 授权登录")
+                                 : provider === "google"
+                                   ? t("谷歌授权登录")
+                                   : t("微软授权登录")
+                           )}</button>`
+                       )
+                       .join("")}
+                   </div>
+                   ${shOauthBusy ? `<div class="update-hint-box">${tHtml("已打开浏览器，请完成授权后返回本应用，正在自动登录…")}</div>` : ""}`
+                  : ""
+              }
               <input id="sync-sh-e2ee-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("端到端加密口令（至少 4 位，本机加密不传服务端）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
               <div class="sync-ops-row">
                 <button id="sync-sh-submit-btn" class="btn primary" type="button" ${busyAny || (modal.selfHostedAuthMode === "register" && !modal.selfHostedPrivacyConsent) ? "disabled" : ""}>${modal.selfHostedAuthBusy ? t("连接中...") : modal.selfHostedAuthMode === "register" ? t("注册并连接同步") : t("登录并连接同步")}</button>
@@ -9936,15 +10072,22 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     }
 
     if (!loggedIn) {
-      const isReg = aModal.authTab === "register";
-      const emailLogin = !isReg && aModal.loginMethod === "emailCode";
+      const caps = accountAuthCapsOf(aModal);
+      const regClosed = caps?.registrationOpen === false;
+      const emailAvail = caps?.emailCodeAvailable !== false;
+      const emailRequired = caps?.emailRequiredForRegister === true;
+      const showInvite = caps?.requiresInviteCode !== false;
+      const oauthProviders = caps ? caps.oauthProviders || [] : aModal.oauthProviders || [];
+      const isReg = !regClosed && aModal.authTab === "register";
+      const emailLogin = !isReg && emailAvail && aModal.loginMethod === "emailCode";
+      const emailOptional = isReg && !emailRequired;
       const emailCodeRowHtml = `
               <label class="modal-field">
-                <span>${tHtml("邮箱")}</span>
+                <span>${tHtml(emailOptional ? "邮箱（可选）" : "邮箱")}</span>
                 <input id="account-email-input" class="modal-input" type="email" maxlength="254" autocomplete="email" autocapitalize="none" placeholder="${tHtml("请输入邮箱地址")}" value="${escapeHtml(aModal.email)}" ${anyBusy ? "disabled" : ""} />
               </label>
               <label class="modal-field">
-                <span>${tHtml("邮箱验证码")}</span>
+                <span>${tHtml(emailOptional ? "邮箱验证码（可选）" : "邮箱验证码")}</span>
                 <span class="email-code-row">
                   <input id="account-email-code-input" class="modal-input" maxlength="10" autocomplete="one-time-code" autocapitalize="none" placeholder="${tHtml("请输入邮箱收到的验证码")}" value="${escapeHtml(aModal.emailCode)}" ${anyBusy ? "disabled" : ""} />
                   ${renderEmailCodeButtonHtml("account-send-email-code-btn", aModal.emailCodeCooldownUntilMs, Boolean(aModal.emailCodeBusy), anyBusy)}
@@ -9961,15 +10104,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </div>
             </div>
             <div class="account-auth-tabs" role="tablist">
-              <button class="account-auth-tab ${aModal.authTab === "login" ? "active" : ""}" data-account-auth-tab="login" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("账号登录")}</button>
-              <button class="account-auth-tab ${aModal.authTab === "register" ? "active" : ""}" data-account-auth-tab="register" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("注册新账号")}</button>
+              <button class="account-auth-tab ${!isReg ? "active" : ""}" data-account-auth-tab="login" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("账号登录")}</button>
+              ${regClosed ? "" : `<button class="account-auth-tab ${isReg ? "active" : ""}" data-account-auth-tab="register" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("注册新账号")}</button>`}
             </div>
+            ${regClosed ? `<div class="modal-hint">${tHtml("该服务器已关闭新账号注册，请使用已有账号登录。")}</div>` : ""}
             ${
               isReg
                 ? ""
                 : `<div class="account-auth-tabs account-login-method-tabs" role="tablist">
               <button class="account-auth-tab ${aModal.loginMethod === "password" ? "active" : ""}" data-account-login-method="password" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("密码登录")}</button>
-              <button class="account-auth-tab ${aModal.loginMethod === "emailCode" ? "active" : ""}" data-account-login-method="emailCode" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("邮箱验证码登录")}</button>
+              ${emailAvail ? `<button class="account-auth-tab ${aModal.loginMethod === "emailCode" ? "active" : ""}" data-account-login-method="emailCode" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("邮箱验证码登录")}</button>` : ""}
             </div>`
             }
             <div class="account-form-grid">
@@ -9987,7 +10131,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 <span>${tHtml("昵称")}</span>
                 <input id="account-nickname-input" class="modal-input" maxlength="64" autocomplete="nickname" placeholder="${tHtml("请输入昵称")}" value="${escapeHtml(aModal.nickname)}" ${anyBusy ? "disabled" : ""} />
               </label>
-              ${emailCodeRowHtml}`
+              ${emailAvail ? emailCodeRowHtml : ""}`
                   : ""
               }
               <label class="modal-field">
@@ -10001,10 +10145,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   <span>${tHtml("确认密码")}</span>
                   <input id="account-password-confirm-input" class="modal-input" type="password" maxlength="256" autocomplete="new-password" placeholder="${tHtml("再次输入登录密码")}" value="${escapeHtml(aModal.confirmPassword)}" ${anyBusy ? "disabled" : ""} />
                 </label>
-                <label class="modal-field">
+                ${showInvite ? `<label class="modal-field">
                   <span>${tHtml("邀请码（可选）")}</span>
                   <input id="account-invite-input" class="modal-input" maxlength="64" autocomplete="off" autocapitalize="none" placeholder="${tHtml("若服务端开启邀请注册则填写")}" value="${escapeHtml(aModal.inviteCode)}" ${anyBusy ? "disabled" : ""} />
-                </label>
+                </label>` : ""}
               `
                   : ""
               }`
@@ -10025,12 +10169,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="modal-hint">${tHtml("该账号已开启二次验证：输入动态码后再次点击登录。")}</div>`
                 : ""
             }
-            ${isReg ? renderPrivacyConsentHtml("account-privacy-consent-checkbox", Boolean(aModal.privacyConsent), anyBusy) : ""}
+            ${isReg || oauthProviders.length ? renderPrivacyConsentHtml("account-privacy-consent-checkbox", Boolean(aModal.privacyConsent), anyBusy) : ""}
             ${
-              (aModal.oauthProviders || []).length
+              oauthProviders.length
                 ? `<div class="account-oauth-divider"><span>${tHtml("或使用授权登录（免验证码）")}</span></div>
                    <div class="account-oauth-row">
-                     ${(aModal.oauthProviders || [])
+                     ${oauthProviders
                        .map(
                          (provider) =>
                            `<button class="btn account-oauth-btn" type="button" data-oauth-provider="${escapeHtml(provider)}" ${anyBusy || aModal.oauthBusy ? "disabled" : ""}>${escapeHtml(
@@ -15361,14 +15505,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       }
     } else {
-      void invoke<string[]>("account_oauth_providers", { serverUrl: nextModal.serverUrl || null })
-        .then((providers) => {
-          if ((modal as ModalMode) === nextModal && Array.isArray(providers) && providers.length) {
-            nextModal.oauthProviders = providers;
-            render();
-          }
-        })
-        .catch(() => {});
+      const capsUrl = nextModal.serverUrl;
+      void probeAuthCapabilities(capsUrl).then((caps) => {
+        if ((modal as ModalMode) !== nextModal || !caps) return;
+        if (authCapsKeyOf(nextModal.serverUrl) !== authCapsKeyOf(capsUrl)) return;
+        applyAuthCapsToAccountModal(nextModal, caps, capsUrl);
+        render();
+      });
       const opSeq = accountAuthOpSeq;
       const prevProSig = JSON.stringify(proLicenseStatus ?? null);
       void syncProLicenseStatus(false).then((nextPro) => {
@@ -15455,6 +15598,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       fileImportPassDraft: "",
       importSummary: null,
     });
+    const opened = modal as ModalMode;
+    if (opened.kind === "sync" && opened.cloudProvider === "self_hosted" && opened.webdavUrlDraft.trim()) {
+      const cur = opened;
+      const capsUrl = cur.webdavUrlDraft;
+      void probeAuthCapabilities(capsUrl).then((caps) => {
+        if (modal !== cur || !caps) return;
+        if (authCapsKeyOf(cur.webdavUrlDraft) !== authCapsKeyOf(capsUrl)) return;
+        applyAuthCapsToSyncModal(cur, caps, capsUrl);
+        render();
+      });
+    }
   };
 
   const openAddModalForProvider = async (targetPid: ProviderId) => {
@@ -18418,19 +18572,36 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           return;
         }
       }
+      const caps = accountAuthCapsOf(cur);
+      const emailAvail = caps?.emailCodeAvailable !== false;
+      const emailRequired = caps?.emailRequiredForRegister === true;
       if (isReg) {
         if (!cur.nickname.trim()) {
           cur.error = t("请输入昵称");
           render();
           return;
         }
-        if (!isValidEmailAddress(email)) {
-          cur.error = t("请输入正确的邮箱地址");
+        // Email + code are mandatory only when the server says so
+        // (commercial with SMTP). Without SMTP the fields are hidden;
+        // otherwise they are optional but must come as a pair. The
+        // server re-enforces its own policy either way.
+        if (emailAvail && emailRequired) {
+          if (!isValidEmailAddress(email)) {
+            cur.error = t("请输入正确的邮箱地址");
+            render();
+            return;
+          }
+          if (!emailCode) {
+            cur.error = t("请输入邮箱验证码");
+            render();
+            return;
+          }
+        } else if (emailAvail && Boolean(email) !== Boolean(emailCode)) {
+          cur.error = t("邮箱与验证码需同时填写");
           render();
           return;
-        }
-        if (!emailCode) {
-          cur.error = t("请输入邮箱验证码");
+        } else if (emailAvail && email && !isValidEmailAddress(email)) {
+          cur.error = t("请输入正确的邮箱地址");
           render();
           return;
         }
@@ -18463,12 +18634,17 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
               serverUrl: targetUrl,
               username,
               password,
-              inviteCode: isReg && cur.inviteCode.trim() ? cur.inviteCode.trim() : null,
+              inviteCode:
+                isReg && caps?.requiresInviteCode !== false && cur.inviteCode.trim()
+                  ? cur.inviteCode.trim()
+                  : null,
               isRegister: isReg,
               privacyConsentVersion: isReg ? PRIVACY_CONSENT_VERSION : null,
-              email: isReg ? email : null,
+              email: isReg && emailAvail && email ? email : null,
               nickname: isReg ? cur.nickname.trim() : null,
-              emailCode: isReg ? emailCode : null,
+              emailCode: isReg && emailAvail && emailCode ? emailCode : null,
+              totpCode:
+                !isReg && cur.totpLoginCode?.trim() ? cur.totpLoginCode.trim() : null,
             });
         if (opSeq !== accountAuthOpSeq) return;
         syncViewModeFromSnapshot(snapshot);
@@ -18650,6 +18826,18 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         modal.serverUrl = (ev.currentTarget as HTMLInputElement).value;
         accountServerUrlSessionDraft = modal.serverUrl;
         modal.error = undefined;
+        const cur = modal;
+        const capsUrl = cur.serverUrl;
+        if (capsUrl.trim()) {
+          scheduleAuthCapsProbe(() => {
+            void probeAuthCapabilities(capsUrl).then((caps) => {
+              if (modal !== cur || !caps) return;
+              if (authCapsKeyOf(cur.serverUrl) !== authCapsKeyOf(capsUrl)) return;
+              applyAuthCapsToAccountModal(cur, caps, capsUrl);
+              render();
+            });
+          });
+        }
       }
     });
     document.querySelector<HTMLInputElement>("#account-nickname-input")?.addEventListener("input", (ev) => {
@@ -18717,7 +18905,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         if (cur.kind !== "account" || cur.busy || cur.oauthBusy) return;
         const provider = btn.dataset.oauthProvider || "";
         if (!provider) return;
-        if (cur.authTab === "register" && !cur.privacyConsent) {
+        if (!cur.privacyConsent) {
           cur.error = t("请先阅读并同意《隐私政策》和《用户协议》");
           render();
           return;
@@ -19699,6 +19887,18 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     modal.webdavUrlDraft = (ev.currentTarget as HTMLInputElement).value;
     modal.error = undefined;
     modal.webdavHint = undefined;
+    if (modal.cloudProvider === "self_hosted" && modal.webdavUrlDraft.trim()) {
+      const cur = modal;
+      const capsUrl = cur.webdavUrlDraft;
+      scheduleAuthCapsProbe(() => {
+        void probeAuthCapabilities(capsUrl).then((caps) => {
+          if (modal !== cur || !caps) return;
+          if (authCapsKeyOf(cur.webdavUrlDraft) !== authCapsKeyOf(capsUrl)) return;
+          applyAuthCapsToSyncModal(cur, caps, capsUrl);
+          render();
+        });
+      });
+    }
   });
 
   document.querySelector<HTMLInputElement>("#sync-webdav-user")?.addEventListener("input", (ev) => {
@@ -19858,6 +20058,56 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       render();
     });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-sh-oauth-provider]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "sync" || cur.selfHostedAuthBusy || cur.selfHostedOauthBusy) return;
+      const provider = btn.dataset.shOauthProvider || "";
+      if (!provider) return;
+      if (!cur.webdavUrlDraft.trim()) {
+        cur.error = t("请先填写服务器地址");
+        render();
+        return;
+      }
+      if (!cur.selfHostedPrivacyConsent) {
+        cur.error = t("请先阅读并同意《隐私政策》和《用户协议》");
+        render();
+        return;
+      }
+      cur.selfHostedOauthBusy = provider;
+      cur.error = undefined;
+      cur.webdavHint = undefined;
+      render();
+      try {
+        snapshot = await invoke<ManagerSnapshot>("account_oauth_login", {
+          serverUrl: cur.webdavUrlDraft.trim(),
+          provider,
+          privacyConsentVersion: PRIVACY_CONSENT_VERSION,
+        });
+        syncViewModeFromSnapshot(snapshot);
+        if (modal === cur) {
+          syncCloudModalDrafts(cur, snapshot);
+          cur.webdavHint = t("授权登录成功");
+        }
+      } catch (err) {
+        const commerce = parseCommerceError(err);
+        if (commerce?.code === "trial_expired" && modal === cur) {
+          const serverUrl = cur.webdavUrlDraft.trim();
+          cur.selfHostedOauthBusy = undefined;
+          await setModal({ kind: "none" });
+          await openAccountModal({ payView: true, serverUrl });
+          return;
+        }
+        if (modal === cur) cur.error = commerceErrorText(err);
+      } finally {
+        if (modal === cur) {
+          cur.selfHostedOauthBusy = undefined;
+          render();
+        }
+      }
+    });
+  });
+
   document.querySelector("#sync-sh-submit-btn")?.addEventListener("click", async () => {
     const cur = modal;
     if (cur.kind !== "sync" || cur.selfHostedAuthBusy) return;
@@ -19866,10 +20116,12 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       render();
       return;
     }
+    const shCaps = syncAuthCapsOf(cur);
+    const shEmailAvail = shCaps?.emailCodeAvailable !== false;
     const shEmailLogin =
       cur.selfHostedAuthMode === "login" && cur.selfHostedLoginMethod === "emailCode";
-    const shEmail = (cur.selfHostedEmailDraft || "").trim();
-    const shEmailCode = (cur.selfHostedEmailCodeDraft || "").trim();
+    const shEmail = shEmailAvail ? (cur.selfHostedEmailDraft || "").trim() : "";
+    const shEmailCode = shEmailAvail ? (cur.selfHostedEmailCodeDraft || "").trim() : "";
     if (shEmailLogin) {
       if (!isValidEmailAddress(shEmail)) {
         cur.error = t("请输入正确的邮箱地址");
@@ -19896,6 +20148,11 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         render();
         return;
       }
+      if (shCaps?.emailRequiredForRegister === true && !shEmail) {
+        cur.error = t("请输入正确的邮箱地址");
+        render();
+        return;
+      }
     }
     cur.selfHostedAuthBusy = true;
     cur.error = undefined;
@@ -19915,7 +20172,9 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
             username: cur.webdavUserDraft.trim(),
             password: cur.selfHostedPassDraft,
             inviteCode:
-              cur.selfHostedAuthMode === "register" && cur.selfHostedInviteDraft.trim()
+              cur.selfHostedAuthMode === "register" &&
+              shCaps?.requiresInviteCode !== false &&
+              cur.selfHostedInviteDraft.trim()
                 ? cur.selfHostedInviteDraft.trim()
                 : null,
             syncPassphrase: cur.webdavSyncPassDraft,

@@ -146,6 +146,7 @@
     "allow-self-hosted-sync-pull-events-now",
     "allow-account-auth",
     "allow-account-oauth-providers",
+    "allow-account-auth-capabilities",
     "allow-account-oauth-login",
     "allow-account-send-email-code",
     "allow-account-login-email-code",

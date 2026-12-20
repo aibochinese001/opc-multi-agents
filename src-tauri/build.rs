@@ -137,6 +137,7 @@ const APP_COMMANDS: &[&str] = &[
   "self_hosted_sync_pull_events_now",
   "account_auth",
   "account_oauth_providers",
+  "account_auth_capabilities",
   "account_oauth_login",
   "account_send_email_code",
   "account_login_email_code",

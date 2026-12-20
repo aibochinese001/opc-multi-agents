@@ -4767,6 +4767,28 @@ impl SessionManager {
     crate::self_hosted_sync::oauth_providers(app, &url).await
   }
 
+  pub async fn account_auth_capabilities(
+    &self,
+    app: &AppHandle,
+    server_url: Option<String>,
+  ) -> Result<crate::self_hosted_sync::AuthCapabilities, String> {
+    let url = {
+      let locked = self.inner.lock().await;
+      server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .or_else(crate::self_hosted_sync::official_server_url)
+        .or_else(|| {
+          let u = locked.store.cloud_account.server_url.trim();
+          (!u.is_empty()).then(|| u.to_string())
+        })
+        .ok_or_else(|| "请先填写服务器地址".to_string())?
+    };
+    crate::self_hosted_sync::auth_capabilities(app, &url).await
+  }
+
   pub async fn account_oauth_login(
     self: &Arc<Self>,
     app: &AppHandle,

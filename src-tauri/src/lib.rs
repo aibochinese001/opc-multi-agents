@@ -2471,6 +2471,19 @@ async fn account_oauth_providers(
 }
 
 #[tauri::command]
+async fn account_auth_capabilities(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  server_url: Option<String>,
+) -> Result<self_hosted_sync::AuthCapabilities, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以查询服务器认证方式".to_string());
+  }
+  mgr.account_auth_capabilities(&app, server_url).await
+}
+
+#[tauri::command]
 async fn account_send_email_code(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3846,6 +3859,7 @@ pub fn run() {
       self_hosted_sync_pull_events_now,
       account_auth,
       account_oauth_providers,
+      account_auth_capabilities,
       account_oauth_login,
       account_send_email_code,
       account_login_email_code,
