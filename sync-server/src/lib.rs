@@ -7141,6 +7141,9 @@ const EMAIL_CODE_TTL_MS: i64 = 10 * 60 * 1000;
 const EMAIL_CODE_RESEND_MS: i64 = 60 * 1000;
 const EMAIL_CODE_DAILY_LIMIT: i64 = 10;
 const EMAIL_CODE_MAX_ATTEMPTS: i64 = 5;
+// Customer-facing mail failure: never leak SMTP host/port/field names or
+// raw server errors; details go to the server log for the admin.
+const EMAIL_SEND_FAILED_MESSAGE: &str = "验证码暂时发不出去，是我们这边的问题，请稍后再试";
 
 fn normalize_email(raw: &str) -> Result<String, Response> {
   let clean = raw.trim().to_ascii_lowercase();
@@ -7448,7 +7451,7 @@ async fn send_email_code_handler(
   let code = generate_email_code();
   let code_id = Uuid::new_v4().to_string();
   let ts = now_ms() as i64;
-  let smtp = {
+  let (smtp, owner_password_set) = {
     let conn = match state.db.lock() {
       Ok(c) => c,
       Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
@@ -7585,17 +7588,19 @@ async fn send_email_code_handler(
       match load_smtp_settings(&conn, &state.config) {
         Ok(Some(settings)) => Some(settings),
         Ok(None) => {
+          eprintln!("email code not sent: SMTP not configured (purpose={purpose})");
           return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "smtp_not_configured",
-            "服务端尚未配置邮件发送（SMTP），暂时无法发送验证码，请联系管理员",
+            EMAIL_SEND_FAILED_MESSAGE,
           );
         }
         Err(reason) => {
+          eprintln!("email code not sent: SMTP misconfigured (purpose={purpose}): {reason}");
           return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "smtp_misconfigured",
-            format!("服务端邮件配置有误：{reason}"),
+            EMAIL_SEND_FAILED_MESSAGE,
           );
         }
       }
@@ -7626,7 +7631,7 @@ return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_insert", "验证码生�
       "DELETE FROM email_codes WHERE expires_at_ms <?1 AND consumed_at_ms IS NOT NULL",
       params![ts - 7 * 86_400_000],
     );
-    smtp
+    (smtp, owner.as_ref().map(|(_, password_set, _)| *password_set))
   };
 
   if state.config.email_dev_echo_code {
@@ -7643,32 +7648,69 @@ return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_insert", "验证码生�
     .into_response();
   }
   let Some(smtp) = smtp else {
+    eprintln!("email code not sent: SMTP not configured (purpose={purpose})");
     return json_error(
       StatusCode::SERVICE_UNAVAILABLE,
       "smtp_not_configured",
-      "服务端尚未配置邮件发送（SMTP），暂时无法发送验证码，请联系管理员",
+      EMAIL_SEND_FAILED_MESSAGE,
     );
   };
-  let purpose_label = match purpose {
-    "register" => "注册",
-    "login" => "登录",
-    "reset_password" => "重置密码",
-    _ => "绑定邮箱",
+  // reset_password doubles as set-first-password for OAuth accounts that
+  // never set one; word the email by the account's actual state.
+  let (purpose_label, purpose_label_en) = match purpose {
+    "register" => ("注册", "registration"),
+    "login" => ("登录", "sign-in"),
+    "bind" => ("绑定邮箱", "email binding"),
+    "delete_account" => ("注销账号", "account deletion"),
+    "reset_password" if owner_password_set == Some(0) => ("设置密码", "password setup"),
+    "reset_password" => ("重置密码", "password reset"),
+    _ => ("账号验证", "account verification"),
   };
-  let subject = format!("{purpose_label}验证码：{code}");
+  let base_url = public_base_url(&state, &headers);
+  let domain = base_url
+    .split("://")
+    .nth(1)
+    .unwrap_or(&base_url)
+    .split('/')
+    .next()
+    .unwrap_or("")
+    .trim()
+    .to_string();
+  let show_domain = !domain.is_empty()
+    && !domain.starts_with("localhost")
+    && !domain.starts_with("127.");
+  let subject = if show_domain {
+    format!("【智能组织引擎】{purpose_label}验证码（{domain}）")
+  } else {
+    format!("【智能组织引擎】{purpose_label}验证码")
+  };
+  let (warning_zh, warning_en) = if purpose == "delete_account" {
+    (
+      "\n警告：注销账号不可恢复，账号与同步数据将被永久删除。如非本人操作，请勿填写此验证码。\n",
+      "\nWarning: account deletion is irreversible. Your account and synced data will be permanently deleted. If you did not request this, do not enter this code.\n",
+    )
+  } else {
+    ("", "")
+  };
+  let domain_line = if show_domain {
+    format!("\n{domain}")
+  } else {
+    String::new()
+  };
   let body = format!(
-"您好，\n\n您正在进行{purpose_label}操作，验证码为：{code}\n验证码 10 分钟内有效，请勿泄露给他人。\n\n如非本人操作，请忽略本邮件。\n\n智能组织引擎\n"
-);
+    "您好，\n\n您正在进行{purpose_label}操作，验证码为：\n\n    {code}\n\n验证码 10 分钟内有效，请勿泄露给他人。重新获取验证码后，旧验证码将失效。{warning_zh}\n如非本人操作，请忽略本邮件。\n\n——\n\nHello,\n\nYou are performing {purpose_label_en}. Your verification code is:\n\n    {code}\n\nThe code is valid for 10 minutes. Do not share it with anyone. Requesting a new code invalidates the previous one.{warning_en}\nIf you did not request this, please ignore this email.\n\n智能组织引擎 Smart Organization Engine{domain_line}\n"
+  );
   if let Err(reason) = send_email(&smtp, &email, &subject, &body).await {
     // Delivery failed: drop the row so the user can retry immediately
     // instead of waiting out the resend cooldown for a code never sent.
     if let Ok(conn) = state.db.lock() {
       let _ = conn.execute("DELETE FROM email_codes WHERE id =?1", params![code_id]);
     }
+    eprintln!("email code send failed (purpose={purpose}): {reason}");
     return json_error(
       StatusCode::BAD_GATEWAY,
       "smtp_send_failed",
-      format!("验证码邮件发送失败：{reason}"),
+      EMAIL_SEND_FAILED_MESSAGE,
     );
   }
   Json(json!({
@@ -8524,7 +8566,7 @@ async fn admin_smtp_test_handler(
   match send_email(
 &smtp,
 &to,
-"SMTP 测试邮件",
+"【智能组织引擎】SMTP 测试邮件",
 "您好，\n\n这是一封来自智能组织引擎管理后台的 SMTP 测试邮件。收到它说明邮件发送配置可用，邮箱验证码可以正常发送。\n",
 )
 .await
