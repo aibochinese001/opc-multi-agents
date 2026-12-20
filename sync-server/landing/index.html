@@ -92,9 +92,9 @@
   .spin-slow{transform-origin:center;animation:spin 46s linear infinite}
   .spin-rev{transform-origin:center;animation:spin 64s linear infinite reverse}
   @media (prefers-reduced-motion:reduce){.spin-slow,.spin-rev{animation:none}html{scroll-behavior:auto}}
-  .badge{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;
+  .badge{display:inline-block;max-width:100%;text-align:center;line-height:1.7;padding:6px 16px;border-radius:999px;
     background:var(--surface);border:1px solid var(--border);font-size:13px;color:var(--muted)}
-  .badge .dot{width:7px;height:7px;border-radius:50%;background:var(--accent-3);box-shadow:0 0 10px var(--accent-3)}
+  .badge .dot{display:inline-block;vertical-align:middle;margin-right:8px;width:7px;height:7px;border-radius:50%;background:var(--accent-3);box-shadow:0 0 10px var(--accent-3)}
   h1{font-size:clamp(38px,6.4vw,64px);line-height:1.14;font-weight:800;letter-spacing:.01em;margin:26px 0 20px}
   h1 .grad{background:var(--grad);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent}
   .hero-sub{max-width:720px;margin:0 auto;font-size:clamp(16px,2.4vw,19px);color:var(--muted)}
@@ -182,7 +182,8 @@
   /* ---------- footer ---------- */
   footer{margin-top:96px;border-top:1px solid var(--border);padding:38px 0 46px;text-align:center;color:var(--faint);font-size:13.5px}
   footer .brand{justify-content:center;color:var(--muted);margin-bottom:12px}
-  footer .links{display:flex;gap:22px;justify-content:center;margin-bottom:14px;font-size:14px}
+  footer .links{display:flex;flex-wrap:wrap;gap:10px 22px;justify-content:center;margin-bottom:14px;font-size:14px}
+  footer .links a{white-space:nowrap;flex:none}
   footer .links a:hover{color:var(--text)}
   footer .compliance{max-width:780px;margin:24px auto 0;padding-top:20px;border-top:1px solid var(--border);
     font-size:12.5px;line-height:1.85;color:var(--faint)}
@@ -277,6 +278,16 @@
   @media (prefers-reduced-motion:reduce){
     .stars,.aurora i,.hero>*,.hero-orbit,.hero-orbit svg,h1 .grad{animation:none!important}
     .btn-primary::after{display:none}
+  }
+
+  @media (max-width:640px){
+    .wrap{padding:0 18px}
+    .hero{padding:56px 0 48px}
+    h1{font-size:clamp(32px,9.5vw,42px)}
+    .badge{font-size:12.5px;border-radius:18px}
+    .hero-cta .btn,.dl-row .btn{flex:1 1 100%;justify-content:center}
+    section{padding:56px 0 6px}
+    footer .links{gap:8px 18px}
   }
 </style>
 </head>
