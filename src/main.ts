@@ -4580,6 +4580,29 @@ function clampQuotaPct(value: number): number {
   return Math.max(0, Math.min(100, value));
 }
 
+// Remaining-quota color stages, shared by every quota bar (card strip,
+// account detail panel, mini bar) so length and color always agree:
+//   >=80 green, 60-79 lime, 40-59 yellow, 20-39 amber,
+//   11-19 deep orange, <=10 red.
+type QuotaLevel = "high" | "good" | "mid" | "warn" | "low" | "critical";
+
+function quotaLevelForRemaining(remaining: number): QuotaLevel {
+  if (remaining <= 10) return "critical";
+  if (remaining < 20) return "low";
+  if (remaining < 40) return "warn";
+  if (remaining < 60) return "mid";
+  if (remaining < 80) return "good";
+  return "high";
+}
+
+// Fill width for a remaining percent. A tiny non-zero remainder keeps a
+// 2% sliver so it stays visible without looking like real headroom;
+// 0 stays empty and 100 stays full.
+function quotaBarWidthPct(remaining: number): number {
+  const pct = clampQuotaPct(remaining);
+  return pct <= 0 ? 0 : Math.max(2, pct);
+}
+
 function remainingPctFromUsed(used: number | null | undefined): number | null {
   return typeof used === "number" ? clampQuotaPct(100 - used) : null;
 }
@@ -4724,15 +4747,17 @@ function buildSidebarQuotaSummary(
 
 function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummary | null): string {
   if (!summary) return "";
+  const levelClass =
+    summary.barPct !== null ? ` level-${quotaLevelForRemaining(summary.barPct)}` : "";
   const barHtml =
     summary.barPct !== null
-      ? `<span class="wx-quota-bar ${summary.tone}"><i style="width:${summary.barPct}%"></i></span>`
+      ? `<span class="wx-quota-bar ${summary.tone}${levelClass}"><i style="width:${quotaBarWidthPct(summary.barPct)}%"></i></span>`
       : "";
   const resetHtml = summary.resetText
     ? `<span class="wx-quota-reset">${escapeHtml(summary.resetText)}</span>`
     : "";
   return `
-    <div class="wx-quota-strip ${summary.tone}" data-quota-hover-provider="${escapeHtml(acc.providerId)}" data-quota-hover-uuid="${escapeHtml(acc.uuid)}">
+    <div class="wx-quota-strip ${summary.tone}${levelClass}" data-quota-hover-provider="${escapeHtml(acc.providerId)}" data-quota-hover-uuid="${escapeHtml(acc.uuid)}">
       ${barHtml}
       <span class="wx-quota-text wx-quota-text-wide">${escapeHtml(summary.wideText)}</span>
       <span class="wx-quota-text wx-quota-text-narrow">${escapeHtml(summary.narrowText)}</span>
@@ -7653,9 +7678,11 @@ function renderQuotaDetailPanel(
           : status === "extra"
             ? "extra"
             : "normal";
+  const levelClass =
+    remainingPct !== null ? ` level-${quotaLevelForRemaining(remainingPct)}` : "";
   const barHtml =
     remainingPct !== null
-      ? `<div class="quota-bar-track ${barStatus}"><div class="quota-bar-fill ${barStatus} ${remainingPct > 0 ? "has-fill" : ""}" style="width:${remainingPct}%"></div></div>`
+      ? `<div class="quota-bar-track ${barStatus}"><div class="quota-bar-fill ${barStatus}${levelClass}" style="width:${quotaBarWidthPct(remainingPct)}%"></div></div>`
       : `<div class="quota-compact-spacer"></div>`;
 
   const rawReset = tBackend(detail.planSubtext ?? "");
@@ -7683,7 +7710,7 @@ function renderQuotaDetailPanel(
     <div class="quota-compact-main">
       <span class="quota-plan-label ${status}">${escapeHtml(tBackend(detail.planLabel))}</span>
       ${barHtml}
-      <span class="quota-val ${status}">${escapeHtml(shortVal)}</span>
+      <span class="quota-val ${status}${levelClass}">${escapeHtml(shortVal)}</span>
     </div>
     ${metaHtml}
   `;
@@ -10933,14 +10960,20 @@ function renderAccountRowHtml(
         !isEmpty &&
         ((typeof acc.quotaPercent === "number" && acc.quotaPercent <= 20) ||
           Boolean(acc.quotaText?.includes("偏低")));
-      const subClass = isEmpty
-        ? "account-sub quota-empty"
-        : isLow
-          ? "account-sub quota-low"
-          : "account-sub";
+      const levelClass =
+        typeof acc.quotaPercent === "number"
+          ? ` level-${quotaLevelForRemaining(acc.quotaPercent)}`
+          : "";
+      const subClass = `${
+        isEmpty
+          ? "account-sub quota-empty"
+          : isLow
+            ? "account-sub quota-low"
+            : "account-sub"
+      }${levelClass}`;
       const barHtml =
         typeof acc.quotaPercent === "number"
-          ? `<span class="mini-quota-track"><span class="mini-quota-fill ${isEmpty ? "empty" : isLow ? "low" : ""}" style="width:${Math.max(0, Math.min(100, acc.quotaPercent))}%"></span></span>`
+          ? `<span class="mini-quota-track"><span class="mini-quota-fill ${isEmpty ? "empty" : isLow ? "low" : ""}${levelClass}" style="width:${quotaBarWidthPct(acc.quotaPercent)}%"></span></span>`
           : "";
       compactSubHtml = `<div class="${subClass}">${barHtml}<span class="quota-label-text">${escapeHtml(quotaLabel)}</span></div>`;
     }
