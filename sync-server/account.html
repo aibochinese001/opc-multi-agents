@@ -15,7 +15,17 @@ let token=sessionStorage.getItem('acct_token')||'';
 let profile=null,payMethod='',payCfg=null,pollTimer=null;
 const $=id=>document.getElementById(id);
 function say(t,err){$('msg').textContent=t;$('msg').className=err?'msg err':'msg'}
-async function api(path,opt={}){const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...(opt.headers||{})}});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.message||d.error||('请求失败 '+r.status));return d}
+async function api(path,opt={}){const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...(opt.headers||{})}});const d=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(d.message||d.error||('请求失败 '+r.status));e.status=r.status;e.code=d.error||'';throw e}return d}
+function clearToken(){token='';sessionStorage.removeItem('acct_token')}
+function loadFailed(e){
+ if(e&&e.status===401){clearToken();showCards(false);say('登录已失效，请从客户端「用户中心」重新进入。',1);return}
+ if(e&&e.code==='account_disabled'){clearToken();showCards(false);say('账号已被禁用，请联系管理员。',1);return}
+ // Network / server errors: keep the token, offer a retry instead of
+ // pretending the login expired.
+ showCards(false);
+ $('msg').className='msg err';
+ $('msg').innerHTML='加载失败（网络或服务异常），登录状态未失效。 <button class="ghost" onclick="load()">重试</button>';
+}
 function fmt(ms){return ms?new Date(ms).toLocaleString('zh-CN'):'—'}
 function esc(t){return String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function boundEmail(p){return p&&p.email&&p.emailVerified!==false?p.email:''}
@@ -108,7 +118,7 @@ async function load(){
   const provs=await api('/v1/auth/oauth/providers').catch(()=>[]);
   renderOauth(p,provs);
   renderOrders(p);
- }catch(e){showCards(false);say('登录已失效，请从客户端「用户中心」重新进入。',1)}
+ }catch(e){loadFailed(e)}
 }
 async function logout(){try{await api('/v1/auth/logout',{method:'POST',body:'{}'})}catch(e){}token='';sessionStorage.removeItem('acct_token');showCards(false);say('已退出登录，请从客户端「用户中心」重新进入。')}
 async function sendCode(){try{await api('/v1/auth/email/code',{method:'POST',body:JSON.stringify({email:$('email').value,purpose:'bind'})});say('验证码已发送，请查收邮箱')}catch(e){say(e.message,1)}}
@@ -122,7 +132,12 @@ async function sendDelCode(){try{await api('/v1/auth/email/code',{method:'POST',
 async function exportData(){try{const d=await api('/v1/snapshot');const blob=new Blob([JSON.stringify(d,null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='smart-organization-engine-export.json';a.click();say('已导出')}catch(e){say(e.message,1)}}
 async function delAccount(){if(!confirm('注销不可恢复，确认？'))return;try{const body=profile&&profile.passwordSet===false?{emailCode:$('delcode').value}:{password:$('delpw').value};await api('/v1/auth/delete-account',{method:'POST',body:JSON.stringify(body)});sessionStorage.removeItem('acct_token');document.body.innerHTML='<main><h1>账号已注销</h1></main>'}catch(e){say(e.message,1)}}
 (async()=>{const q=new URLSearchParams(location.search);const code=q.get('code');
-if(code){try{const d=await fetch('/v1/auth/web-session/exchange',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})}).then(r=>r.json());
-if(d.token){token=d.token;sessionStorage.setItem('acct_token',token)}history.replaceState({},'',location.pathname)}catch(e){}}
+if(code){
+ history.replaceState({},'',location.pathname);
+ let d=null,netErr=false,ok=false;
+ try{const r=await fetch('/v1/auth/web-session/exchange',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});ok=r.ok;d=await r.json().catch(()=>({}))}catch(e){netErr=true}
+ if(ok&&d&&d.token){token=d.token;sessionStorage.setItem('acct_token',token)}
+ else{clearToken();showCards(false);say(netErr?'网络异常，链接未能兑换，请检查网络后从客户端「用户中心」重新进入。':(d&&d.error==='account_disabled'?'账号已被禁用，请联系管理员。':'链接已失效，请从客户端「用户中心」重新进入。'),1);return}
+}
 if(!token){showCards(false);say('请从客户端「用户中心」进入，或先在客户端登录。',1);return}load()})();
 </script></body></html>
