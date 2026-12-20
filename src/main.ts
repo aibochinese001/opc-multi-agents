@@ -332,7 +332,7 @@ function resolveAccountPoolSummary(
 
 
 
-type SettingsTab = "appearance" | "notifications" | "language";
+type SettingsTab = "appearance" | "notifications" | "automation" | "language";
 
 type ModalMode =
   | { kind: "none" }
@@ -5121,7 +5121,7 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
           ${ICON_APPEARANCE}
           ${state.globalShortcutError ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}
         </button>
-        <button id="rail-notifications-btn" class="wx-rail-util-btn ${desktopRailSettingsPanel === "notifications" ? "active" : ""}" title="${tHtml("消息提醒")}" aria-label="${tHtml("消息提醒")}" aria-expanded="${desktopRailSettingsPanel === "notifications" ? "true" : "false"}" type="button">
+        <button id="rail-notifications-btn" class="wx-rail-util-btn ${desktopRailSettingsPanel === "notifications" ? "active" : ""}" title="${tHtml("消息提醒与笔记本")}" aria-label="${tHtml("消息提醒与笔记本")}" aria-expanded="${desktopRailSettingsPanel === "notifications" ? "true" : "false"}" type="button">
           ${(railAppSettingsDraft?.replyNotificationEnabled ?? state.settings.replyNotificationEnabled ?? true) ? ICON_BELL : ICON_BELL_OFF}
         </button>
       </div>
@@ -5295,6 +5295,23 @@ function renderDesktopPaneToggleGroup(): string {
   return "";
 }
 
+// AI notebook access toggle, restored after the slimming pass removed its
+// UI while the backend setting (settings.ai_note_access_enabled, command
+// set_ai_note_access) stayed live and could no longer be turned off.
+// Shared by the desktop rail panel and the settings-modal automation tab;
+// toggling applies immediately to subsequent messages.
+function renderAiNoteAccessToggleHtml(state: ManagerSnapshot, disabled = false): string {
+  const enabled = Boolean(state.settings.aiNoteAccessEnabled);
+  return `
+      <label class="ai-note-toggle-row ${enabled ? "is-on" : ""}">
+        <span class="ai-note-toggle-text">
+          <strong>${tHtml("AI 笔记访问（允许 AI 读写全局笔记本）")}</strong>
+          <small>${tHtml("开启后智能体可读写笔记本（会增加每条消息上下文）；关闭后智能体不会感知或修改笔记。切换即时生效。")}</small>
+        </span>
+        <input type="checkbox" class="setting-checkbox" data-ai-note-access-toggle="1" ${enabled ? "checked" : ""} ${disabled ? "disabled" : ""} />
+      </label>`;
+}
+
 function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
   if (!desktopRailSettingsPanel || modal.kind !== "none") return "";
   const panel = desktopRailSettingsPanel;
@@ -5385,11 +5402,17 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
           </label>
           <div class="modal-hint">${tHtml("开关即时生效；覆盖协议直聊与群聊 AI 回复，网页模式不触发。")}</div>
         </div>
+        <div class="setting-field">
+          <div class="setting-field-head">
+            <span class="modal-desc">${tHtml("全局笔记本")}</span>
+          </div>
+          ${renderAiNoteAccessToggleHtml(state)}
+        </div>
       `;
   return `
     <div id="rail-settings-backdrop" class="rail-settings-backdrop"></div>
-    <div class="rail-settings-panel" role="dialog" aria-label="${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}">
-      <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}</div>
+    <div class="rail-settings-panel" role="dialog" aria-label="${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒与笔记本")}">
+      <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒与笔记本")}</div>
       ${bodyHtml}
       ${renderAboutEntryHtml("rail-about-entry-btn", "rail-feedback-entry-btn", "rail-check-update-btn")}
       <div class="about-entry-row"><span class="about-entry-btn" aria-hidden="true">${tHtml("云署")}</span><button class="about-entry-btn" data-yunzhi-url="https://it.yunzhi.dev/ide" type="button">${tHtml("IDE 集成开发")}</button><button class="about-entry-btn" data-yunzhi-url="https://it.yunzhi.dev/merchant" type="button">${tHtml("商家工作坊")}</button></div>
@@ -8962,9 +8985,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const settingsTabs: Array<{ id: SettingsTab; label: string }> = [
       { id: "appearance", label: t("外观") },
       { id: "notifications", label: t("消息提醒") },
+      { id: "automation", label: t("自动化") },
       { id: "language", label: t("语言") },
     ];
-    const activeTab: SettingsTab = modal.tab === "notifications" || modal.tab === "language" ? modal.tab : "appearance";
+    const activeTab: SettingsTab =
+      modal.tab === "notifications" || modal.tab === "automation" || modal.tab === "language"
+        ? modal.tab
+        : "appearance";
     
 
     
@@ -9031,6 +9058,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="modal-hint">${tHtml("主题即时生效并自动保存在本地；消息提醒请点击右下角「保存」。")}</div>
     `;
 
+    const automationTabHtml = `
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <span class="modal-desc">${tHtml("全局笔记本")}</span>
+        </div>
+        ${renderAiNoteAccessToggleHtml(state, saving)}
+      </div>
+    `;
+
     const languagePref = getLanguagePreference();
     const languageTabHtml = `
       <div class="appearance-section">
@@ -9055,9 +9091,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const tabBodyHtml =
       activeTab === "notifications"
         ? notificationsTabHtml
-        : activeTab === "language"
-          ? languageTabHtml
-          : appearanceTabHtml;
+        : activeTab === "automation"
+          ? automationTabHtml
+          : activeTab === "language"
+            ? languageTabHtml
+            : appearanceTabHtml;
 
     const activeTabObj = settingsTabs.find((tb) => tb.id === activeTab) ?? settingsTabs[0];
 
@@ -11702,7 +11740,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_SETTINGS}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("应用设置")}</span>
-              <span class="me-cell-sub">${tHtml("外观 · 消息提醒 · 语言 · 关于与更新")}</span>
+              <span class="me-cell-sub">${tHtml("外观 · 消息提醒 · 自动化 · 语言 · 关于与更新")}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -12095,8 +12133,10 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                 `;
               }
               const statusPill =
-                msg.status === "sending"
-                  ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
+                msg.status === "queued"
+                  ? `<span class="group-status-pill queued">${tHtml("排队中")}</span>`
+                  : msg.status === "sending"
+                    ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
                   : msg.status === "streaming"
                     ? `<span class="group-status-pill streaming">${tHtml("输入中…")}</span>`
                     : msg.status === "waiting_approval"
@@ -12118,8 +12158,10 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                   ? `${displayDirectContent.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextCached(displayDirectContent, [], msg.status !== "streaming" && msg.status !== "sending" && msg.status !== "queued")}</div>` : ""}${mediaHtml}`
                   : hasNoteActions
                     ? ""
-                    : msg.status === "sending"
-                      ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}</div>`
+                    : msg.status === "queued"
+                      ? `<div class="group-msg-pending">${tHtml("排队中：等待上一条回复完成，轮到后自动开始…")}</div>`
+                      : msg.status === "sending"
+                        ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}</div>`
                       : msg.status === "streaming"
                         ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
                         : "";
@@ -14045,7 +14087,7 @@ function renderGroupMessagesHtml(
               : "";
             const statusPill =
               msg.status === "queued"
-                ? `<span class="group-status-pill queued">${tHtml("候场中")}</span>`
+                ? `<span class="group-status-pill queued">${tHtml("排队中")}</span>`
                 : msg.status === "sending"
                   ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
                   : msg.status === "streaming"
@@ -14075,7 +14117,7 @@ function renderGroupMessagesHtml(
                 : hasNoteActions
                   ? ""
                   : msg.status === "queued"
-                    ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}</div>`
+                    ? `<div class="group-msg-pending">${tHtml("排队中：等待上一条回复完成，轮到后自动开始…")}</div>`
                     : msg.status === "sending"
                       ? `<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}</div>`
                       : msg.status === "streaming"
@@ -18628,6 +18670,31 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     ?.addEventListener("change", (ev) => {
       queueRailAppSettingsSave({
         minimizeToTray: (ev.currentTarget as HTMLInputElement).checked,
+      });
+    });
+  // AI notebook access: instant toggle via the dedicated backend command
+  // (not part of the settings-modal save draft; update_app_settings
+  // preserves the stored value). Roll the checkbox back on failure.
+  document
+    .querySelectorAll<HTMLInputElement>("[data-ai-note-access-toggle]")
+    .forEach((cb) => {
+      cb.addEventListener("change", async () => {
+        const enabled = cb.checked;
+        cb.disabled = true;
+        try {
+          snapshot = await invoke<ManagerSnapshot>("set_ai_note_access", { enabled });
+          snapshot.notice = enabled
+            ? t("已开启 AI 读写全局笔记本")
+            : t("已关闭 AI 读写全局笔记本");
+          rerenderPreservingScroll();
+        } catch (err) {
+          cb.checked = !enabled;
+          cb.disabled = false;
+          if (snapshot) {
+            snapshot.notice = String(err);
+            rerenderPreservingScroll();
+          }
+        }
       });
     });
   document
@@ -24908,8 +24975,9 @@ async function bootstrap(): Promise<void> {
     }
     const container = document.querySelector<HTMLElement>(`.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`);
     if (!container) return;
-    // 桌面 80ms 节流：高频 chunk 只渲染最新全文；搜索开启/DOM 不存在时
-    // 也不再每 chunk 整页重建，同样走节流。移动端保持每 chunk 渲染。
+    // 全平台 80ms 节流（移动端同样）：高频 chunk 只渲染最新全文；搜索
+    // 开启/DOM 不存在时也不再每 chunk 整页重建，同样走节流。最后一个
+    // chunk 由定时器保证渲染，内容在执行时读取最新值。
     const patchStreamNow = (): void => {
       if (desktopGate && document.hidden) {
         pendingRenderWhileHidden = true;
@@ -24940,11 +25008,7 @@ async function bootstrap(): Promise<void> {
         setChatScrollTopProgrammatically(liveContainer, liveContainer.scrollHeight, true);
       }
     };
-    if (desktopGate) {
-      scheduleStreamPatch(`${key}\n${id}`, patchStreamNow);
-    } else {
-      patchStreamNow();
-    }
+    scheduleStreamPatch(`${key}\n${id}`, patchStreamNow);
   }, { target: "manager" });
 
   await listen<ManagerSnapshot | ManagerDeltaPayload>("manager-state-changed", (event) => {

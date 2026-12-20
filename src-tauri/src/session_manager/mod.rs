@@ -1407,6 +1407,15 @@ fn slim_proxy_pools_for_snapshot(pools: &[ProxyPool]) -> Vec<ProxyPool> {
   }
 }
 
+/// Outcome of `SessionManager::try_lock_muse_turn`.
+pub(crate) enum MuseTurnAcquire {
+  /// Turn lock held (or not needed for this provider): start immediately.
+  Ready(Option<tokio::sync::OwnedMutexGuard<()>>),
+  /// Another turn for the same Muse account is running; await this lock
+  /// after marking the waiting message as queued.
+  Queued(Arc<tokio::sync::Mutex<()>>),
+}
+
 impl SessionManager {
   pub fn new(app_data_dir: PathBuf) -> Self {
     let mut loaded = load_or_migrate_store(&app_data_dir.join("accounts.json"));
@@ -1691,6 +1700,25 @@ impl SessionManager {
       Arc::clone(locked.group_member_locks.entry(base_account_key(key)).or_default())
     };
     Some(lock.lock_owned().await)
+  }
+
+  /// Like `lock_muse_turn`, but reports contention instead of silently
+  /// waiting: `Queued(lock)` means another turn for this account is still
+  /// running, so the caller can mark its message as queued (排队中) before
+  /// awaiting `lock.lock_owned()`, then clear the mark once acquired.
+  /// Non-Muse accounts never queue here and return `Ready(None)`.
+  pub(crate) async fn try_lock_muse_turn(&self, key: &AccountKey) -> MuseTurnAcquire {
+    if !key.provider_id.is_muse() {
+      return MuseTurnAcquire::Ready(None);
+    }
+    let lock = {
+      let mut locked = self.inner.lock().await;
+      Arc::clone(locked.group_member_locks.entry(base_account_key(key)).or_default())
+    };
+    match Arc::clone(&lock).try_lock_owned() {
+      Ok(guard) => MuseTurnAcquire::Ready(Some(guard)),
+      Err(_) => MuseTurnAcquire::Queued(lock),
+    }
   }
 
   async fn send_muse_protocol_with_tracking(
