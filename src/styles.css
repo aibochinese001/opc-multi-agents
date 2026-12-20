@@ -16750,3 +16750,83 @@ body.wx-split-dragging {
   align-items: flex-start;
   padding-top: max(12px, env(safe-area-inset-top, 0px));
 }
+
+/* ===== Popup audit漏网: floating layers outside inline-modal =====
+   The mobile/PC modal passes cover .inline-modal cards. These floating
+   menus/popovers do not go through it and had no height cap / no scroll /
+   page-level type. In-flow expanders (group tools drawer, chat search bar,
+   cue paste drawer, role composer) and the deliberate fullscreen direct
+   chat stage are not popups and stay untouched. */
+.wx-mobile .mobile-quick-menu {
+  max-width: calc(100vw - 24px);
+  max-height: min(70dvh, 520px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.wx-mobile .mobile-quick-item {
+  font-size: 12.5px;
+  padding: 8px 10px;
+}
+
+.wx-mobile .direct-topics-popover {
+  width: min(280px, calc(100vw - 24px));
+  max-height: min(320px, 60dvh);
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.wx-mobile .direct-topic-title {
+  font-size: 11.5px;
+}
+
+.wx-mobile .group-mention-menu {
+  max-height: min(210px, 38dvh);
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  font-size: 12.5px;
+}
+
+/* Media preview stage must shrink with the capped card, not force 90vh */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .media-preview-stage {
+  max-height: 56dvh;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .media-preview-img,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .media-preview-video {
+  max-height: 52dvh;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .media-preview-pdf {
+  height: 50dvh;
+}
+
+/* Oversized display type / fixed heights inside mobile popups */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .pay-price {
+  font-size: 24px;
+}
+
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .note-content-textarea,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .note-preview-box {
+  min-height: 160px;
+}
+
+/* Desktop floating menus the PC modal pass does not cover */
+.wx-plus-menu {
+  max-height: calc(100vh - 64px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.wx-quota-popover {
+  max-width: min(320px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.rail-settings-panel-title {
+  font-size: 13px;
+}
