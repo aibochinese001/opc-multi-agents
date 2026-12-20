@@ -1236,6 +1236,7 @@ impl SessionManager {
       let prev_status = msg.status;
       msg.status = status;
       msg.stage_label = match status {
+        GroupReplyStatus::Queued => Some("排队中…".to_string()),
         GroupReplyStatus::Sending => Some("思考中…".to_string()),
         GroupReplyStatus::Streaming => Some("输入中…".to_string()),
         GroupReplyStatus::WaitingApproval => Some("等待授权…".to_string()),
@@ -1966,6 +1967,7 @@ impl SessionManager {
     last_remote_event_id: Option<&str>,
     use_muse_side_chat: bool,
     prog_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    queue_ui: Option<(&AccountKey, &str)>,
   ) -> DirectOutcomeData {
     let dot_profile_dir = {
       let locked = mgr.inner.lock().await;
@@ -2020,7 +2022,47 @@ impl SessionManager {
       prompt_to_send
     };
 
-    let _muse_turn = mgr.lock_muse_turn(target_key).await;
+    let _muse_turn = match mgr.try_lock_muse_turn(target_key).await {
+      MuseTurnAcquire::Ready(guard) => guard,
+      MuseTurnAcquire::Queued(lock) => {
+        if let Some((channel_key, assistant_msg_id)) = queue_ui {
+          mgr
+            .update_direct_reply(
+              app_handle,
+              &channel_key.provider_id,
+              &channel_key.uuid,
+              assistant_msg_id,
+              GroupReplyStatus::Queued,
+              None,
+              None,
+              None,
+              None,
+              None,
+              false,
+            )
+            .await;
+        }
+        let guard = lock.lock_owned().await;
+        if let Some((channel_key, assistant_msg_id)) = queue_ui {
+          mgr
+            .update_direct_reply(
+              app_handle,
+              &channel_key.provider_id,
+              &channel_key.uuid,
+              assistant_msg_id,
+              GroupReplyStatus::Sending,
+              None,
+              None,
+              None,
+              None,
+              None,
+              false,
+            )
+            .await;
+        }
+        Some(guard)
+      }
+    };
     let initial_outcome = if target_key.provider_id.is_hark() {
       crate::protocol_hark::send_and_poll_reply(
         proxy_url.as_ref(),
@@ -2342,6 +2384,7 @@ impl SessionManager {
                     None,
                     true,
                     prog_tx.clone(),
+                    Some((&key, assistant_msg_id.as_str())),
                   )
                   .await
                 }
@@ -2800,7 +2843,45 @@ impl SessionManager {
       let outcome_opt = tokio::select! {
         _ = &mut cancel_rx => None,
         res = async {
-          let _muse_turn = mgr.lock_muse_turn(&key).await;
+          let _muse_turn = match mgr.try_lock_muse_turn(&key).await {
+            MuseTurnAcquire::Ready(guard) => guard,
+            MuseTurnAcquire::Queued(lock) => {
+              // Same Muse account is mid-turn (single or group chat):
+              // show 排队中 instead of a silent 思考中 until our turn starts.
+              mgr
+                .update_direct_reply(
+                  &app_handle,
+                  &key.provider_id,
+                  &key.uuid,
+                  &assistant_msg_id,
+                  GroupReplyStatus::Queued,
+                  None,
+                  None,
+                  None,
+                  None,
+                  None,
+                  false,
+                )
+                .await;
+              let guard = lock.lock_owned().await;
+              mgr
+                .update_direct_reply(
+                  &app_handle,
+                  &key.provider_id,
+                  &key.uuid,
+                  &assistant_msg_id,
+                  GroupReplyStatus::Sending,
+                  None,
+                  None,
+                  None,
+                  None,
+                  None,
+                  false,
+                )
+                .await;
+              Some(guard)
+            }
+          };
           let initial_outcome = if key.provider_id.is_hark() {
             let hark_prompt = context_prompt.as_deref().unwrap_or(&content);
             crate::protocol_hark::send_and_poll_reply(
@@ -3905,7 +3986,43 @@ impl SessionManager {
       let outcome_opt = tokio::select! {
         _ = &mut cancel_rx => None,
         res = async {
-          let _muse_turn = mgr.lock_muse_turn(&key).await;
+          let _muse_turn = match mgr.try_lock_muse_turn(&key).await {
+            MuseTurnAcquire::Ready(guard) => guard,
+            MuseTurnAcquire::Queued(lock) => {
+              mgr
+                .update_direct_reply(
+                  &app_handle,
+                  &key.provider_id,
+                  &key.uuid,
+                  &mid,
+                  GroupReplyStatus::Queued,
+                  None,
+                  None,
+                  None,
+                  None,
+                  None,
+                  false,
+                )
+                .await;
+              let guard = lock.lock_owned().await;
+              mgr
+                .update_direct_reply(
+                  &app_handle,
+                  &key.provider_id,
+                  &key.uuid,
+                  &mid,
+                  GroupReplyStatus::Sending,
+                  None,
+                  None,
+                  None,
+                  None,
+                  None,
+                  false,
+                )
+                .await;
+              Some(guard)
+            }
+          };
           let initial_outcome = if key.provider_id.is_hark() {
             let cid = approval
               .conversation_id
@@ -4349,7 +4466,36 @@ impl SessionManager {
             .or_default(),
         )
       };
-      let _member_guard = member_lock.lock_owned().await;
+      let _member_guard = match Arc::clone(&member_lock).try_lock_owned() {
+        Ok(guard) => guard,
+        Err(_) => {
+          // Member is mid-turn elsewhere: show 排队中 while waiting.
+          mgr
+            .update_group_message_state(
+              &app_handle,
+              &gid,
+              &mid,
+              GroupReplyStatus::Queued,
+              None,
+              None,
+              false,
+            )
+            .await;
+          let guard = member_lock.lock_owned().await;
+          mgr
+            .update_group_message_state(
+              &app_handle,
+              &gid,
+              &mid,
+              GroupReplyStatus::Streaming,
+              None,
+              None,
+              false,
+            )
+            .await;
+          guard
+        }
+      };
       let initial_outcome = if member_key.provider_id.is_hark() {
         let cid = approval
           .conversation_id

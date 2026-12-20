@@ -4775,6 +4775,17 @@ fn muse_awaiting_expected_media(state: &MuseStreamState) -> bool {
   state.expected_media_kind.is_some() && !muse_state_has_expected_media(state)
 }
 
+/// Settle window once the turn is confirmed over (agent reported idle, or
+/// the chat stream physically ended): only drains already-queued tail
+/// events, so 600ms is enough. Any late text/tool/status event clears or
+/// re-arms the deadline, and expiry drains queued lines and re-checks for
+/// a pending approval before returning, so arriving chunks extend the wait.
+const MUSE_SETTLE_CONFIRMED_MS: u64 = 600;
+/// Settle window after message_done while activity is neither idle nor
+/// stream-ended: a follow-up bubble may still start, so keep a longer
+/// guard (was 4500ms; late events clear/re-arm as above).
+const MUSE_SETTLE_UNCONFIRMED_MS: u64 = 1500;
+
 fn muse_can_arm_settle(state: &MuseStreamState) -> bool {
   muse_state_has_output(state) && !muse_awaiting_expected_media(state)
 }
@@ -5279,7 +5290,8 @@ async fn process_muse_event_line(
           return None;
         }
         if muse_can_arm_settle(state) {
-          state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+          state.settle_deadline =
+            Some(tokio::time::Instant::now() + Duration::from_millis(MUSE_SETTLE_CONFIRMED_MS));
         } else {
           state.settle_deadline = None;
         }
@@ -5467,9 +5479,9 @@ async fn process_muse_event_line(
           state.settle_deadline = None;
         } else {
           let wait_ms = if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
-            2500
+            MUSE_SETTLE_CONFIRMED_MS
           } else {
-            4500
+            MUSE_SETTLE_UNCONFIRMED_MS
           };
           state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(wait_ms));
         }
@@ -5531,9 +5543,9 @@ async fn process_muse_event_line(
           state.settle_deadline = None;
         } else {
           let wait_ms = if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
-            2500
+            MUSE_SETTLE_CONFIRMED_MS
           } else {
-            4500
+            MUSE_SETTLE_UNCONFIRMED_MS
           };
           state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(wait_ms));
         }
@@ -5727,7 +5739,8 @@ async fn drain_muse_queued_sub_lines(
       && state.settle_deadline.is_none()
       && muse_can_arm_settle(state)
     {
-      state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+      state.settle_deadline =
+        Some(tokio::time::Instant::now() + Duration::from_millis(MUSE_SETTLE_CONFIRMED_MS));
     }
   }
   None
@@ -5941,7 +5954,8 @@ async fn stream_muse_reply_core(
         && state.active_subagent_count == 0
         && !is_muse_waiting_activity(&state.last_activity_code)
       {
-        state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+        state.settle_deadline =
+          Some(tokio::time::Instant::now() + Duration::from_millis(MUSE_SETTLE_CONFIRMED_MS));
       }
     }
 
@@ -6157,7 +6171,7 @@ async fn stream_muse_reply_core(
               (tokio::time::Instant::now() + Duration::from_secs(45)).min(hard_deadline);
             if !muse_awaiting_expected_media(&state) {
               state.settle_deadline =
-                Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+                Some(tokio::time::Instant::now() + Duration::from_millis(MUSE_SETTLE_CONFIRMED_MS));
             }
             continue;
           }
@@ -6210,7 +6224,8 @@ async fn stream_muse_reply_core(
             && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+            state.settle_deadline =
+          Some(tokio::time::Instant::now() + Duration::from_millis(MUSE_SETTLE_CONFIRMED_MS));
           }
         }
         conn.push_sub_bytes(&body);
@@ -6258,7 +6273,8 @@ async fn stream_muse_reply_core(
             && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+            state.settle_deadline =
+          Some(tokio::time::Instant::now() + Duration::from_millis(MUSE_SETTLE_CONFIRMED_MS));
           }
         }
         conn.push_sub_bytes(&data);
@@ -6287,7 +6303,8 @@ async fn stream_muse_reply_core(
             && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+            state.settle_deadline =
+          Some(tokio::time::Instant::now() + Duration::from_millis(MUSE_SETTLE_CONFIRMED_MS));
           }
         }
       }
