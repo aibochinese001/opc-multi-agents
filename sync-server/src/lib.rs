@@ -3943,6 +3943,11 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   tr.unread td{background:#1a2233}
   .tag.unread{background:#4a1f28;color:#ffb3bc}
   .fb-content{white-space:pre-wrap;word-break:break-word;min-width:220px}
+  .tabs{display:flex;gap:8px;overflow-x:auto;padding-bottom:10px;margin-bottom:8px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+  .tabs::-webkit-scrollbar{display:none}
+  .tab{flex:0 0 auto;background:#121722;border:1px solid #2a3347;color:#c7cedb;border-radius:99px;padding:8px 16px;font-size:14px;white-space:nowrap}
+  .tab.active{background:#2f6fed;border-color:#2f6fed;color:#fff}
+  .badge{display:inline-block;min-width:18px;text-align:center;background:#e5484d;color:#fff;border-radius:99px;font-size:11px;padding:1px 5px;margin-left:5px;vertical-align:1px}
 </style>
 </head>
 <body>
@@ -3954,21 +3959,23 @@ const ADMIN_HTML: &str = r##"<!doctype html>
     <label>管理员密码（首次登录用初始令牌 ADMIN_TOKEN）</label>
     <input type="password" id="tokenInput" autocomplete="current-password" placeholder="输入管理员密码">
     <div style="margin-top:14px"><button onclick="login()">登录</button></div>
-    <p class="hint">密码仅保存在本页 sessionStorage，请求以 Bearer 方式发送。登录后可在下方「修改管理员密码」改为自己的密码，修改后初始令牌失效。</p>
+    <p class="hint">密码仅保存在本页 sessionStorage，请求以 Bearer 方式发送。登录后可在「修改管理员密码」Tab 改为自己的密码，修改后初始令牌失效。</p>
   </div>
   <div id="panel" class="hidden">
     <div id="msg"></div>
-    <section class="card">
+    <nav class="tabs">
+      <button class="tab active" data-tab="settings" onclick="switchTab('settings')">商用设置</button>
+      <button class="tab" data-tab="payment" onclick="switchTab('payment')">支付配置</button>
+      <button class="tab" data-tab="users" onclick="switchTab('users')">用户管理</button>
+      <button class="tab" data-tab="orders" onclick="switchTab('orders')">订单</button>
+      <button class="tab" data-tab="feedback" onclick="switchTab('feedback')">意见反馈<span class="badge hidden" id="feedbackTabBadge"></span></button>
+      <button class="tab" data-tab="password" onclick="switchTab('password')">修改管理员密码</button>
+    </nav>
+    <section class="card tab-panel" data-panel="settings">
       <h2>商用设置</h2>
       <div class="row">
         <div><label>试用天数（新注册）</label><input type="number" id="trialDays" min="0" max="3650" step="1"></div>
         <div><label>买断价格（元）</label><input type="number" id="priceYuan" min="0.01" step="0.01"></div>
-      </div>
-      <label>易支付接口地址（epay_api_url，如 https://pay.example.com）</label>
-      <input type="text" id="epayApiUrl" placeholder="https://...">
-      <div class="row">
-        <div><label>商户 ID（epay_pid）</label><input type="text" id="epayPid"></div>
-        <div><label>商户密钥（epay_key，留空不修改）</label><input type="password" id="epayKey" placeholder=""></div>
       </div>
       <label>客户端下载链接（download_url，公开下载地址；留空时落地页显示「下载即将开放」）</label>
       <input type="url" id="downloadUrl" placeholder="https://...">
@@ -3977,6 +3984,19 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       </div>
       <label>更新日志（changelog，客户端设置页显示）</label>
       <textarea id="changelog" rows="4" maxlength="4000" placeholder="本次更新内容，每行一条"></textarea>
+      <div style="margin-top:14px;display:flex;gap:10px">
+        <button onclick="saveSettings()">保存设置</button>
+        <button class="ghost" onclick="loadAll()">刷新</button>
+      </div>
+    </section>
+    <section class="card tab-panel hidden" data-panel="payment">
+      <h2>支付配置</h2>
+      <label>易支付接口地址（epay_api_url，如 https://pay.example.com）</label>
+      <input type="text" id="epayApiUrl" placeholder="https://...">
+      <div class="row">
+        <div><label>商户 ID（epay_pid）</label><input type="text" id="epayPid"></div>
+        <div><label>商户密钥（epay_key，留空不修改）</label><input type="password" id="epayKey" placeholder=""></div>
+      </div>
       <label>支付方式（勾选启用；type 为易支付通道类型，数字人民币/USDT 按商户后台实际值填写）</label>
       <div id="methods"></div>
       <div style="margin-top:14px;display:flex;gap:10px">
@@ -3985,7 +4005,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       </div>
       <p class="hint" id="payState"></p>
     </section>
-    <section class="card">
+    <section class="card tab-panel hidden" data-panel="password">
       <h2>修改管理员密码</h2>
       <div class="row">
         <div><label>新密码（至少 8 个字符）</label><input type="password" id="newAdminPassword" autocomplete="new-password" placeholder="输入新密码"></div>
@@ -3994,21 +4014,21 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       <div style="margin-top:14px"><button onclick="changeAdminPassword()">修改密码</button></div>
       <p class="hint" id="adminPasswordState"></p>
     </section>
-    <section class="card">
-      <h2>用户</h2>
+    <section class="card tab-panel hidden" data-panel="users">
+      <h2>用户管理</h2>
       <div style="overflow-x:auto"><table>
         <thead><tr><th>用户名</th><th>权益</th><th>试用到期</th><th>买断时间</th><th>设备</th><th>注册</th><th>操作</th></tr></thead>
         <tbody id="usersBody"></tbody>
       </table></div>
     </section>
-    <section class="card">
+    <section class="card tab-panel hidden" data-panel="orders">
       <h2>订单</h2>
       <div style="overflow-x:auto"><table>
         <thead><tr><th>订单号</th><th>用户</th><th>金额</th><th>方式</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
         <tbody id="ordersBody"></tbody>
       </table></div>
     </section>
-    <section class="card">
+    <section class="card tab-panel hidden" data-panel="feedback">
       <h2>意见反馈 <span id="feedbackUnread" style="color:#ffb3bc;font-size:13px"></span></h2>
       <div style="overflow-x:auto"><table>
         <thead><tr><th>时间</th><th>账号</th><th>联系方式</th><th>内容</th><th>版本</th><th>状态</th><th>操作</th></tr></thead>
@@ -4036,6 +4056,10 @@ async function login(){
   catch(e){alert("登录失败："+e.message)}
 }
 function logout(){token="";sessionStorage.removeItem("adminToken");location.reload()}
+function switchTab(name){
+  document.querySelectorAll(".tab").forEach(b=>b.classList.toggle("active",b.dataset.tab===name));
+  document.querySelectorAll(".tab-panel").forEach(pn=>pn.classList.toggle("hidden",pn.dataset.panel!==name));
+}
 function show(){$("loginCard").classList.add("hidden");$("panel").classList.remove("hidden");$("logoutBtn").classList.remove("hidden")}
 async function loadAll(){try{await Promise.all([loadSettings(),loadUsers(),loadOrders(),loadFeedback()]);msg("已刷新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false}))}catch(e){msg("加载失败："+e.message)}}
 async function loadSettings(){
@@ -4127,6 +4151,7 @@ async function loadFeedback(){
   const d=await api("/v1/admin/feedback?limit=200");
   const unread=d.unreadCount||0;
   $("feedbackUnread").textContent=unread?("（未读 "+unread+"）"):"";
+  const badge=$("feedbackTabBadge");badge.textContent=unread;badge.classList.toggle("hidden",!unread);
   $("feedbackBody").innerHTML=(d.items||[]).map(f=>{
     const read=!!f.readAtMs;
     return '<tr class="'+(read?"":"unread")+'"><td>'+fmt(f.createdAtMs)+"</td><td>"+esc(f.username)+"</td><td>"+esc(f.contact||"—")+'</td><td class="fb-content">'+esc(f.content)+"</td><td>"+esc(f.clientVersion||"—")+"</td>"+
