@@ -2331,6 +2331,9 @@ async fn self_hosted_sync_auth(
   is_register: bool,
   sync_realtime_enabled: Option<bool>,
   privacy_consent_version: Option<String>,
+  email: Option<String>,
+  nickname: Option<String>,
+  email_code: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅智能组织引擎主界面可以登录自建同步服务".to_string());
@@ -2346,6 +2349,35 @@ async fn self_hosted_sync_auth(
       is_register,
       sync_realtime_enabled.unwrap_or(true),
       privacy_consent_version,
+      email,
+      nickname,
+      email_code,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn self_hosted_sync_login_email_code(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  url: String,
+  email: String,
+  code: String,
+  sync_passphrase: String,
+  sync_realtime_enabled: Option<bool>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以登录自建同步服务".to_string());
+  }
+  mgr
+    .self_hosted_sync_login_email_code(
+      &app,
+      url,
+      email,
+      code,
+      sync_passphrase,
+      sync_realtime_enabled.unwrap_or(true),
     )
     .await
 }
@@ -2398,6 +2430,9 @@ async fn account_auth(
   invite_code: Option<String>,
   is_register: bool,
   privacy_consent_version: Option<String>,
+  email: Option<String>,
+  nickname: Option<String>,
+  email_code: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅智能组织引擎主界面可以登录智能组织引擎账号".to_string());
@@ -2411,8 +2446,55 @@ async fn account_auth(
       invite_code,
       is_register,
       privacy_consent_version,
+      email,
+      nickname,
+      email_code,
     )
     .await
+}
+
+#[tauri::command]
+async fn account_send_email_code(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  server_url: Option<String>,
+  email: String,
+  purpose: String,
+) -> Result<self_hosted_sync::EmailCodeResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以发送邮箱验证码".to_string());
+  }
+  mgr.account_send_email_code(&app, server_url, email, purpose).await
+}
+
+#[tauri::command]
+async fn account_login_email_code(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  server_url: Option<String>,
+  email: String,
+  code: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以登录智能组织引擎账号".to_string());
+  }
+  mgr.account_login_email_code(&app, server_url, email, code).await
+}
+
+#[tauri::command]
+async fn account_bind_email(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  email: String,
+  code: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以绑定邮箱".to_string());
+  }
+  mgr.account_bind_email(&app, email, code).await
 }
 
 #[tauri::command]
@@ -3672,11 +3754,15 @@ pub fn run() {
       push_cloud_sync,
       pull_cloud_sync,
       self_hosted_sync_auth,
+      self_hosted_sync_login_email_code,
       self_hosted_sync_list_devices,
       self_hosted_sync_revoke_device,
       self_hosted_sync_logout,
       self_hosted_sync_pull_events_now,
       account_auth,
+      account_send_email_code,
+      account_login_email_code,
+      account_bind_email,
       account_refresh_profile,
       account_upload_avatar,
       account_submit_feedback,

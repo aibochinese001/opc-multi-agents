@@ -153,6 +153,21 @@ fn parse_time_str_ms(raw: &str) -> u64 {
   }
 }
 
+/// Optional string that distinguishes "field absent" (None, older
+/// servers) from "field present but null/empty" (Some(""), e.g. an
+/// account with no bound email yet).
+fn de_opt_string_present<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  let v = Option::<Value>::deserialize(deserializer)?;
+  Ok(Some(match v {
+    Some(Value::String(s)) => s.trim().to_string(),
+    Some(Value::Number(n)) => n.to_string(),
+    _ => String::new(),
+  }))
+}
+
 fn de_time_ms<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
   D: serde::Deserializer<'de>,
@@ -208,6 +223,12 @@ pub struct SelfHostedAuthResult {
   pub paid_at_legacy_ms: u64,
   #[serde(default)]
   pub avatar_url: Option<String>,
+  /// Bound email; None when the server does not report it (older
+  /// servers), Some("") when the account has no email bound yet.
+  #[serde(default, deserialize_with = "de_opt_string_present")]
+  pub email: Option<String>,
+  #[serde(default, deserialize_with = "de_opt_string_present")]
+  pub nickname: Option<String>,
   /// Trial expired: session may only be used to reach the payment flow,
   /// never to link/enable sync.
   #[serde(default, skip_serializing)]
@@ -246,6 +267,10 @@ pub struct SelfHostedDevicesResponse {
   pub max_devices: u32,
   #[serde(default)]
   pub avatar_url: Option<String>,
+  #[serde(default, deserialize_with = "de_opt_string_present")]
+  pub email: Option<String>,
+  #[serde(default, deserialize_with = "de_opt_string_present")]
+  pub nickname: Option<String>,
   #[serde(default)]
   pub devices: Vec<SelfHostedDeviceInfo>,
 }
@@ -284,6 +309,10 @@ pub struct SelfHostedProfileResponse {
   pub max_devices: u32,
   #[serde(default)]
   pub avatar_url: Option<String>,
+  #[serde(default, deserialize_with = "de_opt_string_present")]
+  pub email: Option<String>,
+  #[serde(default, deserialize_with = "de_opt_string_present")]
+  pub nickname: Option<String>,
 }
 
 
@@ -753,6 +782,8 @@ fn extract_restricted_auth(
       let a = pick_str(&["avatarUrl"]);
       if a.is_empty() { None } else { Some(a) }
     },
+    email: Some(pick_str(&["email"])),
+    nickname: Some(pick_str(&["nickname"])),
     trial_expires_at_legacy_ms: 0,
     paid_at_legacy_ms: 0,
     restricted: true,
@@ -979,6 +1010,7 @@ pub async fn resolve_stable_device_identity(app: &AppHandle, fallback_id: &str) 
   (id, name)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn auth_register_or_login(
   app: &AppHandle,
   base_url: &str,
@@ -988,6 +1020,9 @@ pub async fn auth_register_or_login(
   device_id: Option<&str>,
   is_register: bool,
   privacy_consent_version: Option<&str>,
+  email: Option<&str>,
+  nickname: Option<&str>,
+  email_code: Option<&str>,
 ) -> Result<(String, SelfHostedAuthResult), String> {
   let clean_base = normalize_self_hosted_url(base_url)?;
   let clean_user = username.trim();
@@ -1029,6 +1064,17 @@ pub async fn auth_register_or_login(
     {
       body["privacyConsentVersion"] = Value::String(version.to_string());
     }
+    // Email verification registration fields; only sent when provided
+    // so older/self-hosted servers without email support are unaffected.
+    if let Some(email) = email.map(str::trim).filter(|s| !s.is_empty()) {
+      body["email"] = Value::String(email.to_string());
+    }
+    if let Some(nickname) = nickname.map(str::trim).filter(|s| !s.is_empty()) {
+      body["nickname"] = Value::String(nickname.to_string());
+    }
+    if let Some(code) = email_code.map(str::trim).filter(|s| !s.is_empty()) {
+      body["emailCode"] = Value::String(code.to_string());
+    }
   }
   let mut headers = HashMap::new();
   headers.insert(
@@ -1037,29 +1083,49 @@ pub async fn auth_register_or_login(
   );
   let (status, resp_body) =
     cloud_http_request(app, "POST", &endpoint, headers, Some(body.to_string()), false).await?;
+  let auth = finish_auth_response(
+    status,
+    &resp_body,
+    clean_user,
+    effective_did,
+    if is_register { "注册" } else { "登录" },
+  )?;
+  Ok((clean_base, auth))
+}
+
+/// Shared register/login response handling, including the restricted
+/// (trial-expired but token-carrying) session extraction.
+fn finish_auth_response(
+  status: u16,
+  resp_body: &str,
+  fallback_username: &str,
+  fallback_device_id: &str,
+  action_label: &str,
+) -> Result<SelfHostedAuthResult, String> {
   if !(200..300).contains(&status) {
-    if let Some(code) = error_code_of(&resp_body) {
+    if let Some(code) = error_code_of(resp_body) {
       if code == "trial_expired" {
-        if let Some(auth) = extract_restricted_auth(&resp_body, clean_user, effective_did) {
-          return Ok((clean_base, auth));
+        if let Some(auth) = extract_restricted_auth(resp_body, fallback_username, fallback_device_id)
+        {
+          return Ok(auth);
         }
-        return Err(commerce_error(&code, &resp_body));
+        return Err(commerce_error(&code, resp_body));
       }
       if code == "account_disabled" {
-        return Err(commerce_error(&code, &resp_body));
+        return Err(commerce_error(&code, resp_body));
       }
     }
     return Err(parse_error_message(
-      &resp_body,
-      format!(
-        "{}失败（HTTP {status}）",
-        if is_register { "注册" } else { "登录" }
-      ),
+      resp_body,
+      format!("{action_label}失败（HTTP {status}）"),
     ));
   }
-  let mut parsed: SelfHostedAuthResult = serde_json::from_str(&resp_body)
-    .map_err(|_| "解析自建同步登录响应失败".to_string())?;
+  let mut parsed: SelfHostedAuthResult =
+    serde_json::from_str(resp_body).map_err(|_| "解析自建同步登录响应失败".to_string())?;
   parsed.normalize_times();
+  if parsed.username.trim().is_empty() {
+    parsed.username = fallback_username.to_string();
+  }
   let effective = if parsed.effective_plan.trim().is_empty() {
     parsed.plan.as_str()
   } else {
@@ -1068,7 +1134,213 @@ pub async fn auth_register_or_login(
   if parsed.exempt != Some(true) && is_trial_expired(effective, parsed.trial_expires_at_ms) {
     parsed.restricted = true;
   }
-  Ok((clean_base, parsed))
+  Ok(parsed)
+}
+
+pub fn validate_email_address(raw: &str) -> Result<String, String> {
+  let email = raw.trim().to_string();
+  let valid = email.len() <= 254
+    && !email.contains(char::is_whitespace)
+    && email
+      .split_once('@')
+      .is_some_and(|(local, domain)| {
+        !local.is_empty()
+          && domain.len() >= 3
+          && domain.contains('.')
+          && !domain.starts_with('.')
+          && !domain.ends_with('.')
+      });
+  if valid {
+    Ok(email)
+  } else {
+    Err("请输入正确的邮箱地址".to_string())
+  }
+}
+
+fn validate_email_code(raw: &str) -> Result<String, String> {
+  let code = raw.trim().to_string();
+  if code.len() < 4 || code.len() > 10 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+    return Err("请输入邮箱验证码".to_string());
+  }
+  Ok(code)
+}
+
+/// Result of POST /v1/auth/email-code. Cooldown/expiry are best-effort:
+/// servers may omit them, the UI then falls back to a 60s countdown.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailCodeResult {
+  #[serde(default)]
+  pub cooldown_seconds: u64,
+  #[serde(default)]
+  pub expires_in_seconds: u64,
+}
+
+fn pick_u64_field(val: &Value, keys: &[&str]) -> u64 {
+  for key in keys {
+    if let Some(n) = val.get(*key).and_then(|v| v.as_u64()) {
+      if n > 0 {
+        return n;
+      }
+    }
+    if let Some(n) = val
+      .get(*key)
+      .and_then(|v| v.as_str())
+      .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+      if n > 0 {
+        return n;
+      }
+    }
+  }
+  0
+}
+
+/// POST /v1/auth/email-code { email, purpose: register|login|bind }.
+/// The bind purpose is authenticated; register/login send no token.
+pub async fn send_email_code(
+  app: &AppHandle,
+  base_url: &str,
+  email: &str,
+  purpose: &str,
+  token: Option<&str>,
+) -> Result<EmailCodeResult, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let clean_email = validate_email_address(email)?;
+  let clean_purpose = purpose.trim().to_ascii_lowercase();
+  if !matches!(clean_purpose.as_str(), "register" | "login" | "bind") {
+    return Err("验证码用途无效".to_string());
+  }
+  let url = format!("{clean_base}/v1/auth/email-code");
+  let mut headers = HashMap::new();
+  headers.insert(
+    "Content-Type".to_string(),
+    "application/json; charset=utf-8".to_string(),
+  );
+  if clean_purpose == "bind" {
+    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
+      if tok.contains('\r') || tok.contains('\n') {
+        return Err("登录状态已失效，请重新登录".to_string());
+      }
+      headers.insert("Authorization".to_string(), format!("Bearer {tok}"));
+    }
+  }
+  let body = json!({ "email": clean_email, "purpose": clean_purpose });
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", &url, headers, Some(body.to_string()), false).await?;
+  if status == 401 && clean_purpose == "bind" {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(commerce_or_message(
+      &resp_body,
+      format!("发送验证码失败（HTTP {status}）"),
+    ));
+  }
+  let val: Value = serde_json::from_str(&resp_body).unwrap_or(Value::Null);
+  Ok(EmailCodeResult {
+    cooldown_seconds: pick_u64_field(
+      &val,
+      &["cooldownSeconds", "retryAfterSeconds", "resendAfterSeconds"],
+    ),
+    expires_in_seconds: pick_u64_field(&val, &["expiresInSeconds", "expireSeconds", "ttlSeconds"]),
+  })
+}
+
+/// POST /v1/auth/login-email-code { email, code, deviceId?, deviceName,
+/// platform } — same device fields as password login.
+pub async fn login_email_code(
+  app: &AppHandle,
+  base_url: &str,
+  email: &str,
+  code: &str,
+  device_id: Option<&str>,
+) -> Result<(String, SelfHostedAuthResult), String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let clean_email = validate_email_address(email)?;
+  let clean_code = validate_email_code(code)?;
+  let endpoint = format!("{clean_base}/v1/auth/login-email-code");
+  let fallback_id = device_id.map(str::trim).unwrap_or("");
+  let (resolved_device_id, resolved_device_name) =
+    resolve_stable_device_identity(app, fallback_id).await;
+  let mut body = json!({
+    "email": clean_email,
+    "code": clean_code,
+    "deviceName": resolved_device_name,
+    "platform": crate::platform::current_platform_name(),
+  });
+  let effective_did = if resolved_device_id.trim().len() >= 8 {
+    resolved_device_id.trim()
+  } else {
+    fallback_id
+  };
+  if effective_did.len() >= 8 {
+    body["deviceId"] = Value::String(effective_did.to_string());
+  }
+  let mut headers = HashMap::new();
+  headers.insert(
+    "Content-Type".to_string(),
+    "application/json; charset=utf-8".to_string(),
+  );
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", &endpoint, headers, Some(body.to_string()), false).await?;
+  let auth = finish_auth_response(status, &resp_body, &clean_email, effective_did, "登录")?;
+  Ok((clean_base, auth))
+}
+
+/// POST /v1/auth/bind-email { email, code } (authenticated). Returns the
+/// updated profile when the server sends one; a bare success body yields
+/// a profile carrying just the bound email.
+pub async fn bind_email(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  email: &str,
+  code: &str,
+) -> Result<SelfHostedProfileResponse, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let clean_email = validate_email_address(email)?;
+  let clean_code = validate_email_code(code)?;
+  let headers = bearer_headers(token, true)?;
+  let url = format!("{clean_base}/v1/auth/bind-email");
+  let body = json!({ "email": clean_email, "code": clean_code });
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", &url, headers, Some(body.to_string()), false).await?;
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(commerce_or_message(
+      &resp_body,
+      format!("绑定邮箱失败（HTTP {status}）"),
+    ));
+  }
+  if let Ok(val) = serde_json::from_str::<Value>(&resp_body) {
+    for key in ["user", "profile", "account", "data"] {
+      if let Some(inner) = val.get(key).filter(|v| v.is_object()) {
+        if let Ok(mut parsed) =
+          serde_json::from_value::<SelfHostedProfileResponse>(inner.clone())
+        {
+          parsed.normalize_times();
+          if parsed.email.is_none() {
+            parsed.email = Some(clean_email.clone());
+          }
+          return Ok(parsed);
+        }
+      }
+    }
+    if let Ok(mut parsed) = serde_json::from_value::<SelfHostedProfileResponse>(val) {
+      parsed.normalize_times();
+      if parsed.email.is_none() {
+        parsed.email = Some(clean_email.clone());
+      }
+      return Ok(parsed);
+    }
+  }
+  Ok(SelfHostedProfileResponse {
+    email: Some(clean_email),
+    ..Default::default()
+  })
 }
 
 pub async fn list_devices_with_profile(

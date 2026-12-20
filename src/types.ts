@@ -760,10 +760,19 @@ export interface CloudAccountSnapshot {
   isOfficial: boolean;
   avatarUrl?: string;
   exempt?: boolean;
+  email?: string;
+  nickname?: string;
+}
+
+export interface EmailCodeResult {
+  cooldownSeconds?: number;
+  expiresInSeconds?: number;
 }
 
 export interface CloudAccountDevicesResponse {
   username: string;
+  email?: string | null;
+  nickname?: string | null;
   plan: string;
   planExpiresAtMs: number;
   trialExpiresAtMs?: number;
