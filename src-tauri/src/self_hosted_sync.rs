@@ -2425,6 +2425,85 @@ pub async fn submit_feedback(
   Ok(())
 }
 
+/// One-time token for the web user center (POST /v1/auth/web-session).
+/// The server may answer `{ token, expiresAtMs }` or `{ webCenterToken }`;
+/// both shapes are normalized here and `serverUrl` tells the UI which
+/// origin to open (`<serverUrl>/account#token=...`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebCenterTokenResult {
+  pub server_url: String,
+  #[serde(default)]
+  pub token: String,
+  #[serde(default)]
+  pub web_center_token: String,
+  #[serde(default)]
+  pub expires_at_ms: u64,
+}
+
+pub async fn web_center_token(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+) -> Result<WebCenterTokenResult, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  if token.trim().is_empty() {
+    return Err("请先登录智能组织引擎账号".to_string());
+  }
+  let headers = bearer_headers(token, true)?;
+  let url = format!("{clean_base}/v1/auth/web-session");
+  let payload = json!({}).to_string();
+  let (status, body) =
+    cloud_http_request(app, "POST", &url, headers, Some(payload), false).await?;
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &body,
+      format!("打开用户中心失败（HTTP {status}）"),
+    ));
+  }
+  let parsed: Value = serde_json::from_str(&body)
+    .map_err(|_| "解析用户中心响应失败".to_string())?;
+  // Token may sit at the top level or nested under data/result.
+  let mut scopes: Vec<&Value> = vec![&parsed];
+  for key in ["data", "result"] {
+    if let Some(inner) = parsed.get(key).filter(|v| v.is_object()) {
+      scopes.push(inner);
+    }
+  }
+  let mut one_time = String::new();
+  let mut expires_at_ms = 0u64;
+  for scope in &scopes {
+    if one_time.is_empty() {
+      for key in ["code", "token", "webCenterToken"] {
+        if let Some(v) = scope
+          .get(key)
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|v| !v.is_empty())
+        {
+          one_time = v.to_string();
+          break;
+        }
+      }
+    }
+    if expires_at_ms == 0 {
+      expires_at_ms = pick_u64_field(scope, &["expiresAtMs", "expires_at_ms"]);
+    }
+  }
+  if one_time.is_empty() {
+    return Err("服务器未返回用户中心令牌".to_string());
+  }
+  Ok(WebCenterTokenResult {
+    server_url: clean_base,
+    token: one_time.clone(),
+    web_center_token: one_time,
+    expires_at_ms,
+  })
+}
+
 fn totp_unavailable(status: u16, body: &str) -> bool {
   if status == 404 {
     return true;

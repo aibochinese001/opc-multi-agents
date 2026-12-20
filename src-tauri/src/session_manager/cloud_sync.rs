@@ -5463,6 +5463,17 @@ impl SessionManager {
     .await
   }
 
+  /// Mint a one-time web user-center token with the current login
+  /// session (cloud account first, self-hosted sync session fallback,
+  /// same credential resolution as profile/feedback).
+  pub async fn account_web_center_token(
+    &self,
+    app: &AppHandle,
+  ) -> Result<crate::self_hosted_sync::WebCenterTokenResult, String> {
+    let (url, token, _dev_id) = self.resolve_logged_account_credentials().await?;
+    crate::self_hosted_sync::web_center_token(app, &url, &token).await
+  }
+
   pub async fn account_revoke_device(
     self: &Arc<Self>,
     app: &AppHandle,

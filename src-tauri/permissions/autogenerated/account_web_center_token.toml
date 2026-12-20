@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-account-web-center-token"
+description = "Enables the account_web_center_token command without any pre-configured scope."
+commands.allow = ["account_web_center_token"]
+
+[[permission]]
+identifier = "deny-account-web-center-token"
+description = "Denies the account_web_center_token command without any pre-configured scope."
+commands.deny = ["account_web_center_token"]

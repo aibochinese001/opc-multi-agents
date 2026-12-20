@@ -2749,13 +2749,74 @@ function legalPageUrl(serverUrl: string, page: "privacy" | "terms"): string {
   return `${origin}/${page}`;
 }
 
-// Web user center lives on the account server (binding email / OAuth
-// identities happens there); the client only provides the entry point.
-// The server address decides which instance (personal vs commerce).
-function userCenterUrl(serverUrl: string): string {
-  const base = serverUrl.trim().replace(/\/+$/, "");
-  const origin = /^https?:\/\//i.test(base) ? base : DEFAULT_COMMERCE_SERVER_URL;
-  return `${origin}/account`;
+// ---- Web user center ----
+// Entry points (mobile "Me" tab, account window, settings surfaces)
+// mint a one-time token via the backend command (current login session)
+// and open <server>/account?code=... in the external browser. The
+// server may answer { token, expiresAtMs } or { webCenterToken }.
+type WebCenterTokenResult = {
+  serverUrl?: string;
+  token?: string;
+  webCenterToken?: string;
+  expiresAtMs?: number;
+};
+
+let webCenterBusy = false;
+
+// Legacy/personal accounts may have no bound email (nickname + password
+// only). The user-center entries then prominently guide binding in the
+// web user center; existing use is never locked or gated on it.
+function accountNeedsEmailBind(
+  acct: ManagerSnapshot["cloudAccount"] | undefined | null
+): boolean {
+  return Boolean(acct?.loggedIn && !acct.email?.trim());
+}
+
+function isLoggedInForWebCenter(): boolean {
+  const acct = snapshot?.cloudAccount;
+  if (acct?.loggedIn) return true;
+  const w = snapshot?.settings.webdav;
+  return Boolean(
+    w?.provider === "self_hosted" && w.url?.trim() && w.authToken?.trim()
+  );
+}
+
+async function openWebCenter(): Promise<void> {
+  if (webCenterBusy) return;
+  if (!isLoggedInForWebCenter()) {
+    showInlineNotice(t("请先登录智能组织引擎账号后再打开用户中心"));
+    return;
+  }
+  webCenterBusy = true;
+  rerenderPreservingScroll();
+  try {
+    const res = await invoke<WebCenterTokenResult>("account_web_center_token");
+    const oneTimeToken = (res?.token || res?.webCenterToken || "").trim();
+    const fallbackServerUrl =
+      snapshot?.cloudAccount?.serverUrl?.trim() ||
+      (snapshot?.settings.webdav?.provider === "self_hosted"
+        ? snapshot.settings.webdav.url?.trim() || ""
+        : "");
+    const serverUrl = (res?.serverUrl || fallbackServerUrl)
+      .trim()
+      .replace(/\/+$/, "");
+    if (!oneTimeToken || !/^https?:\/\//i.test(serverUrl)) {
+      throw new Error(t("服务器未返回用户中心令牌"));
+    }
+    await invoke("open_external_url", {
+      url: `${serverUrl}/account?code=${encodeURIComponent(oneTimeToken)}`,
+    });
+    if (accountNeedsEmailBind(snapshot?.cloudAccount)) {
+      showInlineNotice(t("已打开用户中心，请在网页中绑定邮箱"));
+    }
+  } catch (err) {
+    showInlineNotice(
+      `${t("打开用户中心失败")}：${tBackend(commerceErrorText(err))}`
+    );
+  } finally {
+    webCenterBusy = false;
+    rerenderPreservingScroll();
+  }
 }
 
 // Registration consent row: unchecked by default, register submit stays
@@ -5247,8 +5308,8 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
       <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}</div>
       ${bodyHtml}
       <div class="about-entry-row"><button id="rail-user-center-btn" class="about-entry-btn" type="button">${tHtml("用户中心")}</button></div>
+      <div class="about-entry-row"><button class="about-entry-btn" data-web-center-btn type="button" ${webCenterBusy ? "disabled" : ""}>${webCenterBusy ? tHtml("打开中...") : accountNeedsEmailBind(state.cloudAccount) ? tHtml("用户中心 · 待绑定邮箱") : tHtml("网页用户中心")}</button></div>
       ${renderAboutEntryHtml("rail-about-entry-btn", "rail-feedback-entry-btn", "rail-check-update-btn")}
-      <div class="about-entry-row"><button class="about-entry-btn" data-user-center="1" type="button">${tHtml("网页用户中心")}</button></div>
       <div class="about-entry-row"><span class="about-entry-btn" aria-hidden="true">${tHtml("云署")}</span><button class="about-entry-btn" data-yunzhi-url="https://it.yunzhi.dev/ide" type="button">${tHtml("IDE 集成开发")}</button><button class="about-entry-btn" data-yunzhi-url="https://it.yunzhi.dev/merchant" type="button">${tHtml("商家工作坊")}</button></div>
       ${renderUpdateStatusHtml("rail")}
     </div>
@@ -8955,6 +9016,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <button id="settings-user-center-btn" class="btn account-buy-btn" type="button" ${saving ? "disabled" : ""}>${tHtml(state.cloudAccount?.loggedIn ? "打开用户中心" : "登录 / 注册")}</button>
         </div>
       `;
+    const settingsNeedsEmailBind = accountNeedsEmailBind(state.cloudAccount);
+    const settingsWebCenterRowHtml = `
+        <div class="settings-account-row ${settingsNeedsEmailBind ? "is-warn" : ""}">
+          <span class="settings-account-label">${tHtml("网页用户中心")}：<span class="modal-hint">${tHtml(settingsNeedsEmailBind ? "尚未绑定邮箱，点击打开用户中心绑定（不影响当前使用）" : "在浏览器中管理账号、订单与服务")}</span>${settingsNeedsEmailBind ? ` <span class="self-hosted-badge connecting">${tHtml("待绑定邮箱")}</span>` : ""}</span>
+          <button class="btn ${settingsNeedsEmailBind ? "primary" : ""} account-buy-btn" data-web-center-btn type="button" ${saving || webCenterBusy ? "disabled" : ""}>${webCenterBusy ? tHtml("打开中...") : settingsNeedsEmailBind ? tHtml("去绑定邮箱") : tHtml("打开用户中心")}</button>
+        </div>
+      `;
     const accountLoggedIn =
       Boolean(state.cloudAccount?.loggedIn) ||
       (state.settings.webdav?.provider === "self_hosted" &&
@@ -9009,6 +9077,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <div class="settings-content-col">
                 <div class="settings-content-head">${escapeHtml(activeTabObj.label)}</div>
                 ${settingsUserCenterRowHtml}
+                ${settingsWebCenterRowHtml}
                 ${settingsAccountRowHtml}
                 ${settingsTotpRowHtml}
                 ${settingsDeleteAccountRowHtml}
@@ -9045,6 +9114,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               .join("")}
           </div>
           ${settingsUserCenterRowHtml}
+          ${settingsWebCenterRowHtml}
           ${settingsAccountRowHtml}
           ${settingsTotpRowHtml}
           ${settingsDeleteAccountRowHtml}
@@ -10323,7 +10393,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 ${showProUi && expLabel ? ` · ${tHtml("到期：{0}", expLabel)}` : ""}
               </div>
             </div>
-            <button id="account-user-center-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("网页用户中心")}</button>
             <button id="account-avatar-upload-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("上传头像")}</button>
             <input id="account-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
             <button id="account-refresh-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${aModal.devicesBusy ? tHtml("刷新中") : tHtml("刷新")}</button>
@@ -10427,6 +10496,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <button id="account-bind-submit-btn" class="btn primary" type="button" ${anyBusy ? "disabled" : ""}>${aModal.bindBusy ? tHtml("绑定中...") : tHtml("绑定邮箱")}</button>
             </div>`
             }
+          </div>
+
+          <div class="account-panel-section">
+            <div class="account-section-head">
+              <span class="account-section-title">${tHtml("网页用户中心")}${accountNeedsEmailBind(acct) ? ` <span class="self-hosted-badge connecting">${tHtml("待绑定邮箱")}</span>` : ""}</span>
+              <button class="mini-btn primary-text" data-web-center-btn type="button" ${anyBusy || webCenterBusy ? "disabled" : ""}>${webCenterBusy ? tHtml("打开中...") : accountNeedsEmailBind(acct) ? tHtml("去绑定邮箱") : tHtml("打开用户中心")}</button>
+            </div>
+            <div class="account-section-sub">${tHtml(accountNeedsEmailBind(acct) ? "尚未绑定邮箱，点击打开用户中心在网页中绑定（不影响当前使用）" : "在浏览器中管理账号、订单与服务")}</div>
           </div>
 
           <div class="account-panel-section">
@@ -11554,6 +11631,15 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
                 );
               })()}</span>
             </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button class="me-cell" data-web-center-btn type="button" ${webCenterBusy ? "disabled" : ""}>
+            <span class="me-cell-icon">${ICON_ME}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("网页用户中心")}</span>
+              <span class="me-cell-sub">${tHtml(accountNeedsEmailBind(state.cloudAccount) ? "尚未绑定邮箱，点击前往用户中心绑定" : state.cloudAccount?.loggedIn || (state.settings.webdav?.provider === "self_hosted" && state.settings.webdav.authToken?.trim()) ? "在浏览器中管理账号、订单与服务" : "登录后可在浏览器中管理账号")}</span>
+            </span>
+            ${accountNeedsEmailBind(state.cloudAccount) ? `<span class="self-hosted-badge connecting">${tHtml("待绑定邮箱")}</span>` : ""}
             <span class="me-cell-arrow">›</span>
           </button>
           <button id="open-custom-provider-btn" class="me-cell" type="button">
@@ -18419,18 +18505,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     void openSettingsModal();
   });
 
-  document
-    .querySelectorAll<HTMLElement>("[data-user-center], #account-user-center-btn")
-    .forEach((el) => {
-      el.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const url = userCenterUrl(state.cloudAccount?.serverUrl || "");
-        void invoke("open_external_url", { url }).catch(() => {
-          showInlineNotice(t("打开链接失败，请稍后重试。"));
-        });
-      });
-    });
-
   document.querySelectorAll<HTMLElement>("[data-yunzhi-url]").forEach((el) => {
     el.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -18695,6 +18769,14 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   document.querySelector("#open-user-center-btn")?.addEventListener("click", () => {
     void openAccountModal();
   });
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-web-center-btn]")
+    .forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void openWebCenter();
+      });
+    });
 
   document.querySelector("#sync-btn")?.addEventListener("click", () => {
     void openSyncModal();

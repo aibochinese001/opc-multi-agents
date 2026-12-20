@@ -160,6 +160,7 @@
     "allow-account-logout",
     "allow-account-upload-avatar",
     "allow-account-submit-feedback",
+    "allow-account-web-center-token",
     "allow-account-delete-account",
     "allow-account-totp-status",
     "allow-account-totp-setup",
