@@ -17370,8 +17370,8 @@ body.wx-split-dragging {
 }
 .wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-oauth-logo svg,
 .wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-oauth-logo img {
-  width: 22px;
-  height: 22px;
+  width: 16px;
+  height: 16px;
 }
 .wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-oauth-caption {
   font-size: 10.5px;
