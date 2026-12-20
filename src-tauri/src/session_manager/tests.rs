@@ -2690,6 +2690,7 @@
       pending_cleanup: Vec::new(),
       group_chats: vec![group],
       deleted_group_chats: Vec::new(),
+      deleted_accounts: Vec::new(),
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
