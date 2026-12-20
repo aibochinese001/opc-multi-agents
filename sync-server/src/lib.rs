@@ -393,6 +393,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
   Router::new()
     .route("/health", get(health_handler))
+    .route("/favicon.svg", get(favicon_handler))
     .route("/v1/auth/register", post(register_handler))
     .route("/v1/auth/login", post(login_handler))
     .route("/v1/auth/devices", get(list_devices_handler))
@@ -449,6 +450,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .layer(DefaultBodyLimit::max(max_body))
     .layer(cors)
     .with_state(state)
+}
+
+const FAVICON_SVG: &str = include_str!("../landing/favicon.svg");
+
+async fn favicon_handler() -> Response {
+  (
+    [
+      (header::CONTENT_TYPE, "image/svg+xml"),
+      (header::CACHE_CONTROL, "public, max-age=86400"),
+    ],
+    FAVICON_SVG,
+  )
+    .into_response()
 }
 
 fn now_ms() -> u64 {
@@ -4001,6 +4015,8 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="apple-touch-icon" href="/favicon.svg">
 <title>智能组织引擎 · 管理后台</title>
 <style>
   :root{color-scheme:dark}

@@ -4,6 +4,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends pkg-config && r
 COPY Cargo.toml Cargo.lock* ./
 RUN mkdir src && touch src/lib.rs && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
 COPY src ./src
+COPY landing/favicon.svg ./landing/favicon.svg
 RUN touch src/lib.rs src/main.rs && cargo build --release
 
 FROM debian:bookworm-slim

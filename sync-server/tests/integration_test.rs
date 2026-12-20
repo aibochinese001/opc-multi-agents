@@ -34,6 +34,22 @@ async fn spawn_test_server(mode: RegisterMode, invite: Option<&str>) -> (String,
 }
 
 #[tokio::test]
+async fn favicon_is_served_as_svg() {
+  let (base, dir) = spawn_test_server(RegisterMode::FirstOnly, None).await;
+  let response = reqwest::get(format!("{base}/favicon.svg"))
+    .await
+    .unwrap();
+  assert_eq!(response.status().as_u16(), 200);
+  assert_eq!(
+    response.headers()[reqwest::header::CONTENT_TYPE],
+    "image/svg+xml"
+  );
+  let body = response.text().await.unwrap();
+  assert!(body.contains("<svg"));
+  let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn first_only_lock_login_devices_snapshot_events_ws_and_blobs() {
   let (base, dir) = spawn_test_server(RegisterMode::FirstOnly, None).await;
   let http = reqwest::Client::new();
