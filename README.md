@@ -8,7 +8,11 @@
 
 ## 已接入的智能体
 
-Muse、Hark、Cue、Dot、豆包、Gemini，更多智能体持续接入中。
+目前共接入 **17 个**智能体，更多持续接入中：
+
+- **国际**：Muse（Meta）、Hark、Dot（ChatGPT）、Gemini（Google）、Grok Bot、Claude Duet（需官方开通资格）
+- **国内**：小豆 · 豆包、Cue、灵光（蚂蚁集团）、元宝（腾讯）、千问（阿里）、WorkBuddy（腾讯）、Qoder（阿里）、LightVela（腾讯轻量云）
+- **暂不支持 / 效果待优化**：Instinct、Today（目前为 App 端产品，无网页登录）、Manus（效果待优化）——这三个在客户端添加列表中置灰，暂不可添加；已有账号不受影响。
 
 ## 核心功能
 

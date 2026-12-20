@@ -8,7 +8,11 @@ Website & download: <https://ai.opcgrow.org>
 
 ## Supported agents
 
-Muse, Hark, Cue, Dot, Doubao, Gemini — more on the way.
+**17 agents** are integrated so far, with more on the way:
+
+- **International**: Muse (Meta), Hark, Dot (ChatGPT), Gemini (Google), Grok Bot, Claude Duet (requires official access)
+- **China**: Xiaodou · Doubao, Cue, Lingguang (Ant Group), Yuanbao (Tencent), Qianwen (Alibaba), WorkBuddy (Tencent), Qoder (Alibaba), LightVela (Tencent Cloud)
+- **Not yet supported / being improved**: Instinct and Today (app-only products with no web login for now), Manus (experience still being improved) — these three are greyed out in the client's add list and cannot be added yet; existing accounts are unaffected.
 
 ## Features
 
