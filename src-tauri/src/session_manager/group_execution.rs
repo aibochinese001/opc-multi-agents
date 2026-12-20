@@ -988,7 +988,8 @@ impl SessionManager {
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
   ) -> Option<String> {
-    // Desktop total-concurrency gate (3): wraps exactly one member turn
+    // Desktop total-concurrency gate (GROUP_DESKTOP_MAX_CONCURRENT_TURNS):
+    // wraps exactly one member turn
     // (protocol, WebView and external alike; follow-up turns recurse via
     // the inner fn and stay inside this permit). Callers never hold the
     // gate while waiting for another member: parallel dispatch spawns per

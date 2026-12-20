@@ -2177,7 +2177,7 @@ impl SessionManager {
             tauri::async_runtime::spawn(async move {
               if order_idx > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(
-                  (order_idx as u64) * if cfg!(desktop) { 800 } else { 40 },
+                  group_dispatch_stagger_ms(order_idx),
                 ))
                   .await;
               }
@@ -2206,7 +2206,7 @@ impl SessionManager {
             tauri::async_runtime::spawn(async move {
               if order_idx > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(
-                  (order_idx as u64) * if cfg!(desktop) { 800 } else { 40 },
+                  group_dispatch_stagger_ms(order_idx),
                 ))
                   .await;
               }
@@ -3946,6 +3946,13 @@ impl SessionManager {
     let synced_key = (group_id.to_string(), member_key.clone());
     let context_sync = locked.group_context_synced.get(&synced_key)
       .filter(|(synced_view_id, _)| *synced_view_id == view_instance_id);
+    // External (API/CLI) members are stateless: each turn is a fresh
+    // system+user call with no server-side thread (see
+    // execute_external_member_turn), so fingerprint-skipping their
+    // knowledge pack would silently drop shared context/roles/skills on
+    // every later round. They therefore always get the full pack; the
+    // identical system prefix is also what provider prompt caching wants.
+    // Fingerprint gating applies to threaded members only.
     let needs_full_sync = member_key.provider_id.is_external()
       || context_sync.is_none_or(|(_, synced_fingerprint)| *synced_fingerprint != fingerprint);
 
@@ -4295,7 +4302,14 @@ impl SessionManager {
           m.id != user_msg_id
             && m.id != msg_id
             && !mentioned_msg_ids.contains(&m.id)
-            && (stage_clean.is_some() || !was_delivered(m))
+            // Stage turns (commander hop0 / review) used to bypass the
+            // delivered-history filter, resending the same 6 history lines
+            // to a member whose thread already received them in an earlier
+            // round/stage. was_delivered is per (group, member, view) and
+            // only recorded after confirmed delivery, and it is always
+            // false for stateless external members and first-time members,
+            // so filtering here cannot starve a member of unseen history.
+            && !was_delivered(m)
             && m.status == GroupReplyStatus::Done
             && !m.content.trim().is_empty()
         })
