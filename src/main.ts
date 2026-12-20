@@ -2504,7 +2504,7 @@ function parseCommerceError(err: unknown): CommerceErrorInfo | null {
 function commerceErrorText(err: unknown): string {
   const info = parseCommerceError(err);
   if (info?.code === "trial_expired") {
-    return t("试用或服务已到期，开通或续费 3 年服务后即可继续使用");
+    return t("试用或账号服务已到期，开通或续费 3 年账号服务后即可继续使用云端同步等运营服务（软件本身开源免费）");
   }
   if (info?.code === "account_disabled") {
     return t("账号已被禁用，请联系管理员");
@@ -2549,8 +2549,8 @@ function renderAboutSectionHtml(): string {
   return `
     <div class="about-section">
       <div class="about-product">${tHtml("智能组织引擎")}${appVersionLabel ? ` <span class="about-version">v${escapeHtml(appVersionLabel)}</span>` : ""}</div>
-      <div class="about-text">${tHtml("本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发，原项目采用 Apache License 2.0。")}</div>
-      <div class="about-text">${tHtml("改动说明：在原项目基础上增加了商用付费服务与试用、账号权益状态与支付等功能，并调整了部分界面文案。")}</div>
+      <div class="about-text">${tHtml("本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发，原项目采用 Apache License 2.0。衷心感谢叠号原作者的开源贡献。软件本身开源、免费，我们的二次开发版本同样免费开源，并将持续更新优化。")}</div>
+      <div class="about-text">${tHtml("改动说明：在原项目基础上增加了我们自建的账号与数据管理运营服务及试用、账号权益状态与支付等功能，并调整了部分界面文案。收费说明：开通/续费收取的不是软件费用，而是该运营服务的费用，涵盖账号管理与运营、服务器与存储、加密云端同步与数据安全管理、服务维护与支持等成本；软件下载与使用不在收费范围内。")}</div>
       <div class="about-text">${tHtml("商标声明：各智能体平台的名称与图标归其各自权利人所有；本软件与这些平台无合作或授权关系，相关名称与图标仅作入口标识。")}</div>
       <div class="about-text">${tHtml("数据政策：账号配置、聊天记录与使用上下文均为客户端加密后上传的密文，服务器看不到原文；服务期内同步密文不定期清理。服务到期后 30 天宽限期内续费可恢复，逾期未续费将删除服务器同步密文与附件（订单匿名保留）。你可随时在「同步」→「加密备份文件」导出加密备份（.maam）自行保管。")}</div>
       <div class="about-text"><button class="legal-link-btn" data-legal-page="privacy" type="button" style="background:none;border:none;padding:0;color:var(--accent,#2563eb);cursor:pointer;font:inherit;text-decoration:underline;">${tHtml("《隐私政策》")}</button> <button class="legal-link-btn" data-legal-page="terms" type="button" style="background:none;border:none;padding:0;color:var(--accent,#2563eb);cursor:pointer;font:inherit;text-decoration:underline;">${tHtml("《用户协议》")}</button></div>
@@ -10110,14 +10110,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="account-modal-head">
               ${renderAppLogoSvg("account-modal-logo")}
               <div class="account-modal-head-meta">
-                <div class="modal-title">${tHtml("开通 {0} 年服务", serviceYears)}</div>
-                <div class="modal-desc">${tHtml("含持续更新与优化、云端同步与数据安全管理；支付成功后自动开通或续期")}</div>
+                <div class="modal-title">${tHtml("开通 {0} 年账号服务", serviceYears)}</div>
+                <div class="modal-desc">${tHtml("软件本身开源免费；此费用为我们自建的账号与数据管理运营服务费，支付成功后自动开通或续期")}</div>
               </div>
             </div>
             <div class="pay-price-row">
               <span class="pay-price">${priceLabel ? `¥${escapeHtml(priceLabel)}` : "—"}</span>
               <span class="account-section-meta">${tHtml("{0} 年特惠价", serviceYears)}${originalPriceLabel ? ` · <s>${tHtml("原价 ¥{0}", originalPriceLabel)}</s>` : ""}</span>
             </div>
+            <div class="modal-hint">${tHtml("收费明细：账号管理与运营、服务器与存储成本、加密云端同步与数据安全管理、服务维护与支持。软件为开源免费软件（基于叠号二次开发，感谢原作者），下载与使用不收费，本费用不包含软件售价。")}</div>
             <div class="modal-hint">${tHtml("感谢您的支持，我们将持续完善软件和维护服务器。")}</div>
             <div class="modal-hint">${tHtml("账号配置、聊天记录与使用上下文均为客户端加密后上传的密文，服务器看不到原文；服务期内不定期清理同步密文，到期后 30 天宽限期内续费可恢复，逾期将删除服务器同步密文。你可随时导出加密备份。")}</div>
             ${
@@ -10144,7 +10145,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 : aModal.payStatus === "timeout"
                   ? `<div class="update-error-box" role="alert">${tHtml("尚未确认到支付结果，如已付款请点击「刷新支付状态」")}</div>`
                   : aModal.payStatus === "paid"
-                    ? `<div class="update-hint-box">${tHtml("支付成功，服务已开通或续期")}</div>`
+                    ? `<div class="update-hint-box">${tHtml("支付成功，账号服务已开通或续期")}</div>`
                     : ""
             }
             ${aModal.payError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.payError))}</div>` : ""}
@@ -10397,10 +10398,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 const knownPrice = formatPriceCents(aModal.payConfig?.priceCents);
                 const btnLabel =
                   commerce.plan === "buyout"
-                    ? tHtml("续费 3 年")
+                    ? tHtml("续费账号服务")
                     : commerce.expired || !knownPrice
-                      ? tHtml("立即开通")
-                      : tHtml("¥{0} 开通 3 年", knownPrice);
+                      ? tHtml("开通账号服务")
+                      : tHtml("¥{0} 开通 3 年账号服务", knownPrice);
                 return `<button id="account-buy-btn" class="btn primary account-buy-btn account-banner-action-btn" type="button" ${anyBusy ? "disabled" : ""}>${btnLabel}</button><button id="account-export-btn" class="btn account-buy-btn account-banner-action-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("导出数据")}</button>`;
               })()}
               <button id="account-avatar-upload-btn" class="mini-btn account-banner-action-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("上传头像")}</button>
@@ -10429,12 +10430,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             </div>
             <div class="account-section-sub">${
               commerce?.plan === "trial" && serviceExpiryLabel
-                ? tHtml("试用到期：{0}；到期后可开通服务继续使用。", serviceExpiryLabel)
+                ? tHtml("试用到期：{0}；到期后可开通账号服务继续使用云端同步等运营服务。", serviceExpiryLabel)
                 : serviceExpiryLabel
                   ? tHtml("服务到期：{0}", serviceExpiryLabel)
                   : tHtml("当前账号可正常使用多端同步与设备管理。")
             }</div>
             ${commerce?.notice ? `<div class="modal-hint">${escapeHtml(commerce.notice)}</div>` : ""}
+            ${commerce ? `<div class="modal-hint">${tHtml("说明：软件开源免费；开通/续费支付的是我们自建的账号与数据管理运营服务（含服务器、存储、加密同步与数据安全管理），不是软件售价。")}</div>` : ""}
           </div>
 
           ${
@@ -15567,7 +15569,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cur.payOrderId = "";
       cur.payUrl = "";
       cur.payError = undefined;
-      cur.hint = t("支付成功，服务已开通或续期");
+      cur.hint = t("支付成功，账号服务已开通或续期");
       cur.error = undefined;
       render();
       try {
@@ -18973,7 +18975,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           });
           if (snapshot && isTrialExpiredAccount(snapshot)) {
             cur.hint = undefined;
-            cur.error = t("试用或服务已到期，开通或续费 3 年服务后即可继续使用");
+            cur.error = t("试用或账号服务已到期，开通或续费 3 年账号服务后即可继续使用云端同步等运营服务（软件本身开源免费）");
             enterPayView(cur);
             return;
           }
@@ -19253,7 +19255,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           if (modal === cur) {
             cur.oauthBusy = undefined;
             if (snapshot && isTrialExpiredAccount(snapshot)) {
-              cur.error = t("试用或服务已到期，开通或续费 3 年服务后即可继续使用");
+              cur.error = t("试用或账号服务已到期，开通或续费 3 年账号服务后即可继续使用云端同步等运营服务（软件本身开源免费）");
               enterPayView(cur);
               return;
             }
