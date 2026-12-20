@@ -313,6 +313,7 @@
 </header>
 
 <main id="top">
+  <div id="site-announcement" role="alert" style="display:none;max-width:880px;margin:18px auto 0;padding:12px 18px;border:1px solid rgba(255,180,84,.55);background:rgba(255,160,60,.12);border-radius:12px;color:#ffd9a0;font-size:14px;line-height:1.7;text-align:center;white-space:pre-wrap"></div>
   <!-- hero -->
   <div class="wrap hero">
     <div class="hero-orbit" aria-hidden="true">
@@ -811,6 +812,12 @@
     payState.downloadUrlAndroid = (typeof data.downloadUrlAndroid === "string") ? data.downloadUrlAndroid.trim() : "";
     payState.downloadUrlWindows = (typeof data.downloadUrlWindows === "string") ? data.downloadUrlWindows.trim() : "";
     payState.downloadUrlMacos = (typeof data.downloadUrlMacos === "string") ? data.downloadUrlMacos.trim() : "";
+    var ann = document.getElementById("site-announcement");
+    if (ann) {
+      var annText = (typeof data.announcement === "string") ? data.announcement.trim() : "";
+      ann.textContent = annText;
+      ann.style.display = annText ? "block" : "none";
+    }
     applyLang();
   }
 
