@@ -105,6 +105,8 @@ async fn open_register_grants_trial_and_pay_config_defaults() {
   assert!(!cfg_text.contains("epayKey") && !cfg_text.contains("epayPid"));
   let cfg: Value = serde_json::from_str(&cfg_text).unwrap();
   assert_eq!(cfg["priceCents"], json!(9900));
+  assert_eq!(cfg["originalPriceCents"], json!(28000));
+  assert_eq!(cfg["serviceYears"], json!(3));
   assert_eq!(cfg["money"], json!("99.00"));
   assert_eq!(cfg["trialDays"], json!(1));
   assert_eq!(cfg["payReady"], json!(false));
@@ -348,7 +350,7 @@ async fn first_only_first_user_is_buyout_and_exempt() {
 }
 
 #[tokio::test]
-async fn epay_order_notify_activates_buyout_idempotently() {
+async fn epay_order_notify_activates_service_idempotently_and_renews() {
   let (base, dir) = spawn(RegisterMode::True, Some(ADMIN_TOKEN)).await;
   let http = reqwest::Client::new();
   let (_, reg) = register(&http, &base, "payer1").await;
@@ -437,7 +439,7 @@ async fn epay_order_notify_activates_buyout_idempotently() {
       ("trade_no", "EPAY20261220001"),
       ("out_trade_no", out_trade_no.as_str()),
       ("type", "wxpay"),
-      ("name", "智能组织引擎买断版"),
+      ("name", "智能组织引擎 3 年服务"),
       ("money", money),
       ("trade_status", "TRADE_SUCCESS"),
     ]
@@ -479,7 +481,7 @@ async fn epay_order_notify_activates_buyout_idempotently() {
   assert_eq!(check["status"], json!("pending"));
   assert_eq!(check["plan"], json!("trial"));
 
-  // Correct notify (GET style) -> success + buyout activation.
+  // Correct notify (GET style) -> success + 3-year service activation.
   let resp = http
     .get(format!("{base}/v1/pay/notify"))
     .query(&notify_params("99.00", "testkey123"))
@@ -497,9 +499,13 @@ async fn epay_order_notify_activates_buyout_idempotently() {
     .await
     .unwrap();
   assert_eq!(check["status"], json!("paid"));
-  assert_eq!(check["plan"], json!("buyout"));
-  assert_eq!(check["entitlementStatus"], json!("buyout"));
+  assert_eq!(check["plan"], json!("paid"));
+  assert_eq!(check["effectivePlan"], json!("buyout"));
+  assert_eq!(check["entitlementStatus"], json!("paid"));
   let paid_at = check["paidAt"].as_i64().unwrap();
+  let paid_until = check["paidUntilMs"].as_i64().unwrap();
+  assert!(paid_until > paid_at + 2 * 365 * 86_400_000);
+  assert!(paid_until < paid_at + 4 * 365 * 86_400_000);
 
   // Repeat notify -> success again, paid_at unchanged (idempotent).
   let resp = http
@@ -519,6 +525,52 @@ async fn epay_order_notify_activates_buyout_idempotently() {
     .await
     .unwrap();
   assert_eq!(check2["paidAt"].as_i64().unwrap(), paid_at);
+  assert_eq!(check2["paidUntilMs"].as_i64().unwrap(), paid_until);
+
+  // Active paid users may renew; the new term stacks on paid_until.
+  let renew_resp = http
+    .post(format!("{base}/v1/pay/orders"))
+    .bearer_auth(&tok)
+    .json(&json!({ "method": "wxpay" }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(renew_resp.status().as_u16(), 200);
+  let renew_order: Value = renew_resp.json().await.unwrap();
+  let renew_id = renew_order["orderId"].as_str().unwrap().to_string();
+  let renew_no = renew_order["outTradeNo"].as_str().unwrap().to_string();
+  let mut renew_params: Vec<(String, String)> = [
+    ("pid", "1001"),
+    ("trade_no", "EPAY20261220002"),
+    ("out_trade_no", renew_no.as_str()),
+    ("type", "wxpay"),
+    ("name", "智能组织引擎 3 年服务"),
+    ("money", "99.00"),
+    ("trade_status", "TRADE_SUCCESS"),
+  ]
+  .iter()
+  .map(|(k, v)| (k.to_string(), v.to_string()))
+  .collect();
+  let renew_sign = epay_sign(&renew_params, "testkey123");
+  renew_params.push(("sign".to_string(), renew_sign));
+  renew_params.push(("sign_type".to_string(), "MD5".to_string()));
+  let resp = http
+    .post(format!("{base}/v1/pay/notify"))
+    .form(&renew_params)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.text().await.unwrap(), "success");
+  let renewed: Value = http
+    .get(format!("{base}/v1/pay/orders/{renew_id}"))
+    .bearer_auth(&tok)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert!(renewed["paidUntilMs"].as_i64().unwrap() > paid_until + 2 * 365 * 86_400_000);
 
   // Admin order list + manual mark-paid idempotency.
   let orders: Value = http
@@ -530,7 +582,7 @@ async fn epay_order_notify_activates_buyout_idempotently() {
     .json()
     .await
     .unwrap();
-  assert_eq!(orders["total"], json!(1));
+  assert_eq!(orders["total"], json!(2));
   let mark = http
     .post(format!("{base}/v1/admin/orders/{order_id}/mark-paid"))
     .bearer_auth(ADMIN_TOKEN)
@@ -954,4 +1006,94 @@ async fn app_version_defaults_and_admin_update() {
     .unwrap();
   assert_eq!(v3["latestVersion"], json!(""));
   assert_eq!(v3["forceUpdate"], json!(false));
+}
+
+
+#[tokio::test]
+async fn expired_service_data_deleted_after_grace() {
+  let (base, dir) = spawn(RegisterMode::True, Some(ADMIN_TOKEN)).await;
+  let http = reqwest::Client::new();
+  let (_, reg) = register(&http, &base, "grace1").await;
+  let tok = reg["accessToken"].as_str().unwrap().to_string();
+  let user_id = reg["userId"].as_str().unwrap().to_string();
+  let snap = http
+    .put(format!("{base}/v1/snapshot"))
+    .bearer_auth(&tok)
+    .json(&json!({ "payload": "ciphertext", "expectedRevision": 0 }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(snap.status().as_u16(), 200);
+  let grant = http
+    .post(format!("{base}/v1/admin/users/{user_id}/grant-buyout"))
+    .bearer_auth(ADMIN_TOKEN)
+    .json(&json!({}))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(grant.status().as_u16(), 200);
+
+  // Simulate service expiry 31 days ago (past the 30-day grace),
+  // with a linked order and a blob row + file.
+  let blob_dir = dir.join("blobs").join(&user_id);
+  std::fs::create_dir_all(&blob_dir).unwrap();
+  std::fs::write(blob_dir.join("abc123"), b"cipher").unwrap();
+  {
+    let conn = rusqlite::Connection::open(dir.join("sync.db")).unwrap();
+    let now = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_millis() as i64;
+    conn
+      .execute(
+        "UPDATE users SET paid_until_ms = ?1, trial_expires_at_ms = ?1 WHERE id = ?2",
+        rusqlite::params![now - 31 * 86_400_000, user_id],
+      )
+      .unwrap();
+    conn
+      .execute(
+        "INSERT INTO orders (id, out_trade_no, user_id, amount_cents, method, epay_type, status, notify_raw, created_at_ms, paid_at_ms) VALUES ('o1','SO1',?1,9900,'wxpay','wxpay','paid','raw',?2,?2)",
+        rusqlite::params![user_id, now - 40 * 86_400_000],
+      )
+      .unwrap();
+    conn
+      .execute(
+        "INSERT INTO blobs (user_id, sha256, size_bytes, created_at_ms) VALUES (?1,'abc123',6,?2)",
+        rusqlite::params![user_id, now],
+      )
+      .unwrap();
+  }
+
+  // Restarting (new router) runs the retention sweep immediately.
+  let (_base2, _dir2) = spawn_in(dir.clone(), RegisterMode::True, Some(ADMIN_TOKEN)).await;
+  let mut cleaned = false;
+  for _ in 0..50 {
+    let conn = rusqlite::Connection::open(dir.join("sync.db")).unwrap();
+    let snapshots: i64 = conn
+      .query_row("SELECT COUNT(*) FROM snapshots WHERE user_id = ?1", [&user_id], |r| r.get(0))
+      .unwrap();
+    if snapshots == 0 {
+      cleaned = true;
+      let blobs: i64 = conn
+        .query_row("SELECT COUNT(*) FROM blobs WHERE user_id = ?1", [&user_id], |r| r.get(0))
+        .unwrap();
+      assert_eq!(blobs, 0);
+      let (order_user, notify_raw): (Option<String>, Option<String>) = conn
+        .query_row("SELECT user_id, notify_raw FROM orders WHERE id = 'o1'", [], |r| {
+          Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+      assert_eq!(order_user, None);
+      assert_eq!(notify_raw, None);
+      let users: i64 = conn
+        .query_row("SELECT COUNT(*) FROM users WHERE id = ?1", [&user_id], |r| r.get(0))
+        .unwrap();
+      assert_eq!(users, 1, "account remains for renewal");
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+  }
+  assert!(cleaned, "sync ciphertext deleted after grace period");
+  assert!(!blob_dir.exists(), "blob files removed");
+  let _ = std::fs::remove_dir_all(&dir);
 }

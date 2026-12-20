@@ -133,6 +133,8 @@ pub struct AppState {
   /// DB-password admin auth, so PBKDF2 runs once per password change
   /// instead of on every admin API call.
   admin_auth_cache: Mutex<Option<(String, String)>>,
+  /// Brute-force guard: key -> (consecutive failures, locked_until_ms).
+  auth_failures: Mutex<HashMap<String, (u32, u64)>>,
 }
 
 impl AppState {
@@ -142,7 +144,7 @@ impl AppState {
     let blobs_dir = config.data_dir.join("blobs");
     std::fs::create_dir_all(&blobs_dir)
       .map_err(|e| format!("failed to create blobs dir: {e}"))?;
-    // The DB holds password/token hashes and the plaintext epay key in
+    // The DB holds password/token hashes and the (encrypted) epay key in
     // settings; keep the data tree owner-only on unix (best-effort).
     #[cfg(unix)]
     {
@@ -172,6 +174,7 @@ impl AppState {
           plan TEXT NOT NULL DEFAULT 'trial',
           trial_expires_at_ms INTEGER,
           paid_at_ms INTEGER,
+          paid_until_ms INTEGER,
           disabled INTEGER NOT NULL DEFAULT 0,
           privacy_consent_at INTEGER,
           privacy_consent_version TEXT
@@ -282,6 +285,7 @@ impl AppState {
         "ALTER TABLE users ADD COLUMN trial_expires_at_ms INTEGER",
       ),
       ("paid_at_ms", "ALTER TABLE users ADD COLUMN paid_at_ms INTEGER"),
+      ("paid_until_ms", "ALTER TABLE users ADD COLUMN paid_until_ms INTEGER"),
       (
         "disabled",
         "ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0",
@@ -363,6 +367,23 @@ impl AppState {
     }
     seed_default_settings(&conn)
       .map_err(|e| format!("failed to seed default settings: {e}"))?;
+    if config.allow_register != RegisterMode::FirstOnly {
+      // Existing paid (formerly buyout) accounts move to the 3-year
+      // service model from their latest paid order. Grandfathered /
+      // admin-granted buyout accounts without a paid order are untouched.
+      let years = get_setting(&conn, "service_years")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|y| (1..=50).contains(y))
+        .unwrap_or(3);
+      conn
+        .execute(
+          &format!(
+            "UPDATE users SET plan = 'paid',              paid_at_ms = (SELECT MAX(paid_at_ms) FROM orders WHERE orders.user_id = users.id AND orders.status = 'paid'),              paid_until_ms = CAST(strftime('%s', datetime((SELECT MAX(paid_at_ms) FROM orders WHERE orders.user_id = users.id AND orders.status = 'paid') / 1000, 'unixepoch', '+{years} years')) AS INTEGER) * 1000                + ((SELECT MAX(paid_at_ms) FROM orders WHERE orders.user_id = users.id AND orders.status = 'paid') % 1000)              WHERE plan = 'buyout' AND paid_until_ms IS NULL                AND EXISTS (SELECT 1 FROM orders WHERE orders.user_id = users.id AND orders.status = 'paid' AND orders.paid_at_ms IS NOT NULL)"
+          ),
+          [],
+        )
+        .map_err(|e| format!("failed to migrate paid users to service term: {e}"))?;
+    }
     #[cfg(unix)]
     {
       use std::os::unix::fs::PermissionsExt;
@@ -379,6 +400,7 @@ impl AppState {
       ws_clients: Mutex::new(HashMap::new()),
       next_conn_id: AtomicU64::new(1),
       admin_auth_cache: Mutex::new(None),
+      auth_failures: Mutex::new(HashMap::new()),
     }))
   }
 
@@ -440,7 +462,200 @@ impl AppState {
   }
 }
 
+
+// ----- brute-force guard (login / admin) -----
+fn client_ip(headers: &HeaderMap) -> String {
+  if let Some(v) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+    let v = v.trim();
+    if !v.is_empty() { return v.to_string(); }
+  }
+  if let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+    if let Some(first) = v.split(',').next() {
+      let first = first.trim();
+      if !first.is_empty() { return first.to_string(); }
+    }
+  }
+  "unknown".to_string()
+}
+
+/// Returns Some(response) when the key is currently locked out.
+fn auth_lockout_check(state: &AppState, key: &str) -> Option<Response> {
+  let now = now_ms();
+  if let Ok(map) = state.auth_failures.lock() {
+    if let Some((_, locked_until)) = map.get(key) {
+      if *locked_until > now {
+        let secs = (*locked_until - now).div_ceil(1000);
+        return Some(json_error(
+          StatusCode::TOO_MANY_REQUESTS,
+          "too_many_attempts",
+          &format!("尝试次数过多，请 {secs} 秒后再试"),
+        ));
+      }
+    }
+  }
+  None
+}
+
+/// Record a failed attempt; from the 5th consecutive failure the key is
+/// locked with exponential backoff (30s doubling, capped at 15 minutes).
+fn auth_record_failure(state: &AppState, key: &str) {
+  let now = now_ms();
+  if let Ok(mut map) = state.auth_failures.lock() {
+    // Opportunistic cleanup so the map cannot grow unbounded.
+    if map.len() > 4096 {
+      map.retain(|_, (_, locked_until)| *locked_until > now);
+    }
+    let entry = map.entry(key.to_string()).or_insert((0, 0));
+    entry.0 += 1;
+    if entry.0 >= 5 {
+      let shift = (entry.0 - 5).min(5);
+      let lock_ms = (30_000u64 << shift).min(15 * 60 * 1000);
+      entry.1 = now + lock_ms;
+    }
+  }
+}
+
+fn auth_record_success(state: &AppState, key: &str) {
+  if let Ok(mut map) = state.auth_failures.lock() {
+    map.remove(key);
+  }
+}
+
+// ----- settings secret encryption (AES-256-GCM) -----
+// SETTINGS_ENCRYPTION_KEY: base64 or hex encoded 32-byte key, injected via
+// environment so it lives outside the DB. Without it, values are stored as
+// before (personal instance compatibility); with it, epay_key is encrypted
+// at rest and legacy plaintext is migrated on first read.
+fn settings_encryption_key() -> Option<[u8; 32]> {
+  let raw = std::env::var("SETTINGS_ENCRYPTION_KEY").ok()?;
+  let raw = raw.trim();
+  if raw.is_empty() { return None; }
+  if let Ok(bytes) = BASE64_STANDARD.decode(raw) {
+    if bytes.len() == 32 {
+      let mut k = [0u8; 32];
+      k.copy_from_slice(&bytes);
+      return Some(k);
+    }
+  }
+  if raw.len() == 64 {
+    let mut k = [0u8; 32];
+    for i in 0..32 {
+      k[i] = u8::from_str_radix(&raw[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    return Some(k);
+  }
+  None
+}
+
+const ENC_PREFIX: &str = "enc:v1:";
+
+fn encrypt_setting_value(plain: &str) -> String {
+  if plain.is_empty() || plain.starts_with(ENC_PREFIX) {
+    return plain.to_string();
+  }
+  let Some(key) = settings_encryption_key() else {
+    return plain.to_string();
+  };
+  use aes_gcm::aead::{Aead, KeyInit};
+  let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).expect("32-byte key");
+  let mut nonce = [0u8; 12];
+  OsRng.fill_bytes(&mut nonce);
+  match cipher.encrypt(aes_gcm::Nonce::from_slice(&nonce), plain.as_bytes()) {
+    Ok(ct) => {
+      let mut buf = nonce.to_vec();
+      buf.extend_from_slice(&ct);
+      format!("{ENC_PREFIX}{}", BASE64_STANDARD.encode(buf))
+    }
+    Err(_) => plain.to_string(),
+  }
+}
+
+fn decrypt_setting_value(stored: &str) -> String {
+  let Some(b64) = stored.strip_prefix(ENC_PREFIX) else {
+    return stored.to_string();
+  };
+  let Some(key) = settings_encryption_key() else {
+    return String::new();
+  };
+  use aes_gcm::aead::{Aead, KeyInit};
+  let Ok(buf) = BASE64_STANDARD.decode(b64) else {
+    return String::new();
+  };
+  if buf.len() <= 12 { return String::new(); }
+  let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).expect("32-byte key");
+  match cipher.decrypt(aes_gcm::Nonce::from_slice(&buf[..12]), &buf[12..]) {
+    Ok(pt) => String::from_utf8(pt).unwrap_or_default(),
+    Err(_) => String::new(),
+  }
+}
+
+pub const DATA_GRACE_DAYS: i64 = 30;
+
+/// Delete sync ciphertext/blobs for paid accounts whose service expired
+/// more than DATA_GRACE_DAYS ago (and whose trial/grace extension has
+/// also ended). Account and devices remain so the user can renew and
+/// start fresh; orders are anonymized and retained for accounting.
+pub fn cleanup_expired_service_data(state: &AppState) -> usize {
+  if state.config.allow_register == RegisterMode::FirstOnly {
+    return 0;
+  }
+  let cutoff = now_ms() as i64 - DATA_GRACE_DAYS * 86_400_000;
+  let user_ids: Vec<String> = {
+    let Ok(mut conn) = state.db.lock() else { return 0 };
+    let ids: Vec<String> = {
+      let Ok(mut stmt) = conn.prepare(
+        "SELECT id FROM users WHERE plan = 'paid' AND paid_until_ms IS NOT NULL          AND paid_until_ms <= ?1          AND (trial_expires_at_ms IS NULL OR trial_expires_at_ms <= ?2)          AND (EXISTS (SELECT 1 FROM snapshots WHERE snapshots.user_id = users.id)            OR EXISTS (SELECT 1 FROM events WHERE events.user_id = users.id)            OR EXISTS (SELECT 1 FROM blobs WHERE blobs.user_id = users.id)            OR EXISTS (SELECT 1 FROM orders WHERE orders.user_id = users.id))",
+      ) else { return 0 };
+      let now = now_ms() as i64;
+      let Ok(rows) = stmt.query_map(params![cutoff, now], |r| r.get::<_, String>(0)) else {
+        return 0;
+      };
+      rows.flatten().collect()
+    };
+    if ids.is_empty() {
+      return 0;
+    }
+    let Ok(tx) = conn.transaction() else { return 0 };
+    for user_id in &ids {
+      let _ = tx.execute(
+        "UPDATE orders SET user_id = NULL, notify_raw = NULL WHERE user_id = ?1",
+        params![user_id],
+      );
+      let _ = tx.execute("DELETE FROM blobs WHERE user_id = ?1", params![user_id]);
+      let _ = tx.execute("DELETE FROM events WHERE user_id = ?1", params![user_id]);
+      let _ = tx.execute("DELETE FROM snapshots WHERE user_id = ?1", params![user_id]);
+    }
+    if tx.commit().is_err() {
+      return 0;
+    }
+    ids
+  };
+  for user_id in &user_ids {
+    state.disconnect_user(user_id);
+    let safe_user = user_id
+      .chars()
+      .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+      .collect::<String>();
+    if !safe_user.is_empty() {
+      let _ = std::fs::remove_dir_all(state.blobs_dir.join(safe_user));
+    }
+  }
+  user_ids.len()
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
+  // Data-retention sweep: once at startup, then hourly. The grace
+  // period is the deletion reminder window (client/landing/privacy
+  // copy states the deletion date in advance).
+  {
+    let sweep_state = state.clone();
+    tokio::spawn(async move {
+      loop {
+        let _ = cleanup_expired_service_data(&sweep_state);
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+      }
+    });
+  }
   let max_body = state.config.max_blob_bytes.max(state.config.max_snapshot_bytes) + 1024 * 1024;
   let cors = CorsLayer::new()
     .allow_origin(Any)
@@ -662,11 +877,11 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Opti
   let conn = state.db.lock().map_err(|_| {
     json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务内部繁忙")
   })?;
-  let row: Option<(String, String, String, String, Option<i64>, Option<i64>, i64, i64)> = conn
+  let row: Option<(String, String, String, String, Option<i64>, Option<i64>, Option<i64>, i64, i64)> = conn
     .query_row(
       r#"
       SELECT d.id, d.user_id, u.username, u.plan, u.trial_expires_at_ms,
-             u.paid_at_ms, u.disabled,
+             u.paid_at_ms, u.paid_until_ms, u.disabled,
              (u.id = (SELECT id FROM users ORDER BY created_at_ms ASC, id ASC LIMIT 1))
       FROM devices d
       JOIN users u ON u.id = d.user_id
@@ -683,12 +898,13 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Opti
           r.get(5)?,
           r.get(6)?,
           r.get(7)?,
+          r.get(8)?,
         ))
       },
     )
     .optional()
     .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "数据库读取失败"))?;
-  let Some((device_id, user_id, username, plan, trial_expires_at_ms, paid_at_ms, disabled, is_first)) =
+  let Some((device_id, user_id, username, plan, trial_expires_at_ms, paid_at_ms, paid_until_ms, disabled, is_first)) =
     row
   else {
     return Err(json_error(
@@ -701,6 +917,7 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Opti
     plan,
     trial_expires_at_ms,
     paid_at_ms,
+    paid_until_ms,
     disabled: disabled != 0,
     exempt: state.config.allow_register == RegisterMode::FirstOnly && is_first != 0,
   };
@@ -836,6 +1053,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
       let commerce = json!({
         "trialDays": settings.trial_days,
         "priceCents": settings.price_cents,
+        "originalPriceCents": settings.original_price_cents,
+        "serviceYears": settings.service_years,
         "payReady": settings.epay_configured(),
         "adminEnabled": state.config.admin_token.is_some() || admin_password_hash(&conn).is_some(),
       });
@@ -981,6 +1200,7 @@ async fn register_handler(
     plan: plan.to_string(),
     trial_expires_at_ms,
     paid_at_ms,
+    paid_until_ms: None,
     disabled: false,
     exempt,
   };
@@ -1007,20 +1227,25 @@ struct LoginReq {
 
 async fn login_handler(
   State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
   Json(req): Json<LoginReq>,
 ) -> Response {
   let username = match normalize_username(&req.username) {
     Ok(u) => u,
     Err(resp) => return resp,
   };
+  let lock_key = format!("login:{}:{}", client_ip(&headers), username);
+  if let Some(resp) = auth_lockout_check(&state, &lock_key) {
+    return resp;
+  }
   let conn = match state.db.lock() {
     Ok(c) => c,
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   };
-  let row: Option<(String, String, String, Option<i64>, Option<i64>, i64, i64)> = conn
+  let row: Option<(String, String, String, Option<i64>, Option<i64>, Option<i64>, i64, i64)> = conn
     .query_row(
       r#"
-      SELECT id, password_hash, plan, trial_expires_at_ms, paid_at_ms, disabled,
+      SELECT id, password_hash, plan, trial_expires_at_ms, paid_at_ms, paid_until_ms, disabled,
              (id = (SELECT id FROM users ORDER BY created_at_ms ASC, id ASC LIMIT 1))
       FROM users WHERE username = ?1
       "#,
@@ -1034,26 +1259,31 @@ async fn login_handler(
           r.get(4)?,
           r.get(5)?,
           r.get(6)?,
+          r.get(7)?,
         ))
       },
     )
     .optional()
     .ok()
     .flatten();
-  let Some((user_id, pwd_hash, plan, trial_expires_at_ms, paid_at_ms, disabled, is_first)) = row
+  let Some((user_id, pwd_hash, plan, trial_expires_at_ms, paid_at_ms, paid_until_ms, disabled, is_first)) = row
   else {
     // Burn the same PBKDF2 work as a real verify so response timing does
     // not reveal whether the username exists.
     let _ = verify_password(&req.password, DUMMY_PASSWORD_HASH);
+    auth_record_failure(&state, &lock_key);
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   };
   if !verify_password(&req.password, &pwd_hash) {
+    auth_record_failure(&state, &lock_key);
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   }
+  auth_record_success(&state, &lock_key);
   let entitlement = Entitlement {
     plan,
     trial_expires_at_ms,
     paid_at_ms,
+    paid_until_ms,
     disabled: disabled != 0,
     exempt: state.config.allow_register == RegisterMode::FirstOnly && is_first != 0,
   };
@@ -1083,12 +1313,12 @@ async fn login_handler(
   if entitlement.trial_expired() {
     // Restricted state: token is still issued (in this body) so the client
     // can call profile / pay endpoints, but sync endpoints reject with the
-    // same trial_expired error until buyout is activated.
+    // same trial_expired error until service is activated.
     if let Some(obj) = body.as_object_mut() {
       obj.insert("error".to_string(), json!("trial_expired"));
       obj.insert(
         "message".to_string(),
-        json!("试用已到期，买断后可继续同步；当前仅可查看账号与完成支付"),
+        json!("试用已到期，开通 3 年服务后可继续同步；当前仅可查看账号与完成支付"),
       );
     }
     return (StatusCode::FORBIDDEN, Json(body)).into_response();
@@ -2018,7 +2248,7 @@ async fn get_blob_handler(
 }
 
 // ---------------------------------------------------------------------------
-// Commerce: trial / buyout entitlement, settings, epay, admin panel.
+// Commerce: trial / paid-service entitlement, settings, epay, admin panel.
 // Personal first_only instances are protected two ways: pre-commerce users
 // are grandfathered to buyout at migration time, and the first user of a
 // first_only server is dynamically exempt from entitlement checks.
@@ -2029,13 +2259,32 @@ struct Entitlement {
   plan: String,
   trial_expires_at_ms: Option<i64>,
   paid_at_ms: Option<i64>,
+  paid_until_ms: Option<i64>,
   disabled: bool,
   exempt: bool,
 }
 
 impl Entitlement {
-  fn effective_plan(&self) -> &str {
+  fn paid_active(&self) -> bool {
     if self.exempt || self.plan == "buyout" {
+      return true;
+    }
+    self.plan == "paid"
+      && self
+        .paid_until_ms
+        .map(|until| until > now_ms() as i64)
+        .unwrap_or(false)
+  }
+
+  fn service_expired(&self) -> bool {
+    self.plan == "paid" && !self.paid_active()
+  }
+
+  /// Compatibility: active paid service reports "buyout" so older
+  /// clients keep working; expired service reports "trial" so they
+  /// enter the restricted payment flow.
+  fn effective_plan(&self) -> &str {
+    if self.paid_active() {
       "buyout"
     } else {
       "trial"
@@ -2043,7 +2292,7 @@ impl Entitlement {
   }
 
   fn trial_expired(&self) -> bool {
-    if self.exempt || self.plan == "buyout" {
+    if self.paid_active() {
       return false;
     }
     match self.trial_expires_at_ms {
@@ -2055,6 +2304,10 @@ impl Entitlement {
   fn status(&self) -> &'static str {
     if self.disabled {
       "disabled"
+    } else if self.plan == "paid" && self.paid_active() {
+      "paid"
+    } else if self.service_expired() && self.trial_expired() {
+      "service_expired"
     } else if self.effective_plan() == "buyout" {
       "buyout"
     } else if self.trial_expired() {
@@ -2063,6 +2316,16 @@ impl Entitlement {
       "trial"
     }
   }
+}
+
+fn add_years_ms(conn: &Connection, base_ms: i64, years: i64) -> i64 {
+  conn
+    .query_row(
+      "SELECT CAST(strftime('%s', datetime(?1 / 1000, 'unixepoch', printf('+%d years', ?2))) AS INTEGER) * 1000 + (?1 % 1000)",
+      params![base_ms, years],
+      |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or_else(|_| base_ms + years * 365 * 86_400_000)
 }
 
 fn add_entitlement_fields(body: &mut Value, ent: &Entitlement) {
@@ -2077,6 +2340,13 @@ fn add_entitlement_fields(body: &mut Value, ent: &Entitlement) {
       json!(ent.trial_expires_at_ms),
     );
     obj.insert("paidAtMs".to_string(), json!(ent.paid_at_ms));
+    obj.insert("paidUntilMs".to_string(), json!(ent.paid_until_ms));
+    obj.insert("planExpiresAtMs".to_string(), json!(ent.paid_until_ms));
+    obj.insert(
+      "dataDeletionAtMs".to_string(),
+      json!(ent.paid_until_ms.map(|until| until + DATA_GRACE_DAYS * 86_400_000)),
+    );
+    obj.insert("dataGraceDays".to_string(), json!(DATA_GRACE_DAYS));
     obj.insert("disabled".to_string(), json!(ent.disabled));
     obj.insert("exempt".to_string(), json!(ent.exempt));
     obj.insert("restricted".to_string(), json!(ent.trial_expired()));
@@ -2103,10 +2373,15 @@ fn account_disabled_error(ent: &Entitlement) -> Response {
 /// Profile, avatar, logout and pay endpoints stay usable while restricted.
 fn require_entitlement(authed: &AuthedDevice) -> Result<(), Response> {
   if authed.entitlement.trial_expired() {
+    let message = if authed.entitlement.service_expired() {
+      "服务已到期，请续费后继续同步；当前仅可查看账号与完成支付"
+    } else {
+      "试用已到期，开通 3 年服务后可继续同步；当前仅可查看账号与完成支付"
+    };
     return Err(entitlement_error(
       StatusCode::FORBIDDEN,
       "trial_expired",
-      "试用已到期，买断后可继续同步；当前仅可查看账号与完成支付",
+      message,
       &authed.entitlement,
     ));
   }
@@ -2117,7 +2392,7 @@ fn load_entitlement(conn: &Connection, state: &AppState, user_id: &str) -> Optio
   conn
     .query_row(
       r#"
-      SELECT plan, trial_expires_at_ms, paid_at_ms, disabled,
+      SELECT plan, trial_expires_at_ms, paid_at_ms, paid_until_ms, disabled,
              (id = (SELECT id FROM users ORDER BY created_at_ms ASC, id ASC LIMIT 1))
       FROM users WHERE id = ?1
       "#,
@@ -2127,18 +2402,20 @@ fn load_entitlement(conn: &Connection, state: &AppState, user_id: &str) -> Optio
           r.get::<_, String>(0)?,
           r.get::<_, Option<i64>>(1)?,
           r.get::<_, Option<i64>>(2)?,
-          r.get::<_, i64>(3)?,
+          r.get::<_, Option<i64>>(3)?,
           r.get::<_, i64>(4)?,
+          r.get::<_, i64>(5)?,
         ))
       },
     )
     .optional()
     .ok()
     .flatten()
-    .map(|(plan, trial_expires_at_ms, paid_at_ms, disabled, is_first)| Entitlement {
+    .map(|(plan, trial_expires_at_ms, paid_at_ms, paid_until_ms, disabled, is_first)| Entitlement {
       plan,
       trial_expires_at_ms,
       paid_at_ms,
+      paid_until_ms,
       disabled: disabled != 0,
       exempt: state.config.allow_register == RegisterMode::FirstOnly && is_first != 0,
     })
@@ -2175,6 +2452,8 @@ fn seed_default_settings(conn: &Connection) -> Result<(), rusqlite::Error> {
   for (key, value) in [
     ("trial_days", "1".to_string()),
     ("price_cents", "9900".to_string()),
+    ("original_price_cents", "28000".to_string()),
+    ("service_years", "3".to_string()),
     ("epay_api_url", String::new()),
     ("epay_pid", String::new()),
     ("epay_key", String::new()),
@@ -2222,6 +2501,8 @@ fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), rusqlite
 struct CommerceSettings {
   trial_days: i64,
   price_cents: i64,
+  original_price_cents: i64,
+  service_years: i64,
   epay_api_url: String,
   epay_pid: String,
   epay_key: String,
@@ -2306,6 +2587,14 @@ fn load_settings(conn: &Connection) -> CommerceSettings {
     .and_then(|v| v.trim().parse::<i64>().ok())
     .filter(|c| *c > 0)
     .unwrap_or(9900);
+  let original_price_cents = get_setting(conn, "original_price_cents")
+    .and_then(|v| v.trim().parse::<i64>().ok())
+    .filter(|c| *c > 0)
+    .unwrap_or(28000);
+  let service_years = get_setting(conn, "service_years")
+    .and_then(|v| v.trim().parse::<i64>().ok())
+    .filter(|y| (1..=50).contains(y))
+    .unwrap_or(3);
   let pay_methods = get_setting(conn, "pay_methods")
     .and_then(|v| serde_json::from_str::<Value>(&v).ok())
     .filter(|v| v.is_object())
@@ -2313,9 +2602,22 @@ fn load_settings(conn: &Connection) -> CommerceSettings {
   CommerceSettings {
     trial_days,
     price_cents,
+    original_price_cents,
+    service_years,
     epay_api_url: get_setting(conn, "epay_api_url").unwrap_or_default(),
     epay_pid: get_setting(conn, "epay_pid").unwrap_or_default(),
-    epay_key: get_setting(conn, "epay_key").unwrap_or_default(),
+    epay_key: {
+      let stored = get_setting(conn, "epay_key").unwrap_or_default();
+      let plain = decrypt_setting_value(&stored);
+      // Migrate legacy plaintext to encrypted form when a key is set.
+      if !stored.is_empty() && !stored.starts_with(ENC_PREFIX) {
+        let enc = encrypt_setting_value(&stored);
+        if enc != stored {
+          let _ = set_setting(conn, "epay_key", &enc);
+        }
+      }
+      plain
+    },
     pay_methods,
     download_url: get_setting(conn, "download_url").unwrap_or_default(),
     download_url_android: get_setting(conn, "download_url_android").unwrap_or_default(),
@@ -2652,8 +2954,8 @@ fn order_json(order: &OrderRow) -> Value {
   })
 }
 
-/// Mark an order paid and activate buyout. Idempotent: returns Ok(true)
-/// only for the first activation; repeat calls keep the original paid_at.
+/// Mark an order paid and activate/renew paid service. Idempotent per
+/// order: repeat calls do not extend the term again.
 fn activate_order(
   conn: &mut Connection,
   order_id: &str,
@@ -2684,9 +2986,21 @@ fn activate_order(
   // user_id is None for anonymized orders (account deleted): record the
   // payment on the order only, there is no account left to activate.
   if let Some(user_id) = &user_id {
+    let settings = load_settings(&tx);
+    let current_until: Option<i64> = tx
+      .query_row(
+        "SELECT paid_until_ms FROM users WHERE id = ?1",
+        params![user_id],
+        |r| r.get(0),
+      )
+      .optional()
+      .map_err(|e| e.to_string())?
+      .flatten();
+    let base = current_until.unwrap_or(ts).max(ts);
+    let paid_until = add_years_ms(&tx, base, settings.service_years);
     tx.execute(
-      "UPDATE users SET plan = 'buyout', paid_at_ms = COALESCE(paid_at_ms, ?1) WHERE id = ?2",
-      params![ts, user_id],
+      "UPDATE users SET plan = 'paid', paid_at_ms = ?1, paid_until_ms = ?2 WHERE id = ?3",
+      params![ts, paid_until, user_id],
     )
     .map_err(|e| e.to_string())?;
     // Other still-pending orders are superseded by this activation. A late
@@ -2714,6 +3028,9 @@ async fn pay_config_handler(State(state): State<Arc<AppState>>) -> Response {
   let enabled_methods: Vec<&str> = settings.available_methods();
   Json(json!({
     "priceCents": settings.price_cents,
+    "originalPriceCents": settings.original_price_cents,
+    "serviceYears": settings.service_years,
+    "dataGraceDays": DATA_GRACE_DAYS,
     "money": format_money(settings.price_cents),
     "priceYuan": format_money(settings.price_cents),
     "currency": "CNY",
@@ -2792,12 +3109,13 @@ async fn create_order_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
-  // Restricted (trial-expired) users may pay; buyout users may not re-pay.
-  if authed.entitlement.effective_plan() == "buyout" {
+  // Trial, expired and active paid users may pay (renewal stacks).
+  // Only exempt personal-instance accounts have nothing to buy.
+  if authed.entitlement.exempt {
     return entitlement_error(
       StatusCode::CONFLICT,
       "already_buyout",
-      "账号已是买断版，无需重复支付",
+      "该账号为豁免账号，无需支付",
       &authed.entitlement,
     );
   }
@@ -2865,7 +3183,10 @@ async fn create_order_handler(
     ("out_trade_no".to_string(), out_trade_no.clone()),
     ("notify_url".to_string(), format!("{base}/v1/pay/notify")),
     ("return_url".to_string(), format!("{base}/v1/pay/return")),
-    ("name".to_string(), "智能组织引擎买断版".to_string()),
+    (
+      "name".to_string(),
+      format!("智能组织引擎 {} 年服务", settings.service_years),
+    ),
     ("money".to_string(), money.clone()),
   ];
   let sign = epay_sign(&params, settings.epay_key.trim());
@@ -3075,7 +3396,7 @@ async fn pay_return_handler(
      <title>支付完成</title></head>\
      <body style=\"font-family:system-ui;background:#0b0e14;color:#e6e9f0;display:grid;place-items:center;min-height:100vh;margin:0\">\
      <div style=\"text-align:center;padding:24px\"><h1 style=\"font-size:20px\">支付流程已完成</h1>\
-     <p style=\"color:#9aa3b2\">请返回智能组织引擎查看买断状态，如未生效请稍等片刻后刷新。</p>\
+     <p style=\"color:#9aa3b2\">请返回智能组织引擎查看服务状态，如未生效请稍等片刻后刷新。</p>\
      <p style=\"color:#9aa3b2\">Payment complete. Return to Smart Organization Engine to check your lifetime status; if it has not taken effect yet, wait a moment and refresh.</p></div>\
      </body></html>",
   )
@@ -3145,6 +3466,10 @@ fn admin_enabled(state: &AppState) -> bool {
 }
 
 fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+  let lock_key = format!("admin:{}", client_ip(headers));
+  if let Some(resp) = auth_lockout_check(state, &lock_key) {
+    return Err(resp);
+  }
   // A password set in the panel (stored as a PBKDF2 hash in settings)
   // takes precedence: once set, the ADMIN_TOKEN env value no longer
   // authenticates. Before that, ADMIN_TOKEN is the initial credential.
@@ -3200,8 +3525,15 @@ fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> 
     _ => false,
   };
   if authorized {
+    auth_record_success(state, &lock_key);
     Ok(())
   } else {
+    // Only count attempts that actually presented a credential, so
+    // unauthenticated probes of the panel do not lock the real admin out
+    // when sharing an IP.
+    if provided.is_some() {
+      auth_record_failure(state, &lock_key);
+    }
     Err(json_error(
       StatusCode::UNAUTHORIZED,
       "admin_unauthorized",
@@ -3272,6 +3604,8 @@ fn admin_settings_json(settings: &CommerceSettings) -> Value {
   json!({
     "trialDays": settings.trial_days,
     "priceCents": settings.price_cents,
+    "originalPriceCents": settings.original_price_cents,
+    "serviceYears": settings.service_years,
     "money": format_money(settings.price_cents),
     "epayApiUrl": settings.epay_api_url,
     "epayPid": settings.epay_pid,
@@ -3377,7 +3711,21 @@ async fn admin_put_settings_handler(
   if body.get("priceCents").is_some() || body.get("price_cents").is_some() {
     match body_i64(&body, &["priceCents", "price_cents"]) {
       Some(cents) if (1..=100_000_000).contains(&cents) => price_cents = Some(cents),
-      _ => return json_error(StatusCode::BAD_REQUEST, "invalid_price", "买断价格无效"),
+      _ => return json_error(StatusCode::BAD_REQUEST, "invalid_price", "特惠价格无效"),
+    }
+  }
+  let mut original_price_cents: Option<i64> = None;
+  if body.get("originalPriceCents").is_some() || body.get("original_price_cents").is_some() {
+    match body_i64(&body, &["originalPriceCents", "original_price_cents"]) {
+      Some(cents) if (1..=100_000_000).contains(&cents) => original_price_cents = Some(cents),
+      _ => return json_error(StatusCode::BAD_REQUEST, "invalid_original_price", "原价无效"),
+    }
+  }
+  let mut service_years: Option<i64> = None;
+  if body.get("serviceYears").is_some() || body.get("service_years").is_some() {
+    match body_i64(&body, &["serviceYears", "service_years"]) {
+      Some(years) if (1..=50).contains(&years) => service_years = Some(years),
+      _ => return json_error(StatusCode::BAD_REQUEST, "invalid_service_years", "服务年限需在 1~50 之间"),
     }
   }
   let mut epay_api_url: Option<String> = None;
@@ -3584,6 +3932,12 @@ async fn admin_put_settings_handler(
   if let Some(cents) = price_cents {
     let _ = set_setting(&conn, "price_cents", &cents.to_string());
   }
+  if let Some(cents) = original_price_cents {
+    let _ = set_setting(&conn, "original_price_cents", &cents.to_string());
+  }
+  if let Some(years) = service_years {
+    let _ = set_setting(&conn, "service_years", &years.to_string());
+  }
   if let Some(url) = epay_api_url {
     let _ = set_setting(&conn, "epay_api_url", &url);
   }
@@ -3591,7 +3945,7 @@ async fn admin_put_settings_handler(
     let _ = set_setting(&conn, "epay_pid", &pid);
   }
   if let Some(key) = epay_key {
-    let _ = set_setting(&conn, "epay_key", &key);
+    let _ = set_setting(&conn, "epay_key", &encrypt_setting_value(&key));
   }
   if let Some(url) = download_url {
     let _ = set_setting(&conn, "download_url", &url);
@@ -3786,10 +4140,14 @@ async fn admin_grant_buyout_handler(
   headers: HeaderMap,
   Path(id): Path<String>,
 ) -> Response {
-  admin_update_user(&state, &headers, id.trim(), |conn, _| {
+  admin_update_user(&state, &headers, id.trim(), |conn, ent| {
+    let settings = load_settings(conn);
+    let now = now_ms() as i64;
+    let base = ent.paid_until_ms.unwrap_or(now).max(now);
+    let paid_until = add_years_ms(conn, base, settings.service_years);
     let _ = conn.execute(
-      "UPDATE users SET plan = 'buyout', paid_at_ms = COALESCE(paid_at_ms, ?1) WHERE id = ?2",
-      params![now_ms() as i64, id.trim()],
+      "UPDATE users SET plan = 'paid', paid_at_ms = ?1, paid_until_ms = ?2 WHERE id = ?3",
+      params![now, paid_until, id.trim()],
     );
     Ok(())
   })
@@ -3814,18 +4172,18 @@ async fn admin_extend_trial_handler(
     return json_error(StatusCode::BAD_REQUEST, "invalid_days", "延长天数需在 -3650~3650 之间且不为 0");
   }
   let resp = admin_update_user(&state, &headers, id.trim(), |conn, ent| {
-    if ent.effective_plan() == "buyout" && !ent.exempt {
+    if ent.paid_active() && !ent.exempt {
       return Err(json_error(
         StatusCode::CONFLICT,
-        "already_buyout",
-        "该用户已是买断版，无需延长试用",
+        "already_paid",
+        "该用户服务有效期内，无需延长试用",
       ));
     }
     let now = now_ms() as i64;
     let base = ent.trial_expires_at_ms.unwrap_or(now).max(now);
     let next = base + req.days * 86_400_000;
     let _ = conn.execute(
-      "UPDATE users SET plan = 'trial', trial_expires_at_ms = ?1 WHERE id = ?2",
+      "UPDATE users SET trial_expires_at_ms = ?1 WHERE id = ?2",
       params![next, id.trim()],
     );
     Ok(())
@@ -3845,7 +4203,7 @@ async fn admin_revoke_user_handler(
   // the returned user object carries exempt=true so the admin can see it.
   let resp = admin_update_user(&state, &headers, id.trim(), |conn, _| {
     let _ = conn.execute(
-      "UPDATE users SET plan = 'trial', trial_expires_at_ms = ?1, paid_at_ms = NULL WHERE id = ?2",
+      "UPDATE users SET plan = 'trial', trial_expires_at_ms = ?1, paid_at_ms = NULL, paid_until_ms = NULL WHERE id = ?2",
       params![now_ms() as i64, id.trim()],
     );
     Ok(())
@@ -4234,8 +4592,8 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   th,td{text-align:left;padding:8px 6px;border-bottom:1px solid #1e2533;vertical-align:top}
   th{color:#9aa3b2;font-weight:500}
   .tag{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;background:#1c2434;color:#c7cedb}
-  .tag.buyout{background:#14351f;color:#7ee2a0}.tag.trial{background:#17304f;color:#8ec1ff}
-  .tag.trial_expired,.tag.disabled{background:#4a1f28;color:#ffb3bc}.tag.paid{background:#14351f;color:#7ee2a0}
+  .tag.buyout,.tag.paid{background:#14351f;color:#7ee2a0}.tag.trial{background:#17304f;color:#8ec1ff}
+  .tag.trial_expired,.tag.service_expired,.tag.disabled{background:#4a1f28;color:#ffb3bc}.tag.paid{background:#14351f;color:#7ee2a0}
   .actions{display:flex;gap:6px;flex-wrap:wrap}
   .actions button{padding:5px 9px;font-size:12px}
   .hint{color:#7c8698;font-size:12px;margin-top:6px;line-height:1.6}
@@ -4278,7 +4636,9 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       <h2>商用设置</h2>
       <div class="row">
         <div><label>试用天数（新注册）</label><input type="number" id="trialDays" min="0" max="3650" step="1"></div>
-        <div><label>买断价格（元）</label><input type="number" id="priceYuan" min="0.01" step="0.01"></div>
+        <div><label>特惠价格（元）</label><input type="number" id="priceYuan" min="0.01" step="0.01"></div>
+        <div><label>原价（元）</label><input type="number" id="originalPriceYuan" min="0.01" step="0.01"></div>
+        <div><label>服务年限（年）</label><input type="number" id="serviceYears" min="1" max="50" step="1"></div>
       </div>
       <label>安卓版下载链接（download_url_android，APK 公开下载地址；留空时落地页安卓按钮显示「下载即将开放」）</label>
       <input type="url" id="downloadUrlAndroid" placeholder="https://.../smart-organization-engine-android.apk">
@@ -4324,7 +4684,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
     <section class="card tab-panel hidden" data-panel="users">
       <h2>用户管理</h2>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>用户名</th><th>权益</th><th>试用到期</th><th>买断时间</th><th>设备</th><th>注册</th><th>操作</th></tr></thead>
+        <thead><tr><th>用户名</th><th>权益</th><th>试用到期</th><th>服务到期</th><th>设备</th><th>注册</th><th>操作</th></tr></thead>
         <tbody id="usersBody"></tbody>
       </table></div>
     </section>
@@ -4371,7 +4731,7 @@ function show(){$("loginCard").classList.add("hidden");$("panel").classList.remo
 async function loadAll(){try{await Promise.all([loadSettings(),loadUsers(),loadOrders(),loadFeedback()]);msg("已刷新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false}))}catch(e){msg("加载失败："+e.message)}}
 async function loadSettings(){
   const s=await api("/v1/admin/settings");
-  $("trialDays").value=s.trialDays;$("priceYuan").value=(s.priceCents/100).toFixed(2);
+  $("trialDays").value=s.trialDays;$("priceYuan").value=(s.priceCents/100).toFixed(2);$("originalPriceYuan").value=((s.originalPriceCents||28000)/100).toFixed(2);$("serviceYears").value=s.serviceYears||3;
   $("epayApiUrl").value=s.epayApiUrl||"";$("epayPid").value=s.epayPid||"";
   $("downloadUrlAndroid").value=s.downloadUrlAndroid||s.downloadUrl||"";
   $("downloadUrlWindows").value=s.downloadUrlWindows||s.downloadUrl||"";
@@ -4390,7 +4750,7 @@ async function loadSettings(){
 async function saveSettings(){
   const payMethods={};
   for(const [m] of METHODS)payMethods[m]={enabled:$("m_"+m+"_enabled").checked,type:$("m_"+m+"_type").value.trim()};
-  const body={trialDays:parseInt($("trialDays").value,10),priceCents:Math.round(parseFloat($("priceYuan").value)*100),
+  const body={trialDays:parseInt($("trialDays").value,10),priceCents:Math.round(parseFloat($("priceYuan").value)*100),originalPriceCents:Math.round(parseFloat($("originalPriceYuan").value)*100),serviceYears:parseInt($("serviceYears").value,10),
     epayApiUrl:$("epayApiUrl").value.trim(),epayPid:$("epayPid").value.trim(),
     downloadUrlAndroid:$("downloadUrlAndroid").value.trim(),
     downloadUrlWindows:$("downloadUrlWindows").value.trim(),
@@ -4414,16 +4774,16 @@ async function changeAdminPassword(){
     msg("管理员密码已修改，旧令牌/旧密码已失效");loadSettings();
   }catch(e){msg("修改失败："+e.message)}
 }
-const STATUS_LABEL={buyout:"买断",trial:"试用中",trial_expired:"试用到期",disabled:"已禁用"};
+const STATUS_LABEL={buyout:"豁免/旧权益",paid:"服务有效",service_expired:"服务到期",trial:"试用中",trial_expired:"试用到期",disabled:"已禁用"};
 async function loadUsers(){
   const d=await api("/v1/admin/users?limit=500");
   $("usersBody").innerHTML=(d.users||[]).map(u=>{
     const st=u.entitlementStatus||u.plan;
     return "<tr><td>"+esc(u.username)+(u.exempt?' <span class="tag">首用户豁免</span>':"")+"</td>"+
       '<td><span class="tag '+esc(st)+'">'+esc(STATUS_LABEL[st]||st)+"</span></td>"+
-      "<td>"+fmt(u.trialExpiresAtMs)+"</td><td>"+fmt(u.paidAtMs)+"</td><td>"+esc(u.deviceCount)+"</td><td>"+fmt(u.createdAtMs)+"</td>"+
+      "<td>"+fmt(u.trialExpiresAtMs)+"</td><td>"+fmt(u.paidUntilMs)+"</td><td>"+esc(u.deviceCount)+"</td><td>"+fmt(u.createdAtMs)+"</td>"+
       '<td><div class="actions">'+
-      '<button class="ghost" onclick="userAction(\''+u.userId+'\',\'grant-buyout\')">开通买断</button>'+
+      '<button class="ghost" onclick="userAction(\''+u.userId+'\',\'grant-buyout\')">开通/续期服务</button>'+
       '<button class="ghost" onclick="extendTrial(\''+u.userId+'\')">延长试用</button>'+
       '<button class="ghost" onclick="userAction(\''+u.userId+'\',\'revoke\')">撤销权益</button>'+
       (u.disabled
@@ -4433,7 +4793,7 @@ async function loadUsers(){
   }).join("")||'<tr><td colspan="7">暂无用户</td></tr>';
 }
 async function userAction(id,action){
-  if(action==="revoke"&&!confirm("撤销该用户买断权益并置为试用到期？"))return;
+  if(action==="revoke"&&!confirm("撤销该用户服务权益并置为试用到期？"))return;
   if(action==="disable"&&!confirm("禁用该用户？其现有令牌将立即失效。"))return;
   try{await api("/v1/admin/users/"+id+"/"+action,{method:"POST",body:"{}"});msg("操作成功");loadUsers();}
   catch(e){msg("操作失败："+e.message)}
@@ -4455,7 +4815,7 @@ async function loadOrders(){
   ).join("")||'<tr><td colspan="7">暂无订单</td></tr>';
 }
 async function markPaid(id){
-  if(!confirm("确认手动补单并为该用户开通买断？"))return;
+  if(!confirm("确认手动补单并为该用户开通/续期服务？"))return;
   try{await api("/v1/admin/orders/"+id+"/mark-paid",{method:"POST",body:"{}"});msg("补单成功");loadAll();}
   catch(e){msg("补单失败："+e.message)}
 }
@@ -4490,6 +4850,39 @@ if(token){api("/v1/admin/settings").then(()=>{show();loadAll()}).catch(()=>{toke
 #[cfg(test)]
 mod commerce_unit_tests {
   use super::*;
+
+  #[test]
+  fn paid_service_expiry_and_trial_grace() {
+    let now = now_ms() as i64;
+    let active = Entitlement {
+      plan: "paid".to_string(),
+      trial_expires_at_ms: Some(now - 1),
+      paid_at_ms: Some(now - 86_400_000),
+      paid_until_ms: Some(now + 86_400_000),
+      disabled: false,
+      exempt: false,
+    };
+    assert!(active.paid_active());
+    assert!(!active.trial_expired());
+    assert_eq!(active.status(), "paid");
+    assert_eq!(active.effective_plan(), "buyout");
+
+    let expired = Entitlement {
+      paid_until_ms: Some(now - 1),
+      ..active.clone()
+    };
+    assert!(expired.service_expired());
+    assert!(expired.trial_expired());
+    assert_eq!(expired.status(), "service_expired");
+    assert_eq!(expired.effective_plan(), "trial");
+
+    let grace = Entitlement {
+      trial_expires_at_ms: Some(now + 86_400_000),
+      ..expired
+    };
+    assert!(!grace.trial_expired());
+    assert_eq!(grace.status(), "trial");
+  }
 
   #[test]
   fn md5_known_vectors() {
@@ -4587,5 +4980,17 @@ mod commerce_unit_tests {
     let params = parse_form_params("pid=1001&name=%E4%B8%AD%E6%96%87&empty=");
     assert_eq!(param_get(&params, "pid"), Some("1001"));
     assert_eq!(param_get(&params, "name"), Some("中文"));
+  }
+
+  #[test]
+  fn setting_encryption_passthrough_without_key() {
+    // No SETTINGS_ENCRYPTION_KEY in test env: plaintext passes through,
+    // encrypted-looking values decrypt to empty rather than leaking.
+    if std::env::var("SETTINGS_ENCRYPTION_KEY").is_err() {
+      assert_eq!(encrypt_setting_value("secret"), "secret");
+      assert_eq!(decrypt_setting_value("secret"), "secret");
+      assert_eq!(decrypt_setting_value("enc:v1:AAAA"), "");
+      assert_eq!(encrypt_setting_value(""), "");
+    }
   }
 }

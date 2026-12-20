@@ -755,6 +755,7 @@ export interface CloudAccountSnapshot {
   planExpiresAtMs: number;
   trialExpiresAtMs?: number;
   paidAtMs?: number;
+  paidUntilMs?: number;
   maxDevices: number;
   loggedInAtMs: number;
   isOfficial: boolean;
@@ -768,6 +769,7 @@ export interface CloudAccountDevicesResponse {
   planExpiresAtMs: number;
   trialExpiresAtMs?: number;
   paidAtMs?: number;
+  paidUntilMs?: number;
   maxDevices: number;
   devices: SelfHostedDeviceInfo[];
 }
@@ -779,6 +781,8 @@ export interface PayMethodInfo {
 
 export interface PayConfigInfo {
   priceCents: number;
+  originalPriceCents?: number;
+  serviceYears?: number;
   methods: PayMethodInfo[];
 }
 

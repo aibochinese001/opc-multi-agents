@@ -589,7 +589,7 @@ type ModalMode =
       maxDevices: number;
       error?: string;
       hint?: string;
-      // Commerce buyout payment view (inside the account modal).
+      // Commerce paid-service payment view (inside the account modal).
       payView?: boolean;
       payConfig?: PayConfigInfo | null;
       payConfigBusy?: boolean;
@@ -2149,7 +2149,7 @@ function formatAccountExpiryLabel(ms: number | null | undefined): string {
   }
 }
 
-// ---- Commerce trial / buyout ----
+// ---- Commerce trial / paid service ----
 type CommercePlan = "trial" | "buyout" | "other";
 
 function commercePlanOf(state: ManagerSnapshot): CommercePlan {
@@ -2157,7 +2157,7 @@ function commercePlanOf(state: ManagerSnapshot): CommercePlan {
   if (state.cloudAccount?.exempt) return "other";
   const plan = (state.cloudAccount?.plan || "").trim().toLowerCase();
   if (plan === "trial") return "trial";
-  if (plan === "buyout") return "buyout";
+  if (plan === "buyout" || plan === "paid") return "buyout";
   return "other";
 }
 
@@ -2166,10 +2166,19 @@ function trialRemainingMs(state: ManagerSnapshot): number {
   return exp > 0 ? exp - Date.now() : 0;
 }
 
+function paidUntilMs(state: ManagerSnapshot): number {
+  return state.cloudAccount?.paidUntilMs || state.cloudAccount?.planExpiresAtMs || 0;
+}
+
 function isTrialExpiredAccount(state: ManagerSnapshot): boolean {
+  if (!state.cloudAccount?.loggedIn) return false;
+  const plan = commercePlanOf(state);
+  if (plan === "buyout") {
+    const until = paidUntilMs(state);
+    return until > 0 && until <= Date.now();
+  }
   return (
-    Boolean(state.cloudAccount?.loggedIn) &&
-    commercePlanOf(state) === "trial" &&
+    plan === "trial" &&
     (state.cloudAccount?.trialExpiresAtMs || 0) > 0 &&
     trialRemainingMs(state) <= 0
   );
@@ -2180,13 +2189,37 @@ interface CommerceStatus {
   expired: boolean;
   urgent: boolean;
   label: string;
+  notice?: string;
 }
 
 function commerceStatusOf(state: ManagerSnapshot): CommerceStatus | null {
   if (!state.cloudAccount?.loggedIn) return null;
   const plan = commercePlanOf(state);
   if (plan === "buyout") {
-    return { plan, expired: false, urgent: false, label: t("已买断") };
+    const until = paidUntilMs(state);
+    const expired = until > 0 && until <= Date.now();
+    const urgent = expired || (until > 0 && until - Date.now() < 30 * 86_400_000);
+    const deletionAt = until > 0 ? until + 30 * 86_400_000 : 0;
+    return {
+      plan,
+      expired,
+      urgent,
+      label: expired
+        ? t("服务已到期")
+        : until > 0
+          ? t("服务至 {0}", formatAccountExpiryLabel(until))
+          : t("3 年服务"),
+      notice: expired
+        ? t(
+            "宽限期至 {0}，续费可恢复；逾期将删除服务器同步密文，请先导出备份",
+            formatAccountExpiryLabel(deletionAt)
+          )
+        : urgent && until > 0
+          ? t(
+              "服务即将到期；到期后 30 天宽限期内续费可恢复，逾期将删除服务器同步密文，可提前续费或导出备份"
+            )
+          : undefined,
+    };
   }
   if (plan === "trial") {
     // A trial without an expiry is a legacy/personal stored session,
@@ -2263,7 +2296,7 @@ function parseCommerceError(err: unknown): CommerceErrorInfo | null {
 function commerceErrorText(err: unknown): string {
   const info = parseCommerceError(err);
   if (info?.code === "trial_expired") {
-    return t("试用已到期，购买买断版后即可继续使用");
+    return t("试用或服务已到期，开通或续费 3 年服务后即可继续使用");
   }
   if (info?.code === "account_disabled") {
     return t("账号已被禁用，请联系管理员");
@@ -2309,9 +2342,9 @@ function renderAboutSectionHtml(): string {
     <div class="about-section">
       <div class="about-product">${tHtml("智能组织引擎")}${appVersionLabel ? ` <span class="about-version">v${escapeHtml(appVersionLabel)}</span>` : ""}</div>
       <div class="about-text">${tHtml("本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发，原项目采用 Apache License 2.0。")}</div>
-      <div class="about-text">${tHtml("改动说明：在原项目基础上增加了商用买断与试用、账号权益状态与支付等功能，并调整了部分界面文案。")}</div>
+      <div class="about-text">${tHtml("改动说明：在原项目基础上增加了商用付费服务与试用、账号权益状态与支付等功能，并调整了部分界面文案。")}</div>
       <div class="about-text">${tHtml("商标声明：各智能体平台的名称与图标归其各自权利人所有；本软件与这些平台无合作或授权关系，相关名称与图标仅作入口标识。")}</div>
-      <div class="about-text">${tHtml("数据导出：你可随时导出自己的数据。在「同步」→「加密备份文件」中可导出加密备份（.maam，包含账号、群聊与登录态），也可在同步设置中上传或拉取全量快照；注销账号前建议先导出备份。")}</div>
+      <div class="about-text">${tHtml("数据政策：账号配置、聊天记录与使用上下文均为客户端加密后上传的密文，服务器看不到原文；服务期内同步密文不定期清理。服务到期后 30 天宽限期内续费可恢复，逾期未续费将删除服务器同步密文与附件（订单匿名保留）。你可随时在「同步」→「加密备份文件」导出加密备份（.maam）自行保管。")}</div>
       <div class="about-text"><button class="legal-link-btn" data-legal-page="privacy" type="button" style="background:none;border:none;padding:0;color:var(--accent,#2563eb);cursor:pointer;font:inherit;text-decoration:underline;">${tHtml("《隐私政策》")}</button> <button class="legal-link-btn" data-legal-page="terms" type="button" style="background:none;border:none;padding:0;color:var(--accent,#2563eb);cursor:pointer;font:inherit;text-decoration:underline;">${tHtml("《用户协议》")}</button></div>
       <div class="about-title">Apache License 2.0</div>
       <pre class="license-text">${escapeHtml(licenseText)}</pre>
@@ -8553,12 +8586,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       ? `
         <div class="settings-account-row ${commerce.urgent ? "is-warn" : ""}">
           <span class="settings-account-label">${tHtml("账号状态")}：<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span></span>
-          ${
-            commerce.plan === "trial"
-              ? `<button id="settings-buy-btn" class="btn primary account-buy-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("立即买断")}</button>`
-              : ""
-          }
+          <button id="settings-buy-btn" class="btn primary account-buy-btn" type="button" ${saving ? "disabled" : ""}>${tHtml(commerce.plan === "buyout" ? "续费 3 年" : "立即开通")}</button>
+          <button id="settings-export-btn" class="btn account-buy-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("导出数据")}</button>
         </div>
+        ${commerce.notice ? `<div class="modal-hint">${escapeHtml(commerce.notice)}</div>` : ""}
       `
       : "";
 
@@ -9525,6 +9556,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     if (aModal.payView) {
       const cfg = aModal.payConfig;
       const priceLabel = formatPriceCents(cfg?.priceCents);
+      const originalPriceLabel = formatPriceCents(cfg?.originalPriceCents);
+      const serviceYears = cfg?.serviceYears && cfg.serviceYears > 0 ? cfg.serviceYears : 3;
       const methods = cfg?.methods ?? [];
       const methodIcon = (id: string): string => {
         if (id === "wxpay") return "/logos/pay-wxpay.png";
@@ -9549,15 +9582,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="account-modal-head">
               ${renderAppLogoSvg("account-modal-logo")}
               <div class="account-modal-head-meta">
-                <div class="modal-title">${tHtml("购买买断版")}</div>
-                <div class="modal-desc">${tHtml("一次买断，永久使用；支付成功后账号自动恢复")}</div>
+                <div class="modal-title">${tHtml("开通 {0} 年服务", serviceYears)}</div>
+                <div class="modal-desc">${tHtml("含持续更新与优化、云端同步与数据安全管理；支付成功后自动开通或续期")}</div>
               </div>
             </div>
             <div class="pay-price-row">
               <span class="pay-price">${priceLabel ? `¥${escapeHtml(priceLabel)}` : "—"}</span>
-              <span class="account-section-meta">${tHtml("买断价（一次性）")}</span>
+              <span class="account-section-meta">${tHtml("{0} 年特惠价", serviceYears)}${originalPriceLabel ? ` · <s>${tHtml("原价 ¥{0}", originalPriceLabel)}</s>` : ""}</span>
             </div>
             <div class="modal-hint">${tHtml("感谢您的支持，我们将持续完善软件和维护服务器。")}</div>
+            <div class="modal-hint">${tHtml("账号配置、聊天记录与使用上下文均为客户端加密后上传的密文，服务器看不到原文；服务期内不定期清理同步密文，到期后 30 天宽限期内续费可恢复，逾期将删除服务器同步密文。你可随时导出加密备份。")}</div>
             ${
               aModal.payConfigBusy
                 ? `<div class="modal-hint">${tHtml("正在加载支付方式…")}</div>`
@@ -9582,7 +9616,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 : aModal.payStatus === "timeout"
                   ? `<div class="update-error-box" role="alert">${tHtml("尚未确认到支付结果，如已付款请点击「刷新支付状态」")}</div>`
                   : aModal.payStatus === "paid"
-                    ? `<div class="update-hint-box">${tHtml("支付成功，已买断")}</div>`
+                    ? `<div class="update-hint-box">${tHtml("支付成功，服务已开通或续期")}</div>`
                     : ""
             }
             ${aModal.payError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.payError))}</div>` : ""}
@@ -9701,13 +9735,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   const commerce = commerceStatusOf(state);
                   if (!commerce) return "";
                   const badge = `<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span>`;
-                  if (commerce.plan === "buyout") return badge;
                   const knownPrice = formatPriceCents(aModal.payConfig?.priceCents);
                   const btnLabel =
-                    commerce.expired || !knownPrice
-                      ? tHtml("立即买断")
-                      : tHtml("{0}元买断", knownPrice);
-                  return `${badge}<button id="account-buy-btn" class="btn primary account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${btnLabel}</button>`;
+                    commerce.plan === "buyout"
+                      ? tHtml("续费 3 年")
+                      : commerce.expired || !knownPrice
+                        ? tHtml("立即开通")
+                        : tHtml("¥{0} 开通 3 年", knownPrice);
+                  return `${badge}<button id="account-buy-btn" class="btn primary account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${btnLabel}</button><button id="account-export-btn" class="btn account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("导出数据")}</button>${commerce.notice ? `<div class="modal-hint">${escapeHtml(commerce.notice)}</div>` : ""}`;
                 })()}
               </div>
               <div class="account-banner-sub">
@@ -14708,7 +14743,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cur.payOrderId = "";
       cur.payUrl = "";
       cur.payError = undefined;
-      cur.hint = t("支付成功，已买断");
+      cur.hint = t("支付成功，服务已开通或续期");
       cur.error = undefined;
       render();
       try {
@@ -14873,7 +14908,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   };
 
-  const openSyncModal = async () => {
+  const openSyncModal = async (initialTab?: "lan" | "webdav" | "file") => {
     if (modal.kind !== "none") return;
     let savedRelay = "";
     try {
@@ -14894,7 +14929,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     );
     await setModal({
       kind: "sync",
-      tab: preferCloudTab ? "webdav" : "lan",
+      tab: initialTab ?? (preferCloudTab ? "webdav" : "lan"),
       includeProxy: false,
       includeFullConfig: savedIncludeFullConfig,
       selectedAccountKeys: state.accounts.map((a) => `${a.providerId}:${a.uuid}`),
@@ -17711,6 +17746,12 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     await openAccountModal({ payView: true });
   });
 
+  document.querySelector("#settings-export-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings") return;
+    await setModal({ kind: "none" });
+    await openSyncModal("file");
+  });
+
   document.querySelector("#settings-delete-account-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "settings" || modal.saving) return;
     await setModal({ kind: "none" });
@@ -17868,7 +17909,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           cur.busy = false;
           if (snapshot && isTrialExpiredAccount(snapshot)) {
             cur.hint = undefined;
-            cur.error = t("试用已到期，购买买断版后即可继续使用");
+            cur.error = t("试用或服务已到期，开通或续费 3 年服务后即可继续使用");
             enterPayView(cur);
             return;
           }
@@ -18070,6 +18111,12 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       const cur = modal;
       if (cur.kind !== "account") return;
       enterPayView(cur);
+    });
+
+    document.querySelector("#account-export-btn")?.addEventListener("click", async () => {
+      if (modal.kind !== "account") return;
+      await setModal({ kind: "none" });
+      await openSyncModal("file");
     });
 
     document.querySelectorAll<HTMLButtonElement>("[data-pay-method]").forEach((btn) => {

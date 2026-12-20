@@ -1802,9 +1802,12 @@ pub struct CloudAccountSession {
   /// Commerce trial expiry (plan == "trial"); 0 when not applicable.
   #[serde(default)]
   pub trial_expires_at_ms: u64,
-  /// Commerce buyout payment time (plan == "buyout"); 0 when unpaid.
+  /// Latest commerce payment time; 0 when unpaid.
   #[serde(default)]
   pub paid_at_ms: u64,
+  /// Paid-service expiry; 0 when unpaid/exempt.
+  #[serde(default)]
+  pub paid_until_ms: u64,
   #[serde(default)]
   pub max_devices: u32,
   #[serde(default)]
@@ -1831,6 +1834,8 @@ pub struct CloudAccountSnapshot {
   pub trial_expires_at_ms: u64,
   #[serde(default)]
   pub paid_at_ms: u64,
+  #[serde(default)]
+  pub paid_until_ms: u64,
   pub max_devices: u32,
   pub logged_in_at_ms: u64,
   pub is_official: bool,
@@ -1867,6 +1872,7 @@ impl CloudAccountSession {
       plan_expires_at_ms: if logged_in { self.plan_expires_at_ms } else { 0 },
       trial_expires_at_ms: if logged_in { self.trial_expires_at_ms } else { 0 },
       paid_at_ms: if logged_in { self.paid_at_ms } else { 0 },
+      paid_until_ms: if logged_in { self.paid_until_ms } else { 0 },
       max_devices: if logged_in { self.max_devices } else { 0 },
       logged_in_at_ms: if logged_in { self.logged_in_at_ms } else { 0 },
       is_official,

@@ -39,35 +39,35 @@
 
   <h2>一、我们收集什么</h2>
   <ul>
-    <li><strong>账号信息</strong>：注册用户名、密码的加盐哈希（我们不保存明文密码，也无法还原）、注册时间、试用/买断状态，以及你同意本政策的版本与时间；如你主动上传头像，还包括头像图片。</li>
+    <li><strong>账号信息</strong>：注册用户名、密码的加盐哈希（我们不保存明文密码，也无法还原）、注册时间、试用/服务状态，以及你同意本政策的版本与时间；如你主动上传头像，还包括头像图片。</li>
     <li><strong>设备信息</strong>：登录设备名称、平台（如安卓/Windows/Mac）、设备令牌的哈希、设备创建与最近活跃时间，用于多设备同步与登录管理。</li>
     <li><strong>同步内容</strong>：为在你的设备之间同步工作台而上传的快照、增量事件与附件数据（见第二节，均为加密形式）。</li>
-    <li><strong>订单信息</strong>：买断订单的金额、支付方式、订单状态、支付渠道交易号与下单/支付时间。我们不收集、不保存你的银行卡号、支付密码等支付凭据，支付由第三方支付渠道完成。</li>
+    <li><strong>订单信息</strong>：服务订单的金额、支付方式、订单状态、支付渠道交易号与下单/支付时间。我们不收集、不保存你的银行卡号、支付密码等支付凭据，支付由第三方支付渠道完成。</li>
     <li><strong>意见反馈</strong>：你主动提交的反馈内容，以及你自愿填写的联系方式、客户端版本号。</li>
   </ul>
   <p>我们不收集通讯录、定位、相册等与服务无关的信息，不投放广告，不向第三方出售或共享你的个人信息。</p>
 
   <h2>二、同步内容加密</h2>
-  <p>工作台同步数据（包括各智能体账号的登录态、分组与设置、群聊/单聊消息与笔记等）在客户端加密后才上传，服务器仅保存密文快照、密文事件与加密附件，<strong>服务器无法解密、无法读取明文内容</strong>。各智能体平台自身的对话记录由各平台自己的服务保存，不经过我们的服务器明文处理。</p>
+  <p>你的账号配置、聊天记录与使用上下文（包括各智能体账号的登录态、分组与设置、群聊/单聊消息与笔记等）均在客户端加密后以密文上传，服务器仅保存密文快照、密文事件与加密附件，<strong>服务器看不到原文，无法解密、无法读取明文内容</strong>。各智能体平台自身的对话记录由各平台自己的服务保存，不经过我们的服务器明文处理。</p>
 
   <h2>三、数据用途</h2>
   <ul>
     <li>提供账号登录、多设备同步与登录保活；</li>
-    <li>处理试用、买断付费与订单核对；</li>
+    <li>处理试用、服务付费/续费与订单核对；</li>
     <li>处理你的意见反馈与故障排查；</li>
     <li>保障服务安全（如识别异常登录、限流防滥用）。</li>
   </ul>
 
   <h2>四、存储与期限</h2>
   <ul>
-    <li>账号、设备与同步数据：在账号存续期间保存；试用到期后数据仍保留，付费买断后即可恢复使用。</li>
+    <li>账号与设备数据：在账号存续期间保存。同步密文在服务期内不定期清理（清理过期快照与事件，不影响当前工作台恢复）；<strong>服务到期不续费后进入 30 天宽限期</strong>，宽限期内续费可恢复同步，<strong>逾期仍未续费将删除服务器上的同步密文与加密附件</strong>，删除前客户端与本页已提前说明删除日期；账号本身保留，可续费后重新开始同步。试用到期后同步数据保留至付费开通或注销。</li>
     <li>订单记录：为财务对账与依法留存需要保存；账号注销后订单将匿名化保留（删除与账号的关联及支付回调原文，仅保留金额、时间、状态等交易信息）。</li>
     <li>意见反馈：保存至问题处理完毕及合理留存期届满，或随账号注销一并删除。</li>
     <li>服务器运行日志仅用于故障排查与安全审计，定期清理。</li>
   </ul>
 
   <h2>五、数据导出</h2>
-  <p>你可以在客户端内通过备份/快照功能导出你的工作台数据并自行保管。如需导出账号与订单信息，可通过客户端内「意见反馈」提出申请，我们核实账号身份后提供。</p>
+  <p>你可以在客户端「同步」→「加密备份文件」中随时导出加密备份（.maam，含账号配置、聊天记录与登录态）并自行保管解密口令；服务到期或注销前建议先导出。如需导出账号与订单信息，可通过客户端内「意见反馈」提出申请，我们核实账号身份后提供。</p>
 
   <h2>六、账号注销与删除</h2>
   <p>你可以在客户端设置中注销账号，注销时需输入密码确认。<strong>注销不可恢复</strong>，执行后将删除：账号与密码哈希、全部登录设备与令牌、同步快照与事件、加密附件文件、头像及意见反馈记录；订单按第四节匿名化保留。注销前请先按第五节导出需要保留的数据。注销后所有设备将立即退出登录。</p>
@@ -85,7 +85,7 @@
   <p>如对本政策或个人信息处理有疑问，请通过客户端内「意见反馈」联系我们；付费相关问题也可通过原支付渠道联系，并附上注册账号与订单信息以便核实。</p>
 
   <h2>English Summary</h2>
-  <p>We collect only what is needed to run your account, sync and payment: username, salted password hash, device name/platform and token hash, encrypted sync data, order amount/method/status/time, and feedback you submit. Sync content is encrypted on your device before upload; the server stores ciphertext only and cannot read it. You may export your workspace data in the client and delete your account at any time (password confirmation required); deletion removes your account, devices, sync data, files and feedback, while orders are retained in anonymized form for accounting. Contact us via in-app feedback.</p>
+  <p>We collect only what is needed to run your account, sync and payment: username, salted password hash, device name/platform and token hash, encrypted sync data, order amount/method/status/time, and feedback you submit. Sync content is encrypted on your device before upload; the server stores ciphertext only and cannot read it. Your account settings, chat history and usage context are encrypted on your device before upload; the server cannot read the originals. Sync ciphertext is cleaned up periodically during the service term. After service expiry there is a 30-day grace period to renew and restore; after that, sync ciphertext and attachments are deleted while orders are retained anonymized. You may export an encrypted backup in the client at any time and delete your account (password confirmation required). Contact us via in-app feedback.</p>
 
   <footer>
     <a href="/">首页</a><a href="/privacy">隐私政策</a><a href="/terms">用户协议</a>

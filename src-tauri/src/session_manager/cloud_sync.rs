@@ -4283,6 +4283,7 @@ impl SessionManager {
         plan_expires_at_ms: auth.plan_expires_at_ms,
         trial_expires_at_ms: auth.trial_expires_at_ms,
         paid_at_ms: auth.paid_at_ms,
+        paid_until_ms: auth.paid_until_ms,
         max_devices: 0,
         logged_in_at_ms: now_ms(),
         avatar_url: auth.avatar_url.clone().unwrap_or_default(),
@@ -4354,6 +4355,7 @@ impl SessionManager {
         plan_expires_at_ms: auth.plan_expires_at_ms,
         trial_expires_at_ms: auth.trial_expires_at_ms,
         paid_at_ms: auth.paid_at_ms,
+        paid_until_ms: auth.paid_until_ms,
         max_devices: 0,
         logged_in_at_ms: now_ms(),
         avatar_url: auth.avatar_url.clone().unwrap_or_default(),
@@ -4600,6 +4602,7 @@ impl SessionManager {
           plan_expires_at_ms: auth.plan_expires_at_ms,
           trial_expires_at_ms: auth.trial_expires_at_ms,
           paid_at_ms: auth.paid_at_ms,
+        paid_until_ms: auth.paid_until_ms,
           max_devices: 0,
           logged_in_at_ms: now_ms(),
           avatar_url: auth.avatar_url.clone().unwrap_or_default(),
@@ -4632,6 +4635,7 @@ impl SessionManager {
         plan_expires_at_ms: auth.plan_expires_at_ms,
         trial_expires_at_ms: auth.trial_expires_at_ms,
         paid_at_ms: auth.paid_at_ms,
+        paid_until_ms: auth.paid_until_ms,
         max_devices: 0,
         logged_in_at_ms: now_ms(),
         avatar_url: auth.avatar_url.clone().unwrap_or_default(),
@@ -4794,13 +4798,17 @@ impl SessionManager {
         locked.store.cloud_account.plan_expires_at_ms = resp.plan_expires_at_ms;
       }
       if resp.trial_expires_at_ms > 0
-        || resp_plan.trim().eq_ignore_ascii_case("buyout")
+        || (resp_plan.trim().eq_ignore_ascii_case("buyout") || resp_plan.trim().eq_ignore_ascii_case("paid"))
         || resp.exempt == Some(true)
       {
         locked.store.cloud_account.trial_expires_at_ms = resp.trial_expires_at_ms;
       }
       if resp.paid_at_ms > 0 {
         locked.store.cloud_account.paid_at_ms = resp.paid_at_ms;
+      }
+      if resp.paid_until_ms > 0 {
+        locked.store.cloud_account.paid_until_ms = resp.paid_until_ms;
+        locked.store.cloud_account.plan_expires_at_ms = resp.paid_until_ms;
       }
       if resp.max_devices > 0 {
         locked.store.cloud_account.max_devices = resp.max_devices;
@@ -4858,13 +4866,17 @@ impl SessionManager {
               locked.store.cloud_account.plan_expires_at_ms = profile.plan_expires_at_ms;
             }
             if profile.trial_expires_at_ms > 0
-              || profile_plan.trim().eq_ignore_ascii_case("buyout")
+              || (profile_plan.trim().eq_ignore_ascii_case("buyout") || profile_plan.trim().eq_ignore_ascii_case("paid"))
               || profile.exempt == Some(true)
             {
               locked.store.cloud_account.trial_expires_at_ms = profile.trial_expires_at_ms;
             }
             if profile.paid_at_ms > 0 {
               locked.store.cloud_account.paid_at_ms = profile.paid_at_ms;
+            }
+            if profile.paid_until_ms > 0 {
+              locked.store.cloud_account.paid_until_ms = profile.paid_until_ms;
+              locked.store.cloud_account.plan_expires_at_ms = profile.paid_until_ms;
             }
             if profile.max_devices > 0 {
               locked.store.cloud_account.max_devices = profile.max_devices;

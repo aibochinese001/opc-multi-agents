@@ -36,7 +36,7 @@ pub fn official_server_url() -> Option<String> {
   }
 }
 
-/// Commerce (trial/buyout) error channel: server error codes that the UI
+/// Commerce (trial/paid service) error channel: server error codes that the UI
 /// must handle structurally are returned as
 /// `COMMERCE_ERROR:<code>:<raw json body>` instead of a plain message.
 pub const COMMERCE_ERROR_PREFIX: &str = "COMMERCE_ERROR:";
@@ -169,7 +169,7 @@ pub fn now_epoch_ms() -> u64 {
 }
 
 /// True only for an explicit commerce trial whose expiry has passed.
-/// Personal/free/pro/buyout accounts are never restricted by this.
+/// Personal/free/pro/paid-service accounts are never restricted by this.
 pub fn is_trial_expired(plan: &str, trial_expires_at_ms: u64) -> bool {
   plan.trim().eq_ignore_ascii_case("trial")
     && trial_expires_at_ms > 0
@@ -206,6 +206,8 @@ pub struct SelfHostedAuthResult {
   pub paid_at_ms: u64,
   #[serde(default, rename = "paidAt", deserialize_with = "de_time_ms", skip_serializing)]
   pub paid_at_legacy_ms: u64,
+  #[serde(default, deserialize_with = "de_time_ms")]
+  pub paid_until_ms: u64,
   #[serde(default)]
   pub avatar_url: Option<String>,
   /// Trial expired: session may only be used to reach the payment flow,
@@ -242,6 +244,8 @@ pub struct SelfHostedDevicesResponse {
   pub paid_at_ms: u64,
   #[serde(default, rename = "paidAt", deserialize_with = "de_time_ms", skip_serializing)]
   pub paid_at_legacy_ms: u64,
+  #[serde(default, deserialize_with = "de_time_ms")]
+  pub paid_until_ms: u64,
   #[serde(default)]
   pub max_devices: u32,
   #[serde(default)]
@@ -280,6 +284,8 @@ pub struct SelfHostedProfileResponse {
   pub paid_at_ms: u64,
   #[serde(default, rename = "paidAt", deserialize_with = "de_time_ms", skip_serializing)]
   pub paid_at_legacy_ms: u64,
+  #[serde(default, deserialize_with = "de_time_ms")]
+  pub paid_until_ms: u64,
   #[serde(default)]
   pub max_devices: u32,
   #[serde(default)]
@@ -307,7 +313,7 @@ normalize_legacy_times!(
   SelfHostedProfileResponse
 );
 
-// ---- Commerce payment (buyout) ----
+// ---- Commerce payment (paid service) ----
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -379,6 +385,10 @@ pub struct AppVersionInfo {
 pub struct PayConfigInfo {
   #[serde(default)]
   pub price_cents: u64,
+  #[serde(default)]
+  pub original_price_cents: u64,
+  #[serde(default)]
+  pub service_years: u64,
   #[serde(default, deserialize_with = "de_pay_methods")]
   pub methods: Vec<PayMethodInfo>,
 }
@@ -749,6 +759,7 @@ fn extract_restricted_auth(
     plan_expires_at_ms: pick_time(&["planExpiresAtMs", "planExpiresAt"]),
     trial_expires_at_ms: pick_time(&["trialExpiresAt", "trialExpiresAtMs"]),
     paid_at_ms: pick_time(&["paidAt", "paidAtMs"]),
+    paid_until_ms: pick_time(&["paidUntilMs", "planExpiresAtMs"]),
     avatar_url: {
       let a = pick_str(&["avatarUrl"]);
       if a.is_empty() { None } else { Some(a) }

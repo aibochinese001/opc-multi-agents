@@ -67,7 +67,7 @@ No more switching between a dozen web pages and apps.
 | | |
 | :--- | :--- |
 | 🎁 **Free trial** | **1 day** on registration — try before you buy |
-| ♾️ **One-time buyout** | **¥99, permanent use** — no subscription, no renewal |
+| 🎉 **3-year special** | **¥99 for 3 years** (regular ¥280), including ongoing updates and improvements, cloud sync and data-security management; renewable at expiry |
 | 📱💻 **Unlimited devices** | Install on phone and PC freely; pay after the trial expires to restore access with all data kept |
 
 ---
