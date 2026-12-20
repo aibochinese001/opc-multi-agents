@@ -6,7 +6,7 @@
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="apple-touch-icon" href="/favicon.svg">
 <title>智能组织引擎 · OPCGROW — 多智能体账号工作台</title>
-<meta name="description" content="智能组织引擎：Muse、Hark、Cue、豆包、Gemini 等多智能体账号隔离，群聊协作与引用定向，跨设备同步与登录保活。3 年特惠 99 元（原价 280 元），含持续更新与优化、云端同步与数据安全管理，注册免费试用 1 天，设备不限量。">
+<meta name="description" content="智能组织引擎：Muse、Hark、Cue、豆包、Gemini 等多智能体账号隔离，群聊协作与引用定向，跨设备同步与登录保活。支持安卓、Windows 与 Mac。3 年特惠 99 元（原价 280 元），含持续更新与优化、云端同步与数据安全管理，注册免费试用 1 天，设备不限量。">
 <style>
   :root{
     --bg:#070a12;
@@ -356,11 +356,13 @@
     <p class="hero-sub" data-i18n="heroSub">智能组织引擎把 Muse、豆包、Gemini 等多个智能体账号收进同一个客户端：账号彼此隔离，群聊里协作分工，跨设备同步，登录状态长期保活。不用再在十几个网页和 App 之间来回切换。</p>
     <div class="hero-cta dl-row" id="download">
       <a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="android" data-label-key="downloadAndroid"><span class="dl-logo"><img src="logos/android.svg" alt="Android"></span><span class="dl-label">安卓版下载</span></a>
-      <a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="windows" data-label-key="downloadWindows"><span class="dl-logo"><img src="logos/windows.svg" alt="Windows"></span><span class="dl-label">电脑版下载</span></a>
+      <a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="windows" data-label-key="downloadWindows"><span class="dl-logo"><img src="logos/windows.svg" alt="Windows"></span><span class="dl-label">Windows 版下载</span></a>
       <a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="macos" data-label-key="downloadMacos"><span class="dl-logo"><img src="logos/apple.svg" alt="Apple"></span><span class="dl-label">Mac 版下载</span></a>
       <a class="btn btn-ghost" href="#start" data-i18n="heroCta">两步开始使用</a>
     </div>
-    <p class="hero-note" data-i18n="heroNote">支持安卓与 Windows · 服务器地址已默认填好</p>
+    <p class="hero-note" data-i18n="heroNote">支持安卓、Windows 与 Mac · 服务器地址已默认填好</p>
+    <p class="hero-note" id="dl-meta">系统要求：Android 7.0+ · Windows 64 位 · macOS 14+</p>
+    <p class="hero-note" id="dl-changelog" style="display:none"></p>
   </div>
 
   <!-- providers -->
@@ -399,7 +401,7 @@
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></div>
           <h3 data-i18n="f3t">跨设备同步</h3>
-          <p data-i18n="f3">账号、分组与设置经自建服务器在设备间同步，手机上配好的工作台，电脑上登录即恢复，不用逐台重新登录每个智能体。</p>
+          <p data-i18n="f3">账号、分组与设置经自建服务器在设备间同步，手机上配好的工作台，在电脑上登录并设置端到端加密口令后即可同步恢复，不用逐台重新登录每个智能体。</p>
         </article>
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg></div>
@@ -408,7 +410,7 @@
         </article>
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/><path d="M2 8h3M19 8h3" opacity="0"/></svg></div>
-          <h3 data-i18n="f5t">安卓 + Windows</h3>
+          <h3 data-i18n="f5t">安卓 + Windows + Mac</h3>
           <p data-i18n="f5">手机与电脑都有原生客户端，同一账号登录即可同步。移动端做了前台保活，息屏也不容易掉线。</p>
         </article>
         <article class="card reveal">
@@ -425,13 +427,13 @@
     <div class="wrap">
       <div class="sec-head reveal">
         <div class="sec-kicker">Pricing</div>
-        <h2 data-i18n="priceTitle">3 年特惠，安心用三年</h2>
+        <h2 data-i18n="priceTitle">3 年特惠，一次开通安心使用</h2>
         <p data-i18n="priceSub">费用用于软件持续更新与优化、云端同步、服务器与数据安全管理。先免费试用，满意再付费。</p>
       </div>
       <div class="price-card reveal">
         <div class="price-inner">
           <span class="price-tag" data-i18n="priceTag">注册免费试用 <span class="js-trial">1</span> 天</span>
-          <div class="price"><span class="cur">¥</span><span class="num js-price">99</span><span class="once" data-i18n="once">/ 3 年服务</span> <span class="price-original">原价 ¥<span class="js-original-price">280</span></span></div>
+          <div class="price"><span class="cur">¥</span><span class="num js-price">99</span><span class="once" data-i18n="once">/ 3 年服务</span> <span class="price-original" data-i18n="originalPriceLabel">原价 ¥<span class="js-original-price">280</span></span></div>
           <p class="price-sub" data-i18n="priceSub2"><strong>3 年特惠价，含持续更新与优化、云端同步与数据安全管理。</strong>到期可续费，账号与同步数据保留。</p>
           <ul class="price-list">
             <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="li1">全部功能：多账号隔离、群聊协作、跨设备同步、登录保活</span></li>
@@ -467,13 +469,13 @@
         <article class="step reveal">
           <div class="step-num">1</div>
           <h3 data-i18n="s1t">下载客户端</h3>
-          <p data-i18n="s1">下载最新版客户端，安卓与 Windows 均可。</p>
-          <div class="dl-row"><a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="android" data-label-key="downloadAndroid"><span class="dl-logo"><img src="logos/android.svg" alt="Android"></span><span class="dl-label">安卓版下载</span></a><a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="windows" data-label-key="downloadWindows"><span class="dl-logo"><img src="logos/windows.svg" alt="Windows"></span><span class="dl-label">电脑版下载</span></a><a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="macos" data-label-key="downloadMacos"><span class="dl-logo"><img src="logos/apple.svg" alt="Apple"></span><span class="dl-label">Mac 版下载</span></a></div>
+          <p data-i18n="s1">下载最新版客户端，安卓、Windows 与 Mac 均可。</p>
+          <div class="dl-row"><a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="android" data-label-key="downloadAndroid"><span class="dl-logo"><img src="logos/android.svg" alt="Android"></span><span class="dl-label">安卓版下载</span></a><a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="windows" data-label-key="downloadWindows"><span class="dl-logo"><img src="logos/windows.svg" alt="Windows"></span><span class="dl-label">Windows 版下载</span></a><a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="macos" data-label-key="downloadMacos"><span class="dl-logo"><img src="logos/apple.svg" alt="Apple"></span><span class="dl-label">Mac 版下载</span></a></div>
         </article>
         <article class="step reveal">
           <div class="step-num">2</div>
           <h3 data-i18n="s2t">注册账号，开始试用</h3>
-          <p data-i18n="s2">打开客户端直接注册账号，服务器地址已默认填好，无需填写。注册完成即自动获得 <span class="js-trial">1</span> 天免费试用。添加你的第一个智能体，开始协作。</p>
+          <p data-i18n="s2">打开客户端注册账号，服务器地址已默认填好，无需填写。注册需邮箱验证码；也可以用 GitHub、谷歌或微软账号授权登录，免验证码。登录后设置端到端加密口令即可开启同步。注册完成即自动获得 <span class="js-trial">1</span> 天免费试用，添加你的第一个智能体开始协作。</p>
           <p data-i18n="s2b">试用满意后，在客户端内以特惠价 <span class="js-price">99</span> 元开通 <span class="js-years">3</span> 年服务（原价 <span class="js-original-price">280</span> 元）。</p>
         </article>
       </div>
@@ -490,19 +492,19 @@
       <div class="faq reveal">
         <details>
           <summary><span data-i18n="q1">免费试用到期了怎么办？</span><span class="plus">+</span></summary>
-          <p class="answer" data-i18n="a1">试用期为注册后 <span class="js-trial">1</span> 天。到期后账号暂时无法登录，在客户端内以特惠价 <span class="js-price">99</span> 元开通 <span class="js-years">3</span> 年服务（原价 <span class="js-original-price">280</span> 元）即可恢复使用，原有的账号、分组与同步数据都会保留，不需要重新配置。</p>
+          <p class="answer" data-i18n="a1">试用期为注册后 <span class="js-trial">1</span> 天。到期后账号进入受限状态：仍可登录，但只能查看账号与完成付费，同步与完整功能暂停。在客户端内以特惠价 <span class="js-price">99</span> 元开通 <span class="js-years">3</span> 年服务（原价 <span class="js-original-price">280</span> 元）即可恢复使用，原有的账号、分组与同步数据都会保留，不需要重新配置。</p>
         </details>
         <details>
           <summary><span data-i18n="q2">可以装在几台设备上？</span><span class="plus">+</span></summary>
-          <p class="answer" data-i18n="a2">设备不限量。安卓手机、Windows 电脑可以同时登录同一账号，数据经服务器自动同步。</p>
+          <p class="answer" data-i18n="a2">设备不限量。安卓手机、Windows 与 Mac 电脑可以同时登录同一账号；各设备设置同一端到端加密口令后，数据经服务器同步。</p>
         </details>
         <details>
           <summary><span data-i18n="q3">我的数据存在哪里？</span><span class="plus">+</span></summary>
-          <p class="answer" data-i18n="a3">你的账号配置、聊天记录与使用上下文均在客户端加密后以密文上传，服务器看不到原文。服务期内同步密文不定期清理；服务到期后有 30 天宽限期，宽限期内续费可恢复，逾期未续费将删除服务器上的同步密文与附件（订单匿名保留）。你可随时在客户端导出加密备份自行保管。</p>
+          <p class="answer" data-i18n="a3">你的账号配置、聊天记录与使用上下文均在客户端加密后以密文上传，服务器看不到原文。服务期内同步密文完整保留。付费服务到期后有 30 天宽限期，宽限期内续费即可恢复同步；宽限期满仍未续费，服务器将删除同步密文与附件，账号保留、订单匿名保留，之后续费需重新配置同步。你可随时在客户端导出加密备份自行保管。</p>
         </details>
         <details>
           <summary><span data-i18n="q4">付费后可以退款吗？</span><span class="plus">+</span></summary>
-          <p class="answer" data-i18n="a4">建议先用足 <span class="js-trial">1</span> 天免费试用再决定付费。如付费后遇到无法使用的问题，请通过原支付渠道联系我们，并附上注册账号与订单信息，我们会核实处理。</p>
+          <p class="answer" data-i18n="a4">这是数字服务，建议先用足 <span class="js-trial">1</span> 天免费试用再决定付费。如付费后遇到无法使用的问题，请通过客户端内「意见反馈」或原支付渠道联系我们，并附上注册账号与订单信息，我们会核实处理。</p>
         </details>
       </div>
     </div>
@@ -528,6 +530,7 @@
       <a href="/privacy" data-i18n="privacyPolicy">隐私政策</a>
       <a href="/terms" data-i18n="userTerms">用户协议</a>
     </nav>
+    <p data-i18n="footerContact">联系我们：客户端内「意见反馈」；付费问题也可通过原支付渠道联系，并附上注册账号与订单信息。</p>
     <p data-i18n="copyright">© 2026 OPCGROW · 智能组织引擎</p>
     <div class="compliance">
       <p data-i18n="compliance1">本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发，原项目采用 Apache License 2.0。本版本在此基础上增加了自托管同步服务、账号与付费体系、更多智能体平台接入及登录保活等功能，并对品牌与界面做了调整。</p>
@@ -546,12 +549,13 @@
       meta: "智能组织引擎：Muse、Hark、Cue、豆包、Gemini 等多智能体账号隔离，群聊协作与引用定向，跨设备同步与登录保活。{years} 年特惠 {price} 元（原价 {originalPrice} 元），含持续更新与优化、云端同步与数据安全管理，注册免费试用 {trial} 天，设备不限量。",
       brand: "智能组织引擎", brandAria: "智能组织引擎 OPCGROW", navAria: "页面导航", footerNavAria: "页脚导航",
       navFeatures: "功能", navPricing: "价格", navStart: "怎么登录", navFaq: "常见问题",
-      downloadClient: "下载客户端", goDownload: "前往下载", downloadSoon: "下载即将开放", downloadAndroid: "安卓版下载", downloadWindows: "电脑版下载", downloadMacos: "Mac 版下载",
+      downloadClient: "下载客户端", goDownload: "前往下载", downloadSoon: "下载即将开放", downloadAndroid: "安卓版下载", downloadWindows: "Windows 版下载", downloadMacos: "Mac 版下载",
       heroBadge: '<span class="dot"></span>注册免费试用 <span class="js-trial">{trial}</span> 天 · <span class="js-years">{years}</span> 年特惠 <span class="js-price">{price}</span> 元（原价 <span class="js-original-price">{originalPrice}</span> 元）· 设备不限量',
       heroTitle: '多个智能体，<span class="grad">一个工作台</span>',
       heroSub: "智能组织引擎把 Muse、豆包、Gemini 等多个智能体账号收进同一个客户端：账号彼此隔离，群聊里协作分工，跨设备同步，登录状态长期保活。不用再在十几个网页和 App 之间来回切换。",
       heroCta: "两步开始使用",
       heroNote: "支持安卓、Windows 与 Mac · 服务器地址已默认填好",
+      dlMeta: "系统要求：Android 7.0+ · Windows 64 位 · macOS 14+", dlVersion: "最新版 v{version}", dlChangelog: "更新内容：{text}",
       providersTitle: "已接入的智能体", doubao: "豆包", more: "更多支持中",
       featTitle: "为多智能体协作而设计",
       featSub: "每个智能体一个独立账号空间，群里一起干活，换设备接着用。",
@@ -560,17 +564,17 @@
       f2t: "群聊协作与引用定向",
       f2: "把多个智能体拉进同一个群分工协作；引用某条回复再发送，只有被引用的智能体收到并作答，相当于精准点名，消息仍留在群历史里。",
       f3t: "跨设备同步",
-      f3: "账号、分组与设置经自建服务器在设备间同步，手机上配好的工作台，电脑上登录即恢复，不用逐台重新登录每个智能体。",
+      f3: "账号、分组与设置经自建服务器在设备间同步，手机上配好的工作台，在电脑上登录并设置端到端加密口令后即可同步恢复，不用逐台重新登录每个智能体。",
       f4t: "登录保活",
       f4: "后台定期探活并刷新登录状态，到期前给出预警，尽量避免智能体账号悄悄掉线、要用时才发现要重新登录。",
       f5t: "安卓 + Windows + Mac",
       f5: "手机与电脑都有原生客户端，同一账号登录即可同步。移动端做了前台保活，息屏也不容易掉线。",
       f6t: "备份与快照",
       f6: "工作台状态可备份、生成快照并在设备间拉取恢复，换机或重装后一键回到原来的样子。",
-      priceTitle: "{years} 年特惠，安心用三年",
+      priceTitle: "{years} 年特惠，一次开通安心使用",
       priceSub: "费用用于软件持续更新与优化、云端同步、服务器与数据安全管理。先免费试用，满意再付费。",
       priceTag: '注册免费试用 <span class="js-trial">{trial}</span> 天',
-      once: "/ {years} 年服务",
+      once: "/ {years} 年服务", originalPriceLabel: '原价 ¥<span class="js-original-price">{originalPrice}</span>',
       priceSub2: "<strong>{years} 年特惠价，含持续更新与优化、云端同步与数据安全管理。</strong>到期可续费，账号与同步数据保留。",
       li1: "全部功能：多账号隔离、群聊协作、跨设备同步、登录保活",
       li2: "设备不限量，手机与电脑随便装",
@@ -582,17 +586,18 @@
       startSub: "下载客户端，注册账号即可开始试用，服务器地址已默认填好。",
       s1t: "下载客户端", s1: "下载最新版客户端，安卓、Windows 与 Mac 均可。",
       s2t: "注册账号，开始试用",
-      s2: '打开客户端直接注册账号，服务器地址已默认填好，无需填写。注册完成即自动获得 <span class="js-trial">{trial}</span> 天免费试用。添加你的第一个智能体，开始协作。',
+      s2: '打开客户端注册账号，服务器地址已默认填好，无需填写。注册需邮箱验证码；也可以用 GitHub、谷歌或微软账号授权登录，免验证码。登录后设置端到端加密口令即可开启同步。注册完成即自动获得 <span class="js-trial">{trial}</span> 天免费试用，添加你的第一个智能体开始协作。',
       s2b: '试用满意后，在客户端内以特惠价 <span class="js-price">{price}</span> 元开通 <span class="js-years">{years}</span> 年服务（原价 <span class="js-original-price">{originalPrice}</span> 元）。',
       faqTitle: "常见问题",
       q1: "免费试用到期了怎么办？",
-      a1: '试用期为注册后 <span class="js-trial">{trial}</span> 天。到期后账号暂时无法登录，在客户端内以特惠价 <span class="js-price">{price}</span> 元开通 <span class="js-years">{years}</span> 年服务（原价 <span class="js-original-price">{originalPrice}</span> 元）即可恢复使用，原有的账号、分组与同步数据都会保留，不需要重新配置。',
+      a1: '试用期为注册后 <span class="js-trial">{trial}</span> 天。到期后账号进入受限状态：仍可登录，但只能查看账号与完成付费，同步与完整功能暂停。在客户端内以特惠价 <span class="js-price">{price}</span> 元开通 <span class="js-years">{years}</span> 年服务（原价 <span class="js-original-price">{originalPrice}</span> 元）即可恢复使用，原有的账号、分组与同步数据都会保留，不需要重新配置。',
       q2: "可以装在几台设备上？",
-      a2: "设备不限量。安卓手机、Windows 与 Mac 电脑可以同时登录同一账号，数据经服务器自动同步。",
+      a2: "设备不限量。安卓手机、Windows 与 Mac 电脑可以同时登录同一账号；各设备设置同一端到端加密口令后，数据经服务器同步。",
       q3: "我的数据存在哪里？",
-      a3: "你的账号配置、聊天记录与使用上下文均在客户端加密后以密文上传，服务器看不到原文。服务期内同步密文不定期清理；服务到期后有 30 天宽限期，宽限期内续费可恢复，逾期未续费将删除服务器上的同步密文与附件（订单匿名保留）。你可随时在客户端导出加密备份自行保管。",
+      a3: "你的账号配置、聊天记录与使用上下文均在客户端加密后以密文上传，服务器看不到原文。服务期内同步密文完整保留。付费服务到期后有 {grace} 天宽限期，宽限期内续费即可恢复同步；宽限期满仍未续费，服务器将删除同步密文与附件，账号保留、订单匿名保留，之后续费需重新配置同步。你可随时在客户端导出加密备份自行保管。",
       q4: "付费后可以退款吗？",
-      a4: '建议先用足 <span class="js-trial">{trial}</span> 天免费试用再决定付费。如付费后遇到无法使用的问题，请通过原支付渠道联系我们，并附上注册账号与订单信息，我们会核实处理。',
+      a4: '这是数字服务，建议先用足 <span class="js-trial">{trial}</span> 天免费试用再决定付费。如付费后遇到无法使用的问题，请通过客户端内「意见反馈」或原支付渠道联系我们，并附上注册账号与订单信息，我们会核实处理。',
+      footerContact: "联系我们：客户端内「意见反馈」；付费问题也可通过原支付渠道联系，并附上注册账号与订单信息。",
       copyright: "© 2026 OPCGROW · 智能组织引擎",
       privacyPolicy: "隐私政策", userTerms: "用户协议",
       compliance1: "本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发，原项目采用 Apache License 2.0。本版本在此基础上增加了自托管同步服务、账号与付费体系、更多智能体平台接入及登录保活等功能，并对品牌与界面做了调整。",
@@ -605,12 +610,13 @@
       meta: "Smart Organization Engine: isolated accounts for Muse, Hark, Cue, Doubao, Gemini and more, group collaboration with quote-directed replies, cross-device sync and login keepalive. {years}-year special ¥{price} (regular ¥{originalPrice}), including ongoing updates and improvements, cloud sync and data-security management. {trial}-day free trial, unlimited devices.",
       brand: "Smart Organization Engine", brandAria: "Smart Organization Engine OPCGROW", navAria: "Page navigation", footerNavAria: "Footer navigation",
       navFeatures: "Features", navPricing: "Pricing", navStart: "How to Sign In", navFaq: "FAQ",
-      downloadClient: "Download the App", goDownload: "Go to Download", downloadSoon: "Download Coming Soon", downloadAndroid: "Download for Android", downloadWindows: "Download for PC", downloadMacos: "Download for Mac",
+      downloadClient: "Download the App", goDownload: "Go to Download", downloadSoon: "Download Coming Soon", downloadAndroid: "Download for Android", downloadWindows: "Download for Windows", downloadMacos: "Download for Mac",
       heroBadge: '<span class="dot"></span>{trial}-day free trial · <span class="js-years">{years}</span>-year special ¥<span class="js-price">{price}</span> (regular ¥<span class="js-original-price">{originalPrice}</span>) · Unlimited devices',
       heroTitle: 'Many agents, <span class="grad">one workspace</span>',
       heroSub: "Smart Organization Engine brings your Muse, Doubao, Gemini and other agent accounts into a single client: accounts stay isolated, agents collaborate in group chats, everything syncs across devices, and login sessions are kept alive. No more switching between a dozen websites and apps.",
       heroCta: "Get Started in 2 Steps",
       heroNote: "Android, Windows & Mac · Server address pre-filled",
+      dlMeta: "Requires Android 7.0+ · Windows 64-bit · macOS 14+", dlVersion: "Latest v{version}", dlChangelog: "What's new: {text}",
       providersTitle: "Connected Agents", doubao: "Doubao", more: "More coming",
       featTitle: "Built for Multi-Agent Collaboration",
       featSub: "Each agent gets its own isolated account space. Work together in groups, pick up on any device.",
@@ -619,7 +625,7 @@
       f2t: "Group Collaboration & Quote-Directed Replies",
       f2: "Put multiple agents in one group and divide the work. Quote a reply before sending and only that agent receives and answers it — a precise mention, with the message staying in group history.",
       f3t: "Cross-Device Sync",
-      f3: "Accounts, groups and settings sync through our server. Set up your workspace on your phone, sign in on your computer and it is restored — no re-logging into every agent on each device.",
+      f3: "Accounts, groups and settings sync through our server. Set up your workspace on your phone; on your computer, sign in and set your end-to-end encryption passphrase to sync and restore it — no re-logging into every agent on each device.",
       f4t: "Login Keepalive",
       f4: "Background probes refresh login sessions and warn you before they expire, so agent accounts do not silently sign out right when you need them.",
       f5t: "Android + Windows + Mac",
@@ -629,7 +635,7 @@
       priceTitle: "{years}-Year Special",
       priceSub: "Your fee covers ongoing software updates and improvements, cloud sync, server operation and data-security management. Try it free first, pay only if you love it.",
       priceTag: '{trial}-day free trial on sign-up',
-      once: "/ {years}-year service",
+      once: "/ {years}-year service", originalPriceLabel: 'Regular ¥<span class="js-original-price">{originalPrice}</span>',
       priceSub2: "<strong>{years}-year special, including ongoing updates and improvements, cloud sync and data-security management.</strong> Renew at expiry; your account and synced data are kept.",
       li1: "Everything included: account isolation, group collaboration, cross-device sync, login keepalive",
       li2: "Unlimited devices — install on every phone and computer you own",
@@ -641,17 +647,18 @@
       startSub: "Download the client and register to start your trial — the server address is already filled in.",
       s1t: "Download the Client", s1: "Get the latest client for Android, Windows or Mac.",
       s2t: "Register and Start Your Trial",
-      s2: 'Open the client and register your account — the server address is already filled in, nothing to enter. Your {trial}-day free trial starts automatically. Add your first agent and start collaborating.',
+      s2: 'Open the client and register — the server address is already filled in, nothing to enter. Registration uses an email verification code; or sign in with GitHub, Google or Microsoft, no code needed. After signing in, set your end-to-end encryption passphrase to enable sync. Your {trial}-day free trial starts automatically — add your first agent and start collaborating.',
       s2b: 'Happy with the trial? Start the <span class="js-years">{years}</span>-year service in the client for the special price of ¥<span class="js-price">{price}</span> (regular ¥<span class="js-original-price">{originalPrice}</span>).',
       faqTitle: "Frequently Asked Questions",
       q1: "What happens when my free trial ends?",
-      a1: 'The trial lasts {trial} day(s) from registration. After it ends the account is paused; start the <span class="js-years">{years}</span>-year service in the client for the special price of ¥<span class="js-price">{price}</span> (regular ¥<span class="js-original-price">{originalPrice}</span>) to restore access. Your accounts, groups and synced data are all kept — no re-setup needed.',
+      a1: 'The trial lasts {trial} day(s) from registration. After it ends the account becomes restricted: you can still sign in, but only to view your account and pay — sync and full features pause. Start the <span class="js-years">{years}</span>-year service in the client for the special price of ¥<span class="js-price">{price}</span> (regular ¥<span class="js-original-price">{originalPrice}</span>) to restore access. Your accounts, groups and synced data are all kept — no re-setup needed.',
       q2: "How many devices can I use?",
-      a2: "Unlimited. Sign in with the same account on Android phones, Windows and Mac computers at the same time; data syncs automatically through the server.",
+      a2: "Unlimited. Sign in with the same account on Android phones, Windows and Mac computers at the same time; set the same end-to-end encryption passphrase on each device and data syncs through the server.",
       q3: "Where is my data stored?",
-      a3: "Your account settings, chat history and usage context are encrypted on your device before upload; the server only stores ciphertext and cannot read the originals. Sync ciphertext is cleaned up periodically during the service term. After expiry there is a 30-day grace period to renew and restore; after that, sync ciphertext and attachments on the server are deleted (orders are retained anonymized). You can export an encrypted backup in the client at any time.",
+      a3: "Your account settings, chat history and usage context are encrypted on your device before upload; the server only stores ciphertext and cannot read the originals. Sync ciphertext is kept in full during the service term. After paid service expires there is a {grace}-day grace period; renew within it to restore sync. If the grace period ends without renewal, sync ciphertext and attachments on the server are deleted, your account is kept and orders are retained anonymized; renewing later means setting up sync again. You can export an encrypted backup in the client at any time.",
       q4: "Can I get a refund after paying?",
-      a4: 'We recommend using the full {trial}-day free trial before paying. If something does not work after payment, contact us through your original payment channel with your account and order details and we will look into it.',
+      a4: 'This is a digital service, so we recommend using the full {trial}-day free trial before paying. If something does not work after payment, contact us via in-app feedback or your original payment channel with your account and order details and we will look into it.',
+      footerContact: "Contact us via in-app feedback; for payment issues you can also reach us through your original payment channel with your account and order details.",
       copyright: "© 2026 OPCGROW · Smart Organization Engine",
       privacyPolicy: "Privacy Policy", userTerms: "Terms of Service",
       compliance1: "This software is a secondary development based on the open-source project Multi-Agent Account Manager, licensed under the Apache License 2.0. This version adds a self-hosted sync service, account and payment systems, more agent platform integrations and login keepalive, with brand and interface adjustments.",
@@ -662,10 +669,10 @@
   };
   var lang = "zh";
   try { if (localStorage.getItem("landing-lang") === "en") lang = "en"; } catch (e) {}
-  var payState = { price: "99", originalPrice: "280", years: "3", trial: "1", downloadUrl: "", downloadUrlAndroid: "", downloadUrlWindows: "", downloadUrlMacos: "", labels: null };
+  var payState = { price: "99", originalPrice: "280", years: "3", trial: "1", grace: "30", latestVersion: "", changelog: "", downloadUrl: "", downloadUrlAndroid: "", downloadUrlWindows: "", downloadUrlMacos: "", labels: null };
   function t(key) { return (I18N[lang] && I18N[lang][key]) || I18N.zh[key] || key; }
   function fill(str) {
-    return String(str).split("{price}").join(payState.price).split("{originalPrice}").join(payState.originalPrice).split("{years}").join(payState.years).split("{trial}").join(payState.trial);
+    return String(str).split("{price}").join(payState.price).split("{originalPrice}").join(payState.originalPrice).split("{years}").join(payState.years).split("{trial}").join(payState.trial).split("{grace}").join(payState.grace);
   }
   function applyLang() {
     document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
@@ -684,6 +691,7 @@
     var toggle = document.getElementById("lang-toggle");
     if (toggle) toggle.textContent = lang === "en" ? "中文" : "EN";
     renderDownload();
+    renderDlMeta();
     if (payState.labels) renderPayMethods(payState.labels);
     else localizeStaticPayBadges();
   }
@@ -705,6 +713,31 @@
         label.textContent = t(el.getAttribute("data-label-key") || "downloadClient") + " · " + t("downloadSoon");
       }
     });
+  }
+
+  // 版本与系统要求；更新日志只展示面向用户的内容，内部提交信息一律过滤。
+  function userFacingChangelog(raw) {
+    if (!raw) return "";
+    var internal = /^(fix|feat|chore|ci|test|refactor|docs|build|release|merge|revert|perf|style)(\(|:)/i;
+    var codey = /(\.rs|\.ts|\.js|i32|u64|serde|ACL|literal in test|commit|worktree)/i;
+    var lines = String(raw).split(/\r?\n/).map(function (l) { return l.replace(/^[-*•\s]+/, "").trim(); })
+      .filter(function (l) { return l && !internal.test(l) && !codey.test(l); });
+    return lines.join("；");
+  }
+  function renderDlMeta() {
+    var meta = document.getElementById("dl-meta");
+    if (meta) {
+      var parts = [];
+      if (payState.latestVersion) parts.push(t("dlVersion").split("{version}").join(payState.latestVersion));
+      parts.push(t("dlMeta"));
+      meta.textContent = parts.join(" · ");
+    }
+    var box = document.getElementById("dl-changelog");
+    if (box) {
+      var text = userFacingChangelog(payState.changelog);
+      box.textContent = text ? t("dlChangelog").split("{text}").join(text) : "";
+      box.style.display = text ? "" : "none";
+    }
   }
   function localizeStaticPayBadges() {
     document.querySelectorAll("#pay-methods .pay-badge img").forEach(function (img) {
@@ -831,6 +864,9 @@
     if (typeof data.trialDays === "number" && data.trialDays >= 0) {
       payState.trial = String(data.trialDays);
     }
+    if (typeof data.dataGraceDays === "number" && data.dataGraceDays >= 0) {
+      payState.grace = String(data.dataGraceDays);
+    }
     payState.downloadUrl = (typeof data.downloadUrl === "string") ? data.downloadUrl.trim() : "";
     payState.downloadUrlAndroid = (typeof data.downloadUrlAndroid === "string") ? data.downloadUrlAndroid.trim() : "";
     payState.downloadUrlWindows = (typeof data.downloadUrlWindows === "string") ? data.downloadUrlWindows.trim() : "";
@@ -857,6 +893,15 @@
       .then(function (data) { applyPayConfig(data); renderPayMethods(parsePayConfig(data)); })
       .catch(function () { /* 静态兜底已在 HTML 中，不做任何改动 */ })
       .then(function () { if (timeout) clearTimeout(timeout); });
+    fetch("/v1/app/version")
+      .then(function (res) { if (!res.ok) throw new Error("app version " + res.status); return res.json(); })
+      .then(function (data) {
+        if (!data || typeof data !== "object") return;
+        payState.latestVersion = (typeof data.latestVersion === "string") ? data.latestVersion.trim().replace(/^v/i, "") : "";
+        payState.changelog = (typeof data.changelog === "string") ? data.changelog.trim() : "";
+        renderDlMeta();
+      })
+      .catch(function () { /* 版本信息拉取失败时只显示系统要求 */ });
   }
 
   /* ---------- 滚动显现 ---------- */
