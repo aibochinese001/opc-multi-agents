@@ -2743,7 +2743,7 @@ function legalPageUrl(serverUrl: string, page: "privacy" | "terms"): string {
 // ---- Web user center ----
 // Entry points (mobile "Me" tab, account window, settings surfaces)
 // mint a one-time token via the backend command (current login session)
-// and open <server>/account#token=... in the external browser. The
+// and open <server>/account?code=... in the external browser. The
 // server may answer { token, expiresAtMs } or { webCenterToken }.
 type WebCenterTokenResult = {
   serverUrl?: string;
@@ -2795,7 +2795,7 @@ async function openWebCenter(): Promise<void> {
       throw new Error(t("服务器未返回用户中心令牌"));
     }
     await invoke("open_external_url", {
-      url: `${serverUrl}/account#token=${encodeURIComponent(oneTimeToken)}`,
+      url: `${serverUrl}/account?code=${encodeURIComponent(oneTimeToken)}`,
     });
     if (accountNeedsEmailBind(snapshot?.cloudAccount)) {
       showInlineNotice(t("已打开用户中心，请在网页中绑定邮箱"));

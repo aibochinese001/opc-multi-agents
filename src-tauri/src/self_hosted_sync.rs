@@ -1949,7 +1949,7 @@ pub async fn submit_feedback(
   Ok(())
 }
 
-/// One-time token for the web user center (POST /v1/auth/web-center/token).
+/// One-time token for the web user center (POST /v1/auth/web-session).
 /// The server may answer `{ token, expiresAtMs }` or `{ webCenterToken }`;
 /// both shapes are normalized here and `serverUrl` tells the UI which
 /// origin to open (`<serverUrl>/account#token=...`).
@@ -1975,7 +1975,7 @@ pub async fn web_center_token(
     return Err("请先登录智能组织引擎账号".to_string());
   }
   let headers = bearer_headers(token, true)?;
-  let url = format!("{clean_base}/v1/auth/web-center/token");
+  let url = format!("{clean_base}/v1/auth/web-session");
   let payload = json!({}).to_string();
   let (status, body) =
     cloud_http_request(app, "POST", &url, headers, Some(payload), false).await?;
@@ -2001,7 +2001,7 @@ pub async fn web_center_token(
   let mut expires_at_ms = 0u64;
   for scope in &scopes {
     if one_time.is_empty() {
-      for key in ["token", "webCenterToken"] {
+      for key in ["code", "token", "webCenterToken"] {
         if let Some(v) = scope
           .get(key)
           .and_then(|v| v.as_str())
