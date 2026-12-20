@@ -1491,6 +1491,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
       post(admin_extend_trial_handler),
     )
     .route("/v1/admin/users/:id/revoke", post(admin_revoke_user_handler))
+    .route(
+      "/v1/admin/users/:id/reset-password",
+      post(admin_reset_password_handler),
+    )
+    .route(
+      "/v1/admin/users/:id/unbind-oauth",
+      post(admin_unbind_oauth_handler),
+    )
     .route("/v1/admin/orders", get(admin_list_orders_handler))
     .route(
       "/v1/admin/orders/:id/mark-paid",
@@ -5889,16 +5897,26 @@ async fn admin_put_settings_handler(
   Json(admin_settings_response(&state, &headers, &conn)).into_response()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn admin_user_json(
   state: &AppState,
+  conn: &Connection,
   user_id: &str,
   username: &str,
   created_at_ms: i64,
   device_count: i64,
   ent: &Entitlement,
   email: &Option<String>,
+  email_verified: bool,
   nickname: &Option<String>,
+  password_set: bool,
 ) -> Value {
+  // True account state for the admin panel: only a verified email counts
+  // as bound. An unverified users.email (legacy provider fill) is
+  // reported separately and must never render as 绑定邮箱; provider
+  // emails live in oauthIdentities and are labeled 授权邮箱 by the page.
+  let bound_email = if email_verified { email.clone() } else { None };
+  let unverified_email = if email_verified { None } else { email.clone() };
   let mut body = json!({
     "userId": user_id,
     "id": user_id,
@@ -5906,39 +5924,60 @@ fn admin_user_json(
     "createdAtMs": created_at_ms,
     "deviceCount": device_count,
     "allowRegisterMode": state.config.allow_register,
+    "email": bound_email,
+    "emailBound": bound_email.is_some(),
+    "unverifiedEmail": unverified_email,
+    "nickname": nickname,
+    "passwordSet": password_set,
+    "hasPassword": password_set,
+    "oauthIdentities": oauth::identities_json(conn, user_id),
   });
-  add_email_fields(&mut body, email, nickname);
   add_entitlement_fields(&mut body, ent);
   body
 }
 
 fn load_admin_user(state: &AppState, conn: &Connection, user_id: &str) -> Option<Value> {
-  let row: Option<(String, i64, i64, Option<String>, Option<String>)> = conn
+  let row: Option<(String, i64, i64, Option<String>, Option<String>, i64, i64)> = conn
     .query_row(
-      "SELECT username, created_at_ms, (SELECT COUNT(*) FROM devices WHERE user_id = users.id), email, nickname FROM users WHERE id = ?1",
+      "SELECT username, created_at_ms, (SELECT COUNT(*) FROM devices WHERE user_id = users.id), email, nickname, email_verified, password_set FROM users WHERE id = ?1",
       params![user_id],
-      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+      |r| {
+        Ok((
+          r.get(0)?,
+          r.get(1)?,
+          r.get(2)?,
+          r.get(3)?,
+          r.get(4)?,
+          r.get(5)?,
+          r.get(6)?,
+        ))
+      },
     )
     .optional()
     .ok()
     .flatten();
-  let (username, created_at_ms, device_count, email, nickname) = row?;
+  let (username, created_at_ms, device_count, email, nickname, email_verified, password_set) =
+    row?;
   let ent = load_entitlement(conn, state, user_id)?;
   Some(admin_user_json(
     state,
+    conn,
     user_id,
     &username,
     created_at_ms,
     device_count,
     &ent,
     &email.filter(|v| !v.trim().is_empty()),
+    email_verified != 0,
     &nickname.filter(|v| !v.trim().is_empty()),
+    password_set != 0,
   ))
 }
 
 #[derive(Deserialize)]
 struct AdminListQuery {
   limit: Option<i64>,
+  offset: Option<i64>,
   q: Option<String>,
   status: Option<String>,
 }
@@ -5956,6 +5995,7 @@ async fn admin_list_users_handler(
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   };
   let limit = query.limit.unwrap_or(500).clamp(1, 2000);
+  let offset = query.offset.unwrap_or(0).clamp(0, 1_000_000);
   let q_escaped = query
     .q
     .unwrap_or_default()
@@ -5965,14 +6005,31 @@ async fn admin_list_users_handler(
     .replace('%', "\\%")
     .replace('_', "\\_");
   let pattern = format!("%{q_escaped}%");
+  // Search username, nickname, account email (bound or legacy
+  // unverified) and provider identity email/nickname. Newest first.
+  const USER_SEARCH_WHERE: &str = "username LIKE ?1 ESCAPE '\\' \
+    OR IFNULL(nickname, '') LIKE ?1 ESCAPE '\\' \
+    OR IFNULL(email, '') LIKE ?1 ESCAPE '\\' \
+    OR EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = users.id \
+      AND (IFNULL(oi.email, '') LIKE ?1 ESCAPE '\\' \
+        OR IFNULL(oi.nickname, '') LIKE ?1 ESCAPE '\\'))";
+  let total: i64 = conn
+    .query_row(
+      &format!("SELECT COUNT(*) FROM users WHERE {USER_SEARCH_WHERE}"),
+      params![pattern],
+      |r| r.get(0),
+    )
+    .unwrap_or(0);
   let ids: Vec<String> = {
-    let mut stmt = match conn.prepare(
-      "SELECT id FROM users WHERE username LIKE ?1 ESCAPE '\\' ORDER BY created_at_ms ASC, id ASC LIMIT ?2",
-    ) {
+    let sql = format!(
+      "SELECT id FROM users WHERE {USER_SEARCH_WHERE} \
+       ORDER BY created_at_ms DESC, id DESC LIMIT ?2 OFFSET ?3"
+    );
+    let mut stmt = match conn.prepare(&sql) {
       Ok(s) => s,
       Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
     };
-    let rows = stmt.query_map(params![pattern, limit], |r| r.get::<_, String>(0));
+    let rows = stmt.query_map(params![pattern, limit, offset], |r| r.get::<_, String>(0));
     match rows {
       Ok(mapped) => mapped.flatten().collect(),
       Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
@@ -5982,7 +6039,14 @@ async fn admin_list_users_handler(
     .iter()
     .filter_map(|id| load_admin_user(&state, &conn, id))
     .collect();
-  Json(json!({ "users": users, "total": users.len() })).into_response()
+  Json(json!({
+    "users": users,
+    "total": total,
+    "limit": limit,
+    "offset": offset,
+    "serviceYears": load_settings(&conn).service_years,
+  }))
+  .into_response()
 }
 
 fn admin_update_user(
@@ -5990,7 +6054,7 @@ fn admin_update_user(
   headers: &HeaderMap,
   user_id: &str,
   action: &str,
-  update: impl FnOnce(&Connection, &Entitlement) -> Result<(), Response>,
+  update: impl FnOnce(&Connection, &Entitlement) -> Result<String, Response>,
 ) -> Response {
   if let Err(resp) = require_admin(state, headers) {
     return resp;
@@ -6002,10 +6066,11 @@ fn admin_update_user(
   let Some(ent) = load_entitlement(&conn, state, user_id) else {
     return json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在");
   };
-  if let Err(resp) = update(&conn, &ent) {
-    return resp;
-  }
-  audit_admin(&conn, action, user_id, "");
+  let detail = match update(&conn, &ent) {
+    Ok(detail) => detail,
+    Err(resp) => return resp,
+  };
+  audit_admin(&conn, action, user_id, &detail);
   match load_admin_user(state, &conn, user_id) {
     Some(user) => Json(json!({ "ok": true, "user": user })).into_response(),
     None => json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在"),
@@ -6019,7 +6084,7 @@ async fn admin_disable_user_handler(
 ) -> Response {
   let resp = admin_update_user(&state, &headers, id.trim(), "user_disable", |conn, _| {
     let _ = conn.execute("UPDATE users SET disabled = 1 WHERE id = ?1", params![id.trim()]);
-    Ok(())
+    Ok(String::new())
   });
   if resp.status() == StatusCode::OK {
     state.disconnect_user(id.trim());
@@ -6034,7 +6099,7 @@ async fn admin_enable_user_handler(
 ) -> Response {
   admin_update_user(&state, &headers, id.trim(), "user_enable", |conn, _| {
     let _ = conn.execute("UPDATE users SET disabled = 0 WHERE id = ?1", params![id.trim()]);
-    Ok(())
+    Ok(String::new())
   })
 }
 
@@ -6042,8 +6107,34 @@ async fn admin_grant_buyout_handler(
   State(state): State<Arc<AppState>>,
   headers: HeaderMap,
   Path(id): Path<String>,
+  body: Option<Json<Value>>,
 ) -> Response {
+  // Idempotency / explicit extend-from semantics: the page sends the
+  // paidUntilMs it showed in the confirmation dialog. If the stored
+  // value no longer matches (double-click, second admin, payment in
+  // between), refuse instead of silently stacking another period.
+  let expected: Option<Option<i64>> = body.as_ref().and_then(|Json(v)| {
+    v.as_object()
+      .filter(|o| o.contains_key("expectedPaidUntilMs"))
+      .map(|o| o.get("expectedPaidUntilMs").and_then(|x| x.as_i64()))
+  });
   admin_update_user(&state, &headers, id.trim(), "user_grant_buyout", |conn, ent| {
+    if ent.exempt || ent.plan == "buyout" {
+      return Err(json_error(
+        StatusCode::CONFLICT,
+        "already_permanent",
+        "该用户为永久权益（买断/豁免），无需开通/续期，已阻止把永久权益降级为限期服务",
+      ));
+    }
+    if let Some(expected_until) = expected {
+      if ent.paid_until_ms != expected_until {
+        return Err(json_error(
+          StatusCode::CONFLICT,
+          "grant_conflict",
+          "该用户服务到期时间已变化（可能刚刚已开通/续期），请刷新列表后重新确认",
+        ));
+      }
+    }
     let settings = load_settings(conn);
     let now = now_ms() as i64;
     let base = ent.paid_until_ms.unwrap_or(now).max(now);
@@ -6052,7 +6143,10 @@ async fn admin_grant_buyout_handler(
       "UPDATE users SET plan = 'paid', paid_at_ms = ?1, paid_until_ms = ?2 WHERE id = ?3",
       params![now, paid_until, id.trim()],
     );
-    Ok(())
+    Ok(format!(
+      "paidUntilMs={paid_until} disabled={}",
+      ent.disabled
+    ))
   })
 }
 
@@ -6089,7 +6183,7 @@ async fn admin_extend_trial_handler(
       "UPDATE users SET trial_expires_at_ms = ?1 WHERE id = ?2",
       params![next, id.trim()],
     );
-    Ok(())
+    Ok(format!("days={} trialExpiresAtMs={next}", req.days))
   });
   if resp.status() == StatusCode::OK {
     state.disconnect_user_if_restricted(id.trim());
@@ -6109,12 +6203,165 @@ async fn admin_revoke_user_handler(
       "UPDATE users SET plan = 'trial', trial_expires_at_ms = ?1, paid_at_ms = NULL, paid_until_ms = NULL WHERE id = ?2",
       params![now_ms() as i64, id.trim()],
     );
-    Ok(())
+    Ok(String::new())
   });
   if resp.status() == StatusCode::OK {
     state.disconnect_user_if_restricted(id.trim());
   }
   resp
+}
+
+fn generate_temporary_password() -> String {
+  // Unambiguous alphabet (no 0/O/1/l/I) so the admin can read it aloud
+  // or paste it into a chat without transcription errors.
+  const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+  let mut out = String::with_capacity(16);
+  while out.len() < 16 {
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    for b in raw {
+      // Rejection sampling: 224 = 56 * 4 keeps the distribution uniform.
+      if b < 224 && out.len() < 16 {
+        out.push(ALPHABET[(b % 56) as usize] as char);
+      }
+    }
+  }
+  out
+}
+
+/// POST /v1/admin/users/:id/reset-password (admin auth): rescue tool.
+/// Sets a one-time-shown temporary password, clears user TOTP, and
+/// revokes every device/web session. Audited; the password itself is
+/// never written to the audit log.
+async fn admin_reset_password_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(id): Path<String>,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let user_id = id.trim().to_string();
+  let temporary_password = generate_temporary_password();
+  let resp = {
+    let conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    if load_entitlement(&conn, &state, &user_id).is_none() {
+      return json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在");
+    }
+    let _ = conn.execute(
+      "UPDATE users SET password_hash = ?1, password_set = 1, totp_enabled = 0, totp_secret_enc = NULL, recovery_codes_hash = NULL WHERE id = ?2",
+      params![hash_password(&temporary_password), user_id],
+    );
+    let _ = conn.execute("DELETE FROM devices WHERE user_id = ?1", params![user_id]);
+    let _ = conn.execute(
+      "DELETE FROM web_sessions WHERE user_id = ?1",
+      params![user_id],
+    );
+    audit_admin(
+      &conn,
+      "user_password_reset",
+      &user_id,
+      "temporary_password_issued sessions_revoked totp_cleared",
+    );
+    match load_admin_user(&state, &conn, &user_id) {
+      Some(user) => Json(json!({
+        "ok": true,
+        "temporaryPassword": temporary_password,
+        "user": user,
+      }))
+      .into_response(),
+      None => json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在"),
+    }
+  };
+  if resp.status() == StatusCode::OK {
+    state.disconnect_user(&user_id);
+  }
+  resp
+}
+
+#[derive(Deserialize)]
+struct AdminUnbindOauthReq {
+  provider: String,
+}
+
+/// POST /v1/admin/users/:id/unbind-oauth (admin auth) {provider}:
+/// rescue tool. Refuses to remove the account's last login method
+/// (no password set, no bound email, no other identity).
+async fn admin_unbind_oauth_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(id): Path<String>,
+  Json(req): Json<AdminUnbindOauthReq>,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let user_id = id.trim().to_string();
+  let provider = req.provider.trim().to_ascii_lowercase();
+  if !oauth::OAUTH_PROVIDERS.iter().any(|(pid, _)| *pid == provider) {
+    return json_error(StatusCode::BAD_REQUEST, "invalid_provider", "未知授权方式");
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let row: Option<(i64, Option<String>, i64)> = conn
+    .query_row(
+      "SELECT password_set, email, email_verified FROM users WHERE id = ?1",
+      params![user_id],
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .ok()
+    .flatten();
+  let Some((password_set, email, email_verified)) = row else {
+    return json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在");
+  };
+  let identity_count: i64 = conn
+    .query_row(
+      "SELECT COUNT(*) FROM oauth_identities WHERE user_id = ?1",
+      params![user_id],
+      |r| r.get(0),
+    )
+    .unwrap_or(0);
+  let bound: i64 = conn
+    .query_row(
+      "SELECT COUNT(*) FROM oauth_identities WHERE user_id = ?1 AND provider = ?2",
+      params![user_id, provider],
+      |r| r.get(0),
+    )
+    .unwrap_or(0);
+  if bound == 0 {
+    return json_error(
+      StatusCode::NOT_FOUND,
+      "identity_not_bound",
+      "该用户未绑定此授权方式",
+    );
+  }
+  let has_bound_email = email_verified != 0
+    && email.as_deref().map(|v| !v.trim().is_empty()).unwrap_or(false);
+  let remaining_methods = (password_set != 0) as i64
+    + has_bound_email as i64
+    + (identity_count - 1).max(0);
+  if remaining_methods == 0 {
+    return json_error(
+      StatusCode::CONFLICT,
+      "last_login_method",
+      "这是该账号唯一的登录方式，解绑后将无法登录，已阻止；请先让用户设置密码或绑定邮箱",
+    );
+  }
+  let _ = conn.execute(
+    "DELETE FROM oauth_identities WHERE user_id = ?1 AND provider = ?2",
+    params![user_id, provider],
+  );
+  audit_admin(&conn, "user_oauth_unbind", &user_id, &provider);
+  match load_admin_user(&state, &conn, &user_id) {
+    Some(user) => Json(json!({ "ok": true, "user": user })).into_response(),
+    None => json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在"),
+  }
 }
 
 async fn admin_list_orders_handler(
@@ -6624,6 +6871,9 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   .tag.trial_expired,.tag.service_expired,.tag.disabled{background:#4a1f28;color:#ffb3bc}.tag.paid{background:#14351f;color:#7ee2a0}
   .actions{display:flex;gap:6px;flex-wrap:wrap}
   .actions button{padding:5px 9px;font-size:12px}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .sub{color:#7c8698;font-size:12px;margin-top:3px;line-height:1.7}
+  .pager{display:flex;gap:10px;align-items:center;margin-top:12px;font-size:13px;color:#9aa3b2}
   .hint{color:#7c8698;font-size:12px;margin-top:6px;line-height:1.6}
   .method{display:grid;grid-template-columns:130px 1fr;gap:12px;align-items:center;margin:8px 0}
   .method label{margin:0;color:#e6e9f0;font-size:14px;display:flex;gap:8px;align-items:center}
@@ -6844,10 +7094,22 @@ const ADMIN_HTML: &str = r##"<!doctype html>
     </section>
     <section class="card tab-panel hidden" data-panel="users">
       <h2>用户管理</h2>
+      <div style="display:flex;gap:10px;margin-bottom:12px;flex-wrap:wrap">
+        <input type="text" id="userSearch" placeholder="搜索用户名 / 昵称 / 绑定邮箱 / 授权邮箱" style="flex:1;min-width:220px" onkeydown="if(event.key==='Enter')searchUsers()">
+        <button class="ghost" onclick="searchUsers()">搜索</button>
+        <button class="ghost" onclick="clearUserSearch()">清空</button>
+      </div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>用户名</th><th>权益</th><th>试用到期</th><th>服务到期</th><th>设备</th><th>注册</th><th>操作</th></tr></thead>
+        <thead><tr><th>用户</th><th>账号状态</th><th>权益</th><th>设备</th><th>注册</th><th>操作</th></tr></thead>
         <tbody id="usersBody"></tbody>
       </table></div>
+      <div class="pager">
+        <button class="ghost" id="usersPrev" onclick="usersGoPage(-1)">上一页</button>
+        <span id="usersPageInfo"></span>
+        <button class="ghost" id="usersNext" onclick="usersGoPage(1)">下一页</button>
+      </div>
+      <div id="usersSecret"></div>
+      <p class="hint">绑定邮箱仅指用户亲自验证码确认过的邮箱；授权邮箱是第三方账号带过来的邮箱，不算绑定。重置密码会生成一次性显示的临时密码，并撤销该用户全部设备会话。</p>
     </section>
     <section class="card tab-panel hidden" data-panel="orders" data-commercial="1">
       <h2>订单</h2>
@@ -7040,35 +7302,141 @@ async function changeAdminPassword(){
     msg("管理员密码已修改，旧令牌/旧密码已失效");loadSettings();
   }catch(e){msg("修改失败："+e.message)}
 }
-const STATUS_LABEL={buyout:"豁免/旧权益",paid:"服务有效",service_expired:"服务到期",trial:"试用中",trial_expired:"试用到期",disabled:"已禁用"};
+const STATUS_LABEL={buyout:"永久权益",paid:"服务有效",service_expired:"服务到期",trial:"试用中",trial_expired:"试用到期",disabled:"已禁用"};
+const USERS_PAGE_SIZE=50;
+let usersPage=0,usersQuery="",usersTotal=0,serviceYears=3;
+let usersById={};
+const busyUsers=new Set();
+function isPermanent(u){return !!(u.exempt||u.plan==="buyout")}
+function grantResultMs(u){
+  const base=Math.max(Date.now(),u.paidUntilMs||0);
+  const d=new Date(base);d.setFullYear(d.getFullYear()+serviceYears);return d.getTime();
+}
+function searchUsers(){usersQuery=$("userSearch").value.trim();usersPage=0;loadUsers()}
+function clearUserSearch(){$("userSearch").value="";usersQuery="";usersPage=0;loadUsers()}
+function usersGoPage(delta){
+  const pages=Math.max(1,Math.ceil(usersTotal/USERS_PAGE_SIZE));
+  usersPage=Math.min(pages-1,Math.max(0,usersPage+delta));loadUsers();
+}
 async function loadUsers(){
-  const d=await api("/v1/admin/users?limit=500");
+  const q=usersQuery?"&q="+encodeURIComponent(usersQuery):"";
+  const d=await api("/v1/admin/users?limit="+USERS_PAGE_SIZE+"&offset="+(usersPage*USERS_PAGE_SIZE)+q);
+  usersTotal=d.total||0;
+  if(d.serviceYears)serviceYears=d.serviceYears;
+  const pages=Math.max(1,Math.ceil(usersTotal/USERS_PAGE_SIZE));
+  if(usersPage>pages-1){usersPage=pages-1;return loadUsers()}
+  $("usersPageInfo").textContent="共 "+usersTotal+" 位用户 · 第 "+(usersPage+1)+" / "+pages+" 页（每页 "+USERS_PAGE_SIZE+"，最新注册在前）";
+  $("usersPrev").disabled=usersPage<=0;
+  $("usersNext").disabled=usersPage>=pages-1;
+  usersById={};
+  (d.users||[]).forEach(u=>{usersById[u.userId]=u});
   $("usersBody").innerHTML=(d.users||[]).map(u=>{
     const st=u.entitlementStatus||u.plan;
-    return "<tr><td>"+esc(u.username)+(u.exempt?' <span class="tag">首用户豁免</span>':"")+"</td>"+
-      '<td><span class="tag '+esc(st)+'">'+esc(STATUS_LABEL[st]||st)+"</span></td>"+
-      "<td>"+fmt(u.trialExpiresAtMs)+"</td><td>"+fmt(u.paidUntilMs)+"</td><td>"+esc(u.deviceCount)+"</td><td>"+fmt(u.createdAtMs)+"</td>"+
+    const busy=busyUsers.has(u.userId);
+    const dis=busy?" disabled":"";
+    const boundIds=(u.oauthIdentities||[]).filter(i=>i.bound);
+    const loginMethods=(u.passwordSet?1:0)+(u.emailBound?1:0)+boundIds.length;
+    const stateLines=[];
+    stateLines.push(u.emailBound
+      ?"绑定邮箱："+esc(u.email)
+      :'<span class="tag trial_expired">邮箱未绑定</span>');
+    if(u.unverifiedEmail)stateLines.push("未验证邮箱："+esc(u.unverifiedEmail)+"（不算绑定）");
+    stateLines.push(u.passwordSet?"已设密码":'<span class="tag trial_expired">未设密码</span>');
+    boundIds.forEach(i=>{
+      const lastMethod=loginMethods<=1;
+      stateLines.push(esc(i.label)+"授权"+(i.email?" · 授权邮箱："+esc(i.email):"")+
+        ' <button class="ghost" style="padding:2px 8px;font-size:11px"'+(busy||lastMethod?" disabled":"")+
+        (lastMethod?' title="唯一登录方式，不能解绑"':"")+
+        ' onclick="unbindOauth(\''+u.userId+'\',\''+esc(i.provider)+'\',\''+esc(i.label)+'\')">解绑</button>');
+    });
+    if(!boundIds.length)stateLines.push("未绑定第三方授权");
+    const entLines=['<span class="tag '+esc(st)+'">'+esc(STATUS_LABEL[st]||st)+"</span>"];
+    if(isPermanent(u))entLines.push("永久有效，无需续期");
+    else{
+      if(u.paidUntilMs)entLines.push("服务到期："+fmt(u.paidUntilMs));
+      if(u.trialExpiresAtMs)entLines.push("试用到期："+fmt(u.trialExpiresAtMs));
+    }
+    if(u.disabled)entLines.push('<span class="tag disabled">已禁用</span>');
+    return "<tr><td>"+esc(u.username)+(u.nickname?'<div class="sub">昵称：'+esc(u.nickname)+"</div>":"")+
+      (u.exempt?' <span class="tag">首用户豁免</span>':"")+"</td>"+
+      '<td><div class="sub" style="margin-top:0;color:#c7cedb">'+stateLines.join("<br>")+"</div></td>"+
+      '<td><div class="sub" style="margin-top:0;color:#c7cedb">'+entLines.join("<br>")+"</div></td>"+
+      "<td>"+esc(u.deviceCount)+"</td><td>"+fmt(u.createdAtMs)+"</td>"+
       '<td><div class="actions">'+
-      (isPersonal()?"":'<button class="ghost" onclick="userAction(\''+u.userId+'\',\'grant-buyout\')">开通/续期服务</button>'+
-      '<button class="ghost" onclick="extendTrial(\''+u.userId+'\')">延长试用</button>'+
-      '<button class="ghost" onclick="userAction(\''+u.userId+'\',\'revoke\')">撤销权益</button>')+
+      (isPersonal()?"":
+        (isPermanent(u)?"":'<button class="ghost"'+dis+' onclick="grantService(\''+u.userId+'\')">开通/续期服务</button>')+
+        '<button class="ghost"'+dis+' onclick="extendTrial(\''+u.userId+'\')">延长试用</button>'+
+        '<button class="ghost"'+dis+' onclick="userAction(\''+u.userId+'\',\'revoke\')">撤销权益</button>')+
+      '<button class="ghost"'+dis+' onclick="resetUserPassword(\''+u.userId+'\')">重置密码</button>'+
       (u.disabled
-        ?'<button class="ghost" onclick="userAction(\''+u.userId+'\',\'enable\')">启用</button>'
-        :'<button class="danger" onclick="userAction(\''+u.userId+'\',\'disable\')">禁用</button>')+
+        ?'<button class="ghost"'+dis+' onclick="userAction(\''+u.userId+'\',\'enable\')">启用</button>'
+        :'<button class="danger"'+dis+' onclick="userAction(\''+u.userId+'\',\'disable\')">禁用</button>')+
       "</div></td></tr>";
-  }).join("")||'<tr><td colspan="7">暂无用户</td></tr>';
+  }).join("")||'<tr><td colspan="6">暂无符合条件的用户</td></tr>';
+}
+async function withUserBusy(id,fn){
+  if(busyUsers.has(id))return;
+  busyUsers.add(id);
+  document.querySelectorAll("#usersBody button").forEach(b=>{b.disabled=true});
+  try{await fn()}finally{busyUsers.delete(id);loadUsers().catch(()=>{})}
+}
+async function grantService(id){
+  const u=usersById[id];if(!u)return;
+  if(isPermanent(u)){msg("该用户为永久权益，无需开通/续期");return}
+  const result=grantResultMs(u);
+  let text="为用户 "+u.username+" 开通/续期 "+serviceYears+" 年服务？\n"+
+    "当前服务到期："+(u.paidUntilMs?fmt(u.paidUntilMs):"无")+"\n"+
+    "开通后服务到期："+fmt(result);
+  if(u.disabled)text+="\n\n注意：该用户当前处于禁用状态，开通后仍不能使用，需再点「启用」。";
+  if(!confirm(text))return;
+  await withUserBusy(id,async()=>{
+    try{
+      const d=await api("/v1/admin/users/"+id+"/grant-buyout",{method:"POST",
+        body:JSON.stringify({expectedPaidUntilMs:u.paidUntilMs||null})});
+      const nu=d.user||{};
+      msg("已开通/续期，服务到期："+fmt(nu.paidUntilMs)+
+        (nu.disabled?"。注意：该用户仍处于禁用状态，需点「启用」后才能使用。":""));
+    }catch(e){msg("开通/续期失败："+e.message)}
+  });
 }
 async function userAction(id,action){
-  if(action==="revoke"&&!confirm("撤销该用户服务权益并置为试用到期？"))return;
-  if(action==="disable"&&!confirm("禁用该用户？其现有令牌将立即失效。"))return;
-  try{await api("/v1/admin/users/"+id+"/"+action,{method:"POST",body:"{}"});msg("操作成功");loadUsers();}
-  catch(e){msg("操作失败："+e.message)}
+  const u=usersById[id]||{};
+  if(action==="revoke"&&!confirm("撤销用户 "+(u.username||"")+" 的服务权益并置为试用到期？"))return;
+  if(action==="disable"&&!confirm("禁用用户 "+(u.username||"")+"？其现有令牌将立即失效。"))return;
+  await withUserBusy(id,async()=>{
+    try{await api("/v1/admin/users/"+id+"/"+action,{method:"POST",body:"{}"});msg("操作成功")}
+    catch(e){msg("操作失败："+e.message)}
+  });
 }
 async function extendTrial(id){
   const v=prompt("延长试用天数（可为负数）","7");if(v===null)return;
   const days=parseInt(v,10);if(!days){msg("天数无效");return}
-  try{await api("/v1/admin/users/"+id+"/extend-trial",{method:"POST",body:JSON.stringify({days})});msg("已延长试用");loadUsers();}
-  catch(e){msg("操作失败："+e.message)}
+  await withUserBusy(id,async()=>{
+    try{await api("/v1/admin/users/"+id+"/extend-trial",{method:"POST",body:JSON.stringify({days})});msg("已延长试用")}
+    catch(e){msg("操作失败："+e.message)}
+  });
+}
+async function resetUserPassword(id){
+  const u=usersById[id]||{};
+  if(!confirm("重置用户 "+(u.username||"")+" 的密码？\n将生成一次性显示的临时密码，并撤销其全部设备会话、清除其两步验证。"))return;
+  await withUserBusy(id,async()=>{
+    try{
+      const d=await api("/v1/admin/users/"+id+"/reset-password",{method:"POST",body:"{}"});
+      $("usersSecret").innerHTML='<div class="secret-box">用户 '+esc(u.username||"")+
+        ' 的临时密码（仅显示这一次，请转交用户并提醒登录后立即修改）：<code>'+esc(d.temporaryPassword)+"</code></div>";
+      msg("密码已重置，全部会话已撤销");
+    }catch(e){msg("重置失败："+e.message)}
+  });
+}
+async function unbindOauth(id,provider,label){
+  const u=usersById[id]||{};
+  if(!confirm("解绑用户 "+(u.username||"")+" 的"+label+"授权？解绑后不能再用该方式登录。"))return;
+  await withUserBusy(id,async()=>{
+    try{
+      await api("/v1/admin/users/"+id+"/unbind-oauth",{method:"POST",body:JSON.stringify({provider})});
+      msg("已解绑"+label+"授权");
+    }catch(e){msg("解绑失败："+e.message)}
+  });
 }
 async function loadOrders(){
   const d=await api("/v1/admin/orders?limit=200");
