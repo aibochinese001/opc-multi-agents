@@ -6686,6 +6686,16 @@ body,
   flex: 1;
 }
 
+.cue-agent-bar.collapsed .cue-agent-pills {
+  max-height: 33vh;
+  overflow: hidden;
+}
+
+.cue-agent-bar.expanded .cue-agent-pills {
+  max-height: none;
+  overflow: visible;
+}
+
 .cue-agent-bar-label {
   font-size: 11.5px;
   font-weight: 600;
@@ -6700,6 +6710,7 @@ body,
 .cue-agent-pill-wrap {
   display: inline-flex;
   align-items: center;
+  max-width: min(46%, 240px);
   border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--bg-card);
@@ -6715,6 +6726,8 @@ body,
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
   border: none;
   background: transparent;
   padding: 3px 8px;
@@ -6723,12 +6736,25 @@ body,
   cursor: pointer;
 }
 
+.cue-agent-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cue-agent-toggle-btn {
+  font-size: 13px;
+  line-height: 1;
+}
+
 .cue-agent-pill-btn.active {
   font-weight: 600;
   color: var(--primary);
 }
 
 .cue-agent-tag {
+  flex-shrink: 0;
   font-size: 10px;
   padding: 0 4px;
   border-radius: 4px;
@@ -6737,6 +6763,7 @@ body,
 }
 
 .cue-agent-del-btn {
+  flex-shrink: 0;
   border: none;
   background: transparent;
   color: var(--text-sub);

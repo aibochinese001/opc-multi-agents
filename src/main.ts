@@ -8811,7 +8811,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                                     ${saving ? "disabled" : ""}
                                   >
                                     <span class="cue-subrole-check">${subChecked ? "✓" : "+"}</span>
-                                    <span>${escapeHtml(ag.name)}</span>
+                                    <span class="cue-agent-name">${escapeHtml(ag.name)}</span>
                                   </button>
                                 `;
                               })
@@ -10892,6 +10892,7 @@ async function exportConversationMarkdown(
 }
 
 let cueRoleComposerOpen = false;
+let cueAgentBarExpandedFor = "";
 let cueRoleNameDraft = "";
 let cueRoleSessionDraft = "";
 let cueRolePromptDraft = "";
@@ -11554,9 +11555,10 @@ function renderNativeDirectStageCard(
       acc.activeCueAgentUid && cueAgents.some((p) => p.agentUid === acc.activeCueAgentUid)
         ? acc.activeCueAgentUid
         : cueAgents[0]?.agentUid ?? "";
+    const cueAgentsExpanded = cueAgentBarExpandedFor === acc.uuid;
     const cueAgentBarHtml = isCue
       ? `
-        <div class="cue-agent-bar">
+        <div class="cue-agent-bar ${cueAgentsExpanded ? "expanded" : "collapsed"}">
           <div class="cue-agent-pills">
             <span class="cue-agent-bar-label">${tHtml("角色")}</span>
             ${
@@ -11566,11 +11568,12 @@ function renderNativeDirectStageCard(
                     .map((ag) => {
                       const active = ag.agentUid === activeCueUid;
                       const kindTag = ag.isCustom ? t("自定义") : ag.isManus ? "Manus" : "Agent";
+                      const pillTitle = [ag.name, ag.rolePrompt || ag.description].filter(Boolean).join("\n");
                       return `
                         <div class="cue-agent-pill-wrap ${active ? "active" : ""}">
-                          <button class="cue-agent-pill-btn ${active ? "active" : ""}" data-select-cue-agent="${escapeHtml(ag.agentUid)}" type="button" title="${escapeHtml(ag.rolePrompt || ag.description || ag.name)}" ${cueStageBusy ? "disabled" : ""}>
+                          <button class="cue-agent-pill-btn ${active ? "active" : ""}" data-select-cue-agent="${escapeHtml(ag.agentUid)}" type="button" title="${escapeHtml(pillTitle)}" ${cueStageBusy ? "disabled" : ""}>
                             <span class="cue-agent-tag">${escapeHtml(kindTag)}</span>
-                            <span>${escapeHtml(ag.name)}</span>
+                            <span class="cue-agent-name">${escapeHtml(ag.name)}</span>
                           </button>
                           ${
                             ag.isCustom
@@ -11584,6 +11587,7 @@ function renderNativeDirectStageCard(
             }
           </div>
           <div class="cue-agent-bar-ops">
+            <button id="cue-toggle-agents-btn" class="mini-link-btn cue-agent-toggle-btn" data-cue-account-uuid="${escapeHtml(acc.uuid)}" type="button" aria-expanded="${cueAgentsExpanded ? "true" : "false"}" title="${tHtml(cueAgentsExpanded ? "收起角色" : "展开全部角色")}">${cueAgentsExpanded ? "▴" : "▾"}</button>
             <button id="cue-sync-agents-btn" class="mini-link-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("同步 Agent")}</button>
             <button id="cue-toggle-role-form-btn" class="mini-link-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueRoleComposerOpen ? t("收起") : t("+ 角色")}</button>
           </div>
@@ -19662,6 +19666,27 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           uuid: activeCueUuid,
         });
       });
+    });
+
+    const cueAgentPills = document.querySelector<HTMLElement>(".cue-agent-pills");
+    const cueToggleAgentsBtn = document.querySelector<HTMLButtonElement>("#cue-toggle-agents-btn");
+    if (cueAgentPills && cueToggleAgentsBtn) {
+      const expanded = cueToggleAgentsBtn.getAttribute("aria-expanded") === "true";
+      const overflowing = cueAgentPills.scrollHeight > cueAgentPills.clientHeight + 1;
+      if (!expanded && !overflowing) {
+        cueToggleAgentsBtn.style.display = "none";
+      }
+      if (!expanded && overflowing) {
+        const activePill = cueAgentPills.querySelector<HTMLElement>(".cue-agent-pill-wrap.active");
+        if (activePill) {
+          cueAgentPills.scrollTop = Math.max(0, activePill.offsetTop - cueAgentPills.offsetTop - 6);
+        }
+      }
+    }
+    cueToggleAgentsBtn?.addEventListener("click", () => {
+      const uuid = cueToggleAgentsBtn.dataset.cueAccountUuid ?? "";
+      cueAgentBarExpandedFor = cueAgentBarExpandedFor === uuid ? "" : uuid;
+      rerenderPreservingScroll();
     });
 
     document.querySelector("#cue-sync-agents-btn")?.addEventListener("click", () => {

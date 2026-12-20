@@ -1070,6 +1070,8 @@ export const english = {
   "自定义": "Custom",
   "删除自定义角色": "Delete custom role",
   "同步 Agent": "Sync Agents",
+  "展开全部角色": "Show all roles",
+  "收起角色": "Collapse roles",
   "+ 角色": "+ Role",
   "角色名称（如：产品经理 / 审计员）": "Role name (e.g. PM / Auditor)",
   "复用当前 Agent 会话": "Reuse current Agent session",
