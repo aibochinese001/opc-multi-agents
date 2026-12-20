@@ -17635,6 +17635,18 @@ body.wx-split-dragging {
   border-color: rgba(255, 255, 255, 0.16);
   box-shadow: 0 24px 56px rgba(0, 0, 0, 0.58), 0 4px 16px rgba(0, 0, 0, 0.42);
 }
+/* Dark download-toast success/error kept their translucent 16% tint
+   backgrounds: :root[data-theme="dark"] .download-toast.success/.error
+   earlier in the file outrank the generic dark rule above on
+   specificity. Same selectors here (later wins) with solid
+   green/red-tinted backgrounds; border/text colors still come from
+   the earlier rules. */
+:root[data-theme="dark"] .download-toast.success {
+  background: #14382e;
+}
+:root[data-theme="dark"] .download-toast.error {
+  background: #3d1f26;
+}
 /* Drawer inner cards/headers resolved to the same 4% tint; give them
    a visible step above the now-solid drawer instead of see-through. */
 .wx-drawer-header,
