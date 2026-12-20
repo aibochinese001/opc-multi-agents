@@ -16980,6 +16980,8 @@ body.wx-split-dragging {
 
 .wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .dash-kpi-val {
   font-size: 18px;
+}
+
 /* --- me page card + account banner layout fixes (wrap, never overflow) --- */
 .me-profile-card {
   min-width: 0;
