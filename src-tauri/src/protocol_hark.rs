@@ -6,6 +6,7 @@ use crate::storage::{DirectApprovalOption, DirectApprovalRequest, GroupMediaAtta
 use base64::Engine as _;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -144,6 +145,99 @@ struct HarkMsgState {
   artifacts: Vec<Value>,
   attachments: Vec<Value>,
   pending_approval: Option<DirectApprovalRequest>,
+  /// First-seen order within this poll session; updates preserve it so the
+  /// *latest* message can be picked instead of the longest one.
+  seq: u64,
+  /// `responseMessageId` (or parent id) echoed by the server, if any.
+  echoed_response_id: Option<String>,
+}
+
+fn next_hark_seq(messages: &HashMap<String, HarkMsgState>) -> u64 {
+  messages.values().map(|m| m.seq).max().map_or(1, |m| m + 1)
+}
+
+/// An empty/whitespace error string is not an error.
+fn normalize_hark_error(raw: Option<&str>) -> Option<String> {
+  raw.map(str::trim).filter(|e| !e.is_empty()).map(ToString::to_string)
+}
+
+fn hark_echoed_response_id(m: &Value) -> Option<String> {
+  [
+    "responseMessageId",
+    "response_message_id",
+    "responseId",
+    "parentMessageId",
+    "parentId",
+  ]
+  .iter()
+  .find_map(|k| {
+    m.get(*k)
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|v| !v.is_empty())
+      .map(ToString::to_string)
+  })
+}
+
+fn is_hark_terminal_success_status(low: &str) -> bool {
+  matches!(
+    low,
+    "completed" | "complete" | "done" | "succeeded" | "success" | "finished"
+  )
+}
+
+fn is_hark_known_active_status(low: &str) -> bool {
+  matches!(
+    low,
+    "running"
+      | "pending"
+      | "queued"
+      | "generating"
+      | "searching"
+      | "processing"
+      | "streaming"
+      | "in_progress"
+      | "in-progress"
+      | "started"
+      | "working"
+      | "thinking"
+      | "tool_running"
+  )
+}
+
+fn is_hark_approval_status(low: &str) -> bool {
+  matches!(
+    low,
+    "waiting_approval"
+      | "requires_action"
+      | "pending_approval"
+      | "awaiting_confirmation"
+      | "waiting_confirmation"
+      | "approval_required"
+      | "needs_approval"
+      | "requires_approval"
+  )
+}
+
+fn is_hark_terminal_error_status(low: &str) -> bool {
+  matches!(low, "failed" | "error" | "cancelled" | "canceled" | "timeout" | "timed_out")
+}
+
+/// Empty or unrecognized jobStatus: treated as still active (never as done),
+/// with completion only via the content-settle path.
+fn is_hark_unknown_status(low: &str) -> bool {
+  !is_hark_terminal_success_status(low)
+    && !is_hark_known_active_status(low)
+    && !is_hark_approval_status(low)
+    && !is_hark_terminal_error_status(low)
+}
+
+fn log_unknown_hark_frame(kind: &str, op: &str) {
+  static UNKNOWN_COUNT: AtomicU64 = AtomicU64::new(0);
+  let n = UNKNOWN_COUNT.fetch_add(1, Ordering::Relaxed);
+  if n < 5 || n % 50 == 0 {
+    eprintln!("[hark-poll] unknown frame type={kind:?} op={op:?} (sampled, count={})", n + 1);
+  }
 }
 
 fn hark_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
@@ -727,6 +821,7 @@ fn upsert_hark_approval_state(
   req: DirectApprovalRequest,
 ) {
   let id = format!("hark-approval-{}", req.approval_id);
+  let seq = messages.get(&id).map_or_else(|| next_hark_seq(messages), |m| m.seq);
   messages.insert(
     id.clone(),
     HarkMsgState {
@@ -739,6 +834,8 @@ fn upsert_hark_approval_state(
       artifacts: Vec::new(),
       attachments: Vec::new(),
       pending_approval: Some(req),
+      seq,
+      echoed_response_id: None,
     },
   );
 }
@@ -805,6 +902,7 @@ fn apply_hark_frame_val_with_ctx(
                   .and_then(|v| v.as_str())
                   .unwrap_or("hark-approval-prompt")
                   .to_string();
+                let seq = messages.get(&id).map_or_else(|| next_hark_seq(messages), |m| m.seq);
                 messages.insert(
                   id.clone(),
                   HarkMsgState {
@@ -817,6 +915,8 @@ fn apply_hark_frame_val_with_ctx(
                     artifacts: Vec::new(),
                     attachments: Vec::new(),
                     pending_approval: None,
+                    seq,
+                    echoed_response_id: None,
                   },
                 );
               }
@@ -850,7 +950,10 @@ fn apply_hark_frame_val_with_ctx(
                 existing.job_status = js.to_string();
               }
               if let Some(err) = fields.get("error").and_then(|v| v.as_str()) {
-                existing.error = Some(err.to_string());
+                existing.error = normalize_hark_error(Some(err));
+              }
+              if existing.echoed_response_id.is_none() {
+                existing.echoed_response_id = hark_echoed_response_id(fields);
               }
               if let Some(arts) = fields.get("artifacts").and_then(|v| v.as_array()) {
                 existing.artifacts = arts.clone();
@@ -916,10 +1019,14 @@ fn apply_hark_frame_val_with_ctx(
               }
             }
           }
-          _ => {}
+          other => log_unknown_hark_frame(kind, other),
         }
       }
+    } else {
+      log_unknown_hark_frame(kind, "<missing patches array>");
     }
+  } else {
+    log_unknown_hark_frame(kind, "");
   }
 }
 
@@ -963,7 +1070,7 @@ fn upsert_hark_msg_with_ctx(
     .to_string();
   let is_streaming = m.get("isStreaming").and_then(|v| v.as_bool()).unwrap_or(false);
   let job_status = m.get("jobStatus").and_then(|v| v.as_str()).unwrap_or("").to_string();
-  let error = m.get("error").and_then(|v| v.as_str()).map(ToString::to_string);
+  let error = normalize_hark_error(m.get("error").and_then(|v| v.as_str()));
   let artifacts = m
     .get("artifacts")
     .and_then(|v| v.as_array())
@@ -975,6 +1082,13 @@ fn upsert_hark_msg_with_ctx(
     .cloned()
     .unwrap_or_default();
   let pending_approval = extract_hark_pending_approval(m, cid, ignored_request_ids);
+  let (seq, echoed_response_id) = match messages.get(id) {
+    Some(existing) => (
+      existing.seq,
+      hark_echoed_response_id(m).or_else(|| existing.echoed_response_id.clone()),
+    ),
+    None => (next_hark_seq(messages), hark_echoed_response_id(m)),
+  };
   messages.insert(
     id.to_string(),
     HarkMsgState {
@@ -987,6 +1101,8 @@ fn upsert_hark_msg_with_ctx(
       artifacts,
       attachments,
       pending_approval,
+      seq,
+      echoed_response_id,
     },
   );
 }
@@ -1371,6 +1487,197 @@ async fn upload_hark_attachments(
   Ok(out)
 }
 
+fn hark_retry_after_hint(resp: &reqwest::Response) -> Option<String> {
+  let raw = resp.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim().to_string();
+  if raw.is_empty() {
+    return None;
+  }
+  Some(match raw.parse::<u64>() {
+    Ok(secs) if secs >= 60 => format!("约需等待 {} 分钟", secs.div_ceil(60)),
+    Ok(secs) => format!("约需等待 {secs} 秒"),
+    Err(_) => format!("Retry-After: {raw}"),
+  })
+}
+
+fn hark_rate_limit_message(retry_hint: Option<String>) -> String {
+  match retry_hint {
+    Some(hint) => format!("Hark 接口触发限流（HTTP 429，{hint}），请稍后重试"),
+    None => "Hark 接口触发限流（HTTP 429），请稍后重试".to_string(),
+  }
+}
+
+/// Extract a rejection carried in a response body (including HTTP 2xx):
+/// `error` string/object, `success:false` / `ok:false`, or an error status.
+fn extract_hark_body_error(v: &Value) -> Option<String> {
+  if let Some(err) = v.get("error") {
+    if let Some(msg) = normalize_hark_error(err.as_str()) {
+      return Some(msg);
+    }
+    if err.is_object() {
+      for key in ["message", "detail", "code"] {
+        if let Some(msg) = normalize_hark_error(err.get(key).and_then(|x| x.as_str())) {
+          return Some(msg);
+        }
+      }
+      return Some("未知错误".to_string());
+    }
+  }
+  let flagged_failure = v.get("success").and_then(|x| x.as_bool()) == Some(false)
+    || v.get("ok").and_then(|x| x.as_bool()) == Some(false)
+    || v.get("status")
+      .and_then(|x| x.as_str())
+      .is_some_and(|st| matches!(st.to_ascii_lowercase().as_str(), "error" | "failed" | "rejected"));
+  if flagged_failure {
+    for key in ["message", "detail", "code", "reason"] {
+      if let Some(msg) = normalize_hark_error(v.get(key).and_then(|x| x.as_str())) {
+        return Some(msg);
+      }
+    }
+    return Some("服务端拒绝了本次请求".to_string());
+  }
+  None
+}
+
+/// Map a send rejection detail to a friendly quota / rate-limit message.
+fn hark_send_rejection_message(status: u16, detail: &str) -> String {
+  let low = detail.to_ascii_lowercase();
+  let quota_like = status == 402
+    || ["quota", "credit", "insufficient", "额度", "配额", "余额不足", "用量上限"]
+      .iter()
+      .any(|k| low.contains(k) || detail.contains(k));
+  let rate_like = status == 429
+    || ["rate limit", "rate_limit", "too many requests", "限流", "请求过于频繁"]
+      .iter()
+      .any(|k| low.contains(k) || detail.contains(k));
+  if quota_like {
+    format!("Hark 账号额度不足或已达用量上限，发送被拒绝：{detail}")
+  } else if rate_like {
+    format!("Hark 接口触发限流，发送被拒绝：{detail}")
+  } else if detail.is_empty() {
+    format!("Hark 发送返回 HTTP {status}")
+  } else {
+    format!("Hark 发送被拒绝（HTTP {status}）：{detail}")
+  }
+}
+
+/// Latest payload (text + raw media items) among this turn's candidates,
+/// for returning a substantial partial on timeout.
+fn hark_latest_partial(
+  messages: &HashMap<String, HarkMsgState>,
+  before_ids: &HashSet<String>,
+  expected_response_id: Option<&str>,
+) -> (String, Vec<Value>) {
+  let mut candidates: Vec<&HarkMsgState> = messages
+    .values()
+    .filter(|m| m.role.eq_ignore_ascii_case("assistant") && !before_ids.contains(&m.id))
+    .collect();
+  if let Some(expected) = expected_response_id {
+    let matched: Vec<&HarkMsgState> = candidates
+      .iter()
+      .copied()
+      .filter(|m| m.id == expected || m.echoed_response_id.as_deref() == Some(expected))
+      .collect();
+    if !matched.is_empty() {
+      candidates = matched;
+    }
+  }
+  candidates.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+  let text = candidates
+    .iter()
+    .rev()
+    .find(|m| !m.content.trim().is_empty())
+    .map(|m| m.content.clone())
+    .unwrap_or_default();
+  let mut media_items = Vec::new();
+  for m in &candidates {
+    media_items.extend(m.artifacts.iter().cloned());
+    media_items.extend(m.attachments.iter().cloned());
+  }
+  (text, media_items)
+}
+
+/// Pre-send snapshot: records existing message ids so old replies are never
+/// claimed as this turn's. Retries, then aborts — never send blind.
+async fn pre_poll_hark_state(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  cid: &str,
+  manager_id: &str,
+  ignored_ids: &HashSet<String>,
+  messages: &mut HashMap<String, HarkMsgState>,
+  before_ids: &mut HashSet<String>,
+) -> Result<(), ProtocolOutcome<ProtocolReply>> {
+  let mut last_reason = String::new();
+  for attempt in 0..3 {
+    if attempt > 0 {
+      tokio::time::sleep(Duration::from_millis(400 * attempt)).await;
+      messages.clear();
+      before_ids.clear();
+    }
+    let resp = match client
+      .get(format!("{HARK_API_BASE}/sync/poll"))
+      .query(&[
+        ("conversationId", cid),
+        ("manager", manager_id),
+        ("v", "2"),
+        ("mode", "in_tab"),
+        ("dial", "initial"),
+        ("first", "1"),
+      ])
+      .headers(hark_headers(cookie_header))
+      .send()
+      .await
+    {
+      Ok(r) => r,
+      Err(e) => {
+        last_reason = format!("请求失败: {e}");
+        eprintln!("[hark-poll] pre-poll attempt {} failed: {last_reason}", attempt + 1);
+        continue;
+      }
+    };
+    let status = resp.status().as_u16();
+    eprintln!("[hark-poll] pre-poll attempt {} status {status}", attempt + 1);
+    if status == 401 || status == 403 {
+      return Err(ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string()));
+    }
+    if status == 429 {
+      return Err(ProtocolOutcome::FallbackWebView(hark_rate_limit_message(
+        hark_retry_after_hint(&resp),
+      )));
+    }
+    if !resp.status().is_success() {
+      last_reason = format!("HTTP {status}");
+      continue;
+    }
+    let json = match resp.json::<Value>().await {
+      Ok(j) => j,
+      Err(e) => {
+        last_reason = format!("JSON 解析失败: {e}");
+        continue;
+      }
+    };
+    let Some(frames) = json.get("frames").and_then(|v| v.as_array()) else {
+      last_reason = "响应缺少 frames".to_string();
+      continue;
+    };
+    for fr in frames {
+      if let Some(raw_str) = fr.as_str() {
+        apply_hark_frame_with_ctx(raw_str, cid, ignored_ids, messages);
+      } else if fr.is_object() {
+        apply_hark_frame_val_with_ctx(fr, cid, ignored_ids, messages);
+      }
+    }
+    for id in messages.keys() {
+      before_ids.insert(id.clone());
+    }
+    return Ok(());
+  }
+  Err(ProtocolOutcome::FallbackWebView(format!(
+    "Hark 发送前同步会话失败（已重试 3 次：{last_reason}），为避免误认旧回复已取消本次发送，请稍后重试"
+  )))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn poll_hark_reply(
   client: &reqwest::Client,
   proxy_url: Option<&url::Url>,
@@ -1382,13 +1689,20 @@ async fn poll_hark_reply(
   ignored_request_ids: &HashSet<String>,
   pre_texts: Option<HashMap<String, String>>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  expected_response_id: Option<&str>,
 ) -> ProtocolOutcome<ProtocolReply> {
   let mut last_emitted = String::new();
   let mut saw_change = pre_texts.is_none();
   let mut unchanged_polls: u32 = 0;
   let started_at = Instant::now();
-  let hard_deadline = started_at + Duration::from_secs(240);
+  let max_deadline = started_at + Duration::from_secs(600);
+  let mut hard_deadline = started_at + Duration::from_secs(240);
   let mut idle_deadline = started_at + Duration::from_secs(90);
+  let mut tracker = HarkPollTracker::new(expected_response_id);
+  let mut consecutive_failures: u32 = 0;
+  let mut last_failure_reason = String::new();
+  let mut last_poll_status: Option<u16> = None;
+  let mut logged_missing_frames = false;
 
   while Instant::now() < idle_deadline && Instant::now() < hard_deadline {
     let query: Vec<(&str, String)> = vec![
@@ -1401,27 +1715,84 @@ async fn poll_hark_reply(
     ];
 
     let mut poll_ok = false;
-    if let Ok(poll_resp) = client
+    match client
       .get(format!("{HARK_API_BASE}/sync/poll"))
       .query(&query)
       .headers(hark_headers(cookie_header))
       .send()
       .await
     {
-      if poll_resp.status().is_success() {
-        poll_ok = true;
-        if let Ok(poll_json) = poll_resp.json::<Value>().await {
-          if let Some(frames) = poll_json.get("frames").and_then(|v| v.as_array()) {
-            for fr in frames {
-              if let Some(raw_str) = fr.as_str() {
-                apply_hark_frame_with_ctx(raw_str, cid, ignored_request_ids, &mut messages);
-              } else if fr.is_object() {
-                apply_hark_frame_val_with_ctx(fr, cid, ignored_request_ids, &mut messages);
+      Err(e) => {
+        consecutive_failures += 1;
+        last_failure_reason = format!("请求失败: {e}");
+        eprintln!(
+          "[hark-poll] poll failed ({consecutive_failures} consecutive): {last_failure_reason}"
+        );
+      }
+      Ok(poll_resp) => {
+        let status = poll_resp.status().as_u16();
+        if last_poll_status != Some(status) {
+          eprintln!("[hark-poll] poll status {status}");
+          last_poll_status = Some(status);
+        }
+        if status == 401 || status == 403 {
+          return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
+        }
+        if status == 429 {
+          return ProtocolOutcome::FallbackWebView(hark_rate_limit_message(
+            hark_retry_after_hint(&poll_resp),
+          ));
+        }
+        if !poll_resp.status().is_success() {
+          consecutive_failures += 1;
+          let snip: String = poll_resp
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(160)
+            .collect();
+          last_failure_reason = if snip.is_empty() {
+            format!("HTTP {status}")
+          } else {
+            format!("HTTP {status}: {snip}")
+          };
+          eprintln!(
+            "[hark-poll] poll failed ({consecutive_failures} consecutive): {last_failure_reason}"
+          );
+        } else {
+          poll_ok = true;
+          match poll_resp.json::<Value>().await {
+            Err(e) => {
+              consecutive_failures += 1;
+              last_failure_reason = format!("JSON 解析失败: {e}");
+              eprintln!(
+                "[hark-poll] poll failed ({consecutive_failures} consecutive): {last_failure_reason}"
+              );
+            }
+            Ok(poll_json) => {
+              consecutive_failures = 0;
+              if let Some(frames) = poll_json.get("frames").and_then(|v| v.as_array()) {
+                for fr in frames {
+                  if let Some(raw_str) = fr.as_str() {
+                    apply_hark_frame_with_ctx(raw_str, cid, ignored_request_ids, &mut messages);
+                  } else if fr.is_object() {
+                    apply_hark_frame_val_with_ctx(fr, cid, ignored_request_ids, &mut messages);
+                  }
+                }
+              } else if !logged_missing_frames {
+                eprintln!("[hark-poll] poll response has no frames array");
+                logged_missing_frames = true;
               }
             }
           }
         }
       }
+    }
+    if consecutive_failures >= 10 {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "Hark 协议轮询连续失败 {consecutive_failures} 次（{last_failure_reason}），切换 WebView 兜底"
+      ));
     }
 
     // 只有成功轮询才算「未变化」：网络失败时状态未知，不能
@@ -1468,6 +1839,8 @@ async fn poll_hark_reply(
       &mut idle_deadline,
       hard_deadline,
       guard,
+      &mut tracker,
+      Instant::now(),
     ) {
       match outcome {
         HarkPollDecision::NeedsApproval(partial_text, approval) => {
@@ -1480,6 +1853,11 @@ async fn poll_hark_reply(
         HarkPollDecision::Error(msg) => return ProtocolOutcome::FallbackWebView(msg),
         HarkPollDecision::Complete(text, media_items) => {
           let media = resolve_hark_media_items(client, proxy_url, cookie_header, &media_items).await;
+          if text.trim().is_empty() && media.is_empty() {
+            return ProtocolOutcome::FallbackWebView(
+              "Hark 返回了空回复（无文本无媒体），请重试或切回「网页端」查看".to_string(),
+            );
+          }
           return ProtocolOutcome::Ok(ProtocolReply {
             text,
             media,
@@ -1489,6 +1867,25 @@ async fn poll_hark_reply(
       }
     }
 
+    // Long tasks: while content is still changing near the hard deadline,
+    // extend in increments up to the 600s cap instead of killing the turn.
+    let now = Instant::now();
+    let content_recently_changed = tracker
+      .last_change_at
+      .is_some_and(|t| now.duration_since(t) <= Duration::from_secs(30));
+    if hard_deadline.saturating_duration_since(now) <= Duration::from_secs(30)
+      && hard_deadline < max_deadline
+      && tracker.activity_seen
+      && content_recently_changed
+    {
+      hard_deadline = (hard_deadline + Duration::from_secs(60)).min(max_deadline);
+      idle_deadline = idle_deadline.max((now + Duration::from_secs(75)).min(hard_deadline));
+      eprintln!(
+        "[hark-poll] content still changing; hard deadline extended to {}s",
+        hard_deadline.duration_since(started_at).as_secs()
+      );
+    }
+
     tokio::time::sleep(Duration::from_millis(hark_poll_sleep_ms(
       started_at.elapsed(),
       !last_emitted.is_empty(),
@@ -1496,7 +1893,33 @@ async fn poll_hark_reply(
     .await;
   }
 
-  ProtocolOutcome::FallbackWebView("Hark 协议拉取回复超时，切换 WebView 兜底".to_string())
+  // Timeout: a substantial partial is worth more than an error.
+  let (partial_text, media_items) =
+    hark_latest_partial(&messages, before_ids, expected_response_id);
+  if partial_text.trim().chars().count() >= 50 || !media_items.is_empty() {
+    let media = resolve_hark_media_items(client, proxy_url, cookie_header, &media_items).await;
+    if partial_text.trim().chars().count() >= 50 || !media.is_empty() {
+      eprintln!("[hark-poll] timeout with substantial partial; returning partial reply");
+      let note = "（注：Hark 回复超时，以上为已生成的部分内容，可能不完整。）";
+      let text = if partial_text.trim().is_empty() {
+        note.to_string()
+      } else {
+        format!("{partial_text}\n\n{note}")
+      };
+      return ProtocolOutcome::Ok(ProtocolReply {
+        text,
+        media,
+        thread_url: Some(format!("https://app.hark.com/chat/{cid}")),
+      });
+    }
+  }
+  if last_failure_reason.is_empty() {
+    ProtocolOutcome::FallbackWebView("Hark 协议拉取回复超时，切换 WebView 兜底".to_string())
+  } else {
+    ProtocolOutcome::FallbackWebView(format!(
+      "Hark 协议拉取回复超时（最近一次轮询失败：{last_failure_reason}），切换 WebView 兜底"
+    ))
+  }
 }
 
 // 发送前的快照轮询：收集已有消息 id 作为 before_ids。不能省——
@@ -1509,42 +1932,23 @@ async fn fetch_hark_pre_send_snapshot(
   cookie_header: &str,
   cid: &str,
   manager_id: &str,
-) -> (HashMap<String, HarkMsgState>, HashSet<String>) {
+) -> Result<(HashMap<String, HarkMsgState>, HashSet<String>), ProtocolOutcome<ProtocolReply>> {
+  // 可靠性语义：快照失败重试 3 次后中止发送，绝不盲发——没有
+  // before_ids 排除会把上一轮旧回复误报为本轮回复。
   let ignored_ids = HashSet::new();
   let mut messages: HashMap<String, HarkMsgState> = HashMap::new();
   let mut before_ids: HashSet<String> = HashSet::new();
-  if let Ok(pre_resp) = client
-    .get(format!("{HARK_API_BASE}/sync/poll"))
-    .query(&[
-      ("conversationId", cid),
-      ("manager", manager_id),
-      ("v", "2"),
-      ("mode", "in_tab"),
-      ("dial", "initial"),
-      ("first", "1"),
-    ])
-    .headers(hark_headers(cookie_header))
-    .send()
-    .await
-  {
-    if pre_resp.status().is_success() {
-      if let Ok(pre_json) = pre_resp.json::<Value>().await {
-        if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
-          for fr in frames {
-            if let Some(raw_str) = fr.as_str() {
-              apply_hark_frame_with_ctx(raw_str, cid, &ignored_ids, &mut messages);
-            } else if fr.is_object() {
-              apply_hark_frame_val_with_ctx(fr, cid, &ignored_ids, &mut messages);
-            }
-          }
-        }
-        for id in messages.keys() {
-          before_ids.insert(id.clone());
-        }
-      }
-    }
-  }
-  (messages, before_ids)
+  pre_poll_hark_state(
+    client,
+    cookie_header,
+    cid,
+    manager_id,
+    &ignored_ids,
+    &mut messages,
+    &mut before_ids,
+  )
+  .await?;
+  Ok((messages, before_ids))
 }
 
 pub async fn send_and_poll_reply(
@@ -1592,7 +1996,7 @@ pub async fn send_and_poll_reply(
   let mut messages: HashMap<String, HarkMsgState> = HashMap::new();
   let mut before_ids: HashSet<String> = HashSet::new();
   let ignored_ids = HashSet::new();
-  let manager_id = Uuid::new_v4().hyphenated().to_string();
+  let mut manager_id = Uuid::new_v4().hyphenated().to_string();
   let mut response_message_id = Uuid::new_v4().hyphenated().to_string();
   let mut send_ok = false;
   let mut last_send_err = String::new();
@@ -1614,6 +2018,11 @@ pub async fn send_and_poll_reply(
       retry_with_fresh_main = false;
       is_main_cid = true;
       response_message_id = Uuid::new_v4().hyphenated().to_string();
+      // Switched conversation: the bound session's snapshot must not leak
+      // into attribution for the main session.
+      messages.clear();
+      before_ids.clear();
+      manager_id = Uuid::new_v4().hyphenated().to_string();
     }
 
     // 快照轮询与附件上传互不依赖（只共同需要 cid），并行执行；
@@ -1628,7 +2037,10 @@ pub async fn send_and_poll_reply(
         }
       }
     );
-    (messages, before_ids) = snapshot;
+    match snapshot {
+      Ok(pair) => (messages, before_ids) = pair,
+      Err(outcome) => return outcome,
+    }
     let uploaded_atts = match uploaded_result {
       Ok(list) => list,
       Err(e) => {
@@ -1669,7 +2081,14 @@ pub async fn send_and_poll_reply(
       Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 发送请求失败: {e}")),
     };
     let status = send_resp.status().as_u16();
-    if matches!(status, 400 | 401 | 403 | 404 | 422 | 429) {
+    let retry_hint = hark_retry_after_hint(&send_resp);
+    let body_text = send_resp.text().await.unwrap_or_default();
+    eprintln!("[hark-poll] send attempt {} status {status}", attempt + 1);
+    let body_json = serde_json::from_str::<Value>(body_text.trim()).ok();
+    let body_error = body_json.as_ref().and_then(extract_hark_body_error);
+    if matches!(status, 400 | 401 | 402 | 403 | 404 | 422 | 429)
+      || ((200..300).contains(&status) && body_error.is_some())
+    {
       if let Some(checkpoint) = checkpoint {
         if let Err(error) = checkpoint(false).await {
           return ProtocolOutcome::FallbackWebView(error);
@@ -1680,7 +2099,46 @@ pub async fn send_and_poll_reply(
       invalidate_hark_main_cid(cookie_header);
       return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
     }
-    if send_resp.status().is_success() {
+    if status == 429 {
+      return ProtocolOutcome::FallbackWebView(match body_error {
+        Some(detail) => format!("{}（{detail}）", hark_rate_limit_message(retry_hint)),
+        None => hark_rate_limit_message(retry_hint),
+      });
+    }
+    if status == 402 {
+      return ProtocolOutcome::FallbackWebView(hark_send_rejection_message(
+        status,
+        body_error.as_deref().unwrap_or("额度不足"),
+      ));
+    }
+    if (200..300).contains(&status) {
+      if let Some(detail) = body_error {
+        // Quota/limit rejections can arrive inside a 2xx body; without this
+        // they surfaced only as a 90s poll timeout.
+        last_send_err = hark_send_rejection_message(status, &detail);
+        let low = detail.to_ascii_lowercase();
+        let conversation_gone = low.contains("conversation")
+          || low.contains("not found")
+          || detail.contains("会话不存在")
+          || detail.contains("对话不存在");
+        if attempt == 0 && retry_with_fresh_main && conversation_gone {
+          if is_main_cid {
+            invalidate_hark_main_cid(cookie_header);
+          }
+          continue;
+        }
+        return ProtocolOutcome::FallbackWebView(last_send_err);
+      }
+      if let Some(echoed) = body_json
+        .as_ref()
+        .and_then(|v| v.get("responseMessageId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != response_message_id)
+      {
+        eprintln!("[hark-poll] send response echoed a different responseMessageId; adopting it");
+        response_message_id = echoed.to_string();
+      }
       if is_main_cid {
         // 发送成功刷新主会话缓存的 TTL。
         store_hark_main_cid(cookie_header, &cid);
@@ -1688,17 +2146,11 @@ pub async fn send_and_poll_reply(
       send_ok = true;
       break;
     }
-    let body_snip: String = send_resp
-      .text()
-      .await
-      .unwrap_or_default()
-      .chars()
-      .take(180)
-      .collect();
-    last_send_err = if body_snip.is_empty() {
-      format!("Hark 发送返回 HTTP {status}")
-    } else {
-      format!("Hark 发送返回 HTTP {status}: {body_snip}")
+    let body_snip: String = body_text.chars().take(180).collect();
+    last_send_err = match body_error {
+      Some(detail) => hark_send_rejection_message(status, &detail),
+      None if body_snip.is_empty() => format!("Hark 发送返回 HTTP {status}"),
+      None => format!("Hark 发送返回 HTTP {status}: {body_snip}"),
     };
     if !(attempt == 0 && retry_with_fresh_main && matches!(status, 400 | 404 | 422)) {
       break;
@@ -1723,6 +2175,7 @@ pub async fn send_and_poll_reply(
     &ignored_ids,
     None,
     progress_tx,
+    Some(&response_message_id),
   )
   .await
 }
@@ -1754,6 +2207,7 @@ pub async fn resolve_approval_and_resume(
   }
   let mut messages: HashMap<String, HarkMsgState> = HashMap::new();
   let mut before_ids: HashSet<String> = HashSet::new();
+  let mut pre_poll_ok = false;
   let mut pre_texts: HashMap<String, String> = HashMap::new();
   let mut latest_assistant_id: Option<String> = None;
   let manager_id = Uuid::new_v4().hyphenated().to_string();
@@ -1772,8 +2226,14 @@ pub async fn resolve_approval_and_resume(
     .send()
     .await
   {
+    if matches!(pre_resp.status().as_u16(), 401 | 403) {
+      return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
+    }
     if pre_resp.status().is_success() {
       if let Ok(pre_json) = pre_resp.json::<Value>().await {
+        if pre_json.get("frames").and_then(|v| v.as_array()).is_some() {
+          pre_poll_ok = true;
+        }
         if let Some(frames) = pre_json.get("frames").and_then(|v| v.as_array()) {
           for fr in frames {
             if let Some(raw_str) = fr.as_str() {
@@ -1859,6 +2319,14 @@ pub async fn resolve_approval_and_resume(
     }
   }
 
+  if !pre_poll_ok {
+    eprintln!("[hark-poll] resume pre-poll failed; aborting instead of resuming blind");
+    return ProtocolOutcome::FallbackWebView(
+      "Hark 审批恢复前同步会话失败，为避免误认旧回复已取消本次恢复，请稍后重试或切回「网页端」处理"
+        .to_string(),
+    );
+  }
+
   let body = serde_json::json!({
     "conversationId": cid,
     "dispatchId": dispatch_id,
@@ -1918,6 +2386,7 @@ pub async fn resolve_approval_and_resume(
     &ignored_ids,
     Some(pre_texts),
     progress_tx,
+    None,
   )
   .await
 }
@@ -1926,6 +2395,40 @@ enum HarkPollDecision {
   NeedsApproval(String, DirectApprovalRequest),
   Error(String),
   Complete(String, Vec<Value>),
+}
+
+/// Cross-poll state for completion detection: activity/streaming transitions,
+/// content-settle timing, and one-shot logging flags.
+#[derive(Debug, Default)]
+struct HarkPollTracker {
+  expected_response_id: Option<String>,
+  activity_seen: bool,
+  streaming_ids: HashSet<String>,
+  streaming_finished_ids: HashSet<String>,
+  last_sig: Option<u64>,
+  last_change_at: Option<Instant>,
+  logged_unknown_statuses: HashSet<String>,
+  logged_no_echo: bool,
+  last_reason: String,
+}
+
+impl HarkPollTracker {
+  fn new(expected_response_id: Option<&str>) -> Self {
+    Self {
+      expected_response_id: expected_response_id
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string),
+      ..Self::default()
+    }
+  }
+
+  fn log_reason(&mut self, reason: &str) {
+    if self.last_reason != reason {
+      eprintln!("[hark-poll] evaluate: {reason}");
+      self.last_reason = reason.to_string();
+    }
+  }
 }
 
 #[cfg(test)]
@@ -1937,6 +2440,7 @@ fn evaluate_hark_poll_state(
   idle_deadline: &mut Instant,
   hard_deadline: Instant,
 ) -> Option<HarkPollDecision> {
+  let mut tracker = HarkPollTracker::default();
   evaluate_hark_poll_state_inner(
     messages,
     before_ids,
@@ -1945,9 +2449,17 @@ fn evaluate_hark_poll_state(
     idle_deadline,
     hard_deadline,
     None,
+    &mut tracker,
+    Instant::now(),
   )
 }
 
+/// Completion requires a terminal state (jobStatus completed, or an
+/// isStreaming true->false transition on the latest payload message) or a
+/// content settle (signature unchanged for 2s after activity was seen, with
+/// no known-active/streaming message). Unknown/empty jobStatus counts as
+/// active, never as done. The reply text is the latest payload message.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_hark_poll_state_inner(
   messages: &HashMap<String, HarkMsgState>,
   before_ids: &HashSet<String>,
@@ -1956,6 +2468,8 @@ fn evaluate_hark_poll_state_inner(
   idle_deadline: &mut Instant,
   hard_deadline: Instant,
   resume_guard: Option<(&HashMap<String, String>, &mut bool, bool)>,
+  tracker: &mut HarkPollTracker,
+  now: Instant,
 ) -> Option<HarkPollDecision> {
   let raw_candidates: Vec<&HarkMsgState> = messages
     .values()
@@ -1963,11 +2477,43 @@ fn evaluate_hark_poll_state_inner(
     .collect();
 
   if raw_candidates.is_empty() {
+    tracker.log_reason("waiting: no new assistant message yet");
     return None;
   }
 
+  // Attribution: if the server echoes our responseMessageId (as the message
+  // id or a response/parent field), only those messages are this turn's
+  // reply. Approval-bearing messages stay visible either way so an approval
+  // prompt is never filtered out. No echo -> fall back to before_ids.
+  let candidates: Vec<&HarkMsgState> = if let Some(expected) = tracker.expected_response_id.clone() {
+    let any_match = raw_candidates.iter().any(|m| {
+      m.id == expected || m.echoed_response_id.as_deref() == Some(expected.as_str())
+    });
+    if any_match {
+      raw_candidates
+        .into_iter()
+        .filter(|m| {
+          m.id == expected
+            || m.echoed_response_id.as_deref() == Some(expected.as_str())
+            || m.pending_approval.is_some()
+            || is_hark_approval_status(&m.job_status.to_ascii_lowercase())
+        })
+        .collect()
+    } else {
+      if !tracker.logged_no_echo {
+        eprintln!(
+          "[hark-poll] responseMessageId not echoed in messages; falling back to before_ids attribution"
+        );
+        tracker.logged_no_echo = true;
+      }
+      raw_candidates
+    }
+  } else {
+    raw_candidates
+  };
+
   let new_assistant: Vec<&HarkMsgState> = if let Some((pre_texts, _, _)) = resume_guard.as_ref() {
-    let brand_new: Vec<&HarkMsgState> = raw_candidates
+    let brand_new: Vec<&HarkMsgState> = candidates
       .iter()
       .copied()
       .filter(|m| !pre_texts.contains_key(&m.id))
@@ -1975,99 +2521,191 @@ fn evaluate_hark_poll_state_inner(
     if !brand_new.is_empty() {
       brand_new
     } else {
-      raw_candidates
+      candidates
     }
   } else {
-    raw_candidates
+    candidates
   };
 
-  let best_payload = new_assistant
+  let mut ordered = new_assistant;
+  ordered.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+  let latest = *ordered.last().expect("candidates non-empty");
+  let latest_payload = ordered
     .iter()
-    .filter(|m| !m.content.trim().is_empty() || !m.artifacts.is_empty() || !m.attachments.is_empty())
-    .max_by_key(|m| (m.content.len(), m.artifacts.len() + m.attachments.len()));
+    .rev()
+    .find(|m| !m.content.trim().is_empty() || !m.artifacts.is_empty() || !m.attachments.is_empty())
+    .copied();
 
-  let any_active = new_assistant.iter().any(|m| {
-    let low = m.job_status.to_ascii_lowercase();
-    m.is_streaming
-      || matches!(
-        low.as_str(),
-        "running" | "pending" | "queued" | "generating" | "searching" | "processing"
-      )
+  let known_active = ordered.iter().any(|m| {
+    m.is_streaming || is_hark_known_active_status(&m.job_status.to_ascii_lowercase())
+  });
+  let terminal_success_any = ordered.iter().any(|m| {
+    !m.is_streaming && is_hark_terminal_success_status(&m.job_status.to_ascii_lowercase())
   });
 
+  for m in &ordered {
+    let low = m.job_status.to_ascii_lowercase();
+    if !m.is_streaming && is_hark_unknown_status(&low) && tracker.logged_unknown_statuses.insert(low.clone()) {
+      eprintln!(
+        "[hark-poll] unknown jobStatus {low:?} on message {}; treating as active",
+        m.id
+      );
+    }
+    if m.is_streaming {
+      tracker.streaming_ids.insert(m.id.clone());
+    } else if tracker.streaming_ids.contains(&m.id) {
+      tracker.streaming_finished_ids.insert(m.id.clone());
+    }
+  }
+
+  // Resume guard: only genuine change (brand-new message, changed content,
+  // or a known-active status) counts; an unknown status on the pre-existing
+  // latest message must not mark the resumed turn as changed.
   let defer_old_status = if let Some((pre_texts, saw_change, allow_unchanged)) = resume_guard {
-    if any_active
-      || new_assistant
-        .iter()
-        .any(|m| pre_texts.get(&m.id).is_none_or(|old| old != &m.content))
-    {
+    let content_changed = ordered
+      .iter()
+      .any(|m| pre_texts.get(&m.id).is_none_or(|old| old != &m.content));
+    if known_active || content_changed {
       *saw_change = true;
+    }
+    if *saw_change {
+      tracker.activity_seen = true;
     }
     (!*saw_change && !allow_unchanged, Some(pre_texts))
   } else {
+    tracker.activity_seen = true;
     (false, None)
   };
 
-  for m in &new_assistant {
+  // Content-settle signature over the candidate set.
+  let sig = {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    for m in &ordered {
+      m.id.hash(&mut h);
+      m.content.hash(&mut h);
+      m.job_status.to_ascii_lowercase().hash(&mut h);
+      m.is_streaming.hash(&mut h);
+      normalize_hark_error(m.error.as_deref()).hash(&mut h);
+      m.artifacts.len().hash(&mut h);
+      m.attachments.len().hash(&mut h);
+      m.pending_approval.is_some().hash(&mut h);
+    }
+    h.finish()
+  };
+  if tracker.last_sig != Some(sig) {
+    tracker.last_sig = Some(sig);
+    tracker.last_change_at = Some(now);
+  }
+  let settled = tracker.activity_seen
+    && !known_active
+    && tracker
+      .last_change_at
+      .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(2));
+
+  // Structured approval prompts surface immediately, wherever they sit.
+  for m in &ordered {
     if let Some(ref req) = m.pending_approval {
-      let partial = best_payload
-        .map(|b| b.content.clone())
-        .unwrap_or_default();
+      tracker.log_reason("decision: needs approval (structured request)");
+      let partial = latest_payload.map(|b| b.content.clone()).unwrap_or_default();
       return Some(HarkPollDecision::NeedsApproval(partial, req.clone()));
-    }
-    let low = m.job_status.to_ascii_lowercase();
-    if matches!(
-      low.as_str(),
-      "waiting_approval"
-        | "requires_action"
-        | "pending_approval"
-        | "awaiting_confirmation"
-        | "waiting_confirmation"
-        | "approval_required"
-        | "needs_approval"
-        | "requires_approval"
-    ) {
-      if defer_old_status.0 && defer_old_status.1.is_some_and(|pt| pt.contains_key(&m.id)) {
-        continue;
-      }
-      return Some(HarkPollDecision::Error(
-        m.error
-          .clone()
-          .unwrap_or_else(|| "Hark 当前操作需要授权或交互确认，请切回「网页端」处理".to_string()),
-      ));
-    }
-    if matches!(low.as_str(), "failed" | "error" | "cancelled") || m.error.is_some() {
-      return Some(HarkPollDecision::Error(
-        m.error.clone().unwrap_or_else(|| format!("Hark 任务状态异常: {}", m.job_status)),
-      ));
     }
   }
 
-  if !any_active && defer_old_status.0 {
+  if defer_old_status.0 && !known_active {
+    tracker.log_reason("waiting: resumed turn unchanged so far (deferring old state)");
     return None;
   }
 
-  if let Some(best) = best_payload {
+  if let Some(best) = latest_payload {
     if !best.content.trim().is_empty() && best.content != *last_emitted {
       *last_emitted = best.content.clone();
       if let Some(ref tx) = progress_tx {
         let _ = tx.send(best.content.clone());
       }
-      *idle_deadline = (Instant::now() + Duration::from_secs(75)).min(hard_deadline);
-    } else if any_active {
-      *idle_deadline = (Instant::now() + Duration::from_secs(60)).min(hard_deadline);
+      *idle_deadline = (now + Duration::from_secs(75)).min(hard_deadline);
+    } else if known_active {
+      *idle_deadline = (now + Duration::from_secs(60)).min(hard_deadline);
     }
+  } else if known_active {
+    *idle_deadline = (now + Duration::from_secs(60)).min(hard_deadline);
+  }
 
-    if !any_active {
+  // Errors: empty error strings are ignored (normalized above). Only the
+  // latest message's terminal error ends the turn immediately; sub-message
+  // errors are observed through the settle window.
+  let latest_low = latest.job_status.to_ascii_lowercase();
+  let latest_error = normalize_hark_error(latest.error.as_deref());
+  let latest_is_old_resume = defer_old_status
+    .1
+    .is_some_and(|pt| pt.contains_key(&latest.id));
+  if is_hark_approval_status(&latest_low) && !(defer_old_status.0 && latest_is_old_resume) {
+    tracker.log_reason("decision: error (latest message requires approval)");
+    return Some(HarkPollDecision::Error(
+      latest_error.unwrap_or_else(|| "Hark 当前操作需要授权或交互确认，请切回「网页端」处理".to_string()),
+    ));
+  }
+  if is_hark_terminal_error_status(&latest_low) && !latest.is_streaming {
+    tracker.log_reason("decision: error (latest message terminal error status)");
+    return Some(HarkPollDecision::Error(
+      latest_error.unwrap_or_else(|| format!("Hark 任务状态异常: {}", latest.job_status)),
+    ));
+  }
+  if settled {
+    if let Some(m) = ordered
+      .iter()
+      .find(|m| is_hark_approval_status(&m.job_status.to_ascii_lowercase()))
+    {
+      tracker.log_reason("decision: error (sub-message requires approval, settled)");
+      return Some(HarkPollDecision::Error(
+        normalize_hark_error(m.error.as_deref())
+          .unwrap_or_else(|| "Hark 当前操作需要授权或交互确认，请切回「网页端」处理".to_string()),
+      ));
+    }
+    if latest_payload.is_none() {
+      if let Some(m) = ordered.iter().find(|m| {
+        is_hark_terminal_error_status(&m.job_status.to_ascii_lowercase())
+          || normalize_hark_error(m.error.as_deref()).is_some()
+      }) {
+        tracker.log_reason("decision: error (sub-message error, settled, no payload)");
+        return Some(HarkPollDecision::Error(
+          normalize_hark_error(m.error.as_deref())
+            .unwrap_or_else(|| format!("Hark 任务状态异常: {}", m.job_status)),
+        ));
+      }
+    }
+  }
+
+  if let Some(best) = latest_payload {
+    let latest_terminal = !best.is_streaming
+      && (is_hark_terminal_success_status(&best.job_status.to_ascii_lowercase())
+        || tracker.streaming_finished_ids.contains(&best.id));
+    if !known_active && (latest_terminal || settled) {
+      tracker.log_reason(if latest_terminal {
+        "decision: complete (terminal state)"
+      } else {
+        "decision: complete (content settled 2s)"
+      });
       let mut all_media_items = Vec::new();
-      for m in &new_assistant {
+      for m in &ordered {
         all_media_items.extend(m.artifacts.iter().cloned());
         all_media_items.extend(m.attachments.iter().cloned());
       }
       return Some(HarkPollDecision::Complete(best.content.clone(), all_media_items));
     }
-  } else if any_active {
-    *idle_deadline = (Instant::now() + Duration::from_secs(60)).min(hard_deadline);
+    tracker.log_reason(if known_active {
+      "waiting: known-active/streaming message present"
+    } else {
+      "waiting: no terminal state yet, content not settled"
+    });
+  } else if terminal_success_any && settled {
+    tracker.log_reason("decision: error (terminal state but empty reply)");
+    return Some(HarkPollDecision::Error(
+      "Hark 任务已结束但未返回任何内容，请重试或切回「网页端」查看".to_string(),
+    ));
+  } else {
+    tracker.log_reason("waiting: no payload yet");
   }
 
   None
@@ -2474,6 +3112,8 @@ mod tests {
         artifacts: Vec::new(),
         attachments: Vec::new(),
         pending_approval: None,
+        seq: 1,
+        echoed_response_id: None,
       },
     );
     split_msgs.insert(
@@ -2488,18 +3128,40 @@ mod tests {
         artifacts: Vec::new(),
         attachments: Vec::new(),
         pending_approval: None,
+        seq: 2,
+        echoed_response_id: None,
       },
     );
+    // Split job/text messages: the text message has unknown (empty)
+    // jobStatus, so completion waits for the 2s content settle instead of
+    // finishing on first sight.
     let mut emitted = String::new();
-    let hard = Instant::now() + Duration::from_secs(60);
+    let t0 = Instant::now();
+    let hard = t0 + Duration::from_secs(60);
     let mut idle = hard;
-    let res = evaluate_hark_poll_state(
+    let mut tracker = HarkPollTracker::default();
+    let first = evaluate_hark_poll_state_inner(
       &split_msgs,
       &std::collections::HashSet::new(),
       &mut emitted,
       &None,
       &mut idle,
       hard,
+      None,
+      &mut tracker,
+      t0,
+    );
+    assert!(first.is_none(), "unknown jobStatus must not complete immediately");
+    let res = evaluate_hark_poll_state_inner(
+      &split_msgs,
+      &std::collections::HashSet::new(),
+      &mut emitted,
+      &None,
+      &mut idle,
+      hard,
+      None,
+      &mut tracker,
+      t0 + Duration::from_secs(2),
     );
     assert!(matches!(res, Some(HarkPollDecision::Complete(ref txt, _)) if txt == "OK"));
   }
@@ -2693,6 +3355,49 @@ mod tests {
     }
   }
 
+  fn hark_test_msg(
+    id: &str,
+    seq: u64,
+    content: &str,
+    job_status: &str,
+    error: Option<&str>,
+  ) -> HarkMsgState {
+    HarkMsgState {
+      id: id.to_string(),
+      role: "assistant".to_string(),
+      content: content.to_string(),
+      is_streaming: false,
+      job_status: job_status.to_string(),
+      error: error.map(ToString::to_string),
+      artifacts: Vec::new(),
+      attachments: Vec::new(),
+      pending_approval: None,
+      seq,
+      echoed_response_id: None,
+    }
+  }
+
+  fn eval_at(
+    msgs: &HashMap<String, HarkMsgState>,
+    tracker: &mut HarkPollTracker,
+    now: Instant,
+  ) -> Option<HarkPollDecision> {
+    let mut emitted = String::new();
+    let hard = now + Duration::from_secs(600);
+    let mut idle = hard;
+    evaluate_hark_poll_state_inner(
+      msgs,
+      &HashSet::new(),
+      &mut emitted,
+      &None,
+      &mut idle,
+      hard,
+      None,
+      tracker,
+      now,
+    )
+  }
+
   #[test]
   fn hark_poll_sleep_schedule_ramps_to_steady_state() {
     assert_eq!(hark_poll_sleep_ms(Duration::from_millis(0), false), 150);
@@ -2758,6 +3463,8 @@ mod tests {
         artifacts: Vec::new(),
         attachments: Vec::new(),
         pending_approval: None,
+        seq: 1,
+        echoed_response_id: None,
       },
     );
     let pre_texts: HashMap<String, String> =
@@ -2774,6 +3481,8 @@ mod tests {
       &mut idle,
       hard,
       Some((&pre_texts, &mut saw_change, false)),
+      &mut HarkPollTracker::default(),
+      Instant::now(),
     );
     assert!(deferred.is_none());
     assert!(!saw_change);
@@ -2785,7 +3494,136 @@ mod tests {
       &mut idle,
       hard,
       Some((&pre_texts, &mut saw_change, true)),
+      &mut HarkPollTracker::default(),
+      Instant::now(),
     );
     assert!(matches!(allowed, Some(HarkPollDecision::Complete(ref txt, _)) if txt == "审批前的内容"));
+  }
+
+  #[test]
+  fn hark_unknown_status_settles_and_latest_wins_over_longest() {
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "early".to_string(),
+      hark_test_msg("early", 1, "a much longer earlier draft that is not the final answer", "", None),
+    );
+    msgs.insert(
+      "late".to_string(),
+      hark_test_msg("late", 2, "final", "some_new_status", None),
+    );
+    let mut tracker = HarkPollTracker::default();
+    let t0 = Instant::now();
+    assert!(eval_at(&msgs, &mut tracker, t0).is_none());
+    assert!(eval_at(&msgs, &mut tracker, t0 + Duration::from_secs(1)).is_none());
+    let res = eval_at(&msgs, &mut tracker, t0 + Duration::from_secs(2));
+    assert!(matches!(res, Some(HarkPollDecision::Complete(ref txt, _)) if txt == "final"));
+  }
+
+  #[test]
+  fn hark_known_active_blocks_settle_until_terminal() {
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "m".to_string(),
+      hark_test_msg("m", 1, "partial answer", "running", None),
+    );
+    let mut tracker = HarkPollTracker::default();
+    let t0 = Instant::now();
+    assert!(eval_at(&msgs, &mut tracker, t0).is_none());
+    assert!(eval_at(&msgs, &mut tracker, t0 + Duration::from_secs(30)).is_none());
+    msgs.get_mut("m").unwrap().job_status = "completed".to_string();
+    let res = eval_at(&msgs, &mut tracker, t0 + Duration::from_secs(31));
+    assert!(matches!(res, Some(HarkPollDecision::Complete(ref txt, _)) if txt == "partial answer"));
+  }
+
+  #[test]
+  fn hark_streaming_transition_completes_with_unknown_status() {
+    let mut msgs = HashMap::new();
+    let mut m = hark_test_msg("m", 1, "streamed", "", None);
+    m.is_streaming = true;
+    msgs.insert("m".to_string(), m);
+    let mut tracker = HarkPollTracker::default();
+    let t0 = Instant::now();
+    assert!(eval_at(&msgs, &mut tracker, t0).is_none());
+    msgs.get_mut("m").unwrap().is_streaming = false;
+    let res = eval_at(&msgs, &mut tracker, t0 + Duration::from_millis(300));
+    assert!(matches!(res, Some(HarkPollDecision::Complete(ref txt, _)) if txt == "streamed"));
+  }
+
+  #[test]
+  fn hark_empty_error_is_not_an_error_and_submessage_error_settles() {
+    // Empty error string on a completed message completes normally.
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "m".to_string(),
+      hark_test_msg("m", 1, "done", "completed", Some("")),
+    );
+    let mut tracker = HarkPollTracker::default();
+    let res = eval_at(&msgs, &mut tracker, Instant::now());
+    assert!(matches!(res, Some(HarkPollDecision::Complete(ref txt, _)) if txt == "done"));
+
+    // A failed sub-message does not kill the turn when a later payload
+    // arrives; it is observed through the settle window.
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "sub".to_string(),
+      hark_test_msg("sub", 1, "", "failed", Some("tool blew up")),
+    );
+    msgs.insert(
+      "main".to_string(),
+      hark_test_msg("main", 2, "recovered answer", "", None),
+    );
+    let mut tracker = HarkPollTracker::default();
+    let t0 = Instant::now();
+    assert!(eval_at(&msgs, &mut tracker, t0).is_none());
+    let res = eval_at(&msgs, &mut tracker, t0 + Duration::from_secs(2));
+    assert!(matches!(res, Some(HarkPollDecision::Complete(ref txt, _)) if txt == "recovered answer"));
+
+    // But a terminal error on the latest message ends the turn at once.
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "main".to_string(),
+      hark_test_msg("main", 1, "draft", "", None),
+    );
+    msgs.insert(
+      "late".to_string(),
+      hark_test_msg("late", 2, "", "failed", Some("quota exhausted")),
+    );
+    let mut tracker = HarkPollTracker::default();
+    let res = eval_at(&msgs, &mut tracker, Instant::now());
+    assert!(matches!(res, Some(HarkPollDecision::Error(ref msg)) if msg.contains("quota")));
+  }
+
+  #[test]
+  fn hark_response_message_id_filters_candidates_when_echoed() {
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "stale".to_string(),
+      hark_test_msg("stale", 5, "old reply that must not be claimed", "completed", None),
+    );
+    let mut mine = hark_test_msg("mine", 2, "my reply", "completed", None);
+    mine.echoed_response_id = Some("resp-123".to_string());
+    msgs.insert("mine".to_string(), mine);
+    let mut tracker = HarkPollTracker::new(Some("resp-123"));
+    let res = eval_at(&msgs, &mut tracker, Instant::now());
+    assert!(matches!(res, Some(HarkPollDecision::Complete(ref txt, _)) if txt == "my reply"));
+  }
+
+  #[test]
+  fn hark_send_body_error_extraction() {
+    assert_eq!(
+      extract_hark_body_error(&serde_json::json!({"error": "quota exceeded"})),
+      Some("quota exceeded".to_string())
+    );
+    assert_eq!(
+      extract_hark_body_error(&serde_json::json!({"success": false, "message": "nope"})),
+      Some("nope".to_string())
+    );
+    assert_eq!(
+      extract_hark_body_error(&serde_json::json!({"error": "", "message": "queued"})),
+      None
+    );
+    assert_eq!(extract_hark_body_error(&serde_json::json!({"ok": true})), None);
+    assert!(hark_send_rejection_message(200, "quota exceeded").contains("额度"));
+    assert!(hark_send_rejection_message(429, "slow down").contains("限流"));
   }
 }
