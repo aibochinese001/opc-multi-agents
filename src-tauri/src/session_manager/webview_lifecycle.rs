@@ -660,7 +660,7 @@ impl SessionManager {
                       && a.auth_state == AuthState::Authenticated
                   })
                 };
-                mgr.apply_logged_out_state(&app_handle, key.clone(), vid).await;
+                mgr.apply_logged_out_state_with_context(&app_handle, key.clone(), vid, "webview_probe", None).await;
                 if probe.stale_session && was_auth && probe.typed.is_empty() {
                   // Keepalive fix: a stale-session heuristic must never
                   // navigate to a logout/login page — a false positive
@@ -3607,13 +3607,15 @@ impl SessionManager {
           return;
         };
         self
-          .apply_logged_out_state(
+          .apply_logged_out_state_with_context(
             app,
             AccountKey {
               provider_id: pid,
               uuid: norm_uuid,
             },
             view_instance_id,
+            "webview_probe",
+            None,
           )
           .await;
       }
@@ -4313,7 +4315,7 @@ impl SessionManager {
           consecutive_logged_out = consecutive_logged_out.saturating_add(1);
           if consecutive_logged_out >= 2 {
             mgr
-              .apply_logged_out_state(&app, key.clone(), view_instance_id)
+              .apply_logged_out_state_with_context(&app, key.clone(), view_instance_id, "webview_probe", None)
               .await;
             if probe.stale_session
               && !stale_session_reset_done
@@ -4572,6 +4574,26 @@ impl SessionManager {
     key: &AccountKey,
     view_instance_id: u64,
   ) -> Option<ManagerSnapshot> {
+    Self::apply_logged_out_state_locked_with_context(
+      locked,
+      key,
+      view_instance_id,
+      "unknown",
+      None,
+    )
+  }
+
+  /// source: which path detected the logout (keepalive_probe /
+  /// protocol_status / webview_probe / group_execution / unknown).
+  /// http_status: protocol HTTP status when known. Both land in
+  /// auth-events.log so dropouts can be attributed after the fact.
+  pub(super) fn apply_logged_out_state_locked_with_context(
+    locked: &mut InnerState,
+    key: &AccountKey,
+    view_instance_id: u64,
+    source: &str,
+    http_status: Option<u16>,
+  ) -> Option<ManagerSnapshot> {
     if key.provider_id.is_custom() || !Self::is_view_instance_valid(locked, key, view_instance_id) {
       return None;
     }
@@ -4588,6 +4610,25 @@ impl SessionManager {
       .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)?;
 
     let was_authenticated = target.auth_state == AuthState::Authenticated;
+    // Diagnostics for auth-events.log, captured before fields are
+    // cleared below. Never includes cookie/token values.
+    let diag_now = now_ms();
+    let diag_since_verified = if target.last_session_verified_at_ms > 0 {
+      diag_now
+        .saturating_sub(target.last_session_verified_at_ms)
+        .to_string()
+    } else {
+      "unknown".to_string()
+    };
+    let diag_cookie_remaining = match target.cookie_expires_at_ms {
+      Some(exp) => (exp as i64 - diag_now as i64).to_string(),
+      None if target.cookie_session_only => "session_only".to_string(),
+      None => "unknown".to_string(),
+    };
+    let diag_recent_sync_import = locked
+      .recent_synced_cookie_keys
+      .get(key)
+      .is_some_and(|ts| diag_now.saturating_sub(*ts) <= 600_000);
     let revert_placeholder = target.auto_alias && target.alias == "已登录账号";
     let store_changed = revert_placeholder
       || !(target.auth_state == AuthState::LoggedOut
@@ -4611,6 +4652,7 @@ impl SessionManager {
       target.quota_percent = None;
       target.cookie_expires_at_ms = None;
       target.cookie_session_only = false;
+      target.synced_cookie_hash = String::new();
       target.last_auth_event = "logged_out".to_string();
       if was_authenticated {
         super::keepalive::append_auth_event_log(
@@ -4618,7 +4660,11 @@ impl SessionManager {
           key.provider_id.as_str(),
           &key.uuid,
           "logged_out",
-          "session_invalid",
+          &format!(
+            "session_invalid source={source} http_status={} since_verified_ms={diag_since_verified} cookie_remaining_ms={diag_cookie_remaining} recent_sync_import={}",
+            http_status.map(|s| s.to_string()).unwrap_or_else(|| "unknown".to_string()),
+            u8::from(diag_recent_sync_import)
+          ),
         );
       }
 
@@ -4636,6 +4682,19 @@ impl SessionManager {
     key: AccountKey,
     view_instance_id: u64,
   ) {
+    self
+      .apply_logged_out_state_with_context(app, key, view_instance_id, "unknown", None)
+      .await
+  }
+
+  pub(super) async fn apply_logged_out_state_with_context(
+    &self,
+    app: &AppHandle,
+    key: AccountKey,
+    view_instance_id: u64,
+    source: &str,
+    http_status: Option<u16>,
+  ) {
     self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
     if key.provider_id.is_cue() {
       self.stop_cue_realtime_listener(&key.uuid);
@@ -4645,7 +4704,13 @@ impl SessionManager {
     }
     let snap_opt = {
       let mut locked = self.inner.lock().await;
-      Self::apply_logged_out_state_locked(&mut locked, &key, view_instance_id)
+      Self::apply_logged_out_state_locked_with_context(
+        &mut locked,
+        &key,
+        view_instance_id,
+        source,
+        http_status,
+      )
     };
 
     if let Some(snap) = snap_opt {
@@ -4920,6 +4985,19 @@ impl SessionManager {
       || verified_now.saturating_sub(target.last_session_verified_at_ms) > 600_000
     {
       target.last_session_verified_at_ms = verified_now;
+      // A session that just verified is the freshest known-good one:
+      // advance the sync-overwrite timestamp so another device's older
+      // cookie cannot replace it. Skipped right after a sync import
+      // (suppressed) so the sender's timestamp stands and identical
+      // content is deduped by hash instead of ping-ponging.
+      if !suppressed_by_recent_sync {
+        target.auth_updated_at_ms = verified_now;
+        if became_authenticated {
+          // Local interactive login: cookie content changed locally,
+          // forget the last synced content hash.
+          target.synced_cookie_hash = String::new();
+        }
+      }
       target.last_auth_event = "verified".to_string();
       changed = true;
       super::keepalive::append_auth_event_log(

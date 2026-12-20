@@ -329,15 +329,148 @@ fn muse_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
   h
 }
 
+/// Parse one Set-Cookie response header into an importable spec.
+/// Only muse.ai-scoped cookies are accepted (the protocol client
+/// only talks to muse.ai). Deletion directives (Max-Age<=0 or an
+/// Expires in the past) are preserved as max_age_secs=Some(0) so the
+/// writeback path expires the local cookie instead of resurrecting
+/// it. Returns None for foreign domains / malformed lines.
+pub fn parse_muse_set_cookie(
+  raw: &str,
+  now_secs: i64,
+) -> Option<crate::platform::ImportedCookieSpec> {
+  let mut parts = raw.split(';');
+  let first = parts.next()?.trim();
+  let (name_raw, val_raw) = first.split_once('=')?;
+  let name = name_raw.trim().to_string();
+  let value = val_raw.trim().to_string();
+  if name.is_empty() {
+    return None;
+  }
+  let mut domain = "muse.ai".to_string();
+  let mut path = "/".to_string();
+  let mut secure = false;
+  let mut http_only = false;
+  let mut same_site = None;
+  let mut max_age_secs: Option<i64> = None;
+  for attr in parts {
+    let a = attr.trim();
+    if a.is_empty() {
+      continue;
+    }
+    if let Some((k, v)) = a.split_once('=') {
+      let val = v.trim();
+      match k.trim().to_ascii_lowercase().as_str() {
+        "domain" => {
+          let clean = val.trim_start_matches('.').to_ascii_lowercase();
+          if clean == "muse.ai" || clean.ends_with(".muse.ai") {
+            domain = if val.starts_with('.') {
+              format!(".{clean}")
+            } else {
+              clean
+            };
+          } else {
+            return None;
+          }
+        }
+        "path" => {
+          if !val.is_empty() {
+            path = val.to_string();
+          }
+        }
+        "max-age" => {
+          if let Ok(n) = val.parse::<i64>() {
+            max_age_secs = Some(n.max(0));
+          }
+        }
+        "expires" => {
+          if max_age_secs.is_none() {
+            if let Some(exp) = crate::platform::parse_http_cookie_expires_utc_secs(val) {
+              max_age_secs = Some((exp - now_secs).max(0));
+            }
+          }
+        }
+        "samesite" => {
+          same_site = match val.to_ascii_lowercase().as_str() {
+            "lax" => Some("lax".to_string()),
+            "strict" => Some("strict".to_string()),
+            "none" => Some("none".to_string()),
+            _ => None,
+          };
+        }
+        _ => {}
+      }
+    } else {
+      match a.to_ascii_lowercase().as_str() {
+        "secure" => secure = true,
+        "httponly" => http_only = true,
+        _ => {}
+      }
+    }
+  }
+  Some(crate::platform::ImportedCookieSpec {
+    name,
+    value,
+    domain,
+    path,
+    secure,
+    http_only,
+    same_site,
+    max_age_secs,
+  })
+}
+
+fn collect_muse_set_cookies(
+  headers: &reqwest::header::HeaderMap,
+  out: &mut Vec<crate::platform::ImportedCookieSpec>,
+) {
+  let now_secs = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_secs() as i64)
+    .unwrap_or(0);
+  for val in headers.get_all(reqwest::header::SET_COOKIE) {
+    if let Ok(raw) = val.to_str() {
+      if let Some(spec) = parse_muse_set_cookie(raw, now_secs) {
+        // Last write wins per (name, domain, path).
+        out.retain(|c| !(c.name == spec.name && c.domain == spec.domain && c.path == spec.path));
+        out.push(spec);
+      }
+    }
+  }
+}
+
 pub async fn auth_check(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<bool> {
+  auth_check_with_set_cookies(proxy_url, cookie_header).await.0
+}
+
+/// auth_check plus any Set-Cookie rotations the server sent back and
+/// the HTTP status (for auth-event logging). The protocol client has
+/// no cookie jar, so without this the rotated session cookie would
+/// be discarded and the old one used until the server rejects it.
+pub async fn auth_check_with_set_cookies(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+) -> (
+  ProtocolOutcome<bool>,
+  Vec<crate::platform::ImportedCookieSpec>,
+  Option<u16>,
+) {
   if cookie_header.trim().is_empty() {
-    return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
+    return (
+      ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string()),
+      Vec::new(),
+      None,
+    );
   }
   let Ok(client) = build_protocol_http_client(proxy_url, 15) else {
-    return ProtocolOutcome::FallbackWebView("初始化 Muse 协议客户端失败".to_string());
+    return (
+      ProtocolOutcome::FallbackWebView("初始化 Muse 协议客户端失败".to_string()),
+      Vec::new(),
+      None,
+    );
   };
   let resp = match client
     .post(format!("{MUSE_ORIGIN}/api/auth/check"))
@@ -347,20 +480,40 @@ pub async fn auth_check(
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse 鉴权请求失败: {e}")),
+    Err(e) => {
+      return (
+        ProtocolOutcome::FallbackWebView(format!("Muse 鉴权请求失败: {e}")),
+        Vec::new(),
+        None,
+      )
+    }
   };
   let status = resp.status().as_u16();
+  let mut set_cookies = Vec::new();
+  collect_muse_set_cookies(resp.headers(), &mut set_cookies);
   let body_text = resp.text().await.unwrap_or_default();
   if status == 401 || status == 403 {
-    return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+    return (
+      ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string()),
+      set_cookies,
+      Some(status),
+    );
   }
   if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
     if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
-      return ProtocolOutcome::Ok(true);
+      return (ProtocolOutcome::Ok(true), set_cookies, Some(status));
     }
-    return ProtocolOutcome::NeedsAuth("Muse 会话未登录".to_string());
+    return (
+      ProtocolOutcome::NeedsAuth("Muse 会话未登录".to_string()),
+      set_cookies,
+      Some(status),
+    );
   }
-  ProtocolOutcome::FallbackWebView("Muse 鉴权响应解析失败".to_string())
+  (
+    ProtocolOutcome::FallbackWebView("Muse 鉴权响应解析失败".to_string()),
+    set_cookies,
+    Some(status),
+  )
 }
 
 fn format_muse_reset_epoch(raw_ts: f64) -> Option<String> {
@@ -650,6 +803,7 @@ async fn post_muse_sub_action(
   client: &reqwest::Client,
   cookie_header: &str,
   action_id: &str,
+  set_cookies: &mut Vec<crate::platform::ImportedCookieSpec>,
 ) -> Option<(Option<String>, Option<u8>, QuotaDetail)> {
   let mut h = muse_headers(cookie_header);
   h.insert(
@@ -670,6 +824,7 @@ async fn post_muse_sub_action(
     .send()
     .await
     .ok()?;
+  collect_muse_set_cookies(resp.headers(), set_cookies);
   if !resp.status().is_success() {
     return None;
   }
@@ -681,17 +836,44 @@ pub async fn fetch_account_status(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseAccountStatus> {
-  match auth_check(proxy_url, cookie_header).await {
-    ProtocolOutcome::NeedsAuth(msg) => return ProtocolOutcome::NeedsAuth(msg),
-    ProtocolOutcome::FallbackWebView(msg) => return ProtocolOutcome::FallbackWebView(msg),
+  fetch_account_status_with_set_cookies(proxy_url, cookie_header)
+    .await
+    .0
+}
+
+/// fetch_account_status plus Set-Cookie rotations collected from the
+/// auth check and subscription action, and the auth-check HTTP
+/// status. Callers write the cookies back into the account profile
+/// (see SessionManager::apply_protocol_set_cookies).
+pub async fn fetch_account_status_with_set_cookies(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+) -> (
+  ProtocolOutcome<MuseAccountStatus>,
+  Vec<crate::platform::ImportedCookieSpec>,
+  Option<u16>,
+) {
+  let (auth_outcome, mut set_cookies, http_status) =
+    auth_check_with_set_cookies(proxy_url, cookie_header).await;
+  match auth_outcome {
+    ProtocolOutcome::NeedsAuth(msg) => {
+      return (ProtocolOutcome::NeedsAuth(msg), set_cookies, http_status)
+    }
+    ProtocolOutcome::FallbackWebView(msg) => {
+      return (ProtocolOutcome::FallbackWebView(msg), set_cookies, http_status)
+    }
     ProtocolOutcome::Ok(_) | ProtocolOutcome::NeedsApproval { .. } => {}
   }
   let Ok(client) = build_protocol_http_client(proxy_url, 15) else {
-    return ProtocolOutcome::Ok(MuseAccountStatus {
-      quota_text: None,
-      quota_percent: None,
-      quota_detail: None,
-    });
+    return (
+      ProtocolOutcome::Ok(MuseAccountStatus {
+        quota_text: None,
+        quota_percent: None,
+        quota_detail: None,
+      }),
+      set_cookies,
+      http_status,
+    );
   };
   let action_id = MUSE_SUB_ACTION_ID
     .get_or_init(|| Mutex::new(None))
@@ -700,14 +882,14 @@ pub async fn fetch_account_status(
     .and_then(|g| g.clone())
     .unwrap_or_else(|| DEFAULT_MUSE_SUB_ACTION_ID.to_string());
 
-  let mut parsed = post_muse_sub_action(&client, cookie_header, &action_id).await;
+  let mut parsed = post_muse_sub_action(&client, cookie_header, &action_id, &mut set_cookies).await;
   if parsed.is_none() {
     if let Some(fresh_id) = discover_muse_sub_action_id(&client, cookie_header).await {
       if fresh_id != action_id {
         if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
           *g = Some(fresh_id.clone());
         }
-        parsed = post_muse_sub_action(&client, cookie_header, &fresh_id).await;
+        parsed = post_muse_sub_action(&client, cookie_header, &fresh_id, &mut set_cookies).await;
       }
     }
   }
@@ -716,11 +898,15 @@ pub async fn fetch_account_status(
     Some((qt, qp, qd)) => (qt, qp, Some(qd)),
     None => (None, None, None),
   };
-  ProtocolOutcome::Ok(MuseAccountStatus {
-    quota_text,
-    quota_percent,
-    quota_detail,
-  })
+  (
+    ProtocolOutcome::Ok(MuseAccountStatus {
+      quota_text,
+      quota_percent,
+      quota_detail,
+    }),
+    set_cookies,
+    http_status,
+  )
 }
 
 async fn post_muse_json_with_retry(
@@ -9200,5 +9386,33 @@ mod tests {
     assert!(!muse_direct_session_known_invalid("sess-direct-2"));
     mark_muse_direct_session_invalid("  ");
     assert!(!muse_direct_session_known_invalid(""));
+  }
+
+  #[test]
+  fn parse_muse_set_cookie_rotation_and_deletion() {
+    let now = 1_700_000_000i64;
+    let rotated = parse_muse_set_cookie(
+      "session=abc; Domain=.muse.ai; Path=/; Max-Age=7776000; Secure; HttpOnly; SameSite=Lax",
+      now,
+    )
+    .expect("rotation parses");
+    assert_eq!(rotated.name, "session");
+    assert_eq!(rotated.domain, ".muse.ai");
+    assert_eq!(rotated.max_age_secs, Some(7_776_000));
+    assert!(rotated.secure && rotated.http_only);
+    // Deletion directives survive as max_age 0, not dropped/clamped.
+    let deleted = parse_muse_set_cookie("session=; Domain=.muse.ai; Path=/; Max-Age=0", now)
+      .expect("deletion parses");
+    assert_eq!(deleted.max_age_secs, Some(0));
+    let expired = parse_muse_set_cookie(
+      "session=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+      now,
+    )
+    .expect("past expires parses");
+    assert_eq!(expired.max_age_secs, Some(0));
+    assert_eq!(expired.domain, "muse.ai");
+    // Foreign domains are rejected.
+    assert!(parse_muse_set_cookie("x=1; Domain=.evil.com; Path=/", now).is_none());
+    assert!(parse_muse_set_cookie("x=1; Domain=muse.ai.evil.com; Path=/", now).is_none());
   }
 }

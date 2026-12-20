@@ -650,7 +650,10 @@ public class AccountSessionPlugin: Plugin {
           invalidSpecCount += 1
           continue
         }
-        let ttl = min(max(spec.maxAgeSecs ?? 604800, 60), 365 * 86400)
+        // Unknown expiry: 90-day local retention (was 7 days, which killed
+        // synced login state within a week). Max-Age<=0 = server deletion,
+        // keep it expired instead of clamping back to life.
+        let ttl = min(max(spec.maxAgeSecs ?? 7776000, -86400), 365 * 86400)
         var props: [HTTPCookiePropertyKey: Any] = [
           .name: name,
           .value: spec.value,

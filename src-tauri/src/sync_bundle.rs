@@ -2504,6 +2504,7 @@ mod tests {
         last_auth_event: String::new(),
         keepalive_pinned: false,
         last_egress_ip: String::new(),
+        synced_cookie_hash: String::new(),
       }],
       account_cookies: cookies,
       dot_oauth_credentials: BTreeMap::new(),

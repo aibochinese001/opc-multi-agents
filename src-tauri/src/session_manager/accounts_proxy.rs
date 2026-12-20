@@ -237,6 +237,7 @@ impl SessionManager {
         last_auth_event: String::new(),
         keepalive_pinned: false,
         last_egress_ip: String::new(),
+        synced_cookie_hash: String::new(),
       };
       if new_record.proxy_pool_id.is_some() {
         if let Ok(Some(eff)) = Self::resolve_account_effective_proxy(&locked.store, &new_record) {

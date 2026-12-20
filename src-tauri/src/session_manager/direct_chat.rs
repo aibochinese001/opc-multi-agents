@@ -574,6 +574,104 @@ impl SessionManager {
     }
   }
 
+  /// Write protocol-response Set-Cookie rotations back into the
+  /// account profile (merge, no clearing). The protocol client has
+  /// no cookie jar, so this is what lets a platform-side session
+  /// rotation actually persist — same role as Gemini's persisted
+  /// RotateCookies result. Deletion specs (max_age_secs=0) expire
+  /// the local cookie. Failures are logged and swallowed: they must
+  /// never fail the request that produced the cookies. When the
+  /// session verified (`verified`), the auth timestamp advances so
+  /// sync treats this as the freshest known-good session.
+  pub(super) async fn apply_protocol_set_cookies(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: &AccountKey,
+    specs: &[platform::ImportedCookieSpec],
+    verified: bool,
+  ) {
+    if specs.is_empty() {
+      return;
+    }
+    let deletions = specs
+      .iter()
+      .filter(|c| c.max_age_secs.is_some_and(|n| n <= 0))
+      .count();
+    let resolved = {
+      let locked = self.inner.lock().await;
+      let Some(acc) = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      else {
+        return;
+      };
+      let Some(spec) = resolve_provider(&key.provider_id) else {
+        return;
+      };
+      let Ok(url) = Url::parse(&spec.info.entry_url) else {
+        return;
+      };
+      let proxy_raw = Self::resolve_account_effective_proxy(&locked.store, acc)
+        .ok()
+        .flatten()
+        .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy(&u).ok().or(Some(u)))
+        .map(|u| u.to_string())
+        .unwrap_or_default();
+      (
+        url,
+        proxy_raw,
+        locked.app_data_dir.join("profiles").join(&key.uuid),
+        locked.app_data_dir.clone(),
+      )
+    };
+    let (url, proxy_raw, profile_dir, app_data_dir) = resolved;
+    match self
+      .write_imported_cookies_to_store(app, key, &url, &proxy_raw, &profile_dir, specs, &[])
+      .await
+    {
+      Ok(_) => {
+        // Partial write: do not let any seeded partial header stand
+        // in for the full cookie set in the protocol cache.
+        self.invalidate_windows_protocol_cookie_cache(key);
+        if verified {
+          let mut locked = self.inner.lock().await;
+          if let Some(target) = locked
+            .store
+            .accounts
+            .iter_mut()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          {
+            target.auth_updated_at_ms = now_ms();
+            target.synced_cookie_hash = String::new();
+            let _ = locked.persist_metadata();
+          }
+        }
+        super::keepalive::append_auth_event_log(
+          &app_data_dir,
+          key.provider_id.as_str(),
+          &key.uuid,
+          "protocol_set_cookie_writeback",
+          &format!(
+            "count={} deletions={deletions} verified={}",
+            specs.len(),
+            u8::from(verified)
+          ),
+        );
+      }
+      Err(err) => {
+        super::keepalive::append_auth_event_log(
+          &app_data_dir,
+          key.provider_id.as_str(),
+          &key.uuid,
+          "protocol_set_cookie_writeback_failed",
+          &format!("count={} error={err}", specs.len()),
+        );
+      }
+    }
+  }
+
   pub async fn refresh_lightweight_account_status(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -647,7 +745,7 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
-          self.apply_logged_out_state(app, key, 0).await;
+          self.apply_logged_out_state_with_context(app, key, 0, "protocol_status", None).await;
           let mut locked = self.inner.lock().await;
           if emit_notice {
             locked.notice = Some(msg);
@@ -670,7 +768,20 @@ impl SessionManager {
         crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
       }
     } else if key.provider_id.is_muse() {
-      match crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
+      let (muse_outcome, muse_set_cookies, muse_http_status) =
+        crate::protocol_muse::fetch_account_status_with_set_cookies(
+          proxy_url.as_ref(),
+          &cookie_header,
+        )
+        .await;
+      let muse_verified = matches!(
+        muse_outcome,
+        crate::protocol_client::ProtocolOutcome::Ok(_)
+      );
+      self
+        .apply_protocol_set_cookies(app, &key, &muse_set_cookies, muse_verified)
+        .await;
+      match muse_outcome {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
           let _ = self
             .apply_detected_metadata(
@@ -697,7 +808,7 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
-          self.apply_logged_out_state(app, key, 0).await;
+          self.apply_logged_out_state_with_context(app, key, 0, "protocol_status", muse_http_status).await;
           let mut locked = self.inner.lock().await;
           if emit_notice {
             locked.notice = Some(msg);
@@ -748,7 +859,7 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
-          self.apply_logged_out_state(app, key, 0).await;
+          self.apply_logged_out_state_with_context(app, key, 0, "protocol_status", None).await;
           let mut locked = self.inner.lock().await;
           if emit_notice {
             locked.notice = Some(msg);
@@ -805,7 +916,7 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
-          self.apply_logged_out_state(app, key, 0).await;
+          self.apply_logged_out_state_with_context(app, key, 0, "protocol_status", None).await;
           let mut locked = self.inner.lock().await;
           if emit_notice {
             locked.notice = Some(msg);
@@ -870,7 +981,7 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
-          self.apply_logged_out_state(app, key, 0).await;
+          self.apply_logged_out_state_with_context(app, key, 0, "protocol_status", None).await;
           let mut locked = self.inner.lock().await;
           if emit_notice {
             locked.notice = Some(msg);
