@@ -5286,10 +5286,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
         ${renderAppLogoSvg("glass-topbar-brand-img")}
         <div class="lg-topbar-nav-chips">
           <button class="lg-topbar-chip ${desktopTab === "contacts" ? "active" : ""}" data-desktop-tab="contacts" type="button">${tHtml("通讯录")}</button>
-          
-          
           ${extTabsHtml}
-          
           ${splitModeControlHtml}
         </div>
         ${remoteCount > 0 ? `<span class="wx-stage-route-pill">💻 ${remoteCount}</span>` : ""}
@@ -6312,8 +6309,7 @@ function renderDesktopDetailDrawer(
           <div class="wx-drawer-actions">
             <button id="drawer-group-edit-btn" class="wx-drawer-btn" type="button">${tHtml("编辑群名与成员")}</button>
             <button id="drawer-group-knowledge-btn" class="wx-drawer-btn" type="button">${tHtml("配置共享上下文与技能")}</button>
-            
-            <button class="wx-drawer-btn" data-desktop-pin-id="${escapeHtml(`group:${group.id}`)}" type="button">${desktopPinnedIds.has(`group:${group.id}`) ? t("取消置顶群聊") : t("置顶该群聊")}</button>
+              <button class="wx-drawer-btn" data-desktop-pin-id="${escapeHtml(`group:${group.id}`)}" type="button">${desktopPinnedIds.has(`group:${group.id}`) ? t("取消置顶群聊") : t("置顶该群聊")}</button>
             <button id="drawer-group-export-btn" class="wx-drawer-btn" type="button" ${group.messages.length === 0 ? "disabled" : ""}>${tHtml("导出聊天记录 (MD)")}</button>
             <button id="drawer-group-clear-btn" class="wx-drawer-btn" type="button" ${group.messages.length === 0 ? "disabled" : ""}>${tHtml("清空群聊记录")}</button>
             <button id="drawer-group-delete-btn" class="wx-drawer-btn danger" type="button">${tHtml("删除群聊")}</button>
@@ -6348,9 +6344,7 @@ function renderDesktopDetailDrawer(
           <div class="wx-drawer-section-title">${tHtml("智能体操作")}</div>
           <div class="wx-drawer-actions">
             <button class="wx-drawer-btn" data-desktop-pin-id="${escapeHtml(pinId)}" type="button">${desktopPinnedIds.has(pinId) ? t("取消置顶") : t("置顶会话")}</button>
-            
-            
-          </div>
+              </div>
         </div>
       </aside>
     `;
@@ -8875,8 +8869,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <input id="sync-cloud-auto-pull-resume" type="checkbox" ${modal.cloudAutoPullOnResume ? "checked" : ""} ${busyAny ? "disabled" : ""} />
               <span>${tHtml("切回前台或切到失效账号时自动拉取云端最新登录态恢复")}</span>
             </label>
-            
-            <label class="sync-relay-toggle">
+              <label class="sync-relay-toggle">
               <input id="sync-webdav-auto-full" type="checkbox" ${modal.webdavAutoIncludeFullConfig ? "checked" : ""} ${busyAny ? "disabled" : ""} />
               <span>${tHtml("自动同步中包含全量配置（内置大脑 / MCP / 网关 / IM / 应用设置）")}</span>
             </label>
@@ -8950,7 +8943,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <input id="sync-full-config-toggle" type="checkbox" ${modal.includeFullConfig ? "checked" : ""} ${busyAny ? "disabled" : ""} />
             <span>${tHtml("一键全量备份 / 恢复（总开关：Cookie 登录态 + 内置大脑 + 应用设置）")}</span>
           </label>
-          
           ${syncAccountPickerHtml}
           ${tabBody}
           ${
@@ -9084,23 +9076,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       `
       : "";
 
-    const settingsUserCenterRowHtml = `
-        <div class="settings-account-row">
-          <span class="settings-account-label">${tHtml("用户中心")}：<span class="modal-hint">${escapeHtml(
-            state.cloudAccount?.loggedIn
-              ? cloudAccountDisplayName(state.cloudAccount) || state.cloudAccount.username
-              : t("未登录")
-          )}</span></span>
-          <button id="settings-user-center-btn" class="btn account-buy-btn" type="button" ${saving ? "disabled" : ""}>${tHtml(state.cloudAccount?.loggedIn ? "打开用户中心" : "登录 / 注册")}</button>
-        </div>
-      `;
-    const settingsNeedsEmailBind = accountNeedsEmailBind(state.cloudAccount);
-    const settingsWebCenterRowHtml = `
-        <div class="settings-account-row ${settingsNeedsEmailBind ? "is-warn" : ""}">
-          <span class="settings-account-label">${tHtml("网页用户中心")}：<span class="modal-hint">${tHtml(settingsNeedsEmailBind ? "尚未绑定邮箱，点击打开用户中心绑定（不影响当前使用）" : "在浏览器中管理账号、订单与服务")}</span>${settingsNeedsEmailBind ? ` <span class="self-hosted-badge connecting">${tHtml("待绑定邮箱")}</span>` : ""}</span>
-          <button class="btn ${settingsNeedsEmailBind ? "primary" : ""} account-buy-btn" data-web-center-btn type="button" ${saving || webCenterBusy ? "disabled" : ""}>${webCenterBusy ? tHtml("打开中...") : settingsNeedsEmailBind ? tHtml("去绑定邮箱") : tHtml("打开用户中心")}</button>
-        </div>
-      `;
     const accountLoggedIn =
       Boolean(state.cloudAccount?.loggedIn) ||
       (state.settings.webdav?.provider === "self_hosted" &&
@@ -9116,14 +9091,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         </div>
       `
         : "";
-    const settingsDeleteAccountRowHtml = accountLoggedIn
-      ? `
-        <div class="settings-account-row">
-          <span class="settings-account-label">${tHtml("账号注销")}：<span class="modal-hint">${tHtml("删除服务器账号与云端数据，不可恢复")}</span></span>
-          <button id="settings-delete-account-btn" class="btn danger account-buy-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("注销账号")}</button>
-        </div>
-      `
-      : "";
 
     const tabBodyHtml =
       activeTab === "notifications"
@@ -9154,11 +9121,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </aside>
               <div class="settings-content-col">
                 <div class="settings-content-head">${escapeHtml(activeTabObj.label)}</div>
-                ${settingsUserCenterRowHtml}
-                ${settingsWebCenterRowHtml}
                 ${settingsAccountRowHtml}
                 ${settingsTotpRowHtml}
-                ${settingsDeleteAccountRowHtml}
                 <div class="settings-tab-body" role="tabpanel">
                   ${tabBodyHtml}
                 </div>
@@ -9191,11 +9155,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               )
               .join("")}
           </div>
-          ${settingsUserCenterRowHtml}
-          ${settingsWebCenterRowHtml}
           ${settingsAccountRowHtml}
           ${settingsTotpRowHtml}
-          ${settingsDeleteAccountRowHtml}
           <div class="settings-tab-body" role="tabpanel">
             ${tabBodyHtml}
           </div>
@@ -9522,8 +9483,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <input id="modal-group-name-input" class="modal-input" maxlength="32" placeholder="${tHtml("群聊名称（如：产品头脑风暴）")}" aria-label="${tHtml("群聊名称")}" value="${escapeHtml(gModal.nameDraft)}" ${saving ? "disabled" : ""} />
           <div class="group-picker-head-row">
             <div class="modal-desc">${tHtml("选择参与群聊的网页账号或 API / CLI 成员")}</div>
-            
-          </div>
+            </div>
           <div class="group-member-picker">
             ${pickerContent || `<div class="group-picker-empty">${tHtml("当前没有可用成员，可登录网页或点击右上角添加 API / CLI")}</div>`}
           </div>
@@ -11601,8 +11561,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
             <span class="qq-section-icon">${ICON_USER_PLUS}</span>
             <span class="qq-section-title">${tHtml("API / CLI 成员")}</span>
             <span class="qq-section-count">${filteredExts.length}</span>
-            
-          </div>
+            </div>
           ${
             extCollapsed
               ? ""
@@ -11757,8 +11716,6 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-val">${(state.customProviders ?? []).length}</span>
             <span class="me-cell-arrow">›</span>
           </button>
-          
-          
           <button id="sync-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_SYNC}</span>
             <span class="me-cell-main">
@@ -11791,7 +11748,6 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
-          
           <button id="create-group-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_GROUP}</span>
             <span class="me-cell-main">
@@ -11800,7 +11756,6 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
-          
         </div>
 
         <div class="me-section-title">${tHtml("偏好与系统")}</div>
@@ -12412,8 +12367,6 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
         <input id="direct-file-input" type="file" multiple hidden />
         <div class="group-input-row">
           <button id="direct-attach-btn" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
-          
-          
           <div class="composer-input-box">
             ${attachTrayHtml}
             <textarea
@@ -14126,8 +14079,7 @@ function renderGroupMessagesHtml(
                         <button class="group-pin-icon-btn" data-resend-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("重发消息")}" aria-label="${tHtml("重发消息")}" type="button" ${groupSending ? "disabled" : ""}>${ICON_REFRESH}</button>
                         ${quoteUserBtnHtml}
                         <button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button>
-                        
-                        <button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("沉淀到共享上下文")}" aria-label="${tHtml("沉淀到共享上下文")}" type="button">${ICON_PIN}</button>
+                                <button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("沉淀到共享上下文")}" aria-label="${tHtml("沉淀到共享上下文")}" type="button">${ICON_PIN}</button>
                       </div>
                     </div>
                   </div>
@@ -14503,7 +14455,6 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           ${renderDesktopPaneToggleGroup()}
           <h2 class="group-chat-title">${escapeHtml(activeGroup.name)}</h2>
           <span class="wx-group-count-txt">(${activeGroup.members.length})</span>
-          
         </div>
       </div>
       <div class="group-header-actions wx-group-hdr-ops">
@@ -14622,8 +14573,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   <button id="group-new-topic-btn" class="btn" type="button">${tHtml("新话题")}</button>
                   ${canPinRound ? `<button id="group-pin-round-btn" class="btn knowledge-btn" type="button">${ICON_PIN}<span>${tHtml("沉淀结论")}</span></button>` : ""}
                   <button id="group-knowledge-btn" class="btn knowledge-btn" type="button">${tHtml("知识库{0}", knowledgeCount > 0 ? `<span class="count-badge">${knowledgeCount}</span>` : "")}</button>
-                  
-                  <button id="group-edit-members-btn" class="btn" type="button">${tHtml("编辑成员")}</button>
+                    <button id="group-edit-members-btn" class="btn" type="button">${tHtml("编辑成员")}</button>
                   <button id="group-export-md-btn" class="btn" type="button" ${activeGroup.messages.length === 0 ? "disabled" : ""}>${tHtml("导出")}</button>
                   <button id="group-clear-msgs-btn" class="btn" type="button" ${activeGroup.messages.length === 0 ? "disabled" : ""}>${tHtml("清空")}</button>
                 `
@@ -14679,8 +14629,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   : ""
               }
               <span class="wx-toolbar-stop-wrap">${renderGroupStopButtonHtml(activeGroup)}</span>
-              
-              <button id="wx-group-target-popover-btn" class="wx-toolbar-chip ${selectedTargets.length > 0 || selectedAutoChannels.length > 0 || groupTargetPopoverOpen ? "active" : ""}" type="button" title="${tHtml("指定接收成员（输入 @ 也可快捷点名）")}">@ ${escapeHtml(selectedTargetLabel)}</button>
+                  <button id="wx-group-target-popover-btn" class="wx-toolbar-chip ${selectedTargets.length > 0 || selectedAutoChannels.length > 0 || groupTargetPopoverOpen ? "active" : ""}" type="button" title="${tHtml("指定接收成员（输入 @ 也可快捷点名）")}">@ ${escapeHtml(selectedTargetLabel)}</button>
               <button class="wx-toolbar-chip ${crossMemberContext ? "active" : ""}" data-toggle-cross-ctx="1" type="button" title="${tHtml("开启后成员可互看未读回复；盲测对比时可关闭")}">${tHtml("成员互看")}</button>
             </div>
             <div class="wx-toolbar-right">
@@ -14738,7 +14687,6 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               : ""
           }
           <span class="wx-toolbar-stop-wrap">${renderGroupStopButtonHtml(activeGroup)}</span>
-          
           <button class="workflow-mode-btn ${crossMemberContext ? "active" : ""}" data-toggle-cross-ctx="1" type="button" title="${tHtml("开启后成员可互看未读回复；盲测对比时可关闭")}">${tHtml("成员互看")}</button>
         </div>
         ${harkWorkflowHintHtml}
@@ -14804,9 +14752,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <input id="group-file-input" type="file" multiple hidden />
           <div class="group-input-row">
             <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
-            
-            
-            <div class="composer-input-box">
+                <div class="composer-input-box">
               ${
                 activeQuoteMsg
                   ? `<div class="group-quote-bar">
@@ -18793,12 +18739,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     });
   
 
-  document.querySelector("#settings-user-center-btn")?.addEventListener("click", async () => {
-    if (modal.kind !== "settings" || modal.saving) return;
-    await setModal({ kind: "none" });
-    await openAccountModal();
-  });
-
   document.querySelector("#settings-buy-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "settings") return;
     await setModal({ kind: "none" });
@@ -18815,12 +18755,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     if (modal.kind !== "settings" || modal.saving) return;
     await setModal({ kind: "none" });
     await openAccountModal({ totpView: true });
-  });
-
-  document.querySelector("#settings-delete-account-btn")?.addEventListener("click", async () => {
-    if (modal.kind !== "settings" || modal.saving) return;
-    await setModal({ kind: "none" });
-    await openAccountModal({ deleteView: true });
   });
 
   // Privacy policy / terms links (register consent row, about dialog):
