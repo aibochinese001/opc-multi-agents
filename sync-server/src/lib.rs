@@ -177,7 +177,10 @@ impl AppState {
           paid_until_ms INTEGER,
           disabled INTEGER NOT NULL DEFAULT 0,
           privacy_consent_at INTEGER,
-          privacy_consent_version TEXT
+          privacy_consent_version TEXT,
+          totp_secret_enc TEXT,
+          totp_enabled INTEGER NOT NULL DEFAULT 0,
+          recovery_codes_hash TEXT
         );
 
         CREATE TABLE IF NOT EXISTS devices (
@@ -297,6 +300,18 @@ impl AppState {
       (
         "privacy_consent_version",
         "ALTER TABLE users ADD COLUMN privacy_consent_version TEXT",
+      ),
+      (
+        "totp_secret_enc",
+        "ALTER TABLE users ADD COLUMN totp_secret_enc TEXT",
+      ),
+      (
+        "totp_enabled",
+        "ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0",
+      ),
+      (
+        "recovery_codes_hash",
+        "ALTER TABLE users ADD COLUMN recovery_codes_hash TEXT",
       ),
     ] {
       if !existing_cols.contains(col) {
@@ -589,6 +604,674 @@ fn decrypt_setting_value(stored: &str) -> String {
   }
 }
 
+// ----- TOTP two-factor authentication (RFC 6238) -----
+// Personal (first_only) instance only by default: the commercial
+// instance must not offer or enforce TOTP. TOTP_ENABLED=true/false in
+// the environment overrides the mode-derived default either way.
+// Secrets are stored through the settings AES-256-GCM mechanism
+// (encrypt_setting_value): with SETTINGS_ENCRYPTION_KEY set they are
+// ciphertext at rest; without it they degrade to plaintext base32 in
+// the DB, exactly like the legacy epay_key behaviour, and legacy
+// plaintext is migrated to ciphertext on first read once a key exists.
+
+fn totp_instance_enabled(state: &AppState) -> bool {
+  let default = state.config.allow_register == RegisterMode::FirstOnly;
+  match std::env::var("TOTP_ENABLED") {
+    Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+      "true" | "1" | "yes" | "on" => true,
+      "false" | "0" | "no" | "off" => false,
+      _ => default,
+    },
+    Err(_) => default,
+  }
+}
+
+fn totp_disabled_error() -> Response {
+  json_error(
+    StatusCode::FORBIDDEN,
+    "totp_disabled",
+    "本实例未启用两步验证",
+  )
+}
+
+const TOTP_ISSUER: &str = "智能组织引擎";
+const TOTP_DIGITS: u32 = 6;
+const TOTP_PERIOD_SECS: u64 = 30;
+const RECOVERY_CODE_COUNT: usize = 8;
+
+// SHA-1 implemented locally (like MD5 above) to avoid a new dependency;
+// TOTP is the only consumer.
+fn sha1_digest(input: &[u8]) -> [u8; 20] {
+  let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+  let bit_len = (input.len() as u64).wrapping_mul(8);
+  let mut msg = input.to_vec();
+  msg.push(0x80);
+  while msg.len() % 64 != 56 {
+    msg.push(0);
+  }
+  msg.extend_from_slice(&bit_len.to_be_bytes());
+  for chunk in msg.chunks_exact(64) {
+    let mut w = [0u32; 80];
+    for i in 0..16 {
+      w[i] = u32::from_be_bytes([
+        chunk[i * 4],
+        chunk[i * 4 + 1],
+        chunk[i * 4 + 2],
+        chunk[i * 4 + 3],
+      ]);
+    }
+    for i in 16..80 {
+      w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    }
+    let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+    for (i, &wi) in w.iter().enumerate() {
+      let (f, k) = match i {
+        0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+        20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+        40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+        _ => (b ^ c ^ d, 0xCA62C1D6),
+      };
+      let tmp = a
+        .rotate_left(5)
+        .wrapping_add(f)
+        .wrapping_add(e)
+        .wrapping_add(k)
+        .wrapping_add(wi);
+      e = d;
+      d = c;
+      c = b.rotate_left(30);
+      b = a;
+      a = tmp;
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+  }
+  let mut out = [0u8; 20];
+  for (i, word) in h.iter().enumerate() {
+    out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+  }
+  out
+}
+
+fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
+  let mut key_block = [0u8; 64];
+  if key.len() > 64 {
+    key_block[..20].copy_from_slice(&sha1_digest(key));
+  } else {
+    key_block[..key.len()].copy_from_slice(key);
+  }
+  let mut inner = Vec::with_capacity(64 + msg.len());
+  inner.extend(key_block.iter().map(|b| b ^ 0x36));
+  inner.extend_from_slice(msg);
+  let inner_hash = sha1_digest(&inner);
+  let mut outer = Vec::with_capacity(64 + 20);
+  outer.extend(key_block.iter().map(|b| b ^ 0x5c));
+  outer.extend_from_slice(&inner_hash);
+  sha1_digest(&outer)
+}
+
+const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+fn base32_encode(data: &[u8]) -> String {
+  let mut out = String::new();
+  for chunk in data.chunks(5) {
+    let mut buf = [0u8; 5];
+    buf[..chunk.len()].copy_from_slice(chunk);
+    let n = u64::from_be_bytes([0, 0, 0, buf[0], buf[1], buf[2], buf[3], buf[4]]);
+    let chars = match chunk.len() {
+      1 => 2,
+      2 => 4,
+      3 => 5,
+      4 => 7,
+      _ => 8,
+    };
+    for i in 0..chars {
+      let idx = ((n >> (35 - 5 * i)) & 0x1f) as usize;
+      out.push(BASE32_ALPHABET[idx] as char);
+    }
+  }
+  out
+}
+
+fn base32_decode(raw: &str) -> Option<Vec<u8>> {
+  let clean: String = raw
+    .chars()
+    .filter(|c| !c.is_whitespace() && *c != '-')
+    .collect::<String>()
+    .to_ascii_uppercase();
+  let clean = clean.trim_end_matches('=');
+  if clean.is_empty() {
+    return None;
+  }
+  let mut out = Vec::with_capacity(clean.len() * 5 / 8);
+  let mut acc: u32 = 0;
+  let mut bits: u32 = 0;
+  for c in clean.bytes() {
+    let val = match c {
+      b'A'..=b'Z' => c - b'A',
+      b'2'..=b'7' => c - b'2' + 26,
+      _ => return None,
+    };
+    acc = (acc << 5) | val as u32;
+    bits += 5;
+    if bits >= 8 {
+      bits -= 8;
+      out.push((acc >> bits) as u8);
+    }
+  }
+  if out.is_empty() {
+    None
+  } else {
+    Some(out)
+  }
+}
+
+fn hotp_code(secret: &[u8], counter: u64, digits: u32) -> String {
+  let mac = hmac_sha1(secret, &counter.to_be_bytes());
+  let offset = (mac[19] & 0x0f) as usize;
+  let binary = ((mac[offset] as u32 & 0x7f) << 24)
+    | ((mac[offset + 1] as u32) << 16)
+    | ((mac[offset + 2] as u32) << 8)
+    | (mac[offset + 3] as u32);
+  let modulus = 10u32.pow(digits);
+  format!("{:0width$}", binary % modulus, width = digits as usize)
+}
+
+fn totp_code_at(secret: &[u8], unix_secs: u64) -> String {
+  hotp_code(secret, unix_secs / TOTP_PERIOD_SECS, TOTP_DIGITS)
+}
+
+/// Current 6-digit code for a base32 secret. Exposed for tests and for
+/// clients that mirror the algorithm; the secret itself never leaves
+/// the server after setup.
+pub fn totp_current_code(secret_base32: &str) -> Option<String> {
+  let secret = base32_decode(secret_base32)?;
+  Some(totp_code_at(&secret, now_ms() / 1000))
+}
+
+fn normalize_totp_code(raw: &str) -> String {
+  raw.chars().filter(|c| !c.is_whitespace() && *c != '-').collect()
+}
+
+/// Verify a 6-digit code against the current step with +/-1 step
+/// tolerance for clock skew.
+fn verify_totp_code(secret_base32: &str, raw_code: &str) -> bool {
+  let code = normalize_totp_code(raw_code);
+  if code.len() != TOTP_DIGITS as usize || !code.bytes().all(|b| b.is_ascii_digit()) {
+    return false;
+  }
+  let Some(secret) = base32_decode(secret_base32) else {
+    return false;
+  };
+  let counter = (now_ms() / 1000) / TOTP_PERIOD_SECS;
+  [-1i64, 0, 1].iter().any(|delta| {
+    let c = counter as i64 + delta;
+    c >= 0 && constant_time_eq(hotp_code(&secret, c as u64, TOTP_DIGITS).as_bytes(), code.as_bytes())
+  })
+}
+
+fn generate_totp_secret() -> String {
+  let mut raw = [0u8; 20];
+  OsRng.fill_bytes(&mut raw);
+  base32_encode(&raw)
+}
+
+fn otpauth_url(account: &str, secret_base32: &str) -> String {
+  format!(
+    "otpauth://totp/{}:{}?secret={}&issuer={}&algorithm=SHA1&digits={}&period={}",
+    url_encode(TOTP_ISSUER),
+    url_encode(account),
+    secret_base32,
+    url_encode(TOTP_ISSUER),
+    TOTP_DIGITS,
+    TOTP_PERIOD_SECS,
+  )
+}
+
+// Recovery codes: 8 one-time codes, shown once at setup, stored only
+// as SHA-256 hashes of the normalized (upper-case, separator-free)
+// form in users.recovery_codes_hash (JSON array).
+fn generate_recovery_codes() -> Vec<String> {
+  (0..RECOVERY_CODE_COUNT)
+    .map(|_| {
+      let mut raw = [0u8; 5];
+      OsRng.fill_bytes(&mut raw);
+      let hex: String = raw.iter().map(|b| format!("{b:02X}")).collect();
+      format!("{}-{}", &hex[..5], &hex[5..])
+    })
+    .collect()
+}
+
+fn normalize_recovery_code(raw: &str) -> String {
+  raw.chars()
+    .filter(|c| c.is_ascii_alphanumeric())
+    .collect::<String>()
+    .to_ascii_uppercase()
+}
+
+fn hash_recovery_code(normalized: &str) -> String {
+  sha256_hex(normalized.as_bytes())
+}
+
+fn recovery_hashes_json(codes: &[String]) -> String {
+  let hashes: Vec<String> = codes
+    .iter()
+    .map(|c| hash_recovery_code(&normalize_recovery_code(c)))
+    .collect();
+  serde_json::to_string(&hashes).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn parse_recovery_hashes(stored: Option<&str>) -> Vec<String> {
+  stored
+    .and_then(|v| serde_json::from_str::<Vec<String>>(v).ok())
+    .unwrap_or_default()
+}
+
+/// Accept either a dynamic code or a recovery code.
+/// None = rejected; Some(None) = dynamic code matched;
+/// Some(Some(remaining)) = recovery code matched and must be consumed
+/// by persisting `remaining` as the new hash list.
+fn verify_totp_or_recovery(
+  secret_base32: &str,
+  recovery_hashes: &[String],
+  raw_code: &str,
+) -> Option<Option<Vec<String>>> {
+  if verify_totp_code(secret_base32, raw_code) {
+    return Some(None);
+  }
+  let normalized = normalize_recovery_code(raw_code);
+  if normalized.len() < 8 {
+    return None;
+  }
+  let digest = hash_recovery_code(&normalized);
+  let mut remaining: Vec<String> = Vec::with_capacity(recovery_hashes.len());
+  let mut matched = false;
+  for hash in recovery_hashes {
+    if !matched && constant_time_eq(hash.as_bytes(), digest.as_bytes()) {
+      matched = true;
+    } else {
+      remaining.push(hash.clone());
+    }
+  }
+  if matched {
+    Some(Some(remaining))
+  } else {
+    None
+  }
+}
+
+/// Decrypt a stored user TOTP secret, migrating legacy plaintext to
+/// ciphertext when an encryption key has since been configured.
+fn resolve_totp_secret(conn: &Connection, user_id: &str, stored: &str) -> String {
+  let plain = decrypt_setting_value(stored);
+  if !stored.is_empty() && !stored.starts_with(ENC_PREFIX) && settings_encryption_key().is_some() {
+    let enc = encrypt_setting_value(stored);
+    if enc != stored {
+      let _ = conn.execute(
+        "UPDATE users SET totp_secret_enc = ?1 WHERE id = ?2",
+        params![enc, user_id],
+      );
+    }
+  }
+  plain
+}
+
+fn totp_setup_response(account: &str, secret: &str, recovery_codes: &[String], stored: &str) -> Value {
+  json!({
+    "ok": true,
+    "enabled": false,
+    "pending": true,
+    "secret": secret,
+    "otpauthUrl": otpauth_url(account, secret),
+    "recoveryCodes": recovery_codes,
+    "issuer": TOTP_ISSUER,
+    "account": account,
+    "algorithm": "SHA1",
+    "digits": TOTP_DIGITS,
+    "period": TOTP_PERIOD_SECS,
+    "secretEncrypted": stored.starts_with(ENC_PREFIX),
+  })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TotpCodeReq {
+  totp_code: Option<String>,
+  code: Option<String>,
+  recovery_code: Option<String>,
+}
+
+impl TotpCodeReq {
+  fn provided_code(&self) -> Option<&str> {
+    self
+      .totp_code
+      .as_deref()
+      .map(str::trim)
+      .filter(|v| !v.is_empty())
+      .or_else(|| self.code.as_deref().map(str::trim).filter(|v| !v.is_empty()))
+      .or_else(|| {
+        self
+          .recovery_code
+          .as_deref()
+          .map(str::trim)
+          .filter(|v| !v.is_empty())
+      })
+  }
+}
+
+/// POST /v1/auth/totp/setup (Bearer). Generates a pending secret +
+/// recovery codes; TOTP stays disabled until /enable confirms a code.
+/// Re-running setup while pending rotates the pending secret.
+async fn totp_setup_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+  if !totp_instance_enabled(&state) {
+    return totp_disabled_error();
+  }
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let enabled: i64 = conn
+    .query_row(
+      "SELECT totp_enabled FROM users WHERE id = ?1",
+      params![authed.user_id],
+      |r| r.get(0),
+    )
+    .unwrap_or(0);
+  if enabled != 0 {
+    return json_error(
+      StatusCode::CONFLICT,
+      "totp_already_enabled",
+      "两步验证已启用，请先关闭后再重新绑定",
+    );
+  }
+  let secret = generate_totp_secret();
+  let recovery_codes = generate_recovery_codes();
+  let stored = encrypt_setting_value(&secret);
+  if conn
+    .execute(
+      "UPDATE users SET totp_secret_enc = ?1, totp_enabled = 0, recovery_codes_hash = ?2 WHERE id = ?3",
+      params![stored, recovery_hashes_json(&recovery_codes), authed.user_id],
+    )
+    .is_err()
+  {
+    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_update", "保存两步验证密钥失败");
+  }
+  Json(totp_setup_response(&authed.username, &secret, &recovery_codes, &stored)).into_response()
+}
+
+/// POST /v1/auth/totp/enable (Bearer, {totpCode}). Confirms the
+/// pending secret with a dynamic code and enables TOTP.
+async fn totp_enable_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<TotpCodeReq>,
+) -> Response {
+  if !totp_instance_enabled(&state) {
+    return totp_disabled_error();
+  }
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  let lock_key = format!("totp:{}:{}", client_ip(&headers), authed.user_id);
+  if let Some(resp) = auth_lockout_check(&state, &lock_key) {
+    return resp;
+  }
+  let Some(code) = req.provided_code() else {
+    return json_error(StatusCode::BAD_REQUEST, "totp_code_required", "请输入动态验证码");
+  };
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let row: Option<(Option<String>, i64, Option<String>)> = conn
+    .query_row(
+      "SELECT totp_secret_enc, totp_enabled, recovery_codes_hash FROM users WHERE id = ?1",
+      params![authed.user_id],
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .ok()
+    .flatten();
+  let Some((secret_enc, enabled, recovery_hash)) = row else {
+    return json_error(StatusCode::NOT_FOUND, "user_not_found", "账号不存在");
+  };
+  if enabled != 0 {
+    return json_error(StatusCode::CONFLICT, "totp_already_enabled", "两步验证已启用");
+  }
+  let stored = secret_enc.unwrap_or_default();
+  if stored.is_empty() {
+    return json_error(
+      StatusCode::CONFLICT,
+      "totp_not_setup",
+      "尚未生成两步验证密钥，请先绑定",
+    );
+  }
+  let secret = resolve_totp_secret(&conn, &authed.user_id, &stored);
+  if !verify_totp_code(&secret, code) {
+    auth_record_failure(&state, &lock_key);
+    return json_error(StatusCode::UNAUTHORIZED, "invalid_totp_code", "动态验证码错误");
+  }
+  if conn
+    .execute(
+      "UPDATE users SET totp_enabled = 1 WHERE id = ?1",
+      params![authed.user_id],
+    )
+    .is_err()
+  {
+    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_update", "启用两步验证失败");
+  }
+  auth_record_success(&state, &lock_key);
+  Json(json!({
+    "ok": true,
+    "enabled": true,
+    "pending": false,
+    "recoveryCodesRemaining": parse_recovery_hashes(recovery_hash.as_deref()).len(),
+  }))
+  .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TotpDisableReq {
+  // Optional at the extractor level so a body without it still reaches
+  // the handler (instance gate / explicit 400) instead of a bare 422.
+  password: Option<String>,
+  totp_code: Option<String>,
+  code: Option<String>,
+  recovery_code: Option<String>,
+}
+
+/// POST /v1/auth/totp/disable (Bearer, {password, totpCode}).
+/// totpCode may be a dynamic code or a one-time recovery code.
+async fn totp_disable_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<TotpDisableReq>,
+) -> Response {
+  if !totp_instance_enabled(&state) {
+    return totp_disabled_error();
+  }
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  let lock_key = format!("totp:{}:{}", client_ip(&headers), authed.user_id);
+  if let Some(resp) = auth_lockout_check(&state, &lock_key) {
+    return resp;
+  }
+  let code = req
+    .totp_code
+    .as_deref()
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
+    .or_else(|| req.code.as_deref().map(str::trim).filter(|v| !v.is_empty()))
+    .or_else(|| {
+      req
+        .recovery_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    });
+  let Some(code) = code else {
+    return json_error(StatusCode::BAD_REQUEST, "totp_code_required", "请输入动态验证码");
+  };
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let row: Option<(String, Option<String>, i64, Option<String>)> = conn
+    .query_row(
+      "SELECT password_hash, totp_secret_enc, totp_enabled, recovery_codes_hash FROM users WHERE id = ?1",
+      params![authed.user_id],
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .optional()
+    .ok()
+    .flatten();
+  let Some((pwd_hash, secret_enc, enabled, recovery_hash)) = row else {
+    return json_error(StatusCode::NOT_FOUND, "user_not_found", "账号不存在");
+  };
+  if enabled == 0 {
+    return json_error(StatusCode::CONFLICT, "totp_not_enabled", "两步验证未启用");
+  }
+  let password = req.password.as_deref().unwrap_or("");
+  if password.is_empty() {
+    return json_error(StatusCode::BAD_REQUEST, "invalid_password", "请输入密码确认");
+  }
+  if !verify_password(password, &pwd_hash) {
+    auth_record_failure(&state, &lock_key);
+    return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "密码错误");
+  }
+  let stored = secret_enc.unwrap_or_default();
+  let secret = resolve_totp_secret(&conn, &authed.user_id, &stored);
+  let hashes = parse_recovery_hashes(recovery_hash.as_deref());
+  if verify_totp_or_recovery(&secret, &hashes, code).is_none() {
+    auth_record_failure(&state, &lock_key);
+    return json_error(StatusCode::UNAUTHORIZED, "invalid_totp_code", "动态验证码错误");
+  }
+  if conn
+    .execute(
+      "UPDATE users SET totp_secret_enc = NULL, totp_enabled = 0, recovery_codes_hash = NULL WHERE id = ?1",
+      params![authed.user_id],
+    )
+    .is_err()
+  {
+    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_update", "关闭两步验证失败");
+  }
+  auth_record_success(&state, &lock_key);
+  Json(json!({ "ok": true, "enabled": false, "pending": false })).into_response()
+}
+
+/// GET /v1/auth/totp/status (Bearer).
+async fn totp_status_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+  if !totp_instance_enabled(&state) {
+    return totp_disabled_error();
+  }
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let row: Option<(Option<String>, i64, Option<String>)> = conn
+    .query_row(
+      "SELECT totp_secret_enc, totp_enabled, recovery_codes_hash FROM users WHERE id = ?1",
+      params![authed.user_id],
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .ok()
+    .flatten();
+  let Some((secret_enc, enabled, recovery_hash)) = row else {
+    return json_error(StatusCode::NOT_FOUND, "user_not_found", "账号不存在");
+  };
+  let stored = secret_enc.unwrap_or_default();
+  Json(json!({
+    "ok": true,
+    "instanceEnabled": true,
+    "enabled": enabled != 0,
+    "pending": enabled == 0 && !stored.is_empty(),
+    "recoveryCodesRemaining": if enabled != 0 {
+      parse_recovery_hashes(recovery_hash.as_deref()).len()
+    } else {
+      0
+    },
+    "secretEncrypted": stored.starts_with(ENC_PREFIX),
+  }))
+  .into_response()
+}
+
+// ----- admin TOTP (settings key `admin_totp`, personal instance only) -----
+// Stored as JSON {secretEnc, enabled, recoveryHashes}; secretEnc goes
+// through the same AES-GCM settings encryption as user secrets. When
+// enabled, every /v1/admin/* call must also carry X-Admin-Totp with a
+// dynamic code (or a one-time recovery code, consumed on use). When
+// not bound, admin auth is unchanged.
+
+#[derive(Clone)]
+struct AdminTotp {
+  secret_enc: String,
+  enabled: bool,
+  recovery_hashes: Vec<String>,
+}
+
+fn load_admin_totp(conn: &Connection) -> Option<AdminTotp> {
+  let raw = get_setting(conn, "admin_totp")?;
+  if raw.trim().is_empty() {
+    return None;
+  }
+  let value: Value = serde_json::from_str(&raw).ok()?;
+  Some(AdminTotp {
+    secret_enc: value
+      .get("secretEnc")
+      .and_then(|v| v.as_str())
+      .unwrap_or_default()
+      .to_string(),
+    enabled: value
+      .get("enabled")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false),
+    recovery_hashes: value
+      .get("recoveryHashes")
+      .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+      .unwrap_or_default(),
+  })
+}
+
+fn save_admin_totp(conn: &Connection, totp: &AdminTotp) -> Result<(), rusqlite::Error> {
+  let value = json!({
+    "secretEnc": totp.secret_enc,
+    "enabled": totp.enabled,
+    "recoveryHashes": totp.recovery_hashes,
+  });
+  set_setting(conn, "admin_totp", &value.to_string())
+}
+
+fn resolve_admin_totp_secret(conn: &Connection, totp: &mut AdminTotp) -> String {
+  let plain = decrypt_setting_value(&totp.secret_enc);
+  if !totp.secret_enc.is_empty()
+    && !totp.secret_enc.starts_with(ENC_PREFIX)
+    && settings_encryption_key().is_some()
+  {
+    let enc = encrypt_setting_value(&totp.secret_enc);
+    if enc != totp.secret_enc {
+      totp.secret_enc = enc;
+      let _ = save_admin_totp(conn, totp);
+    }
+  }
+  plain
+}
+
 pub const DATA_GRACE_DAYS: i64 = 30;
 
 /// Delete sync ciphertext/blobs for paid accounts whose service expired
@@ -672,6 +1355,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route("/v1/auth/logout", post(logout_handler))
     .route("/v1/auth/delete-account", post(delete_account_handler))
     .route("/v1/auth/profile", get(profile_handler))
+    .route("/v1/auth/totp/setup", post(totp_setup_handler))
+    .route("/v1/auth/totp/enable", post(totp_enable_handler))
+    .route("/v1/auth/totp/disable", post(totp_disable_handler))
+    .route("/v1/auth/totp/status", get(totp_status_handler))
     .route(
       "/v1/auth/avatar",
       axum::routing::put(put_avatar_handler).delete(delete_avatar_handler),
@@ -696,6 +1383,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
       get(admin_get_settings_handler).put(admin_put_settings_handler),
     )
     .route("/v1/admin/password", post(admin_change_password_handler))
+    .route("/v1/admin/totp/setup", post(admin_totp_setup_handler))
+    .route("/v1/admin/totp/enable", post(admin_totp_enable_handler))
+    .route("/v1/admin/totp/disable", post(admin_totp_disable_handler))
+    .route("/v1/admin/totp/status", get(admin_totp_status_handler))
     .route("/v1/admin/users", get(admin_list_users_handler))
     .route("/v1/admin/users/:id/disable", post(admin_disable_user_handler))
     .route("/v1/admin/users/:id/enable", post(admin_enable_user_handler))
@@ -1223,6 +1914,10 @@ struct LoginReq {
   device_id: Option<String>,
   device_name: Option<String>,
   platform: Option<String>,
+  /// Dynamic TOTP code, or a one-time recovery code (personal instance
+  /// only, when the account has TOTP enabled).
+  totp_code: Option<String>,
+  recovery_code: Option<String>,
 }
 
 async fn login_handler(
@@ -1242,11 +1937,25 @@ async fn login_handler(
     Ok(c) => c,
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   };
-  let row: Option<(String, String, String, Option<i64>, Option<i64>, Option<i64>, i64, i64)> = conn
+  #[allow(clippy::type_complexity)]
+  let row: Option<(
+    String,
+    String,
+    String,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    i64,
+    i64,
+    Option<String>,
+    i64,
+    Option<String>,
+  )> = conn
     .query_row(
       r#"
       SELECT id, password_hash, plan, trial_expires_at_ms, paid_at_ms, paid_until_ms, disabled,
-             (id = (SELECT id FROM users ORDER BY created_at_ms ASC, id ASC LIMIT 1))
+             (id = (SELECT id FROM users ORDER BY created_at_ms ASC, id ASC LIMIT 1)),
+             totp_secret_enc, totp_enabled, recovery_codes_hash
       FROM users WHERE username = ?1
       "#,
       params![username],
@@ -1260,13 +1969,28 @@ async fn login_handler(
           r.get(5)?,
           r.get(6)?,
           r.get(7)?,
+          r.get(8)?,
+          r.get(9)?,
+          r.get(10)?,
         ))
       },
     )
     .optional()
     .ok()
     .flatten();
-  let Some((user_id, pwd_hash, plan, trial_expires_at_ms, paid_at_ms, paid_until_ms, disabled, is_first)) = row
+  let Some((
+    user_id,
+    pwd_hash,
+    plan,
+    trial_expires_at_ms,
+    paid_at_ms,
+    paid_until_ms,
+    disabled,
+    is_first,
+    totp_secret_enc,
+    totp_enabled,
+    recovery_codes_hash,
+  )) = row
   else {
     // Burn the same PBKDF2 work as a real verify so response timing does
     // not reveal whether the username exists.
@@ -1278,7 +2002,6 @@ async fn login_handler(
     auth_record_failure(&state, &lock_key);
     return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
   }
-  auth_record_success(&state, &lock_key);
   let entitlement = Entitlement {
     plan,
     trial_expires_at_ms,
@@ -1290,6 +2013,61 @@ async fn login_handler(
   if entitlement.disabled {
     return account_disabled_error(&entitlement);
   }
+  // TOTP second factor (personal instance only). The failure counter is
+  // only cleared after the second factor passes, so a correct password
+  // alone cannot reset the brute-force lockout between code guesses.
+  let totp_active = totp_instance_enabled(&state) && totp_enabled != 0;
+  if totp_active {
+    let provided = req
+      .totp_code
+      .as_deref()
+      .map(str::trim)
+      .filter(|v| !v.is_empty())
+      .or_else(|| {
+        req
+          .recovery_code
+          .as_deref()
+          .map(str::trim)
+          .filter(|v| !v.is_empty())
+      });
+    let Some(code) = provided else {
+      return (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+          "error": "totp_required",
+          "totpRequired": true,
+          "message": "请输入动态验证码",
+        })),
+      )
+        .into_response();
+    };
+    let stored_secret = totp_secret_enc.clone().unwrap_or_default();
+    let secret = resolve_totp_secret(&conn, &user_id, &stored_secret);
+    let hashes = parse_recovery_hashes(recovery_codes_hash.as_deref());
+    match verify_totp_or_recovery(&secret, &hashes, code) {
+      None => {
+        auth_record_failure(&state, &lock_key);
+        return (
+          StatusCode::UNAUTHORIZED,
+          Json(json!({
+            "error": "invalid_totp_code",
+            "totpRequired": true,
+            "message": "动态验证码错误",
+          })),
+        )
+          .into_response();
+      }
+      Some(Some(remaining)) => {
+        // Recovery code consumed: persist the remaining hashes.
+        let _ = conn.execute(
+          "UPDATE users SET recovery_codes_hash = ?1 WHERE id = ?2",
+          params![serde_json::to_string(&remaining).unwrap_or_else(|_| "[]".to_string()), user_id],
+        );
+      }
+      Some(None) => {}
+    }
+  }
+  auth_record_success(&state, &lock_key);
   let avatar_url = user_avatar_url(&conn, &user_id);
   let active_ids = active_device_ids_for_user(&state, &user_id);
   let Ok((device_id, token)) = upsert_device_session(
@@ -1308,6 +2086,7 @@ async fn login_handler(
     "deviceId": device_id,
     "accessToken": token,
     "avatarUrl": avatar_url,
+    "totpEnabled": totp_active,
   });
   add_entitlement_fields(&mut body, &entitlement);
   if entitlement.trial_expired() {
@@ -1578,17 +2357,25 @@ async fn profile_handler(State(state): State<Arc<AppState>>, headers: HeaderMap)
     Ok(a) => a,
     Err(resp) => return resp,
   };
-  let avatar = {
+  let (avatar, totp_enabled) = {
     let conn = match state.db.lock() {
       Ok(c) => c,
       Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
     };
-    user_avatar_url(&conn, &authed.user_id)
+    let totp_enabled: i64 = conn
+      .query_row(
+        "SELECT totp_enabled FROM users WHERE id = ?1",
+        params![authed.user_id],
+        |r| r.get(0),
+      )
+      .unwrap_or(0);
+    (user_avatar_url(&conn, &authed.user_id), totp_enabled != 0)
   };
   let mut body = json!({
     "userId": authed.user_id,
     "username": authed.username,
     "avatarUrl": avatar,
+    "totpEnabled": totp_instance_enabled(&state) && totp_enabled,
   });
   add_entitlement_fields(&mut body, &authed.entitlement);
   Json(body).into_response()
@@ -2463,6 +3250,7 @@ fn seed_default_settings(conn: &Connection) -> Result<(), rusqlite::Error> {
     ("download_url_windows", String::new()),
     ("download_url_macos", String::new()),
     ("admin_password_hash", String::new()),
+    ("admin_totp", String::new()),
     ("latest_version", String::new()),
     ("update_changelog", String::new()),
     ("force_update", "0".to_string()),
@@ -3465,11 +4253,7 @@ fn admin_enabled(state: &AppState) -> bool {
     .unwrap_or(false)
 }
 
-fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
-  let lock_key = format!("admin:{}", client_ip(headers));
-  if let Some(resp) = auth_lockout_check(state, &lock_key) {
-    return Err(resp);
-  }
+fn verify_admin_credential(state: &AppState, token: &str) -> bool {
   // A password set in the panel (stored as a PBKDF2 hash in settings)
   // takes precedence: once set, the ADMIN_TOKEN env value no longer
   // authenticates. Before that, ADMIN_TOKEN is the initial credential.
@@ -3478,22 +4262,8 @@ fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> 
     .lock()
     .ok()
     .and_then(|conn| admin_password_hash(&conn));
-  if stored_hash.is_none() && state.config.admin_token.is_none() {
-    return Err(json_error(
-      StatusCode::SERVICE_UNAVAILABLE,
-      "admin_disabled",
-      "管理后台未启用：服务端未设置 ADMIN_TOKEN",
-    ));
-  }
-  let provided = extract_bearer_token(headers, None).or_else(|| {
-    headers
-      .get("x-admin-token")
-      .and_then(|v| v.to_str().ok())
-      .map(|s| s.trim().to_string())
-      .filter(|s| !s.is_empty())
-  });
-  let authorized = match (&provided, &stored_hash) {
-    (Some(token), Some(hash)) => {
+  match &stored_hash {
+    Some(hash) => {
       let token_digest = sha256_hex(token.as_bytes());
       let cached = state
         .admin_auth_cache
@@ -3516,30 +4286,115 @@ fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> 
         false
       }
     }
-    (Some(token), None) => state
+    None => state
       .config
       .admin_token
       .as_ref()
       .map(|expected| constant_time_eq(token.as_bytes(), expected.as_bytes()))
       .unwrap_or(false),
-    _ => false,
-  };
-  if authorized {
-    auth_record_success(state, &lock_key);
-    Ok(())
-  } else {
+  }
+}
+
+fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+  let lock_key = format!("admin:{}", client_ip(headers));
+  if let Some(resp) = auth_lockout_check(state, &lock_key) {
+    return Err(resp);
+  }
+  let stored_hash = state
+    .db
+    .lock()
+    .ok()
+    .and_then(|conn| admin_password_hash(&conn));
+  if stored_hash.is_none() && state.config.admin_token.is_none() {
+    return Err(json_error(
+      StatusCode::SERVICE_UNAVAILABLE,
+      "admin_disabled",
+      "管理后台未启用：服务端未设置 ADMIN_TOKEN",
+    ));
+  }
+  let provided = extract_bearer_token(headers, None).or_else(|| {
+    headers
+      .get("x-admin-token")
+      .and_then(|v| v.to_str().ok())
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty())
+  });
+  let authorized = provided
+    .as_deref()
+    .map(|token| verify_admin_credential(state, token))
+    .unwrap_or(false);
+  if !authorized {
     // Only count attempts that actually presented a credential, so
     // unauthenticated probes of the panel do not lock the real admin out
     // when sharing an IP.
     if provided.is_some() {
       auth_record_failure(state, &lock_key);
     }
-    Err(json_error(
+    return Err(json_error(
       StatusCode::UNAUTHORIZED,
       "admin_unauthorized",
       "管理员密码无效",
-    ))
+    ));
   }
+  // Optional admin TOTP (personal instance only, once bound): every
+  // admin call must also carry X-Admin-Totp. A missing code is not a
+  // failure (the panel prompts for it); a wrong code counts toward
+  // the same lockout, and the counter only clears after both factors.
+  if totp_instance_enabled(state) {
+    let admin_totp = state
+      .db
+      .lock()
+      .ok()
+      .and_then(|conn| load_admin_totp(&conn))
+      .filter(|t| t.enabled);
+    if let Some(mut totp) = admin_totp {
+      let code = headers
+        .get("x-admin-totp")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+      let Some(code) = code else {
+        return Err((
+          StatusCode::UNAUTHORIZED,
+          Json(json!({
+            "error": "admin_totp_required",
+            "totpRequired": true,
+            "message": "请输入管理员动态验证码",
+          })),
+        )
+          .into_response());
+      };
+      let verified = match state.db.lock() {
+        Ok(conn) => {
+          let secret = resolve_admin_totp_secret(&conn, &mut totp);
+          match verify_totp_or_recovery(&secret, &totp.recovery_hashes, code) {
+            Some(Some(remaining)) => {
+              totp.recovery_hashes = remaining;
+              let _ = save_admin_totp(&conn, &totp);
+              true
+            }
+            Some(None) => true,
+            None => false,
+          }
+        }
+        Err(_) => false,
+      };
+      if !verified {
+        auth_record_failure(state, &lock_key);
+        return Err((
+          StatusCode::UNAUTHORIZED,
+          Json(json!({
+            "error": "invalid_totp_code",
+            "totpRequired": true,
+            "message": "动态验证码错误",
+          })),
+        )
+          .into_response());
+      }
+    }
+  }
+  auth_record_success(state, &lock_key);
+  Ok(())
 }
 
 async fn admin_change_password_handler(
@@ -3578,6 +4433,169 @@ async fn admin_change_password_handler(
     *cache = None;
   }
   Json(json!({ "ok": true, "adminPasswordSet": true })).into_response()
+}
+
+/// POST /v1/admin/totp/setup (admin auth). Pending until /enable.
+async fn admin_totp_setup_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+) -> Response {
+  if !totp_instance_enabled(&state) {
+    return totp_disabled_error();
+  }
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  if load_admin_totp(&conn).map(|t| t.enabled).unwrap_or(false) {
+    return json_error(
+      StatusCode::CONFLICT,
+      "totp_already_enabled",
+      "管理员两步验证已启用，请先关闭后再重新绑定",
+    );
+  }
+  let secret = generate_totp_secret();
+  let recovery_codes = generate_recovery_codes();
+  let stored = encrypt_setting_value(&secret);
+  let totp = AdminTotp {
+    secret_enc: stored.clone(),
+    enabled: false,
+    recovery_hashes: recovery_codes
+      .iter()
+      .map(|c| hash_recovery_code(&normalize_recovery_code(c)))
+      .collect(),
+  };
+  if save_admin_totp(&conn, &totp).is_err() {
+    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_update", "保存两步验证密钥失败");
+  }
+  Json(totp_setup_response("admin", &secret, &recovery_codes, &stored)).into_response()
+}
+
+/// POST /v1/admin/totp/enable (admin auth, {totpCode}).
+async fn admin_totp_enable_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<TotpCodeReq>,
+) -> Response {
+  if !totp_instance_enabled(&state) {
+    return totp_disabled_error();
+  }
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let lock_key = format!("admin-totp:{}", client_ip(&headers));
+  if let Some(resp) = auth_lockout_check(&state, &lock_key) {
+    return resp;
+  }
+  let Some(code) = req.provided_code() else {
+    return json_error(StatusCode::BAD_REQUEST, "totp_code_required", "请输入动态验证码");
+  };
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let Some(mut totp) = load_admin_totp(&conn) else {
+    return json_error(
+      StatusCode::CONFLICT,
+      "totp_not_setup",
+      "尚未生成两步验证密钥，请先绑定",
+    );
+  };
+  if totp.enabled {
+    return json_error(StatusCode::CONFLICT, "totp_already_enabled", "管理员两步验证已启用");
+  }
+  let secret = resolve_admin_totp_secret(&conn, &mut totp);
+  if !verify_totp_code(&secret, code) {
+    auth_record_failure(&state, &lock_key);
+    return json_error(StatusCode::UNAUTHORIZED, "invalid_totp_code", "动态验证码错误");
+  }
+  totp.enabled = true;
+  if save_admin_totp(&conn, &totp).is_err() {
+    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_update", "启用两步验证失败");
+  }
+  auth_record_success(&state, &lock_key);
+  Json(json!({
+    "ok": true,
+    "enabled": true,
+    "pending": false,
+    "recoveryCodesRemaining": totp.recovery_hashes.len(),
+  }))
+  .into_response()
+}
+
+/// POST /v1/admin/totp/disable (admin auth incl. X-Admin-Totp header,
+/// {password}). The header already proves possession of the second
+/// factor for this call; the admin password is re-checked in the body.
+async fn admin_totp_disable_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(body): Json<Value>,
+) -> Response {
+  if !totp_instance_enabled(&state) {
+    return totp_disabled_error();
+  }
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let lock_key = format!("admin-totp:{}", client_ip(&headers));
+  if let Some(resp) = auth_lockout_check(&state, &lock_key) {
+    return resp;
+  }
+  let password = body_string(&body, &["password"]).unwrap_or_default();
+  if password.is_empty() || !verify_admin_credential(&state, &password) {
+    auth_record_failure(&state, &lock_key);
+    return json_error(StatusCode::UNAUTHORIZED, "admin_unauthorized", "管理员密码无效");
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  if !load_admin_totp(&conn).map(|t| t.enabled).unwrap_or(false) {
+    return json_error(StatusCode::CONFLICT, "totp_not_enabled", "管理员两步验证未启用");
+  }
+  if set_setting(&conn, "admin_totp", "").is_err() {
+    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_update", "关闭两步验证失败");
+  }
+  auth_record_success(&state, &lock_key);
+  Json(json!({ "ok": true, "enabled": false, "pending": false })).into_response()
+}
+
+/// GET /v1/admin/totp/status (admin auth; X-Admin-Totp required once enabled).
+async fn admin_totp_status_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+) -> Response {
+  if !totp_instance_enabled(&state) {
+    return totp_disabled_error();
+  }
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let totp = load_admin_totp(&conn);
+  let enabled = totp.as_ref().map(|t| t.enabled).unwrap_or(false);
+  Json(json!({
+    "ok": true,
+    "instanceEnabled": true,
+    "enabled": enabled,
+    "pending": totp.as_ref().map(|t| !t.enabled && !t.secret_enc.is_empty()).unwrap_or(false),
+    "recoveryCodesRemaining": if enabled {
+      totp.as_ref().map(|t| t.recovery_hashes.len()).unwrap_or(0)
+    } else {
+      0
+    },
+    "secretEncrypted": totp
+      .as_ref()
+      .map(|t| t.secret_enc.starts_with(ENC_PREFIX))
+      .unwrap_or(false),
+  }))
+  .into_response()
 }
 
 async fn admin_page_handler(State(state): State<Arc<AppState>>) -> Response {
@@ -3636,6 +4654,9 @@ async fn admin_get_settings_handler(
     Ok(conn) => {
       let mut value = admin_settings_json(&load_settings(&conn));
       value["adminPasswordSet"] = json!(admin_password_hash(&conn).is_some());
+      value["totpInstanceEnabled"] = json!(totp_instance_enabled(&state));
+      value["adminTotpEnabled"] =
+        json!(load_admin_totp(&conn).map(|t| t.enabled).unwrap_or(false));
       Json(value).into_response()
     }
     Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
@@ -4993,4 +6014,68 @@ mod commerce_unit_tests {
       assert_eq!(encrypt_setting_value(""), "");
     }
   }
+  #[test]
+  fn sha1_known_vectors() {
+    let hex = |d: [u8; 20]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(hex(sha1_digest(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert_eq!(
+      hex(sha1_digest(b"")),
+      "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    );
+    assert_eq!(
+      hex(sha1_digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+      "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+    );
+  }
+
+  #[test]
+  fn totp_rfc6238_vectors() {
+    // RFC 6238 Appendix B, SHA-1, secret ASCII "12345678901234567890".
+    let secret = b"12345678901234567890";
+    for (secs, expected8) in [
+      (59u64, "94287082"),
+      (1111111109, "07081804"),
+      (1111111111, "14050471"),
+      (1234567890, "89005924"),
+      (2000000000, "69279037"),
+      (20000000000, "65353130"),
+    ] {
+      assert_eq!(hotp_code(secret, secs / 30, 8), expected8, "t={secs}");
+    }
+    // 6-digit truncation used by this server.
+    assert_eq!(totp_code_at(secret, 59), "287082");
+    // Base32 form of the same secret (as in otpauth URLs).
+    let b32 = base32_encode(secret);
+    assert_eq!(b32, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    assert_eq!(base32_decode(&b32).unwrap(), secret.to_vec());
+    assert_eq!(base32_decode("gezd gnbv-gy3tqojq").unwrap(), b"1234567890".to_vec());
+    assert!(base32_decode("not!base32").is_none());
+  }
+
+  #[test]
+  fn recovery_codes_are_one_time() {
+    let codes = generate_recovery_codes();
+    assert_eq!(codes.len(), RECOVERY_CODE_COUNT);
+    let hashes = parse_recovery_hashes(Some(&recovery_hashes_json(&codes)));
+    assert_eq!(hashes.len(), RECOVERY_CODE_COUNT);
+    // Stored form never contains the plaintext code.
+    assert!(!recovery_hashes_json(&codes).contains(&codes[0]));
+    let secret = generate_totp_secret();
+    let remaining = match verify_totp_or_recovery(&secret, &hashes, &codes[0].to_lowercase()) {
+      Some(Some(r)) => r,
+      other => panic!("recovery code should match: {other:?}"),
+    };
+    assert_eq!(remaining.len(), RECOVERY_CODE_COUNT - 1);
+    assert!(verify_totp_or_recovery(&secret, &remaining, &codes[0]).is_none());
+    // Live dynamic code verifies (with separators tolerated).
+    let live = totp_current_code(&secret).unwrap();
+    assert!(verify_totp_code(&secret, &live));
+    assert!(verify_totp_code(
+      &secret,
+      &format!("{} {}", &live[..3], &live[3..])
+    ));
+    assert!(!verify_totp_code(&secret, "12345"));
+    assert!(!verify_totp_code(&secret, "abcdef"));
+  }
+
 }
