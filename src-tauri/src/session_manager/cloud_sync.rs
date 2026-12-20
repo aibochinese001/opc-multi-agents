@@ -1796,7 +1796,13 @@ impl SessionManager {
       }
     }
 
-    let proxy_sync_error = if merged_proxy_pools > 0 || !proxy_changed_keys.is_empty() {
+    // Tombstone removals also resync the singbox runtime: a deleted
+    // account may have held a relay/pool outbound that must be torn
+    // down, mirroring remove_account.
+    let proxy_sync_error = if merged_proxy_pools > 0
+      || !proxy_changed_keys.is_empty()
+      || !tombstoned_removed_keys.is_empty()
+    {
       self.sync_singbox_runtime(app).await.err()
     } else {
       None
