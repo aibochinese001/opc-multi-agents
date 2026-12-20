@@ -17565,3 +17565,27 @@ body.wx-split-dragging {
   flex: 1 1 0;
   height: 34px;
 }
+
+/* PC rail appearance/notifications panel: opaque surface.
+   Glass translucency + perf-mode backdrop-filter:none made the panel
+   blend into the account list behind it (Lb real-device report). */
+.rail-settings-panel {
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  box-shadow: 0 24px 56px rgba(15, 23, 42, 0.28), 0 4px 16px rgba(15, 23, 42, 0.14);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+:root[data-theme="dark"] .rail-settings-panel {
+  background: #171d2e;
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.62), 0 4px 16px rgba(0, 0, 0, 0.45);
+}
+:root[data-perf-mode="true"] .rail-settings-panel {
+  background: #ffffff;
+  box-shadow: 0 24px 56px rgba(15, 23, 42, 0.28), 0 4px 16px rgba(15, 23, 42, 0.14);
+}
+:root[data-perf-mode="true"][data-theme="dark"] .rail-settings-panel {
+  background: #171d2e;
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.62), 0 4px 16px rgba(0, 0, 0, 0.45);
+}
