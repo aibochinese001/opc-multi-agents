@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-account-totp-enable"
+description = "Enables the account_totp_enable command without any pre-configured scope."
+commands.allow = ["account_totp_enable"]
+
+[[permission]]
+identifier = "deny-account-totp-enable"
+description = "Denies the account_totp_enable command without any pre-configured scope."
+commands.deny = ["account_totp_enable"]

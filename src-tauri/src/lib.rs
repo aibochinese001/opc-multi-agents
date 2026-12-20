@@ -2331,6 +2331,7 @@ async fn self_hosted_sync_auth(
   is_register: bool,
   sync_realtime_enabled: Option<bool>,
   privacy_consent_version: Option<String>,
+  totp_code: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅智能组织引擎主界面可以登录自建同步服务".to_string());
@@ -2346,6 +2347,7 @@ async fn self_hosted_sync_auth(
       is_register,
       sync_realtime_enabled.unwrap_or(true),
       privacy_consent_version,
+      totp_code,
     )
     .await
 }
@@ -2398,6 +2400,7 @@ async fn account_auth(
   invite_code: Option<String>,
   is_register: bool,
   privacy_consent_version: Option<String>,
+  totp_code: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅智能组织引擎主界面可以登录智能组织引擎账号".to_string());
@@ -2411,6 +2414,7 @@ async fn account_auth(
       invite_code,
       is_register,
       privacy_consent_version,
+      totp_code,
     )
     .await
 }
@@ -2532,6 +2536,57 @@ async fn account_delete_account(
     return Err("仅智能组织引擎主界面可以注销账号".to_string());
   }
   mgr.account_delete_account(&app, password).await
+}
+
+#[tauri::command]
+async fn account_totp_status(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<self_hosted_sync::TotpStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以查看二次验证状态".to_string());
+  }
+  mgr.account_totp_status(&app).await
+}
+
+#[tauri::command]
+async fn account_totp_setup(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<self_hosted_sync::TotpSetup, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以绑定二次验证".to_string());
+  }
+  mgr.account_totp_setup(&app).await
+}
+
+#[tauri::command]
+async fn account_totp_enable(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  code: String,
+) -> Result<self_hosted_sync::TotpStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以开启二次验证".to_string());
+  }
+  mgr.account_totp_enable(&app, code).await
+}
+
+#[tauri::command]
+async fn account_totp_disable(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  password: String,
+  code: String,
+) -> Result<self_hosted_sync::TotpStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以关闭二次验证".to_string());
+  }
+  mgr.account_totp_disable(&app, password, code).await
 }
 
 #[tauri::command]
@@ -3716,6 +3771,10 @@ pub fn run() {
       account_revoke_device,
       account_logout,
       account_delete_account,
+      account_totp_status,
+      account_totp_setup,
+      account_totp_enable,
+      account_totp_disable,
       pay_config,
       check_app_update,
       pay_create_order,
