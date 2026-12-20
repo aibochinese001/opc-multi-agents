@@ -150,6 +150,7 @@ const APP_COMMANDS: &[&str] = &[
   "account_revoke_device",
   "account_logout",
   "account_upload_avatar",
+  "account_update_nickname",
   "account_submit_feedback",
   "account_web_center_token",
   "account_delete_account",

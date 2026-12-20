@@ -15613,6 +15613,52 @@ body.wx-split-dragging {
   color: var(--wx-text-sub, var(--text-sub));
 }
 
+.account-advanced-server {
+  border-top: 1px solid var(--wx-border, var(--border));
+  padding-top: 8px;
+}
+
+.account-advanced-summary {
+  font-size: 12.5px;
+  color: var(--wx-text-sub, var(--text-sub));
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.account-advanced-summary::-webkit-details-marker {
+  display: none;
+}
+
+.account-advanced-summary::after {
+  content: "›";
+  font-size: 15px;
+  transition: transform 0.15s ease;
+}
+
+.account-advanced-server[open] > .account-advanced-summary::after {
+  transform: rotate(90deg);
+}
+
+.account-advanced-server .modal-field {
+  margin-top: 8px;
+}
+
+.account-nickname-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.account-nickname-input {
+  width: 150px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+}
+
 .user-center-profile-row > span:last-child {
   color: var(--wx-text, var(--text-main));
   font-weight: 600;
