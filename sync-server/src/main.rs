@@ -1,4 +1,4 @@
-use diehao_sync_server::{build_router, AppState, ServerConfig};
+use diehao_sync_server::{build_router, spawn_maintenance, AppState, ServerConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -23,6 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
   }
   let state = AppState::new(config)?;
+  spawn_maintenance(state.clone());
   let app = build_router(state);
   let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
   axum::serve(listener, app).await?;

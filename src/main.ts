@@ -9531,7 +9531,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
           <div class="modal-card account-modal-card">
             <div class="modal-title">${tHtml("注销账号")}</div>
-            <div class="update-error-box" role="alert">${tHtml("注销后，服务器上的账号、云端同步数据（快照、事件与附件）与意见反馈将被删除且不可恢复；已支付订单将匿名化保留（仅保留金额、时间与状态，不再关联你的账号）。已买断权益随账号注销失效。本机已添加的智能体账号与本地数据不会被删除。")}</div>
+            <div class="update-error-box" role="alert">${tHtml("注销后，服务器上的账号、云端同步数据（快照、事件与附件）与意见反馈将被删除且不可恢复；已支付订单将匿名化保留（仅保留金额、时间与状态，不再关联你的账号）。已购服务权益随账号注销失效。本机已添加的智能体账号与本地数据不会被删除。")}</div>
             <div class="modal-hint">${tHtml("注销前建议先导出数据：「同步」→「加密备份文件」可导出加密备份（.maam），或在同步设置中上传全量快照。")}</div>
             <div class="account-form-grid">
               <label class="modal-field">

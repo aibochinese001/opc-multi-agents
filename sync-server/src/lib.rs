@@ -262,6 +262,16 @@ impl AppState {
 
         CREATE INDEX IF NOT EXISTS idx_feedback_created ON feedback(created_at_ms);
         CREATE INDEX IF NOT EXISTS idx_feedback_user_created ON feedback(user_id, created_at_ms);
+
+        CREATE TABLE IF NOT EXISTS admin_audit_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          action TEXT NOT NULL,
+          target TEXT NOT NULL DEFAULT '',
+          detail TEXT NOT NULL DEFAULT '',
+          created_at_ms INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_logs(created_at_ms);
         "#,
       )
       .map_err(|e| format!("failed to initialize sqlite schema: {e}"))?;
@@ -685,6 +695,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     )
     .route("/v1/pay/config", get(pay_config_handler))
     .route("/v1/app/version", get(app_version_handler))
+    .route("/v1/app/announcement", get(announcement_handler))
     .route("/v1/pay/orders", post(create_order_handler))
     .route("/v1/pay/orders/:id", get(get_order_handler))
     .route("/v1/pay/notify", get(pay_notify_handler).post(pay_notify_handler))
@@ -719,6 +730,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
       post(admin_mark_feedback_read_handler),
     )
     .route("/v1/admin/feedback/:id", delete(admin_delete_feedback_handler))
+    .route("/v1/admin/audit-logs", get(admin_list_audit_logs_handler))
     .layer(DefaultBodyLimit::max(max_body))
     .layer(cors)
     .with_state(state)
@@ -2466,6 +2478,8 @@ fn seed_default_settings(conn: &Connection) -> Result<(), rusqlite::Error> {
     ("latest_version", String::new()),
     ("update_changelog", String::new()),
     ("force_update", "0".to_string()),
+    ("announcement_text", String::new()),
+    ("announcement_updated_at_ms", "0".to_string()),
   ] {
     conn.execute(
       "INSERT OR IGNORE INTO settings (key, value, updated_at_ms) VALUES (?1, ?2, ?3)",
@@ -2514,6 +2528,8 @@ struct CommerceSettings {
   latest_version: String,
   update_changelog: String,
   force_update: bool,
+  announcement_text: String,
+  announcement_updated_at_ms: i64,
 }
 
 impl CommerceSettings {
@@ -2629,6 +2645,10 @@ fn load_settings(conn: &Connection) -> CommerceSettings {
       get_setting(conn, "force_update").as_deref().map(str::trim),
       Some("1") | Some("true")
     ),
+    announcement_text: get_setting(conn, "announcement_text").unwrap_or_default(),
+    announcement_updated_at_ms: get_setting(conn, "announcement_updated_at_ms")
+      .and_then(|v| v.trim().parse::<i64>().ok())
+      .unwrap_or(0),
   }
 }
 
@@ -3045,6 +3065,8 @@ async fn pay_config_handler(State(state): State<Arc<AppState>>) -> Response {
     "methods": methods,
     "enabledMethods": enabled_methods,
     "displayMethods": settings.display_methods(),
+    "announcement": settings.announcement_text.trim(),
+    "announcementUpdatedAtMs": settings.announcement_updated_at_ms,
   }))
   .into_response()
 }
@@ -3574,6 +3596,9 @@ async fn admin_change_password_handler(
   if !stored {
     return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙");
   }
+  if let Ok(conn) = state.db.lock() {
+    audit_admin(&conn, "admin_password_change", "", "");
+  }
   if let Ok(mut cache) = state.admin_auth_cache.lock() {
     *cache = None;
   }
@@ -3622,6 +3647,8 @@ fn admin_settings_json(settings: &CommerceSettings) -> Value {
     "changelog": settings.update_changelog,
     "forceUpdate": settings.force_update,
     "payMethods": methods,
+    "announcement": settings.announcement_text,
+    "announcementUpdatedAtMs": settings.announcement_updated_at_ms,
   })
 }
 
@@ -3911,6 +3938,17 @@ async fn admin_put_settings_handler(
       }
     }
   }
+  let mut announcement: Option<String> = None;
+  if body.get("announcement").is_some() {
+    let Some(raw) = body_string(&body, &["announcement"]) else {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_announcement", "站内公告不能超过 1000 字");
+    };
+    let clean = raw.trim().to_string();
+    if clean.chars().count() > 1000 {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_announcement", "站内公告不能超过 1000 字");
+    }
+    announcement = Some(clean);
+  }
   let pay_methods = body.get("payMethods").or_else(|| body.get("pay_methods"));
   if let Some(methods) = pay_methods {
     if !methods.is_object() {
@@ -3997,6 +4035,16 @@ async fn admin_put_settings_handler(
     }
     let _ = set_setting(&conn, "pay_methods", &merged.to_string());
   }
+  if let Some(text) = announcement {
+    let _ = set_setting(&conn, "announcement_text", &text);
+    let _ = set_setting(&conn, "announcement_updated_at_ms", &(now_ms() as i64).to_string());
+  }
+  // Audit: record which fields changed, never their values (secrets).
+  let changed: Vec<&str> = body
+    .as_object()
+    .map(|o| o.keys().map(|k| k.as_str()).collect())
+    .unwrap_or_default();
+  audit_admin(&conn, "settings_update", "", &changed.join(","));
   Json(admin_settings_json(&load_settings(&conn))).into_response()
 }
 
@@ -4088,6 +4136,7 @@ fn admin_update_user(
   state: &AppState,
   headers: &HeaderMap,
   user_id: &str,
+  action: &str,
   update: impl FnOnce(&Connection, &Entitlement) -> Result<(), Response>,
 ) -> Response {
   if let Err(resp) = require_admin(state, headers) {
@@ -4103,6 +4152,7 @@ fn admin_update_user(
   if let Err(resp) = update(&conn, &ent) {
     return resp;
   }
+  audit_admin(&conn, action, user_id, "");
   match load_admin_user(state, &conn, user_id) {
     Some(user) => Json(json!({ "ok": true, "user": user })).into_response(),
     None => json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在"),
@@ -4114,7 +4164,7 @@ async fn admin_disable_user_handler(
   headers: HeaderMap,
   Path(id): Path<String>,
 ) -> Response {
-  let resp = admin_update_user(&state, &headers, id.trim(), |conn, _| {
+  let resp = admin_update_user(&state, &headers, id.trim(), "user_disable", |conn, _| {
     let _ = conn.execute("UPDATE users SET disabled = 1 WHERE id = ?1", params![id.trim()]);
     Ok(())
   });
@@ -4129,7 +4179,7 @@ async fn admin_enable_user_handler(
   headers: HeaderMap,
   Path(id): Path<String>,
 ) -> Response {
-  admin_update_user(&state, &headers, id.trim(), |conn, _| {
+  admin_update_user(&state, &headers, id.trim(), "user_enable", |conn, _| {
     let _ = conn.execute("UPDATE users SET disabled = 0 WHERE id = ?1", params![id.trim()]);
     Ok(())
   })
@@ -4140,7 +4190,7 @@ async fn admin_grant_buyout_handler(
   headers: HeaderMap,
   Path(id): Path<String>,
 ) -> Response {
-  admin_update_user(&state, &headers, id.trim(), |conn, ent| {
+  admin_update_user(&state, &headers, id.trim(), "user_grant_buyout", |conn, ent| {
     let settings = load_settings(conn);
     let now = now_ms() as i64;
     let base = ent.paid_until_ms.unwrap_or(now).max(now);
@@ -4171,7 +4221,7 @@ async fn admin_extend_trial_handler(
     }
     return json_error(StatusCode::BAD_REQUEST, "invalid_days", "延长天数需在 -3650~3650 之间且不为 0");
   }
-  let resp = admin_update_user(&state, &headers, id.trim(), |conn, ent| {
+  let resp = admin_update_user(&state, &headers, id.trim(), "user_extend_trial", |conn, ent| {
     if ent.paid_active() && !ent.exempt {
       return Err(json_error(
         StatusCode::CONFLICT,
@@ -4201,7 +4251,7 @@ async fn admin_revoke_user_handler(
 ) -> Response {
   // Note: the first user of a first_only server stays exempt regardless;
   // the returned user object carries exempt=true so the admin can see it.
-  let resp = admin_update_user(&state, &headers, id.trim(), |conn, _| {
+  let resp = admin_update_user(&state, &headers, id.trim(), "user_revoke", |conn, _| {
     let _ = conn.execute(
       "UPDATE users SET plan = 'trial', trial_expires_at_ms = ?1, paid_at_ms = NULL, paid_until_ms = NULL WHERE id = ?2",
       params![now_ms() as i64, id.trim()],
@@ -4276,6 +4326,7 @@ async fn admin_mark_paid_handler(
   let already_paid = order.status == "paid";
   match activate_order(&mut conn, &order.id, None, Some("manual_admin_mark_paid")) {
     Ok(_) => {
+      audit_admin(&conn, "order_mark_paid", &order.id, &order.out_trade_no);
       let refreshed: Option<OrderRow> = conn
         .query_row(
           &format!("{ORDER_SELECT} WHERE o.id = ?1"),
@@ -4527,6 +4578,7 @@ async fn admin_mark_feedback_read_handler(
   ) {
     Ok(0) => json_error(StatusCode::NOT_FOUND, "feedback_not_found", "反馈不存在"),
     Ok(_) => {
+      audit_admin(&conn, "feedback_read", id.trim(), "");
       let read_at_ms: Option<i64> = conn
         .query_row(
           "SELECT read_at_ms FROM feedback WHERE id = ?1",
@@ -4557,9 +4609,132 @@ async fn admin_delete_feedback_handler(
   };
   match conn.execute("DELETE FROM feedback WHERE id = ?1", params![id.trim()]) {
     Ok(0) => json_error(StatusCode::NOT_FOUND, "feedback_not_found", "反馈不存在"),
-    Ok(_) => Json(json!({ "ok": true, "id": id.trim() })).into_response(),
+    Ok(_) => {
+      audit_admin(&conn, "feedback_delete", id.trim(), "");
+      Json(json!({ "ok": true, "id": id.trim() })).into_response()
+    }
     Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "操作失败"),
   }
+}
+
+
+// ----- P2 compliance: announcement, audit log, data retention -----
+
+/// Public in-app announcement (incident notice channel). Empty text
+/// means no announcement. camelCase only, same rule as app version.
+async fn announcement_handler(State(state): State<Arc<AppState>>) -> Response {
+  let settings = match state.db.lock() {
+    Ok(conn) => load_settings(&conn),
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  Json(json!({
+    "announcement": settings.announcement_text.trim(),
+    "updatedAtMs": settings.announcement_updated_at_ms,
+  }))
+  .into_response()
+}
+
+/// Best-effort admin audit trail. Detail must never contain secret
+/// values (keys/passwords/tokens) — field names and ids only.
+fn audit_admin(conn: &Connection, action: &str, target: &str, detail: &str) {
+  let _ = conn.execute(
+    "INSERT INTO admin_audit_logs (action, target, detail, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
+    params![
+      action.chars().take(64).collect::<String>(),
+      target.chars().take(128).collect::<String>(),
+      detail.chars().take(512).collect::<String>(),
+      now_ms() as i64
+    ],
+  );
+}
+
+async fn admin_list_audit_logs_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Query(query): Query<AdminListQuery>,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let limit = query.limit.unwrap_or(200).clamp(1, 2000);
+  let mut stmt = match conn.prepare(
+    "SELECT id, action, target, detail, created_at_ms FROM admin_audit_logs ORDER BY id DESC LIMIT ?1",
+  ) {
+    Ok(s) => s,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
+  };
+  let items: Vec<Value> = match stmt.query_map(params![limit], |r| {
+    Ok(json!({
+      "id": r.get::<_, i64>(0)?,
+      "action": r.get::<_, String>(1)?,
+      "target": r.get::<_, String>(2)?,
+      "detail": r.get::<_, String>(3)?,
+      "createdAtMs": r.get::<_, i64>(4)?,
+    }))
+  }) {
+    Ok(mapped) => mapped.flatten().collect(),
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
+  };
+  Json(json!({ "items": items, "total": items.len() })).into_response()
+}
+
+pub struct RetentionReport {
+  pub feedback_deleted: usize,
+  pub notify_raw_cleared: usize,
+  pub devices_deleted: usize,
+  pub audit_logs_deleted: usize,
+}
+
+/// Data-minimization retention (180 days): feedback bodies, payment
+/// notify raw payloads and inactive device tokens are removed;
+/// orders themselves stay for accounting. Audit logs keep 365 days.
+pub fn run_data_retention_cleanup(conn: &Connection, now: i64) -> RetentionReport {
+  let cutoff_180d = now - 180 * 86_400_000;
+  let cutoff_365d = now - 365 * 86_400_000;
+  RetentionReport {
+    feedback_deleted: conn
+      .execute("DELETE FROM feedback WHERE created_at_ms < ?1", params![cutoff_180d])
+      .unwrap_or(0),
+    notify_raw_cleared: conn
+      .execute(
+        "UPDATE orders SET notify_raw = NULL WHERE notify_raw IS NOT NULL AND created_at_ms < ?1",
+        params![cutoff_180d],
+      )
+      .unwrap_or(0),
+    devices_deleted: conn
+      .execute("DELETE FROM devices WHERE last_seen_ms < ?1", params![cutoff_180d])
+      .unwrap_or(0),
+    audit_logs_deleted: conn
+      .execute(
+        "DELETE FROM admin_audit_logs WHERE created_at_ms < ?1",
+        params![cutoff_365d],
+      )
+      .unwrap_or(0),
+  }
+}
+
+/// Daily retention sweep, started once from main. First run happens
+/// shortly after startup, then every 24h. Failures only log counts.
+pub fn spawn_maintenance(state: Arc<AppState>) {
+  tokio::spawn(async move {
+    loop {
+      tokio::time::sleep(Duration::from_secs(60)).await;
+      if let Ok(conn) = state.db.lock() {
+        let r = run_data_retention_cleanup(&conn, now_ms() as i64);
+        if r.feedback_deleted + r.notify_raw_cleared + r.devices_deleted + r.audit_logs_deleted > 0 {
+          eprintln!(
+            "[diehao-sync-server] retention cleanup: feedback={} notify_raw={} devices={} audit={}",
+            r.feedback_deleted, r.notify_raw_cleared, r.devices_deleted, r.audit_logs_deleted
+          );
+        }
+      }
+      tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+    }
+  });
 }
 
 const ADMIN_HTML: &str = r##"<!doctype html>
@@ -4630,6 +4805,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       <button class="tab" data-tab="users" onclick="switchTab('users')">用户管理</button>
       <button class="tab" data-tab="orders" onclick="switchTab('orders')">订单</button>
       <button class="tab" data-tab="feedback" onclick="switchTab('feedback')">意见反馈<span class="badge hidden" id="feedbackTabBadge"></span></button>
+      <button class="tab" data-tab="audit" onclick="switchTab('audit')">审计日志</button>
       <button class="tab" data-tab="password" onclick="switchTab('password')">修改管理员密码</button>
     </nav>
     <section class="card tab-panel" data-panel="settings">
@@ -4649,6 +4825,8 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       <div class="row">
         <div><label>最新版本号（latest_version，如 0.9.15；留空不提示更新，客户端仅轻提示一次、不弹窗不强制）</label><input type="text" id="latestVersion" placeholder="0.9.15"></div>
       </div>
+      <label>站内公告（announcement，落地页横幅 + 公开接口展示；留空不显示。泄露/故障通知用）</label>
+      <textarea id="announcement" rows="3" maxlength="1000" placeholder="公告内容，留空不显示"></textarea>
       <label>更新日志（changelog，客户端设置页显示）</label>
       <textarea id="changelog" rows="4" maxlength="4000" placeholder="本次更新内容，每行一条"></textarea>
       <div style="margin-top:14px;display:flex;gap:10px">
@@ -4671,6 +4849,14 @@ const ADMIN_HTML: &str = r##"<!doctype html>
         <button class="ghost" onclick="loadAll()">刷新</button>
       </div>
       <p class="hint" id="payState"></p>
+    </section>
+    <section class="card tab-panel hidden" data-panel="audit">
+      <h2>管理员操作审计日志</h2>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>时间</th><th>操作</th><th>对象</th><th>详情</th></tr></thead>
+        <tbody id="auditBody"></tbody>
+      </table></div>
+      <p class="hint">记录设置修改、用户权益、补单、反馈处理与改密等管理员操作（不记录密钥/密码值），保留 365 天。</p>
     </section>
     <section class="card tab-panel hidden" data-panel="password">
       <h2>修改管理员密码</h2>
@@ -4728,7 +4914,7 @@ function switchTab(name){
   document.querySelectorAll(".tab-panel").forEach(pn=>pn.classList.toggle("hidden",pn.dataset.panel!==name));
 }
 function show(){$("loginCard").classList.add("hidden");$("panel").classList.remove("hidden");$("logoutBtn").classList.remove("hidden")}
-async function loadAll(){try{await Promise.all([loadSettings(),loadUsers(),loadOrders(),loadFeedback()]);msg("已刷新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false}))}catch(e){msg("加载失败："+e.message)}}
+async function loadAll(){try{await Promise.all([loadSettings(),loadUsers(),loadOrders(),loadFeedback(),loadAudit()]);msg("已刷新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false}))}catch(e){msg("加载失败："+e.message)}}
 async function loadSettings(){
   const s=await api("/v1/admin/settings");
   $("trialDays").value=s.trialDays;$("priceYuan").value=(s.priceCents/100).toFixed(2);$("originalPriceYuan").value=((s.originalPriceCents||28000)/100).toFixed(2);$("serviceYears").value=s.serviceYears||3;
@@ -4738,6 +4924,7 @@ async function loadSettings(){
   $("downloadUrlMacos").value=s.downloadUrlMacos||"";
   $("latestVersion").value=s.latestVersion||"";
   $("changelog").value=s.changelog||"";
+  $("announcement").value=s.announcement||"";
   $("epayKey").value="";$("epayKey").placeholder=s.epayKeySet?"已设置（********），留空不修改":"尚未设置";
   $("methods").innerHTML=METHODS.map(([m,label])=>{
     const cfg=(s.payMethods||{})[m]||{};
@@ -4758,6 +4945,7 @@ async function saveSettings(){
     downloadUrl:$("downloadUrlAndroid").value.trim()||$("downloadUrlWindows").value.trim(),
     latestVersion:$("latestVersion").value.trim(),
     changelog:$("changelog").value.trim(),
+    announcement:$("announcement").value.trim(),
     payMethods};
   const key=$("epayKey").value.trim();if(key)body.epayKey=key;
   try{await api("/v1/admin/settings",{method:"PUT",body:JSON.stringify(body)});msg("设置已保存");loadSettings();}
@@ -4818,6 +5006,12 @@ async function markPaid(id){
   if(!confirm("确认手动补单并为该用户开通/续期服务？"))return;
   try{await api("/v1/admin/orders/"+id+"/mark-paid",{method:"POST",body:"{}"});msg("补单成功");loadAll();}
   catch(e){msg("补单失败："+e.message)}
+}
+async function loadAudit(){
+  const d=await api("/v1/admin/audit-logs?limit=200");
+  $("auditBody").innerHTML=(d.items||[]).map(a=>
+    "<tr><td>"+fmt(a.createdAtMs)+"</td><td>"+esc(a.action)+"</td><td>"+esc(a.target||"—")+'</td><td class="fb-content">'+esc(a.detail||"—")+"</td></tr>"
+  ).join("")||'<tr><td colspan="4">暂无审计记录</td></tr>';
 }
 async function loadFeedback(){
   const d=await api("/v1/admin/feedback?limit=200");
