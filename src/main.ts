@@ -3706,6 +3706,27 @@ let chatFilterPrefs: ChatFilterPrefs = (() => {
   }
 })();
 let lastChatFilterBarScrollLeft = 0;
+// After a horizontal swipe switches the mobile provider tab, the browser
+// still fires a synthetic click at the touch end point; swallow it briefly
+// so the swipe cannot also open the card under the finger. Installed once
+// on document (capture) because switching re-renders the list element.
+let mobileSwipeSuppressClickUntil = 0;
+let mobileSwipeClickGuardInstalled = false;
+function installMobileSwipeClickGuard(): void {
+  if (mobileSwipeClickGuardInstalled) return;
+  mobileSwipeClickGuardInstalled = true;
+  document.addEventListener(
+    "click",
+    (ev) => {
+      if (Date.now() < mobileSwipeSuppressClickUntil) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
+      }
+    },
+    true
+  );
+}
 
 function saveChatFilterPrefs(next: ChatFilterPrefs): void {
   chatFilterPrefs = {
@@ -11354,7 +11375,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     </div>
     ${renderChatPlatformFilterBar(state, "mobile")}
     ${conflictsHtml}
-    <div class="mobile-im-scroll">${bodyHtml}</div>
+    <div class="mobile-im-scroll mobile-messages-scroll">${bodyHtml}</div>
   `;
 }
 
@@ -16428,6 +16449,129 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
   });
+
+  // Mobile messages tab: horizontal swipe on the content area switches
+  // provider filter tabs (left = next, right = previous, no wrap-around),
+  // reusing the exact same path as tapping a pill by clicking it.
+  if (isMobilePlatform(state.platform) && mobileTab === "messages") {
+    const swipeEl = document.querySelector<HTMLElement>(".mobile-messages-scroll");
+    if (swipeEl) {
+      installMobileSwipeClickGuard();
+      let startX = 0;
+      let startY = 0;
+      let startAt = 0;
+      let tracking = false;
+      let vertical = false;
+      swipeEl.addEventListener(
+        "touchstart",
+        (ev) => {
+          tracking = false;
+          vertical = false;
+          if (ev.touches.length !== 1) return;
+          if (modal.kind !== "none" || mobileQuickMenuOpen) return;
+          const target = ev.target as HTMLElement | null;
+          // Buttons (pin/delete), drag handles and form controls keep
+          // their own gestures; the filter bar and search box live
+          // outside this scroll container, so they never reach here.
+          if (
+            target?.closest(
+              "button, a, input, textarea, select, [data-mob-chat-drag-id]"
+            )
+          ) {
+            return;
+          }
+          startX = ev.touches[0].clientX;
+          startY = ev.touches[0].clientY;
+          startAt = Date.now();
+          tracking = true;
+        },
+        { passive: true }
+      );
+      swipeEl.addEventListener(
+        "touchmove",
+        (ev) => {
+          if (!tracking || ev.touches.length !== 1) {
+            tracking = false;
+            return;
+          }
+          const dx = ev.touches[0].clientX - startX;
+          const dy = ev.touches[0].clientY - startY;
+          // Once the gesture reads as vertical list scrolling, it can
+          // no longer become a tab switch.
+          if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) {
+            vertical = true;
+          }
+        },
+        { passive: true }
+      );
+      swipeEl.addEventListener(
+        "touchend",
+        (ev) => {
+          if (!tracking) return;
+          tracking = false;
+          if (vertical || modal.kind !== "none" || mobileQuickMenuOpen) return;
+          const touch = ev.changedTouches[0];
+          if (!touch) return;
+          const dx = touch.clientX - startX;
+          const dy = touch.clientY - startY;
+          if (Date.now() - startAt > 1000) return;
+          if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+          const pills = buildChatPlatformFilterPills(state).filter(
+            (pill) => !isUnsupportedProviderId(pill.id, state)
+          );
+          const activeId = resolveEffectiveChatFilter(pills);
+          const idx = pills.findIndex((pill) => pill.id === activeId);
+          const nextIdx = idx + (dx < 0 ? 1 : -1);
+          if (idx < 0 || nextIdx < 0 || nextIdx >= pills.length) {
+            // Deliberate swipe at either end: stay put, but still do
+            // not let it fall through to a card click.
+            mobileSwipeSuppressClickUntil = Date.now() + 400;
+            return;
+          }
+          const nextId = pills[nextIdx].id;
+          const pillBtn = document.querySelector<HTMLElement>(
+            `.wx-chat-filter-bar.is-mobile [data-chat-filter="${CSS.escape(nextId)}"]`
+          );
+          if (!pillBtn) return;
+          pillBtn.click();
+          mobileSwipeSuppressClickUntil = Date.now() + 400;
+          requestAnimationFrame(() => {
+            const bar = document.querySelector<HTMLElement>(
+              ".wx-chat-filter-bar.is-mobile"
+            );
+            const activePill =
+              bar?.querySelector<HTMLElement>(".wx-chat-filter-pill.active");
+            if (bar && activePill) {
+              const targetLeft = Math.max(
+                0,
+                activePill.offsetLeft -
+                  (bar.clientWidth - activePill.clientWidth) / 2
+              );
+              lastChatFilterBarScrollLeft = targetLeft;
+              bar.scrollTo({ left: targetLeft, behavior: "smooth" });
+            }
+            const nextScrollEl = document.querySelector<HTMLElement>(
+              ".mobile-messages-scroll"
+            );
+            if (nextScrollEl) {
+              const cls =
+                dx < 0 ? "swipe-enter-from-right" : "swipe-enter-from-left";
+              nextScrollEl.classList.add(cls);
+              window.setTimeout(() => nextScrollEl.classList.remove(cls), 280);
+            }
+          });
+        },
+        { passive: true }
+      );
+      swipeEl.addEventListener(
+        "touchcancel",
+        () => {
+          tracking = false;
+        },
+        { passive: true }
+      );
+    }
+  }
 
   document.querySelectorAll<HTMLElement>(".chat-filter-config-btn").forEach((btn) =>
     btn.addEventListener("click", (ev) => {

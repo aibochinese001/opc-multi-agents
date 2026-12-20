@@ -7105,6 +7105,50 @@ body,
   -webkit-overflow-scrolling: touch;
 }
 
+/* Messages tab content: vertical scrolling stays native, horizontal
+   swipes are delivered to JS for provider-tab switching. */
+.mobile-messages-scroll {
+  touch-action: pan-y;
+  overflow-x: hidden;
+}
+
+@keyframes mobile-swipe-enter-from-right {
+  from {
+    opacity: 0.35;
+    transform: translateX(28px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes mobile-swipe-enter-from-left {
+  from {
+    opacity: 0.35;
+    transform: translateX(-28px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.mobile-im-scroll.swipe-enter-from-right {
+  animation: mobile-swipe-enter-from-right 0.24s ease-out;
+}
+
+.mobile-im-scroll.swipe-enter-from-left {
+  animation: mobile-swipe-enter-from-left 0.24s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mobile-im-scroll.swipe-enter-from-right,
+  .mobile-im-scroll.swipe-enter-from-left {
+    animation: none;
+  }
+}
+
 .im-chat-list {
   display: flex;
   flex-direction: column;
