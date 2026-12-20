@@ -1823,9 +1823,6 @@ const ICON_SETTINGS = `<svg width="15" height="15" viewBox="0 0 24 24" fill="non
 const ICON_APPEARANCE = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22a10 10 0 1 1 10-10c0 1.7-1.3 3-3 3h-2.2a2.3 2.3 0 0 0-1.7 3.9c.3.4.2 1.1-.3 1.6-.8.9-1.7 1.5-2.8 1.5z"/><circle cx="7.5" cy="10.5" r="1" fill="currentColor" stroke="none"/><circle cx="12" cy="7.5" r="1" fill="currentColor" stroke="none"/><circle cx="16.5" cy="10.5" r="1" fill="currentColor" stroke="none"/></svg>`;
 const ICON_BELL = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>`;
 const ICON_BELL_OFF = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8.7 3A6 6 0 0 1 18 8c0 2.4.5 4.2 1.1 5.5"/><path d="M17 17H3s3-2 3-9a6 6 0 0 1 1.2-3.6"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
-const ICON_THEME_DARK = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
-const ICON_THEME_LIGHT = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="6.34" y1="17.66" x2="4.93" y2="19.07"/><line x1="19.07" y1="4.93" x2="17.66" y2="6.34"/></svg>`;
-const ICON_THEME_SYSTEM = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>`;
 const ICON_BOLT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`;
 const ICON_SORT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M6 12h12"/><path d="M10 18h4"/></svg>`;
 const ICON_GROUP = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="7.5" r="3"/><path d="M6.8 20v-1.6A4.6 4.6 0 0 1 11.4 13.8h1.2a4.6 4.6 0 0 1 4.6 4.6V20"/><circle cx="5.2" cy="10" r="2.2"/><path d="M2 19.5v-.9a3.2 3.2 0 0 1 2.7-3.15"/><circle cx="18.8" cy="10" r="2.2"/><path d="M22 19.5v-.9a3.2 3.2 0 0 0-2.7-3.15"/></svg>`;
@@ -2021,29 +2018,6 @@ function applyTheme(): void {
     mode: themeMode,
     effectiveDark: effective === "dark",
   }).catch(() => {});
-}
-
-function themeLabel(mode: ThemeMode): string {
-  if (mode === "dark") return t("深色");
-  if (mode === "light") return t("浅色");
-  return t("跟随");
-}
-
-function themeIcon(mode: ThemeMode): string {
-  if (mode === "dark") return ICON_THEME_DARK;
-  if (mode === "light") return ICON_THEME_LIGHT;
-  return ICON_THEME_SYSTEM;
-}
-
-function cycleThemeMode(): void {
-  themeMode = themeMode === "system" ? "light" : themeMode === "light" ? "dark" : "system";
-  try {
-    localStorage.setItem(THEME_STORAGE_KEY, themeMode);
-  } catch {
-    // ignore storage errors
-  }
-  applyTheme();
-  rerenderPreservingScroll();
 }
 
 applyTheme();
@@ -5338,6 +5312,22 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
                 .map(
                   (m) =>
                     `<button class="appearance-seg-btn ${themeMode === m ? "active" : ""}" data-appearance-theme="${m}" type="button">${m === "light" ? tHtml("白天") : m === "dark" ? tHtml("夜晚") : tHtml("跟随系统")}</button>`
+                )
+                .join("")}
+            </div>
+          </div>
+        </div>
+        <div class="appearance-section">
+          <div class="appearance-row-head">
+            <div>
+              <div class="appearance-title">${tHtml("界面语言")}</div>
+              <div class="appearance-sub">${tHtml("默认跟随系统语言，可手动切换中文 / English")}</div>
+            </div>
+            <div class="appearance-seg" role="group">
+              ${([["system", t("跟随系统")], ["zh-CN", "中文"], ["en", "English"]] as const)
+                .map(
+                  ([pref, label]) =>
+                    `<button class="appearance-seg-btn ${getLanguagePreference() === pref ? "active" : ""}" data-language-pref="${pref}" type="button">${escapeHtml(label)}</button>`
                 )
                 .join("")}
             </div>
@@ -10677,14 +10667,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
 
           <div class="account-panel-section">
             <div class="account-section-head">
-              <span class="account-section-title">${tHtml("意见反馈")}</span>
-              <button id="account-feedback-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("去反馈")}</button>
-            </div>
-            <div class="account-section-sub">${tHtml("遇到问题或有建议，欢迎告诉我们。")}</div>
-          </div>
-
-          <div class="account-panel-section">
-            <div class="account-section-head">
               <span class="account-section-title">${tHtml("账号注销")}</span>
               <button id="account-delete-open-btn" class="mini-btn danger" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("注销账号")}</button>
             </div>
@@ -11610,7 +11592,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
           const expLabel = formatAccountExpiryLabel(expMs);
           if (!loggedIn) {
             return `
-              <button id="open-account-btn" class="me-profile-card is-clickable" type="button">
+              <button id="open-account-btn" class="me-profile-card is-clickable" type="button" title="${tHtml("用户中心")}" aria-label="${tHtml("用户中心")}">
                 ${renderAppLogoSvg("me-profile-logo")}
                 <div class="me-profile-meta">
                   <div class="me-profile-name">${tHtml("登录 / 注册账号")}</div>
@@ -11621,7 +11603,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             `;
           }
           return `
-            <button id="open-account-btn" class="me-profile-card is-clickable" type="button">
+            <button id="open-account-btn" class="me-profile-card is-clickable" type="button" title="${tHtml("用户中心")}" aria-label="${tHtml("用户中心")}">
               <div class="me-profile-avatar">${renderAccountAvatarInner(acct?.avatarUrl, initial)}</div>
               <div class="me-profile-meta">
                 <div class="me-profile-title-row">
@@ -11652,24 +11634,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
 
         <div class="me-section-title">${tHtml("账号与协作")}</div>
         <div class="me-section">
-          <button id="open-user-center-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_ME}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("用户中心")}</span>
-              <span class="me-cell-sub">${(() => {
-                const acct = state.cloudAccount;
-                if (!acct?.loggedIn) return tHtml("登录后管理资料、服务与账号绑定");
-                const commerce = commerceStatusOf(state);
-                return escapeHtml(
-                  [cloudAccountDisplayName(acct), commerce?.label || ""]
-                    .filter(Boolean)
-                    .join(" · ")
-                );
-              })()}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button class="me-cell" data-web-center-btn type="button" ${webCenterBusy ? "disabled" : ""}>
+          ${state.cloudAccount?.loggedIn || (state.settings.webdav?.provider === "self_hosted" && state.settings.webdav.authToken?.trim()) ? `<button class="me-cell" data-web-center-btn type="button" ${webCenterBusy ? "disabled" : ""}>
             <span class="me-cell-icon">${ICON_ME}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("网页用户中心")}</span>
@@ -11677,7 +11642,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             </span>
             ${accountNeedsEmailBind(state.cloudAccount) ? `<span class="self-hosted-badge connecting">${tHtml("待绑定邮箱")}</span>` : ""}
             <span class="me-cell-arrow">›</span>
-          </button>
+          </button>` : ""}
           <button id="open-custom-provider-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_PLUS}</span>
             <span class="me-cell-main">
@@ -11735,16 +11700,8 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_SETTINGS}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("应用设置")}</span>
-              <span class="me-cell-sub">${tHtml("外观主题 · 消息提醒")}</span>
+              <span class="me-cell-sub">${tHtml("外观 · 消息提醒 · 语言 · 关于与更新")}</span>
             </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="theme-toggle-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${themeIcon(themeMode)}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("外观主题")}</span>
-            </span>
-            <span class="me-cell-val">${themeLabel(themeMode)}</span>
             <span class="me-cell-arrow">›</span>
           </button>
         </div>
@@ -18451,10 +18408,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void submitGroupMessage();
   });
 
-  document.querySelector("#theme-toggle-btn")?.addEventListener("click", () => {
-    cycleThemeMode();
-  });
-
   const openSettingsModal = async (initialTab: SettingsTab = "appearance") => {
     if (modal.kind !== "none") return;
     const bridgeCfg = state.settings.browserBridge;
@@ -18730,7 +18683,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
 
   document.querySelectorAll<HTMLButtonElement>("[data-language-pref]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (modal.kind !== "settings" || modal.saving) return;
+      if ((modal.kind === "settings" && modal.saving) || (modal.kind !== "settings" && modal.kind !== "none")) return;
       const pref = btn.dataset.languagePref as LanguagePreference | undefined;
       if (!pref || pref === getLanguagePreference()) return;
       setLanguagePreference(pref);
@@ -18766,9 +18719,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     void openAccountModal();
   });
 
-  document.querySelector("#open-user-center-btn")?.addEventListener("click", () => {
-    void openAccountModal();
-  });
   document
     .querySelectorAll<HTMLButtonElement>("[data-web-center-btn]")
     .forEach((btn) => {
@@ -19682,11 +19632,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       if (modal.kind !== "account") return;
       await setModal({ kind: "none" });
       await openSyncModal("file");
-    });
-
-    document.querySelector("#account-feedback-btn")?.addEventListener("click", () => {
-      if (modal.kind !== "account") return;
-      openFeedbackModal();
     });
 
     document.querySelectorAll<HTMLButtonElement>("[data-oauth-bind]").forEach((btn) => {
