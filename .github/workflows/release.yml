@@ -28,7 +28,6 @@ permissions:
 
 jobs:
   desktop:
-    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.only_macos != true && github.ref_name != 'mac-test') || matrix.name == 'macOS' }}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 70
