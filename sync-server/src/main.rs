@@ -2,6 +2,9 @@ use diehao_sync_server::{build_router, spawn_maintenance, AppState, ServerConfig
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+  // reqwest (aws-lc-rs) + direct rustls (ring) both enable a provider;
+  // pick ring explicitly or SMTP TLS panics at runtime.
+  let _ = rustls::crypto::ring::default_provider().install_default();
   let bind_addr = std::env::var("BIND_ADDR")
     .ok()
     .map(|s| s.trim().to_string())
