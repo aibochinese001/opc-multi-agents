@@ -10,7 +10,9 @@
 <div class="card" id="exportCard" style="display:none"><h2>数据导出</h2><p class="muted">账号配置、聊天记录、使用上下文均为客户端加密密文，服务器看不到原文。导出文件为加密同步快照，请妥善保管；也可在客户端设置中导出加密备份。</p>
 <button onclick="exportData()">导出加密快照</button></div>
 <div class="card" id="delCard" style="display:none"><h2>注销账号</h2><p class="muted">注销后账号与同步密文彻底删除，不可恢复。订单匿名保留金额与时间。</p><div id="delBox">加载中…</div></div>
+<p class="muted" style="text-align:center;margin:20px 0 4px">遇到问题？<a id="supportLink" href="https://chat.opcgrow.org/" target="_blank" rel="noopener" style="color:#7ea2ff">联系客服</a></p>
 </main><script>
+document.getElementById("supportLink").href="https://chat.opcgrow.org/?from="+encodeURIComponent(location.origin+location.pathname)+"&title="+encodeURIComponent("智能组织引擎用户中心");
 let token=sessionStorage.getItem('acct_token')||'';
 let profile=null,payMethod='',payCfg=null,pollTimer=null;
 const $=id=>document.getElementById(id);
