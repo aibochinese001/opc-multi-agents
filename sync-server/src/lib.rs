@@ -6515,14 +6515,18 @@ fn generate_temporary_password() -> String {
   // Unambiguous alphabet (no 0/O/1/l/I) so the admin can read it aloud
   // or paste it into a chat without transcription errors.
   const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+  // Derive the modulus from the alphabet itself (55 chars): a hardcoded
+  // 56 indexed one past the end and panicked on ~1/56 of draws.
+  let n = ALPHABET.len() as u8;
+  let limit = (256u16 / n as u16) * n as u16; // largest multiple of n within a byte range
   let mut out = String::with_capacity(16);
   while out.len() < 16 {
     let mut raw = [0u8; 32];
     OsRng.fill_bytes(&mut raw);
     for b in raw {
-      // Rejection sampling: 224 = 56 * 4 keeps the distribution uniform.
-      if b < 224 && out.len() < 16 {
-        out.push(ALPHABET[(b % 56) as usize] as char);
+      // Rejection sampling keeps the distribution uniform.
+      if (b as u16) < limit && out.len() < 16 {
+        out.push(ALPHABET[(b % n) as usize] as char);
       }
     }
   }
