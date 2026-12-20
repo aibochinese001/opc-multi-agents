@@ -1682,8 +1682,13 @@ impl SessionManager {
       })
   }
 
+  /// Per-account turn lock for protocol providers whose reply attribution
+  /// breaks under concurrent turns on one account (Muse, and now Hark).
+  /// The name is historical; callers already route Hark sends through here.
+  /// Uses the same `group_member_locks` map as group execution, so direct
+  /// and group turns on one account serialize against each other.
   pub(crate) async fn lock_muse_turn(&self, key: &AccountKey) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-    if !key.provider_id.is_muse() {
+    if !(key.provider_id.is_muse() || key.provider_id.is_hark()) {
       return None;
     }
     let lock = {
