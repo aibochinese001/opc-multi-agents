@@ -158,7 +158,7 @@
   .price-cta .btn{padding:14px 34px;font-size:16px;border-radius:14px}
 
   /* ---------- steps ---------- */
-  .steps{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+  .steps{display:grid;grid-template-columns:repeat(2,1fr);gap:18px}
   .step{background:linear-gradient(165deg,var(--surface-2),var(--surface) 55%);
     border:1px solid var(--border);border-radius:var(--radius);padding:30px 26px;position:relative}
   .step-num{width:38px;height:38px;border-radius:50%;display:flex;align-items:center;justify-content:center;
@@ -167,14 +167,6 @@
   .step h3{font-size:17.5px;font-weight:700;margin-bottom:8px}
   .step p{font-size:14.5px;color:var(--muted);margin-bottom:18px}
   .step p:last-child{margin-bottom:0}
-  .server-box{background:rgba(7,10,18,.72);border:1px solid var(--border-strong);border-radius:14px;
-    padding:16px;text-align:center}
-  .server-box .label{font-size:12px;letter-spacing:.26em;color:var(--faint);margin-bottom:6px}
-  .server-addr{font-size:clamp(19px,2.6vw,23px);font-weight:800;letter-spacing:.01em;word-break:break-all;
-    background:var(--grad);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent}
-  .copy-btn{margin-top:14px;width:100%}
-  .copy-btn.copied{background:linear-gradient(120deg,#1fae8f,#34d3b8);box-shadow:0 8px 28px rgba(52,211,184,.35)}
-
   /* ---------- faq ---------- */
   .faq{max-width:760px;margin:0 auto;display:grid;gap:12px}
   details{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:0 22px;transition:border-color .2s}
@@ -254,7 +246,7 @@
   .card,.step,details{backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
   .card:hover,.step:hover{box-shadow:0 18px 44px rgba(50,90,255,.16)}
   .grid .reveal:nth-child(2),.steps .reveal:nth-child(2){transition-delay:.08s}
-  .grid .reveal:nth-child(3),.steps .reveal:nth-child(3){transition-delay:.16s}
+  .grid .reveal:nth-child(3){transition-delay:.16s}
   .grid .reveal:nth-child(5){transition-delay:.08s}
   .grid .reveal:nth-child(6){transition-delay:.16s}
   /* provider logo wall */
@@ -352,9 +344,9 @@
     <div class="hero-cta dl-row" id="download">
       <a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="android" data-label-key="downloadAndroid"><span class="dl-logo"><img src="logos/android.svg" alt="Android"></span><span class="dl-label">安卓版下载</span></a>
       <a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="windows" data-label-key="downloadWindows"><span class="dl-logo"><img src="logos/windows.svg" alt="Windows"></span><span class="dl-label">电脑版下载</span></a>
-      <a class="btn btn-ghost" href="#start" data-i18n="heroCta">三步开始使用</a>
+      <a class="btn btn-ghost" href="#start" data-i18n="heroCta">两步开始使用</a>
     </div>
-    <p class="hero-note" data-i18n="heroNote">支持安卓与 Windows · 服务器地址 https://ai.opcgrow.org</p>
+    <p class="hero-note" data-i18n="heroNote">支持安卓与 Windows · 服务器地址已默认填好</p>
   </div>
 
   <!-- providers -->
@@ -454,8 +446,8 @@
     <div class="wrap">
       <div class="sec-head reveal">
         <div class="sec-kicker">Get Started</div>
-        <h2 data-i18n="startTitle">怎么登录，三步搞定</h2>
-        <p data-i18n="startSub">下载客户端，填服务器地址，注册账号即可开始试用。</p>
+        <h2 data-i18n="startTitle">怎么登录，两步搞定</h2>
+        <p data-i18n="startSub">下载客户端，注册账号即可开始试用，服务器地址已默认填好。</p>
       </div>
       <div class="steps">
         <article class="step reveal">
@@ -466,19 +458,9 @@
         </article>
         <article class="step reveal">
           <div class="step-num">2</div>
-          <h3 data-i18n="s2t">填写服务器地址</h3>
-          <p data-i18n="s2">打开客户端，在登录页的「服务器地址」一栏填入下面这个地址。</p>
-          <div class="server-box">
-            <div class="label" data-i18n="serverLabel">服务器地址</div>
-            <div class="server-addr" id="server-addr">https://ai.opcgrow.org</div>
-            <button type="button" class="btn btn-primary copy-btn" id="copy-btn" aria-live="polite">一键复制服务器地址</button>
-          </div>
-        </article>
-        <article class="step reveal">
-          <div class="step-num">3</div>
-          <h3 data-i18n="s3t">注册账号，开始试用</h3>
-          <p data-i18n="s3">在客户端内注册你的账号，注册完成即自动获得 <span class="js-trial">1</span> 天免费试用。添加你的第一个智能体，开始协作。</p>
-          <p data-i18n="s3b">试用满意后，在客户端内付费 <span class="js-price">99</span> 元即可买断，永久使用。</p>
+          <h3 data-i18n="s2t">注册账号，开始试用</h3>
+          <p data-i18n="s2">打开客户端直接注册账号，服务器地址已默认填好，无需填写。注册完成即自动获得 <span class="js-trial">1</span> 天免费试用。添加你的第一个智能体，开始协作。</p>
+          <p data-i18n="s2b">试用满意后，在客户端内付费 <span class="js-price">99</span> 元即可买断，永久使用。</p>
         </article>
       </div>
     </div>
@@ -552,8 +534,8 @@
       heroBadge: '<span class="dot"></span>注册免费试用 <span class="js-trial">{trial}</span> 天 · <span class="js-price">{price}</span> 元一次性买断 · 设备不限量',
       heroTitle: '多个智能体，<span class="grad">一个工作台</span>',
       heroSub: "智能组织引擎把 Muse、豆包、Gemini 等多个智能体账号收进同一个客户端：账号彼此隔离，群聊里协作分工，跨设备同步，登录状态长期保活。不用再在十几个网页和 App 之间来回切换。",
-      heroCta: "三步开始使用",
-      heroNote: "支持安卓与 Windows · 服务器地址 https://ai.opcgrow.org",
+      heroCta: "两步开始使用",
+      heroNote: "支持安卓与 Windows · 服务器地址已默认填好",
       providersTitle: "已接入的智能体", doubao: "豆包", more: "更多支持中",
       featTitle: "为多智能体协作而设计",
       featSub: "每个智能体一个独立账号空间，群里一起干活，换设备接着用。",
@@ -580,18 +562,12 @@
       li4: "试用到期付费即恢复，数据与配置保留",
       payLabel: "支持的支付方式",
       trialCta: '免费试用 <span class="js-trial">{trial}</span> 天',
-      startTitle: "怎么登录，三步搞定",
-      startSub: "下载客户端，填服务器地址，注册账号即可开始试用。",
+      startTitle: "怎么登录，两步搞定",
+      startSub: "下载客户端，注册账号即可开始试用，服务器地址已默认填好。",
       s1t: "下载客户端", s1: "下载最新版客户端，安卓与 Windows 均可。",
-      s2t: "填写服务器地址",
-      s2: "打开客户端，在登录页的「服务器地址」一栏填入下面这个地址。",
-      serverLabel: "服务器地址",
-      copyBtn: "一键复制服务器地址",
-      copied: "已复制 ✓ 去客户端粘贴吧",
-      copyFail: "复制失败，请长按地址手动复制",
-      s3t: "注册账号，开始试用",
-      s3: '在客户端内注册你的账号，注册完成即自动获得 <span class="js-trial">{trial}</span> 天免费试用。添加你的第一个智能体，开始协作。',
-      s3b: '试用满意后，在客户端内付费 <span class="js-price">{price}</span> 元即可买断，永久使用。',
+      s2t: "注册账号，开始试用",
+      s2: '打开客户端直接注册账号，服务器地址已默认填好，无需填写。注册完成即自动获得 <span class="js-trial">{trial}</span> 天免费试用。添加你的第一个智能体，开始协作。',
+      s2b: '试用满意后，在客户端内付费 <span class="js-price">{price}</span> 元即可买断，永久使用。',
       faqTitle: "常见问题",
       q1: "免费试用到期了怎么办？",
       a1: '试用期为注册后 <span class="js-trial">{trial}</span> 天。到期后账号暂时无法登录，在客户端内完成 <span class="js-price">{price}</span> 元一次性买断付费即可恢复使用，原有的账号、分组与同步数据都会保留，不需要重新配置。',
@@ -616,8 +592,8 @@
       heroBadge: '<span class="dot"></span>{trial}-day free trial · ¥<span class="js-price">{price}</span> one-time buyout · Unlimited devices',
       heroTitle: 'Many agents, <span class="grad">one workspace</span>',
       heroSub: "Smart Organization Engine brings your Muse, Doubao, Gemini and other agent accounts into a single client: accounts stay isolated, agents collaborate in group chats, everything syncs across devices, and login sessions are kept alive. No more switching between a dozen websites and apps.",
-      heroCta: "Get Started in 3 Steps",
-      heroNote: "Android & Windows · Server address https://ai.opcgrow.org",
+      heroCta: "Get Started in 2 Steps",
+      heroNote: "Android & Windows · Server address pre-filled",
       providersTitle: "Connected Agents", doubao: "Doubao", more: "More coming",
       featTitle: "Built for Multi-Agent Collaboration",
       featSub: "Each agent gets its own isolated account space. Work together in groups, pick up on any device.",
@@ -644,18 +620,12 @@
       li4: "Pay after the trial to restore access; your data and settings are kept",
       payLabel: "Accepted Payment Methods",
       trialCta: 'Free {trial}-day trial',
-      startTitle: "How to Sign In, in 3 Steps",
-      startSub: "Download the client, enter the server address, register an account and start your trial.",
+      startTitle: "How to Sign In, in 2 Steps",
+      startSub: "Download the client and register to start your trial — the server address is already filled in.",
       s1t: "Download the Client", s1: "Get the latest client for Android or Windows.",
-      s2t: "Enter the Server Address",
-      s2: "Open the client and enter the address below in the “Server Address” field on the sign-in page.",
-      serverLabel: "Server Address",
-      copyBtn: "Copy Server Address",
-      copied: "Copied ✓ Paste it in the client",
-      copyFail: "Copy failed — long-press the address to copy it manually",
-      s3t: "Register and Start Your Trial",
-      s3: 'Register your account in the client and your {trial}-day free trial starts automatically. Add your first agent and start collaborating.',
-      s3b: 'Happy with the trial? Pay ¥<span class="js-price">{price}</span> in the client for a lifetime buyout.',
+      s2t: "Register and Start Your Trial",
+      s2: 'Open the client and register your account — the server address is already filled in, nothing to enter. Your {trial}-day free trial starts automatically. Add your first agent and start collaborating.',
+      s2b: 'Happy with the trial? Pay ¥<span class="js-price">{price}</span> in the client for a lifetime buyout.',
       faqTitle: "Frequently Asked Questions",
       q1: "What happens when my free trial ends?",
       a1: 'The trial lasts {trial} day(s) from registration. After it ends the account is paused; complete the ¥<span class="js-price">{price}</span> one-time buyout in the client to restore access. Your accounts, groups and synced data are all kept — no re-setup needed.',
@@ -695,8 +665,6 @@
     });
     var toggle = document.getElementById("lang-toggle");
     if (toggle) toggle.textContent = lang === "en" ? "中文" : "EN";
-    var copyBtnEl = document.getElementById("copy-btn");
-    if (copyBtnEl && !copyBtnEl.classList.contains("copied")) copyBtnEl.textContent = t("copyBtn");
     renderDownload();
     if (payState.labels) renderPayMethods(payState.labels);
     else localizeStaticPayBadges();
@@ -733,51 +701,6 @@
       lang = lang === "en" ? "zh" : "en";
       try { localStorage.setItem("landing-lang", lang); } catch (e) {}
       applyLang();
-    });
-  }
-
-  /* ---------- 一键复制服务器地址 ---------- */
-  var addrEl = document.getElementById("server-addr");
-  var SERVER_ADDR = (addrEl && addrEl.textContent.trim()) || "https://ai.opcgrow.org";
-  var copyBtn = document.getElementById("copy-btn");
-  var copyTimer = null;
-
-  function showCopied(ok) {
-    if (!copyBtn) return;
-    copyBtn.textContent = ok ? t("copied") : t("copyFail");
-    copyBtn.classList.toggle("copied", ok);
-    clearTimeout(copyTimer);
-    copyTimer = setTimeout(function () {
-      copyBtn.textContent = t("copyBtn");
-      copyBtn.classList.remove("copied");
-    }, 2200);
-  }
-
-  function fallbackCopy(text) {
-    var ta = document.createElement("textarea");
-    ta.value = text;
-    ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    ta.setSelectionRange(0, text.length);
-    var ok = false;
-    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
-    document.body.removeChild(ta);
-    return ok;
-  }
-
-  if (copyBtn) {
-    copyBtn.addEventListener("click", function () {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(SERVER_ADDR).then(
-          function () { showCopied(true); },
-          function () { showCopied(fallbackCopy(SERVER_ADDR)); }
-        );
-      } else {
-        showCopied(fallbackCopy(SERVER_ADDR));
-      }
     });
   }
 
