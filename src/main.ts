@@ -2847,7 +2847,7 @@ function isLoggedInForWebCenter(): boolean {
 async function openWebCenter(): Promise<void> {
   if (webCenterBusy) return;
   if (!isLoggedInForWebCenter()) {
-    showInlineNotice(t("请先登录智能组织引擎账号后再打开用户中心"));
+    showInlineNotice(t("请先登录账号后再打开用户中心"));
     return;
   }
   webCenterBusy = true;
@@ -5259,7 +5259,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           const initial = acctName ? acctName[0].toUpperCase() : "U";
           const isPro = isEffectiveAccountPro(state);
           if (!loggedIn) {
-            return `<button id="open-account-btn" class="glass-account-pill" title="${tHtml("登录或注册智能组织引擎账号")}" type="button"><span class="glass-account-icon">${ICON_ME}</span><span>${tHtml("登录")}</span></button>`;
+            return `<button id="open-account-btn" class="glass-account-pill" title="${tHtml("登录或注册账号")}" type="button"><span class="glass-account-icon">${ICON_ME}</span><span>${tHtml("登录")}</span></button>`;
           }
           return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("用户中心：{0}", acct?.username?.trim() || acctName)}" aria-label="${tHtml("用户中心")}" type="button"><span class="glass-account-avatar">${acct?.avatarUrl ? `<img src="${escapeHtml(acct.avatarUrl)}" alt="" />` : escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
         })()}
@@ -10265,7 +10265,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="account-modal-head">
               ${renderAppLogoSvg("account-modal-logo")}
               <div class="account-modal-head-meta">
-                <div class="modal-title">${tHtml(isReg ? "注册智能组织引擎账号" : "登录智能组织引擎账号")}</div>
+                <div class="modal-title">${tHtml(isReg ? "注册账号" : "登录账号")}</div>
                 <div class="modal-desc">${tHtml(shouldShowProAccountUi(state) ? "四端通用账号，用于多端云同步、远程控制与 Pro 会员权益漫游" : "四端通用账号，用于多端云同步、远程控制与登录设备管理")}</div>
               </div>
             </div>
@@ -11656,7 +11656,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
               <button id="open-account-btn" class="me-profile-card is-clickable" type="button">
                 ${renderAppLogoSvg("me-profile-logo")}
                 <div class="me-profile-meta">
-                  <div class="me-profile-name">${tHtml("登录 / 注册智能组织引擎账号")}</div>
+                  <div class="me-profile-name">${tHtml("登录 / 注册账号")}</div>
                   <div class="me-profile-sub">${tHtml(showProUi ? "{0} 个账号 · {1} 个群聊 · 多端同步与会员权益" : "{0} 个账号 · {1} 个群聊 · 多端云同步与设备管理", state.accounts.length, state.groupChats.length)}</div>
                 </div>
                 <span class="me-login-cta">${tHtml("登录")}</span>
