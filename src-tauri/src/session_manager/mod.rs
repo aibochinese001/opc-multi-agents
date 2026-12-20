@@ -64,8 +64,29 @@ const GROUP_MAX_CONCURRENT_WORKERS: usize = 3;
 /// Desktop group-chat total turn gate: protocol + WebView + external member
 /// turns share this budget so a large group cannot saturate the PC with
 /// parallel streaming/polling/state updates. Mobile is ungated.
+///
+/// 6 (was 3): protocol/external turns are plain HTTP streaming / API calls
+/// with no WebView process group, and mobile already runs them ungated, so
+/// capping them at the WebView budget only serialized cheap members behind
+/// slow ones. The expensive resource stays capped separately by
+/// GROUP_MAX_CONCURRENT_WORKERS (3 WebViews, unchanged), so at most 3 of
+/// these 6 turns can drive a WebView at once. Per-provider burst risk is
+/// bounded elsewhere (e.g. the Muse VM-lease gate of 3, per-account member
+/// locks); distinct members are distinct accounts/providers.
 #[cfg(desktop)]
-const GROUP_DESKTOP_MAX_CONCURRENT_TURNS: usize = 3;
+const GROUP_DESKTOP_MAX_CONCURRENT_TURNS: usize = 6;
+/// Per-member dispatch stagger. Desktop was 800ms x order index, so the
+/// 10th member of a group started 7.2s late even when a turn slot was
+/// free. 150ms still spreads the simultaneous send/layout burst (and the
+/// turn gate queues anything beyond the concurrency cap anyway); capping
+/// the steps keeps late members from accumulating pure delay after early
+/// members finish fast. Mobile keeps its existing 40ms.
+const GROUP_DISPATCH_STAGGER_MS: u64 = if cfg!(desktop) { 150 } else { 40 };
+const GROUP_DISPATCH_STAGGER_MAX_STEPS: usize = 5;
+
+fn group_dispatch_stagger_ms(order_idx: usize) -> u64 {
+  (order_idx.min(GROUP_DISPATCH_STAGGER_MAX_STEPS) as u64) * GROUP_DISPATCH_STAGGER_MS
+}
 
 mod webview_scripts;
 use webview_scripts::*;

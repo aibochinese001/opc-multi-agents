@@ -2516,3 +2516,17 @@
     assert_eq!(preview.chars().count(), 1500);
     let _ = std::fs::remove_dir_all(&tmp);
   }
+
+  #[test]
+  fn group_dispatch_stagger_is_capped() {
+    assert_eq!(group_dispatch_stagger_ms(0), 0);
+    assert_eq!(group_dispatch_stagger_ms(1), GROUP_DISPATCH_STAGGER_MS);
+    // Late members must not accumulate unbounded start delay: the stagger
+    // caps at GROUP_DISPATCH_STAGGER_MAX_STEPS steps (desktop 750ms total,
+    // was 800ms per member with no cap).
+    assert_eq!(
+      group_dispatch_stagger_ms(29),
+      GROUP_DISPATCH_STAGGER_MS * GROUP_DISPATCH_STAGGER_MAX_STEPS as u64
+    );
+    assert!(group_dispatch_stagger_ms(29) <= 750);
+  }
