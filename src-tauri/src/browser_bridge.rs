@@ -2007,7 +2007,9 @@ async fn run_chat_task(
   };
   let supports_vision = pid.is_muse() || pid.is_hark();
   let atts = snapshot_to_attachments(page_snapshot.as_ref(), supports_vision);
-  let note_prompt = mgr.build_bridge_note_prompt_section(&pid).await;
+  let note_prompt = mgr
+    .build_bridge_note_prompt_section(&pid, &account_uuid, &prompt, history.len(), &task_id)
+    .await;
   let full_prompt = build_chat_prompt(
     &prompt,
     &history,
@@ -2069,6 +2071,9 @@ async fn run_chat_task(
 
   let (final_res, note_actions) = match res {
     Ok(text) => {
+      // Prompt delivered and answered: record the notebook section hash
+      // so later bridge turns can omit the full catalog.
+      mgr.commit_bridge_note_section(&pid, &account_uuid, &task_id);
       let (mut actions, followup_opt) = if note_prompt.is_some() {
         mgr
           .apply_bridge_note_actions(&app, &text, &prompt, &source_label, true)

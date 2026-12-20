@@ -2,6 +2,15 @@ use serde_json::Value;
 
 use crate::storage::{AiNoteActionKind, NoteRecord};
 
+/// 目录注入上限：条数与摘要长度（门控后单次完整注入也要封顶）。
+pub const NOTE_CATALOG_MAX_ENTRIES: usize = 10;
+pub const NOTE_SUMMARY_MAX_CHARS: usize = 30;
+
+/// 未注入完整目录/协议时（无线程连续性的场景）附带的极短提示，
+/// 让模型知道笔记本存在、用户明说即可用。
+pub const NOTE_PROMPT_HINT: &str =
+  "[笔记本] 有全局笔记本可用；用户要求记录/读取/整理/删除笔记时，系统会附上目录与 note_action 协议，届时再操作。";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedNoteAction {
   pub kind: AiNoteActionKind,
@@ -24,7 +33,8 @@ pub fn build_note_index_prompt(notes: &[NoteRecord]) -> String {
   if sorted.is_empty() {
     lines.push("（当前笔记本为空）".to_string());
   } else {
-    for note in sorted.into_iter().take(30) {
+    let total = sorted.len();
+    for note in sorted.into_iter().take(NOTE_CATALOG_MAX_ENTRIES) {
       let tags_str = if note.tags.is_empty() {
         String::new()
       } else {
@@ -44,11 +54,16 @@ pub fn build_note_index_prompt(notes: &[NoteRecord]) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-      let snippet: String = flat.chars().take(60).collect();
+      let snippet: String = flat.chars().take(NOTE_SUMMARY_MAX_CHARS).collect();
       let pin_mark = if note.pinned { "★ " } else { "" };
       lines.push(format!(
         "- [id:{}] {}{}{} | 摘要：{}",
         note.id, pin_mark, note.title, tags_str, snippet
+      ));
+    }
+    if total > NOTE_CATALOG_MAX_ENTRIES {
+      lines.push(format!(
+        "（共{total}篇，仅列置顶/最近{NOTE_CATALOG_MAX_ENTRIES}篇；需要其它笔记时请用户给出标题，可按标题读取）"
       ));
     }
   }
@@ -317,6 +332,29 @@ mod tests {
     let norm_pos = idx.find("普通笔记").unwrap();
     assert!(pin_pos < norm_pos);
     assert!(idx.contains("[id:22222222-aaaa-bbbb-cccc-000000000002] ★ 置顶笔记 #架构"));
+  }
+
+  #[test]
+  fn catalog_cap_and_summary_cap() {
+    let long = "长".repeat(80);
+    let notes: Vec<NoteRecord> = (0..15)
+      .map(|i| {
+        sample_note(
+          &format!("id-{i:02}"),
+          &format!("标题{i:02}"),
+          &long,
+          false,
+          1000 + i as u64,
+        )
+      })
+      .collect();
+    let idx = build_note_index_prompt(&notes);
+    assert_eq!(idx.matches("- [id:").count(), NOTE_CATALOG_MAX_ENTRIES);
+    assert!(idx.contains("共15篇"));
+    assert!(idx.contains("标题14"));
+    assert!(!idx.contains("标题00"));
+    assert!(!idx.contains(&"长".repeat(NOTE_SUMMARY_MAX_CHARS + 1)));
+    assert!(idx.contains(&"长".repeat(NOTE_SUMMARY_MAX_CHARS)));
   }
 
   #[test]

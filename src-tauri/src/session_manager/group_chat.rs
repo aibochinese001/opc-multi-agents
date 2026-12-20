@@ -3926,6 +3926,26 @@ impl SessionManager {
     }
     delivered.extend(context_ids);
     delivered.retain(|id| retained_ids.contains(id));
+    let bound_thread_url = locked
+      .store
+      .group_chats
+      .iter()
+      .find(|g| g.id == group_id)
+      .and_then(|g| {
+        g.thread_bindings
+          .iter()
+          .find(|tb| &tb.member == member_key)
+          .map(|tb| tb.thread_url.clone())
+      })
+      .unwrap_or_default();
+    drop(locked);
+    self.commit_group_section_pending(
+      group_id,
+      member_key,
+      msg_id,
+      view_instance_id,
+      &bound_thread_url,
+    );
   }
 
   pub(super) async fn build_turn_prompt_for_member(
@@ -4038,6 +4058,72 @@ impl SessionManager {
     } else {
       None
     };
+    // Slimming: notebook/desktop sections are re-sent in full only when
+    // this (group, member, view) has no confirmed delivery of the current
+    // content, or the user explicitly asks about notes/desktop control.
+    // External API/CLI members have no server thread to remember the
+    // sections, so they always get them in full and never record delivery.
+    // Requiring context_sync (the knowledge-sync record, same view) means
+    // every existing reset path that clears that record (thread-binding
+    // reset, clear messages, new topic, member removal, hung-webview
+    // discard) also forces the sections to be re-sent.
+    // System follow-up rounds (note read-back / desktop result) reuse the
+    // original user text, so keyword forcing is disabled for them; the
+    // hash check still re-sends if the catalog changed in between.
+    let is_commander_stage =
+      group.workflow_mode == GroupWorkflowMode::Commander && stage_clean.is_some();
+    let include_note_section = !is_commander_stage || !(is_hark || hop_depth == 0);
+    let is_system_followup = stage_clean.is_some_and(|stage| {
+      stage.starts_with("[系统回传：已为你读取以下笔记全文]")
+        || stage.starts_with("[本机桌面控制执行结果]")
+    });
+    let bound_thread_url = group
+      .thread_bindings
+      .iter()
+      .find(|tb| &tb.member == member_key)
+      .map(|tb| tb.thread_url.as_str())
+      .unwrap_or_default();
+    let delivered_sections = if context_sync.is_some() {
+      self.group_section_delivered(group_id, member_key, view_instance_id, bound_thread_url)
+    } else {
+      None
+    };
+    let force_sections = member_key.provider_id.is_external();
+    // 指挥官/接力阶段指令同样可能要求记笔记/控电脑，一并做意图检测。
+    let intent_text = match stage_clean {
+      Some(stage) if !is_system_followup => format!("{raw_user_content}\n{stage}"),
+      _ => raw_user_content.to_string(),
+    };
+    let (note_section, pending_note_hash) = if include_note_section {
+      Self::gate_prompt_section(
+        note_section,
+        delivered_sections.and_then(|sections| sections.note_hash),
+        force_sections
+          || (!is_system_followup && Self::mentions_note_request(&intent_text)),
+      )
+    } else {
+      (None, None)
+    };
+    let (desktop_section, pending_desktop_hash) = if include_note_section {
+      Self::gate_prompt_section(
+        desktop_section,
+        delivered_sections.and_then(|sections| sections.desktop_hash),
+        force_sections
+          || (!is_system_followup && Self::mentions_desktop_request(&intent_text)),
+      )
+    } else {
+      (None, None)
+    };
+    if !force_sections {
+      self.register_group_section_pending(
+        group_id,
+        member_key,
+        msg_id,
+        view_instance_id,
+        pending_note_hash,
+        pending_desktop_hash,
+      );
+    }
 
     let mut cutoff = group
       .messages
@@ -4353,9 +4439,6 @@ impl SessionManager {
       .min(MAX_GROUP_RELAY_HOPS);
     let is_a2a_active = (group.workflow_mode == GroupWorkflowMode::A2aRelay || is_a2a_task)
       && hop_depth < effective_max_hops;
-    let is_commander_stage =
-      group.workflow_mode == GroupWorkflowMode::Commander && stage_clean.is_some();
-
     let mut sys_sections: Vec<String> = Vec::new();
     if needs_full_sync {
       if let Some(role) = my_role {
@@ -4404,7 +4487,6 @@ impl SessionManager {
         sys_sections.push(format!("[阶段要求]\n{stage_inst}"));
       }
     }
-    let include_note_section = !is_commander_stage || !(is_hark || hop_depth == 0);
     if include_note_section {
       if let Some(ns) = note_section {
         sys_sections.push(ns);

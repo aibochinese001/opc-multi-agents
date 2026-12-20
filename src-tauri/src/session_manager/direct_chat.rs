@@ -1239,6 +1239,7 @@ impl SessionManager {
       let msg_id_copy = msg.id.clone();
       let stream_text = text_only.then(|| msg.content.clone());
       let thread_url_copy = owner_thread_url.clone();
+      let section_thread_url = owner_thread_url.clone();
       let need_snapshot_for_terminal = persist
         && matches!(
           status,
@@ -1294,6 +1295,15 @@ impl SessionManager {
           self.emit_snapshot(app, &snapshot);
           return;
         }
+      }
+      if status == GroupReplyStatus::Done {
+        // Prompt was delivered and answered: record notebook/desktop
+        // section hashes so later turns in this thread can omit them.
+        let section_key = AccountKey {
+          provider_id: provider_id.clone(),
+          uuid: account_uuid.to_string(),
+        };
+        self.commit_direct_section_pending(&section_key, msg_id, section_thread_url.as_deref());
       }
       if let Some((sync_msg, tid, with_media)) = direct_sync_item {
         if persist {
@@ -1614,21 +1624,39 @@ impl SessionManager {
       } else {
         None
       };
+      // Slimming: re-send notebook/desktop sections in full only on the
+      // first turn of a topic, when their content changed, or when the
+      // user explicitly asks about notes/desktop control. Muse direct
+      // chat has no bound server thread (continuity is the replayed
+      // history, which does not contain these prefixes), external/brain
+      // and remote-device turns have no local thread continuity either;
+      // those always get the full sections (fail open).
+      let section_topic_id = locked.store.cue_direct_chats[pos]
+        .active_topic_id
+        .clone()
+        .unwrap_or_default();
+      let section_thread_url = bound_thread.clone().unwrap_or_default();
+      let section_trackable = !key.provider_id.is_external()
+        && !key.provider_id.is_muse()
+        && remote_target_dev.is_none();
+      let section_force_all = !section_trackable
+        || locked.store.cue_direct_chats[pos].messages.is_empty();
+      let delivered_sections = if section_force_all {
+        None
+      } else {
+        self.direct_section_delivered(&key, &section_topic_id, &section_thread_url)
+      };
+      let mut pending_note_hash = None;
+      let mut pending_desktop_hash = None;
       if locked.store.settings.ai_note_access_enabled {
-        let note_prefix = note_agent::build_note_index_prompt(&locked.store.notes);
-        let base_user = ctx_prompt.take().unwrap_or_else(|| {
-          if content.is_empty() && !atts.is_empty() {
-            "请查看并处理我上传的附件。".to_string()
-          } else {
-            content.clone()
-          }
-        });
-        ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
-      }
-      if !key.provider_id.is_external() {
-        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked) {
-          let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
-          crate::desktop_tools::reset_chat_desktop_session(&chat_key);
+        let note_prefix_full = note_agent::build_note_index_prompt(&locked.store.notes);
+        let (note_prefix, hash) = Self::gate_prompt_section(
+          Some(note_prefix_full),
+          delivered_sections.and_then(|sections| sections.note_hash),
+          section_force_all || Self::mentions_note_request(&content),
+        );
+        pending_note_hash = hash;
+        if let Some(note_prefix) = note_prefix {
           let base_user = ctx_prompt.take().unwrap_or_else(|| {
             if content.is_empty() && !atts.is_empty() {
               "请查看并处理我上传的附件。".to_string()
@@ -1636,7 +1664,29 @@ impl SessionManager {
               content.clone()
             }
           });
-          ctx_prompt = Some(format!("{cu_prefix}\n\n{base_user}"));
+          ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
+        }
+      }
+      if !key.provider_id.is_external() {
+        if let Some(cu_prefix_full) = Self::build_context_desktop_prompt(&locked) {
+          let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
+          crate::desktop_tools::reset_chat_desktop_session(&chat_key);
+          let (cu_prefix, hash) = Self::gate_prompt_section(
+            Some(cu_prefix_full),
+            delivered_sections.and_then(|sections| sections.desktop_hash),
+            section_force_all || Self::mentions_desktop_request(&content),
+          );
+          pending_desktop_hash = hash;
+          if let Some(cu_prefix) = cu_prefix {
+            let base_user = ctx_prompt.take().unwrap_or_else(|| {
+              if content.is_empty() && !atts.is_empty() {
+                "请查看并处理我上传的附件。".to_string()
+              } else {
+                content.clone()
+              }
+            });
+            ctx_prompt = Some(format!("{cu_prefix}\n\n{base_user}"));
+          }
         }
       }
       #[cfg(desktop)]
@@ -1658,6 +1708,16 @@ impl SessionManager {
         let messages = &mut locked.store.cue_direct_chats[pos].messages;
         messages.truncate(messages.len() - 2);
         return Err(error);
+      }
+      if section_trackable {
+        self.register_direct_section_pending(
+          &key,
+          &assistant_id,
+          &section_topic_id,
+          &section_thread_url,
+          pending_note_hash,
+          pending_desktop_hash,
+        );
       }
       if let Some(ref target_dev_id) = remote_target_dev {
         let local_dev_id = locked.store.settings.webdav.sync_device_id.clone();
@@ -3426,21 +3486,39 @@ impl SessionManager {
       } else {
         None
       };
+      // Same slimming gate as send_direct_message. A retry of a failed
+      // first turn has no delivery record, so sections are re-sent.
+      let section_topic_id = locked.store.cue_direct_chats[pos]
+        .active_topic_id
+        .clone()
+        .unwrap_or_default();
+      let section_thread_url = locked.store.cue_direct_chats[pos]
+        .thread_url
+        .clone()
+        .unwrap_or_default();
+      let section_trackable = !key.provider_id.is_external()
+        && !key.provider_id.is_muse()
+        && remote_target_dev.is_none();
+      let section_force_all = !section_trackable
+        || !locked.store.cue_direct_chats[pos].messages[..msg_idx]
+          .iter()
+          .any(|m| m.status == GroupReplyStatus::Done);
+      let delivered_sections = if section_force_all {
+        None
+      } else {
+        self.direct_section_delivered(&key, &section_topic_id, &section_thread_url)
+      };
+      let mut pending_note_hash = None;
+      let mut pending_desktop_hash = None;
       if locked.store.settings.ai_note_access_enabled {
-        let note_prefix = note_agent::build_note_index_prompt(&locked.store.notes);
-        let base_user = ctx_prompt.take().unwrap_or_else(|| {
-          if prompt.is_empty() && !retry_atts.is_empty() {
-            "请查看并处理我上传的附件。".to_string()
-          } else {
-            prompt.clone()
-          }
-        });
-        ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
-      }
-      if !key.provider_id.is_external() {
-        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked) {
-          let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
-          crate::desktop_tools::reset_chat_desktop_session(&chat_key);
+        let note_prefix_full = note_agent::build_note_index_prompt(&locked.store.notes);
+        let (note_prefix, hash) = Self::gate_prompt_section(
+          Some(note_prefix_full),
+          delivered_sections.and_then(|sections| sections.note_hash),
+          section_force_all || Self::mentions_note_request(&prompt),
+        );
+        pending_note_hash = hash;
+        if let Some(note_prefix) = note_prefix {
           let base_user = ctx_prompt.take().unwrap_or_else(|| {
             if prompt.is_empty() && !retry_atts.is_empty() {
               "请查看并处理我上传的附件。".to_string()
@@ -3448,7 +3526,29 @@ impl SessionManager {
               prompt.clone()
             }
           });
-          ctx_prompt = Some(format!("{cu_prefix}\n\n{base_user}"));
+          ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
+        }
+      }
+      if !key.provider_id.is_external() {
+        if let Some(cu_prefix_full) = Self::build_context_desktop_prompt(&locked) {
+          let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
+          crate::desktop_tools::reset_chat_desktop_session(&chat_key);
+          let (cu_prefix, hash) = Self::gate_prompt_section(
+            Some(cu_prefix_full),
+            delivered_sections.and_then(|sections| sections.desktop_hash),
+            section_force_all || Self::mentions_desktop_request(&prompt),
+          );
+          pending_desktop_hash = hash;
+          if let Some(cu_prefix) = cu_prefix {
+            let base_user = ctx_prompt.take().unwrap_or_else(|| {
+              if prompt.is_empty() && !retry_atts.is_empty() {
+                "请查看并处理我上传的附件。".to_string()
+              } else {
+                prompt.clone()
+              }
+            });
+            ctx_prompt = Some(format!("{cu_prefix}\n\n{base_user}"));
+          }
         }
       }
       #[cfg(desktop)]
@@ -3481,6 +3581,16 @@ impl SessionManager {
       target_msg.media.clear();
       target_msg.pending_approval = None;
       locked.persist()?;
+      if section_trackable {
+        self.register_direct_section_pending(
+          &key,
+          msg_id,
+          &section_topic_id,
+          &section_thread_url,
+          pending_note_hash,
+          pending_desktop_hash,
+        );
+      }
       if let Some(ref target_dev_id) = remote_target_dev {
         let local_dev_id = locked.store.settings.webdav.sync_device_id.clone();
         Self::spawn_self_hosted_event_push(

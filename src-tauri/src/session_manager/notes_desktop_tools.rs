@@ -51,6 +51,259 @@ fn translate_thread_cache_key(provider_id: &ProviderId, uuid: &str) -> String {
 }
 
 impl SessionManager {
+  // ---- Prompt-section slimming (notebook catalog / desktop protocol) ----
+  // Both sections used to be re-injected into every message. They are now
+  // sent in full only on first contact with a thread, when their content
+  // hash changes, or when the user explicitly asks about notes / desktop
+  // control. Delivery is recorded only after the send is confirmed (group:
+  // record_group_context_delivery; direct: reply Done), never at prompt
+  // build time, so a failed send re-sends the section next time.
+
+  pub(super) fn prompt_section_hash(section: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    section.hash(&mut hasher);
+    hasher.finish()
+  }
+
+  /// 笔记意图：宁可误报（多注入一次目录）不可漏报（显式笔记操作
+  /// 必须拿到目录与 note_action 协议）。
+  pub(super) fn mentions_note_request(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const ZH: &[&str] = &[
+      "笔记", "记事本", "备忘录", "备忘", "note_action", "note-action",
+      "记下来", "记一下", "记到", "记入", "记录下来", "记录一下", "记录到",
+      "保存下来", "存下来", "存到", "沉淀下来", "沉淀到", "归档到", "写进",
+    ];
+    if ZH.iter().any(|keyword| lower.contains(keyword)) {
+      return true;
+    }
+    const EN_PHRASES: &[&str] = &[
+      "write down", "jot down", "save this", "record this", "remember this",
+      "take notes", "take a note",
+    ];
+    if EN_PHRASES.iter().any(|keyword| lower.contains(keyword)) {
+      return true;
+    }
+    // 英文单词级匹配，避免 keynote 之类误报。
+    lower
+      .split(|c: char| !c.is_ascii_alphanumeric())
+      .any(|tok| matches!(tok, "note" | "notes" | "notebook" | "memo" | "memos"))
+  }
+
+  pub(super) fn mentions_desktop_request(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const ZH: &[&str] = &[
+      "电脑", "桌面", "屏幕", "截屏", "截图", "鼠标", "键盘", "点击",
+      "剪贴板", "本机", "操控", "远程控制", "控电脑", "打开应用",
+      "打开软件", "打开文件", "打开文件夹", "文件夹", "本地文件",
+      "diehao-desktop",
+    ];
+    if ZH.iter().any(|keyword| lower.contains(keyword)) {
+      return true;
+    }
+    const PATH_HINTS: &[&str] = &["~/", "/users/", "/home/", "c:\\"];
+    if PATH_HINTS.iter().any(|keyword| lower.contains(keyword)) {
+      return true;
+    }
+    const EN_PHRASES: &[&str] = &["my computer", "open the app", "open file", "local file"];
+    if EN_PHRASES.iter().any(|keyword| lower.contains(keyword)) {
+      return true;
+    }
+    lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+      matches!(
+        tok,
+        "desktop" | "screenshot" | "screen" | "mouse" | "keyboard" | "clipboard" | "folder"
+      )
+    })
+  }
+
+  /// Decide whether a built section goes into this prompt. Returns the
+  /// section to include plus the hash to record as pending delivery
+  /// (Some only when the section is actually included).
+  pub(super) fn gate_prompt_section(
+    section: Option<String>,
+    delivered_hash: Option<u64>,
+    force_include: bool,
+  ) -> (Option<String>, Option<u64>) {
+    let Some(section) = section else {
+      return (None, None);
+    };
+    let hash = Self::prompt_section_hash(&section);
+    if force_include || delivered_hash != Some(hash) {
+      (Some(section), Some(hash))
+    } else {
+      (None, None)
+    }
+  }
+
+  pub(super) fn group_section_delivered(
+    &self,
+    group_id: &str,
+    member_key: &AccountKey,
+    view_instance_id: u64,
+    thread_url: &str,
+  ) -> Option<DeliveredPromptSections> {
+    let map = self.group_section_delivered.lock().ok()?;
+    map
+      .get(&(group_id.to_string(), member_key.clone()))
+      .filter(|(view_id, bound_thread, _)| {
+        *view_id == view_instance_id && bound_thread == thread_url
+      })
+      .map(|(_, _, sections)| *sections)
+  }
+
+  pub(super) fn register_group_section_pending(
+    &self,
+    group_id: &str,
+    member_key: &AccountKey,
+    msg_id: &str,
+    view_instance_id: u64,
+    note_hash: Option<u64>,
+    desktop_hash: Option<u64>,
+  ) {
+    if note_hash.is_none() && desktop_hash.is_none() {
+      return;
+    }
+    if let Ok(mut map) = self.group_section_pending.lock() {
+      map.insert(
+        (group_id.to_string(), member_key.clone()),
+        PendingGroupPromptSections {
+          msg_id: msg_id.to_string(),
+          view_instance_id,
+          note_hash,
+          desktop_hash,
+        },
+      );
+    }
+  }
+
+  pub(super) fn commit_group_section_pending(
+    &self,
+    group_id: &str,
+    member_key: &AccountKey,
+    msg_id: &str,
+    view_instance_id: u64,
+    effective_thread_url: &str,
+  ) {
+    let key = (group_id.to_string(), member_key.clone());
+    let pending = {
+      let Ok(mut map) = self.group_section_pending.lock() else {
+        return;
+      };
+      match map.get(&key) {
+        Some(pending)
+          if pending.msg_id == msg_id && pending.view_instance_id == view_instance_id =>
+        {
+          map.remove(&key)
+        }
+        _ => None,
+      }
+    };
+    let Some(pending) = pending else {
+      return;
+    };
+    if let Ok(mut map) = self.group_section_delivered.lock() {
+      let entry = map.entry(key).or_insert_with(|| {
+        (view_instance_id, effective_thread_url.to_string(), Default::default())
+      });
+      if entry.0 != view_instance_id || entry.1 != effective_thread_url {
+        *entry = (
+          view_instance_id,
+          effective_thread_url.to_string(),
+          Default::default(),
+        );
+      }
+      if pending.note_hash.is_some() {
+        entry.2.note_hash = pending.note_hash;
+      }
+      if pending.desktop_hash.is_some() {
+        entry.2.desktop_hash = pending.desktop_hash;
+      }
+    }
+  }
+
+  pub(super) fn direct_section_delivered(
+    &self,
+    key: &AccountKey,
+    topic_id: &str,
+    thread_url: &str,
+  ) -> Option<DeliveredPromptSections> {
+    let map = self.direct_section_delivered.lock().ok()?;
+    map
+      .get(&(key.clone(), topic_id.to_string(), thread_url.to_string()))
+      .copied()
+  }
+
+  pub(super) fn register_direct_section_pending(
+    &self,
+    key: &AccountKey,
+    assistant_msg_id: &str,
+    topic_id: &str,
+    thread_url: &str,
+    note_hash: Option<u64>,
+    desktop_hash: Option<u64>,
+  ) {
+    if note_hash.is_none() && desktop_hash.is_none() {
+      return;
+    }
+    if let Ok(mut map) = self.direct_section_pending.lock() {
+      // Failed/cancelled turns leave stale entries; bound the map and
+      // fail open (re-inject) rather than grow without limit.
+      if map.len() >= 512 {
+        map.clear();
+      }
+      map.insert(
+        (key.clone(), assistant_msg_id.to_string()),
+        PendingDirectPromptSections {
+          topic_id: topic_id.to_string(),
+          thread_url: thread_url.to_string(),
+          note_hash,
+          desktop_hash,
+        },
+      );
+    }
+  }
+
+  pub(super) fn commit_direct_section_pending(
+    &self,
+    key: &AccountKey,
+    assistant_msg_id: &str,
+    effective_thread_url: Option<&str>,
+  ) {
+    let pending = {
+      let Ok(mut map) = self.direct_section_pending.lock() else {
+        return;
+      };
+      map.remove(&(key.clone(), assistant_msg_id.to_string()))
+    };
+    let Some(pending) = pending else {
+      return;
+    };
+    // The first turn of a thread is built before the thread URL exists;
+    // record delivery under the URL the reply bound so the next turn in
+    // the same thread can omit the sections.
+    let thread_url = effective_thread_url
+      .map(str::trim)
+      .filter(|url| !url.is_empty())
+      .unwrap_or(&pending.thread_url)
+      .to_string();
+    if let Ok(mut map) = self.direct_section_delivered.lock() {
+      if map.len() >= 1024 {
+        map.clear();
+      }
+      let entry = map
+        .entry((key.clone(), pending.topic_id, thread_url))
+        .or_default();
+      if pending.note_hash.is_some() {
+        entry.note_hash = pending.note_hash;
+      }
+      if pending.desktop_hash.is_some() {
+        entry.desktop_hash = pending.desktop_hash;
+      }
+    }
+  }
+
   pub async fn upsert_note(
     &self,
     app: &AppHandle,
@@ -1710,15 +1963,16 @@ impl SessionManager {
         task: None,
       };
       let keep_ctx_history = key.provider_id.is_muse() || crate::storage::is_local_brain_channel_key(&key);
-      let (bound_thread_url, last_remote_event_id, muse_ctx_msgs) =
+      let (bound_thread_url, last_remote_event_id, muse_ctx_msgs, section_topic_id) =
         if chat.messages.iter().any(|m| m.id == assistant_msg_id) {
           let ctx_msgs = if keep_ctx_history {
             chat.messages.clone()
           } else {
             Vec::new()
           };
+          let topic_id = chat.active_topic_id.clone().unwrap_or_default();
           chat.messages.push(new_msg);
-          (chat.thread_url.clone(), chat.last_remote_event_id.clone(), ctx_msgs)
+          (chat.thread_url.clone(), chat.last_remote_event_id.clone(), ctx_msgs, topic_id)
         } else if let Some(topic) = chat
           .archived_topics
           .iter_mut()
@@ -1729,28 +1983,61 @@ impl SessionManager {
           } else {
             Vec::new()
           };
+          let topic_id = topic.id.clone();
           topic.messages.push(new_msg);
-          (topic.thread_url.clone(), topic.last_remote_event_id.clone(), ctx_msgs)
+          (topic.thread_url.clone(), topic.last_remote_event_id.clone(), ctx_msgs, topic_id)
         } else {
           let ctx_msgs = if keep_ctx_history {
             chat.messages.clone()
           } else {
             Vec::new()
           };
+          let topic_id = chat.active_topic_id.clone().unwrap_or_default();
           chat.messages.push(new_msg);
-          (chat.thread_url.clone(), chat.last_remote_event_id.clone(), ctx_msgs)
+          (chat.thread_url.clone(), chat.last_remote_event_id.clone(), ctx_msgs, topic_id)
         };
       if locked.persist().is_err() {
         return;
       }
-      (followup_id, bound_thread_url, last_remote_event_id, muse_ctx_msgs, Self::snapshot_from_locked(&locked))
+      (followup_id, bound_thread_url, last_remote_event_id, muse_ctx_msgs, Self::snapshot_from_locked(&locked), section_topic_id)
     };
 
     self.emit_snapshot(app, &prep.4);
-    let cu_prefix = {
+    // Slimming: this follow-up continues the same thread that just used
+    // the desktop protocol, so omit it when the delivered hash matches.
+    // Muse/external turns have no local thread continuity: always send.
+    let cu_prefix_full = {
       let locked = self.inner.lock().await;
       Self::build_context_desktop_prompt(&locked).unwrap_or_default()
     };
+    let (cu_prefix, pending_desktop_hash) = if cu_prefix_full.is_empty() {
+      (String::new(), None)
+    } else {
+      let delivered = self.direct_section_delivered(
+        key,
+        &prep.5,
+        prep.1.as_deref().unwrap_or_default(),
+      );
+      let (gated, hash) = Self::gate_prompt_section(
+        Some(cu_prefix_full),
+        delivered.and_then(|sections| sections.desktop_hash),
+        key.provider_id.is_muse() || key.provider_id.is_external(),
+      );
+      (gated.unwrap_or_default(), hash)
+    };
+    if pending_desktop_hash.is_some()
+      && !key.provider_id.is_muse()
+      && !key.provider_id.is_external()
+    {
+      self.register_direct_section_pending(
+        key,
+        &prep.0,
+        &prep.5,
+        prep.1.as_deref().unwrap_or_default(),
+        None,
+        pending_desktop_hash,
+      );
+    }
     let effective_followup = if key.provider_id.is_muse() || crate::storage::is_local_brain_channel_key(&key) {
       Self::build_muse_direct_prompt(&prep.3, &followup_prompt).unwrap_or(followup_prompt)
     } else {
