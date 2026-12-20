@@ -2017,6 +2017,8 @@ fn seed_default_settings(conn: &Connection) -> Result<(), rusqlite::Error> {
     ("epay_key", String::new()),
     ("pay_methods", default_pay_methods().to_string()),
     ("download_url", String::new()),
+    ("download_url_android", String::new()),
+    ("download_url_windows", String::new()),
     ("admin_password_hash", String::new()),
     ("latest_version", String::new()),
     ("update_changelog", String::new()),
@@ -2061,12 +2063,26 @@ struct CommerceSettings {
   epay_key: String,
   pay_methods: Value,
   download_url: String,
+  download_url_android: String,
+  download_url_windows: String,
   latest_version: String,
   update_changelog: String,
   force_update: bool,
 }
 
 impl CommerceSettings {
+  /// Per-platform download link; falls back to the legacy single
+  /// download_url so old admin configs keep working.
+  fn download_url_android(&self) -> &str {
+    let v = self.download_url_android.trim();
+    if v.is_empty() { self.download_url.trim() } else { v }
+  }
+
+  fn download_url_windows(&self) -> &str {
+    let v = self.download_url_windows.trim();
+    if v.is_empty() { self.download_url.trim() } else { v }
+  }
+
   fn epay_configured(&self) -> bool {
     !self.epay_api_url.trim().is_empty()
       && !self.epay_pid.trim().is_empty()
@@ -2131,6 +2147,8 @@ fn load_settings(conn: &Connection) -> CommerceSettings {
     epay_key: get_setting(conn, "epay_key").unwrap_or_default(),
     pay_methods,
     download_url: get_setting(conn, "download_url").unwrap_or_default(),
+    download_url_android: get_setting(conn, "download_url_android").unwrap_or_default(),
+    download_url_windows: get_setting(conn, "download_url_windows").unwrap_or_default(),
     latest_version: get_setting(conn, "latest_version").unwrap_or_default(),
     update_changelog: get_setting(conn, "update_changelog").unwrap_or_default(),
     force_update: matches!(
@@ -2524,7 +2542,11 @@ async fn pay_config_handler(State(state): State<Arc<AppState>>) -> Response {
     "currency": "CNY",
     "trialDays": settings.trial_days,
     "payReady": settings.epay_configured() && !methods.is_empty(),
-    "downloadUrl": settings.download_url.trim(),
+    "downloadUrl": if settings.download_url.trim().is_empty() {
+      if settings.download_url_android().is_empty() { settings.download_url_windows() } else { settings.download_url_android() }
+    } else { settings.download_url.trim() },
+    "downloadUrlAndroid": settings.download_url_android(),
+    "downloadUrlWindows": settings.download_url_windows(),
     "methods": methods,
     "enabledMethods": enabled_methods,
     "displayMethods": settings.display_methods(),
@@ -2533,19 +2555,41 @@ async fn pay_config_handler(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// Public app-update info for the client update check and the landing
-/// page. Empty latest_version/download_url means "no update published".
-async fn app_version_handler(State(state): State<Arc<AppState>>) -> Response {
+/// page. Empty latestVersion/download links mean "no update published".
+/// Field names are camelCase only: returning snake_case twins breaks
+/// clients whose serde struct aliases both names to one field
+/// (duplicate-field parse error).
+async fn app_version_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+) -> Response {
   let settings = match state.db.lock() {
     Ok(conn) => load_settings(&conn),
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   };
+  // Old clients only read downloadUrl: pick their platform by UA.
+  let ua = headers
+    .get(axum::http::header::USER_AGENT)
+    .and_then(|v| v.to_str().ok())
+    .unwrap_or("")
+    .to_ascii_lowercase();
+  let download_url = if ua.contains("android") {
+    settings.download_url_android()
+  } else if ua.contains("windows") {
+    settings.download_url_windows()
+  } else if !settings.download_url.trim().is_empty() {
+    settings.download_url.trim()
+  } else if !settings.download_url_android().is_empty() {
+    settings.download_url_android()
+  } else {
+    settings.download_url_windows()
+  };
   Json(json!({
-    "latest_version": settings.latest_version.trim(),
     "latestVersion": settings.latest_version.trim(),
-    "download_url": settings.download_url.trim(),
-    "downloadUrl": settings.download_url.trim(),
+    "downloadUrl": download_url,
+    "downloadUrlAndroid": settings.download_url_android(),
+    "downloadUrlWindows": settings.download_url_windows(),
     "changelog": settings.update_changelog.trim(),
-    "force_update": settings.force_update,
     "forceUpdate": settings.force_update,
   }))
   .into_response()
@@ -3053,7 +3097,11 @@ fn admin_settings_json(settings: &CommerceSettings) -> Value {
     "epayKeySet": !settings.epay_key.trim().is_empty(),
     "epayKeyMasked": if settings.epay_key.trim().is_empty() { "" } else { "********" },
     "epayConfigured": settings.epay_configured(),
-    "downloadUrl": settings.download_url,
+    "downloadUrl": if settings.download_url.trim().is_empty() {
+      if settings.download_url_android().is_empty() { settings.download_url_windows() } else { settings.download_url_android() }
+    } else { settings.download_url.trim() },
+    "downloadUrlAndroid": settings.download_url_android(),
+    "downloadUrlWindows": settings.download_url_windows(),
     "latestVersion": settings.latest_version,
     "changelog": settings.update_changelog,
     "forceUpdate": settings.force_update,
@@ -3224,6 +3272,44 @@ async fn admin_put_settings_handler(
     }
     download_url = Some(clean);
   }
+  let mut download_url_android: Option<String> = None;
+  if body.get("downloadUrlAndroid").is_some() || body.get("download_url_android").is_some() {
+    let Some(url) = body_string(&body, &["downloadUrlAndroid", "download_url_android"]) else {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_download_url_android",
+        "安卓下载链接需为 http(s):// 开头的完整网址，留空表示暂未开放",
+      );
+    };
+    let clean = url.trim().to_string();
+    if !valid_download_url(&clean) {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_download_url_android",
+        "安卓下载链接需为 http(s):// 开头的完整网址，留空表示暂未开放",
+      );
+    }
+    download_url_android = Some(clean);
+  }
+  let mut download_url_windows: Option<String> = None;
+  if body.get("downloadUrlWindows").is_some() || body.get("download_url_windows").is_some() {
+    let Some(url) = body_string(&body, &["downloadUrlWindows", "download_url_windows"]) else {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_download_url_windows",
+        "Windows 下载链接需为 http(s):// 开头的完整网址，留空表示暂未开放",
+      );
+    };
+    let clean = url.trim().to_string();
+    if !valid_download_url(&clean) {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_download_url_windows",
+        "Windows 下载链接需为 http(s):// 开头的完整网址，留空表示暂未开放",
+      );
+    }
+    download_url_windows = Some(clean);
+  }
   let mut latest_version: Option<String> = None;
   if body.get("latestVersion").is_some() || body.get("latest_version").is_some() {
     let Some(raw) = body_string(&body, &["latestVersion", "latest_version"]) else {
@@ -3308,6 +3394,12 @@ async fn admin_put_settings_handler(
   }
   if let Some(url) = download_url {
     let _ = set_setting(&conn, "download_url", &url);
+  }
+  if let Some(url) = download_url_android {
+    let _ = set_setting(&conn, "download_url_android", &url);
+  }
+  if let Some(url) = download_url_windows {
+    let _ = set_setting(&conn, "download_url_windows", &url);
   }
   if let Some(version) = latest_version {
     let _ = set_setting(&conn, "latest_version", &version);
@@ -3978,8 +4070,10 @@ const ADMIN_HTML: &str = r##"<!doctype html>
         <div><label>试用天数（新注册）</label><input type="number" id="trialDays" min="0" max="3650" step="1"></div>
         <div><label>买断价格（元）</label><input type="number" id="priceYuan" min="0.01" step="0.01"></div>
       </div>
-      <label>客户端下载链接（download_url，公开下载地址；留空时落地页显示「下载即将开放」）</label>
-      <input type="url" id="downloadUrl" placeholder="https://...">
+      <label>安卓版下载链接（download_url_android，APK 公开下载地址；留空时落地页安卓按钮显示「下载即将开放」）</label>
+      <input type="url" id="downloadUrlAndroid" placeholder="https://.../smart-organization-engine-android.apk">
+      <label>Windows 版下载链接（download_url_windows，安装包公开下载地址；留空时落地页 Windows 按钮显示「下载即将开放」）</label>
+      <input type="url" id="downloadUrlWindows" placeholder="https://.../smart-organization-engine-windows.exe">
       <div class="row">
         <div><label>最新版本号（latest_version，如 0.9.15；留空不提示更新，客户端仅轻提示一次、不弹窗不强制）</label><input type="text" id="latestVersion" placeholder="0.9.15"></div>
       </div>
@@ -4067,7 +4161,8 @@ async function loadSettings(){
   const s=await api("/v1/admin/settings");
   $("trialDays").value=s.trialDays;$("priceYuan").value=(s.priceCents/100).toFixed(2);
   $("epayApiUrl").value=s.epayApiUrl||"";$("epayPid").value=s.epayPid||"";
-  $("downloadUrl").value=s.downloadUrl||"";
+  $("downloadUrlAndroid").value=s.downloadUrlAndroid||s.downloadUrl||"";
+  $("downloadUrlWindows").value=s.downloadUrlWindows||s.downloadUrl||"";
   $("latestVersion").value=s.latestVersion||"";
   $("changelog").value=s.changelog||"";
   $("epayKey").value="";$("epayKey").placeholder=s.epayKeySet?"已设置（********），留空不修改":"尚未设置";
@@ -4084,7 +4179,9 @@ async function saveSettings(){
   for(const [m] of METHODS)payMethods[m]={enabled:$("m_"+m+"_enabled").checked,type:$("m_"+m+"_type").value.trim()};
   const body={trialDays:parseInt($("trialDays").value,10),priceCents:Math.round(parseFloat($("priceYuan").value)*100),
     epayApiUrl:$("epayApiUrl").value.trim(),epayPid:$("epayPid").value.trim(),
-    downloadUrl:$("downloadUrl").value.trim(),
+    downloadUrlAndroid:$("downloadUrlAndroid").value.trim(),
+    downloadUrlWindows:$("downloadUrlWindows").value.trim(),
+    downloadUrl:$("downloadUrlAndroid").value.trim()||$("downloadUrlWindows").value.trim(),
     latestVersion:$("latestVersion").value.trim(),
     changelog:$("changelog").value.trim(),
     payMethods};

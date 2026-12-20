@@ -4949,7 +4949,19 @@ impl SessionManager {
     server_url: Option<String>,
   ) -> Result<crate::self_hosted_sync::AppVersionInfo, String> {
     let (url, token) = self.resolve_pay_credentials(server_url).await?;
-    crate::self_hosted_sync::app_version(app, &url, &token).await
+    let mut info = crate::self_hosted_sync::app_version(app, &url, &token).await?;
+    // Pick this platform's installer; legacy single link stays fallback.
+    let platform_url = if cfg!(target_os = "android") {
+      info.download_url_android.trim()
+    } else if cfg!(target_os = "windows") {
+      info.download_url_windows.trim()
+    } else {
+      ""
+    };
+    if !platform_url.is_empty() {
+      info.download_url = platform_url.to_string();
+    }
+    Ok(info)
   }
 
   pub async fn pay_create_order(

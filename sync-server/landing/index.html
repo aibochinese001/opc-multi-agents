@@ -69,6 +69,12 @@
   .btn-ghost:hover{background:var(--surface-2)}
   .btn-disabled{background:var(--surface-2)!important;color:var(--muted)!important;box-shadow:none!important;cursor:not-allowed;pointer-events:none}
   .btn-sm{padding:8px 16px;font-size:14px;border-radius:10px}
+  .dl-btn{gap:10px}
+  .dl-btn .dl-logo{display:inline-flex;align-items:center;background:#fff;border-radius:7px;padding:3px 7px;line-height:0}
+  .dl-btn .dl-logo img{height:20px;width:auto;display:block}
+  .dl-row{display:flex;gap:12px;flex-wrap:wrap;justify-content:center}
+  .step .dl-row{justify-content:flex-start}
+  .step .dl-row .btn{padding:11px 18px;font-size:15px;border-radius:12px}
   .nav .btn{margin-left:6px}
   .lang-toggle{margin-left:auto;flex:none;background:var(--surface);border:1px solid var(--border-strong);color:var(--text);
     border-radius:10px;padding:7px 13px;font-size:13.5px;font-weight:600;cursor:pointer;transition:background .2s}
@@ -308,7 +314,7 @@
       <a href="#faq" data-i18n="navFaq">常见问题</a>
     </nav>
     <button type="button" class="lang-toggle" id="lang-toggle" aria-label="Switch language">EN</button>
-    <a class="btn btn-primary btn-sm js-download btn-disabled" href="#" aria-disabled="true" data-label-key="downloadClient">下载即将开放</a>
+    <a class="btn btn-primary btn-sm" href="#download" data-i18n="downloadClient">下载客户端</a>
   </div>
 </header>
 
@@ -341,8 +347,9 @@
     <span class="badge" data-i18n="heroBadge"><span class="dot"></span>注册免费试用 <span class="js-trial">1</span> 天 · <span class="js-price">99</span> 元一次性买断 · 设备不限量</span>
     <h1 data-i18n="heroTitle">多个智能体，<span class="grad">一个工作台</span></h1>
     <p class="hero-sub" data-i18n="heroSub">智能组织引擎把 Muse、豆包、Gemini 等多个智能体账号收进同一个客户端：账号彼此隔离，群聊里协作分工，跨设备同步，登录状态长期保活。不用再在十几个网页和 App 之间来回切换。</p>
-    <div class="hero-cta">
-      <a class="btn btn-primary js-download btn-disabled" href="#" aria-disabled="true" data-label-key="downloadClient">下载即将开放</a>
+    <div class="hero-cta dl-row" id="download">
+      <a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="android" data-label-key="downloadAndroid"><span class="dl-logo"><img src="logos/android.svg" alt="Android"></span><span class="dl-label">安卓版下载</span></a>
+      <a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="windows" data-label-key="downloadWindows"><span class="dl-logo"><img src="logos/windows.svg" alt="Windows"></span><span class="dl-label">Windows 版下载</span></a>
       <a class="btn btn-ghost" href="#start" data-i18n="heroCta">三步开始使用</a>
     </div>
     <p class="hero-note" data-i18n="heroNote">支持安卓与 Windows · 服务器地址 https://ai.opcgrow.org</p>
@@ -453,7 +460,7 @@
           <div class="step-num">1</div>
           <h3 data-i18n="s1t">下载客户端</h3>
           <p data-i18n="s1">下载最新版客户端，安卓与 Windows 均可。</p>
-          <a class="btn btn-primary js-download btn-disabled" href="#" aria-disabled="true" data-label-key="goDownload">下载即将开放</a>
+          <div class="dl-row"><a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="android" data-label-key="downloadAndroid"><span class="dl-logo"><img src="logos/android.svg" alt="Android"></span><span class="dl-label">安卓版下载</span></a><a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="windows" data-label-key="downloadWindows"><span class="dl-logo"><img src="logos/windows.svg" alt="Windows"></span><span class="dl-label">Windows 版下载</span></a></div>
         </article>
         <article class="step reveal">
           <div class="step-num">2</div>
@@ -519,7 +526,7 @@
       <a href="#features" data-i18n="navFeatures">功能</a>
       <a href="#pricing" data-i18n="navPricing">价格</a>
       <a href="#start" data-i18n="navStart">怎么登录</a>
-      <a class="js-download btn-disabled" href="#" aria-disabled="true" data-label-key="downloadClient">下载即将开放</a>
+      <a href="#download" data-i18n="downloadClient">下载客户端</a>
     </nav>
     <p data-i18n="copyright">© 2026 OPCGROW · 智能组织引擎</p>
     <div class="compliance">
@@ -539,7 +546,7 @@
       meta: "智能组织引擎：Muse、Hark、Cue、豆包、Gemini 等多智能体账号隔离，群聊协作与引用定向，跨设备同步与登录保活。{price} 元一次性买断，永久使用，注册免费试用 {trial} 天，设备不限量。",
       brand: "智能组织引擎", brandAria: "智能组织引擎 OPCGROW", navAria: "页面导航", footerNavAria: "页脚导航",
       navFeatures: "功能", navPricing: "价格", navStart: "怎么登录", navFaq: "常见问题",
-      downloadClient: "下载客户端", goDownload: "前往下载", downloadSoon: "下载即将开放",
+      downloadClient: "下载客户端", goDownload: "前往下载", downloadSoon: "下载即将开放", downloadAndroid: "安卓版下载", downloadWindows: "Windows 版下载",
       heroBadge: '<span class="dot"></span>注册免费试用 <span class="js-trial">{trial}</span> 天 · <span class="js-price">{price}</span> 元一次性买断 · 设备不限量',
       heroTitle: '多个智能体，<span class="grad">一个工作台</span>',
       heroSub: "智能组织引擎把 Muse、豆包、Gemini 等多个智能体账号收进同一个客户端：账号彼此隔离，群聊里协作分工，跨设备同步，登录状态长期保活。不用再在十几个网页和 App 之间来回切换。",
@@ -603,7 +610,7 @@
       meta: "Smart Organization Engine: isolated accounts for Muse, Hark, Cue, Doubao, Gemini and more, group collaboration with quote-directed replies, cross-device sync and login keepalive. One-time buyout ¥{price}, yours forever. {trial}-day free trial, unlimited devices.",
       brand: "Smart Organization Engine", brandAria: "Smart Organization Engine OPCGROW", navAria: "Page navigation", footerNavAria: "Footer navigation",
       navFeatures: "Features", navPricing: "Pricing", navStart: "How to Sign In", navFaq: "FAQ",
-      downloadClient: "Download the App", goDownload: "Go to Download", downloadSoon: "Download Coming Soon",
+      downloadClient: "Download the App", goDownload: "Go to Download", downloadSoon: "Download Coming Soon", downloadAndroid: "Download for Android", downloadWindows: "Download for Windows",
       heroBadge: '<span class="dot"></span>{trial}-day free trial · ¥<span class="js-price">{price}</span> one-time buyout · Unlimited devices',
       heroTitle: 'Many agents, <span class="grad">one workspace</span>',
       heroSub: "Smart Organization Engine brings your Muse, Doubao, Gemini and other agent accounts into a single client: accounts stay isolated, agents collaborate in group chats, everything syncs across devices, and login sessions are kept alive. No more switching between a dozen websites and apps.",
@@ -665,7 +672,7 @@
   };
   var lang = "zh";
   try { if (localStorage.getItem("landing-lang") === "en") lang = "en"; } catch (e) {}
-  var payState = { price: "99", trial: "1", downloadUrl: "", labels: null };
+  var payState = { price: "99", trial: "1", downloadUrl: "", downloadUrlAndroid: "", downloadUrlWindows: "", labels: null };
   function t(key) { return (I18N[lang] && I18N[lang][key]) || I18N.zh[key] || key; }
   function fill(str) {
     return String(str).split("{price}").join(payState.price).split("{trial}").join(payState.trial);
@@ -694,14 +701,19 @@
   }
   function renderDownload() {
     document.querySelectorAll(".js-download").forEach(function (el) {
-      if (payState.downloadUrl) {
-        el.href = payState.downloadUrl; el.target = "_blank"; el.rel = "noopener";
+      var platform = el.getAttribute("data-platform");
+      var url = platform === "android" ? (payState.downloadUrlAndroid || payState.downloadUrl)
+        : platform === "windows" ? (payState.downloadUrlWindows || payState.downloadUrl)
+        : payState.downloadUrl;
+      var label = el.querySelector(".dl-label") || el;
+      if (url) {
+        el.href = url; el.removeAttribute("target"); el.rel = "noopener";
         el.classList.remove("btn-disabled"); el.removeAttribute("aria-disabled");
-        el.textContent = t(el.getAttribute("data-label-key") || "downloadClient");
+        label.textContent = t(el.getAttribute("data-label-key") || "downloadClient");
       } else {
         el.href = "#"; el.removeAttribute("target");
         el.classList.add("btn-disabled"); el.setAttribute("aria-disabled", "true");
-        el.textContent = t("downloadSoon");
+        label.textContent = t(el.getAttribute("data-label-key") || "downloadClient") + " · " + t("downloadSoon");
       }
     });
   }
@@ -869,6 +881,8 @@
       payState.trial = String(data.trialDays);
     }
     payState.downloadUrl = (typeof data.downloadUrl === "string") ? data.downloadUrl.trim() : "";
+    payState.downloadUrlAndroid = (typeof data.downloadUrlAndroid === "string") ? data.downloadUrlAndroid.trim() : "";
+    payState.downloadUrlWindows = (typeof data.downloadUrlWindows === "string") ? data.downloadUrlWindows.trim() : "";
     applyLang();
   }
 

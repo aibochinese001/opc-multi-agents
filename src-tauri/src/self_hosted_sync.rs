@@ -363,6 +363,10 @@ pub struct AppVersionInfo {
   #[serde(default, alias = "download_url")]
   pub download_url: String,
   #[serde(default)]
+  pub download_url_android: String,
+  #[serde(default)]
+  pub download_url_windows: String,
+  #[serde(default)]
   pub changelog: String,
   #[serde(default, alias = "force_update")]
   pub force_update: bool,

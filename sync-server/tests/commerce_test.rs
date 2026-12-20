@@ -117,7 +117,8 @@ async fn open_register_grants_trial_and_pay_config_defaults() {
   let (status, saved) = admin_put_settings(
     &http,
     &base,
-    json!({ "downloadUrl": "https://example.com/app.apk" }),
+    json!({ "downloadUrlAndroid": "https://example.com/app.apk",
+      "downloadUrlWindows": "https://example.com/app.exe" }),
   )
   .await;
   assert_eq!(status, 200);
@@ -877,10 +878,12 @@ async fn app_version_defaults_and_admin_update() {
     .json()
     .await
     .unwrap();
-  assert_eq!(v["latest_version"], json!(""));
-  assert_eq!(v["download_url"], json!(""));
+  assert_eq!(v["latestVersion"], json!(""));
+  assert_eq!(v["downloadUrl"], json!(""));
+  assert_eq!(v["downloadUrlAndroid"], json!(""));
+  assert_eq!(v["downloadUrlWindows"], json!(""));
   assert_eq!(v["changelog"], json!(""));
-  assert_eq!(v["force_update"], json!(false));
+  assert_eq!(v["forceUpdate"], json!(false));
 
   // Invalid version rejected, settings untouched.
   let (status, _) = admin_put_settings(&http, &base, json!({ "latestVersion": "abc" })).await;
@@ -894,7 +897,8 @@ async fn app_version_defaults_and_admin_update() {
       "latestVersion": "v0.9.15",
       "changelog": "修复若干问题",
       "forceUpdate": true,
-      "downloadUrl": "https://example.com/app.apk"
+      "downloadUrlAndroid": "https://example.com/app.apk",
+      "downloadUrlWindows": "https://example.com/app.exe"
     }),
   )
   .await;
@@ -911,11 +915,26 @@ async fn app_version_defaults_and_admin_update() {
     .json()
     .await
     .unwrap();
-  assert_eq!(v2["latest_version"], json!("0.9.15"));
   assert_eq!(v2["latestVersion"], json!("0.9.15"));
-  assert_eq!(v2["download_url"], json!("https://example.com/app.apk"));
+  assert_eq!(v2["downloadUrlAndroid"], json!("https://example.com/app.apk"));
+  assert_eq!(v2["downloadUrlWindows"], json!("https://example.com/app.exe"));
+  // No snake_case twins: duplicate names break client serde alias parsing.
+  assert!(v2.get("latest_version").is_none());
+  assert!(v2.get("download_url").is_none());
   assert_eq!(v2["changelog"], json!("修复若干问题"));
-  assert_eq!(v2["force_update"], json!(true));
+  assert_eq!(v2["forceUpdate"], json!(true));
+
+  // Old clients read only downloadUrl: platform picked by User-Agent.
+  let va: Value = http
+    .get(format!("{base}/v1/app/version"))
+    .header("user-agent", "Mozilla/5.0 (Linux; Android 14)")
+    .send().await.unwrap().json().await.unwrap();
+  assert_eq!(va["downloadUrl"], json!("https://example.com/app.apk"));
+  let vw: Value = http
+    .get(format!("{base}/v1/app/version"))
+    .header("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+    .send().await.unwrap().json().await.unwrap();
+  assert_eq!(vw["downloadUrl"], json!("https://example.com/app.exe"));
 
   // Clearing the version stops the update push.
   let (status, _) = admin_put_settings(
@@ -933,6 +952,6 @@ async fn app_version_defaults_and_admin_update() {
     .json()
     .await
     .unwrap();
-  assert_eq!(v3["latest_version"], json!(""));
-  assert_eq!(v3["force_update"], json!(false));
+  assert_eq!(v3["latestVersion"], json!(""));
+  assert_eq!(v3["forceUpdate"], json!(false));
 }
