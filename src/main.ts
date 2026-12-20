@@ -630,6 +630,15 @@ type ModalMode =
       // OAuth authorization login (only server-configured providers).
       oauthProviders?: string[];
       oauthBusy?: string;
+      // User center: third-party binding + change password.
+      oauthBindBusy?: string;
+      oauthUnbindBusy?: string;
+      oauthUnbindConfirm?: string;
+      pwdView?: boolean;
+      pwdCurrent?: string;
+      pwdNew?: string;
+      pwdConfirm?: string;
+      pwdBusy?: boolean;
       // TOTP two-factor. totpAvailable stays null until the status probe
       // answers; false (commercial instances) hides the entry entirely.
       totpLoginRequired?: boolean;
@@ -5014,7 +5023,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           if (!loggedIn) {
             return `<button id="open-account-btn" class="glass-account-pill" title="${tHtml("登录或注册智能组织引擎账号")}" type="button"><span class="glass-account-icon">${ICON_ME}</span><span>${tHtml("登录")}</span></button>`;
           }
-          return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("管理智能组织引擎账号：{0}", acct?.username?.trim() || acctName)}" type="button"><span class="glass-account-avatar">${acct?.avatarUrl ? `<img src="${escapeHtml(acct.avatarUrl)}" alt="" />` : escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
+          return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("用户中心：{0}", acct?.username?.trim() || acctName)}" aria-label="${tHtml("用户中心")}" type="button"><span class="glass-account-avatar">${acct?.avatarUrl ? `<img src="${escapeHtml(acct.avatarUrl)}" alt="" />` : escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
         })()}
         <button id="sync-btn" class="glass-icon-pill ${syncInd?.dotClass === "online" ? "active" : ""}" title="${escapeHtml(syncInd ? syncInd.tooltip : t("多端加密同步"))}" type="button">${ICON_SYNC}</button>
         
@@ -5123,6 +5132,7 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
     <div class="rail-settings-panel" role="dialog" aria-label="${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}">
       <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}</div>
       ${bodyHtml}
+      <div class="about-entry-row"><button id="rail-user-center-btn" class="about-entry-btn" type="button">${tHtml("用户中心")}</button></div>
       ${renderAboutEntryHtml("rail-about-entry-btn", "rail-feedback-entry-btn", "rail-check-update-btn")}
       <div class="about-entry-row"><span class="about-entry-btn" aria-hidden="true">${tHtml("云署")}</span><button class="about-entry-btn" data-yunzhi-url="https://it.yunzhi.dev/ide" type="button">${tHtml("IDE 集成开发")}</button><button class="about-entry-btn" data-yunzhi-url="https://it.yunzhi.dev/merchant" type="button">${tHtml("商家工作坊")}</button></div>
       ${renderUpdateStatusHtml("rail")}
@@ -7872,7 +7882,8 @@ async function setModal(
     const isChildModal =
       (modal.kind === "cue-auth" && next.kind === "media-preview") ||
       (modal.kind === "settings" &&
-        (next.kind === "about" || next.kind === "feedback"));
+        (next.kind === "about" || next.kind === "feedback")) ||
+      (modal.kind === "account" && next.kind === "feedback");
     if (isChildModal) {
       modalReturnStack.push(modal);
     } else if (next.kind === "none") {
@@ -8788,6 +8799,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       `
       : "";
 
+    const settingsUserCenterRowHtml = `
+        <div class="settings-account-row">
+          <span class="settings-account-label">${tHtml("用户中心")}：<span class="modal-hint">${escapeHtml(
+            state.cloudAccount?.loggedIn
+              ? cloudAccountDisplayName(state.cloudAccount) || state.cloudAccount.username
+              : t("未登录")
+          )}</span></span>
+          <button id="settings-user-center-btn" class="btn account-buy-btn" type="button" ${saving ? "disabled" : ""}>${tHtml(state.cloudAccount?.loggedIn ? "打开用户中心" : "登录 / 注册")}</button>
+        </div>
+      `;
     const accountLoggedIn =
       Boolean(state.cloudAccount?.loggedIn) ||
       (state.settings.webdav?.provider === "self_hosted" &&
@@ -8841,6 +8862,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </aside>
               <div class="settings-content-col">
                 <div class="settings-content-head">${escapeHtml(activeTabObj.label)}</div>
+                ${settingsUserCenterRowHtml}
                 ${settingsAccountRowHtml}
                 ${settingsTotpRowHtml}
                 ${settingsDeleteAccountRowHtml}
@@ -8876,6 +8898,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               )
               .join("")}
           </div>
+          ${settingsUserCenterRowHtml}
           ${settingsAccountRowHtml}
           ${settingsTotpRowHtml}
           ${settingsDeleteAccountRowHtml}
@@ -9723,7 +9746,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const aModal = modal;
     const acct = state.cloudAccount;
     const loggedIn = Boolean(acct?.loggedIn);
-    const anyBusy = aModal.busy || aModal.proBusy || aModal.devicesBusy || Boolean(aModal.revokingDeviceId) || Boolean(aModal.deleteBusy) || Boolean(aModal.totpBusy) || Boolean(aModal.bindBusy);
+    const anyBusy = aModal.busy || aModal.proBusy || aModal.devicesBusy || Boolean(aModal.revokingDeviceId) || Boolean(aModal.deleteBusy) || Boolean(aModal.totpBusy) || Boolean(aModal.bindBusy) || Boolean(aModal.pwdBusy) || Boolean(aModal.oauthBindBusy) || Boolean(aModal.oauthUnbindBusy);
     const webdavAcct = state.settings.webdav;
     const canDeleteAccount =
       loggedIn ||
@@ -10081,9 +10104,34 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const syncInd = getCloudSyncIndicator(state);
     const licMode = proLicenseStatus?.mode || "preview";
 
+    const commerce = commerceStatusOf(state);
+    const serviceExpiryMs =
+      commerce?.plan === "trial"
+        ? acct?.trialExpiresAtMs || 0
+        : paidUntilMs(state) || expMs;
+    const serviceExpiryLabel = formatAccountExpiryLabel(serviceExpiryMs);
+    const serviceLabel = commerce
+      ? commerce.label
+      : acct?.exempt
+        ? acct?.isOfficial
+          ? t("官方服务")
+          : t("自建服务")
+        : isPro
+          ? t("Pro 会员")
+          : t("免费版");
+    const bindingOf = (provider: string) =>
+      (acct?.bindings ?? []).find((b) => b.provider === provider);
+    const oauthProviderRows: Array<{ id: string; label: string }> = [
+      { id: "google", label: t("谷歌账号") },
+      { id: "github", label: "GitHub" },
+      { id: "microsoft", label: t("微软账号") },
+    ];
+    const hasPassword = acct?.hasPassword !== false;
+
     return `
-      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="${tHtml("用户中心")}">
         <div class="modal-card account-modal-card">
+          <div class="modal-title user-center-title">${tHtml("用户中心")}</div>
           <div class="account-profile-banner">
             <div class="account-banner-avatar">${acct?.avatarUrl ? `<img src="${escapeHtml(acct.avatarUrl)}" alt="" />` : escapeHtml(initial)}</div>
             <div class="account-banner-main">
@@ -10124,6 +10172,37 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <button id="account-avatar-upload-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("上传头像")}</button>
             <input id="account-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
             <button id="account-refresh-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${aModal.devicesBusy ? tHtml("刷新中") : tHtml("刷新")}</button>
+          </div>
+
+          <div class="account-panel-section">
+            <div class="account-section-head">
+              <span class="account-section-title">${tHtml("个人资料")}</span>
+              <span class="account-section-meta">${escapeHtml(acct?.isOfficial ? t("官方服务") : acct?.serverUrl || "")}</span>
+            </div>
+            <div class="user-center-profile-rows">
+              <div class="user-center-profile-row"><span>${tHtml("昵称")}</span><span>${escapeHtml(nickname || displayName || "-")}</span></div>
+              <div class="user-center-profile-row"><span>${tHtml("用户名")}</span><span>${escapeHtml(uname || "-")}</span></div>
+              <div class="user-center-profile-row"><span>${tHtml("邮箱")}</span><span>${escapeHtml(boundEmail || t("未绑定"))}</span></div>
+            </div>
+          </div>
+
+          <div class="account-panel-section">
+            <div class="account-section-head">
+              <span class="account-section-title">${tHtml("服务状态")}</span>
+              <span class="account-section-meta">${escapeHtml(serviceLabel)}</span>
+            </div>
+            <div class="account-section-sub">${
+              commerce?.plan === "trial" && serviceExpiryLabel
+                ? tHtml("试用到期：{0}；到期后可开通服务继续使用。", serviceExpiryLabel)
+                : serviceExpiryLabel
+                  ? tHtml("服务到期：{0}", serviceExpiryLabel)
+                  : tHtml("当前账号可正常使用多端同步与设备管理。")
+            }</div>
+            ${commerce?.notice ? `<div class="modal-hint">${escapeHtml(commerce.notice)}</div>` : ""}
+            <div class="sync-ops-row">
+              ${commerce ? `<button id="account-service-renew-btn" class="btn primary account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml(commerce.plan === "buyout" ? "续费 3 年" : "立即开通")}</button>` : ""}
+              <button id="account-service-export-btn" class="btn account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("导出数据")}</button>
+            </div>
           </div>
 
           ${
@@ -10197,6 +10276,83 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
 
           <div class="account-panel-section">
             <div class="account-section-head">
+              <span class="account-section-title">${tHtml("第三方账号绑定")}</span>
+              <span class="account-section-meta">${tHtml("绑定后可使用授权登录")}</span>
+            </div>
+            <div class="account-device-list">
+              ${oauthProviderRows
+                .map((row) => {
+                  const bound = bindingOf(row.id);
+                  const configured =
+                    !Array.isArray(aModal.oauthProviders) ||
+                    aModal.oauthProviders.includes(row.id);
+                  const bindBusy = aModal.oauthBindBusy === row.id;
+                  const unbindBusy = aModal.oauthUnbindBusy === row.id;
+                  const confirming = aModal.oauthUnbindConfirm === row.id;
+                  return `
+                    <div class="account-device-row">
+                      <div class="account-device-info">
+                        <div class="account-device-name-row">
+                          <span class="account-device-name">${escapeHtml(row.label)}</span>
+                          ${bound ? `<span class="account-device-cur-tag">${tHtml("已绑定")}</span>` : ""}
+                        </div>
+                        <div class="account-device-time">${escapeHtml(
+                          bound
+                            ? bound.label?.trim() || t("已绑定，可使用授权登录")
+                            : configured
+                              ? t("未绑定")
+                              : t("服务端未开通此授权方式")
+                        )}</div>
+                      </div>
+                      ${
+                        bound
+                          ? `<button class="mini-btn ${confirming ? "danger" : ""}" data-oauth-unbind="${row.id}" type="button" ${anyBusy && !unbindBusy ? "disabled" : ""}>${unbindBusy ? tHtml("解绑中...") : confirming ? tHtml("确认解绑") : tHtml("解绑")}</button>`
+                          : `<button class="mini-btn" data-oauth-bind="${row.id}" type="button" ${anyBusy || !configured ? "disabled" : ""}>${bindBusy ? tHtml("等待浏览器授权…") : tHtml("绑定")}</button>`
+                      }
+                    </div>
+                  `;
+                })
+                .join("")}
+            </div>
+            ${aModal.oauthBindBusy ? `<div class="update-hint-box">${tHtml("已打开浏览器，请完成授权后返回本应用，正在自动绑定…")}</div>` : ""}
+          </div>
+
+          <div class="account-panel-section">
+            <div class="account-section-head">
+              <span class="account-section-title">${tHtml(hasPassword ? "修改密码" : "设置密码")}</span>
+              <button id="account-pwd-toggle-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml(aModal.pwdView ? "收起" : hasPassword ? "去修改" : "去设置")}</button>
+            </div>
+            ${
+              aModal.pwdView
+                ? `
+            <div class="account-section-sub">${tHtml(hasPassword ? "修改后请使用新密码登录；当前设备保持登录状态。" : "你尚未设置密码，设置后可使用用户名 + 密码登录。")}</div>
+            <div class="account-form-grid">
+              ${
+                hasPassword
+                  ? `<label class="modal-field">
+                <span>${tHtml("当前密码")}</span>
+                <input id="account-pwd-current-input" class="modal-input" type="password" maxlength="256" autocomplete="current-password" placeholder="${tHtml("输入当前登录密码")}" value="${escapeHtml(aModal.pwdCurrent ?? "")}" ${anyBusy ? "disabled" : ""} />
+              </label>`
+                  : ""
+              }
+              <label class="modal-field">
+                <span>${tHtml("新密码")}</span>
+                <input id="account-pwd-new-input" class="modal-input" type="password" maxlength="256" autocomplete="new-password" placeholder="${tHtml("至少 6 位字符")}" value="${escapeHtml(aModal.pwdNew ?? "")}" ${anyBusy ? "disabled" : ""} />
+              </label>
+              <label class="modal-field">
+                <span>${tHtml("确认新密码")}</span>
+                <input id="account-pwd-confirm-input" class="modal-input" type="password" maxlength="256" autocomplete="new-password" placeholder="${tHtml("再次输入新密码")}" value="${escapeHtml(aModal.pwdConfirm ?? "")}" ${anyBusy ? "disabled" : ""} />
+              </label>
+            </div>
+            <div class="sync-ops-row">
+              <button id="account-pwd-submit-btn" class="btn primary" type="button" ${anyBusy ? "disabled" : ""}>${aModal.pwdBusy ? tHtml("保存中...") : tHtml(hasPassword ? "确认修改密码" : "确认设置密码")}</button>
+            </div>`
+                : `<div class="account-section-sub">${tHtml(hasPassword ? "定期修改密码可降低账号被盗风险。" : "你通过第三方账号登录，尚未设置密码。")}</div>`
+            }
+          </div>
+
+          <div class="account-panel-section">
+            <div class="account-section-head">
               <span class="account-section-title">${tHtml("多端云同步")}</span>
               <button id="account-open-sync-btn" class="mini-btn primary-text" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("同步设置")}</button>
             </div>
@@ -10251,6 +10407,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>`
               : ""
           }
+
+          <div class="account-panel-section">
+            <div class="account-section-head">
+              <span class="account-section-title">${tHtml("意见反馈")}</span>
+              <button id="account-feedback-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("去反馈")}</button>
+            </div>
+            <div class="account-section-sub">${tHtml("遇到问题或有建议，欢迎告诉我们。")}</div>
+          </div>
 
           <div class="account-panel-section">
             <div class="account-section-head">
@@ -11220,7 +11384,24 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
 
         <div class="me-section-title">${tHtml("账号与协作")}</div>
         <div class="me-section">
-          
+          <button id="open-user-center-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_ME}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("用户中心")}</span>
+              <span class="me-cell-sub">${(() => {
+                const acct = state.cloudAccount;
+                if (!acct?.loggedIn) return tHtml("登录后管理资料、服务与账号绑定");
+                const commerce = commerceStatusOf(state);
+                return escapeHtml(
+                  [cloudAccountDisplayName(acct), commerce?.label || ""]
+                    .filter(Boolean)
+                    .join(" · ")
+                );
+              })()}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+
           <button id="open-custom-provider-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_PLUS}</span>
             <span class="me-cell-main">
@@ -15298,6 +15479,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           (snapshot?.settings.webdav?.provider === "self_hosted" &&
             Boolean(snapshot.settings.webdav.url?.trim()) &&
             Boolean(snapshot.settings.webdav.authToken?.trim()))),
+      oauthBindBusy: undefined,
+      oauthUnbindBusy: undefined,
+      oauthUnbindConfirm: undefined,
+      pwdView: false,
+      pwdCurrent: "",
+      pwdNew: "",
+      pwdConfirm: "",
+      pwdBusy: false,
       totpBusy: false,
       totpSetup: null,
       totpCode: "",
@@ -15332,6 +15521,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     }
     if (loggedIn) {
+      void invoke<string[]>("account_oauth_providers", {
+        serverUrl: nextModal.serverUrl || null,
+      })
+        .then((providers) => {
+          if ((modal as ModalMode) === nextModal && Array.isArray(providers)) {
+            nextModal.oauthProviders = providers;
+            render();
+          }
+        })
+        .catch(() => {});
       const opSeq = accountAuthOpSeq;
       await syncProLicenseStatus(true);
       if (opSeq !== accountAuthOpSeq) return;
@@ -18082,6 +18281,11 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     ev.stopPropagation();
     toggleRailSettingsPanel("notifications");
   });
+  document.querySelector("#rail-user-center-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    desktopRailSettingsPanel = null;
+    void openAccountModal();
+  });
   document.querySelector("#rail-about-entry-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     desktopRailSettingsPanel = null;
@@ -18221,6 +18425,12 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     });
   
 
+  document.querySelector("#settings-user-center-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings" || modal.saving) return;
+    await setModal({ kind: "none" });
+    await openAccountModal();
+  });
+
   document.querySelector("#settings-buy-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "settings") return;
     await setModal({ kind: "none" });
@@ -18306,12 +18516,28 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     void openAccountModal();
   });
 
+  document.querySelector("#open-user-center-btn")?.addEventListener("click", () => {
+    void openAccountModal();
+  });
+
   document.querySelector("#sync-btn")?.addEventListener("click", () => {
     void openSyncModal();
   });
 
   if (modal.kind === "account") {
     const refreshAccountDevicesInModal = async (cur: Extract<ModalMode, { kind: "account" }>) => {
+      if (!Array.isArray(cur.oauthProviders)) {
+        void invoke<string[]>("account_oauth_providers", {
+          serverUrl: cur.serverUrl.trim() || snapshot?.cloudAccount?.serverUrl || null,
+        })
+          .then((providers) => {
+            if (modal === cur && Array.isArray(providers)) {
+              cur.oauthProviders = providers;
+              render();
+            }
+          })
+          .catch(() => {});
+      }
       const opSeq = accountAuthOpSeq;
       cur.devicesBusy = true;
       render();
@@ -19104,6 +19330,187 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           if (ev.key === "Enter" && !isImeComposingKeyEvent(ev)) {
             ev.preventDefault();
             void submitTotpDisable();
+          }
+        });
+      }
+    );
+
+    document.querySelector("#account-service-renew-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "account") return;
+      enterPayView(cur);
+    });
+
+    document.querySelector("#account-service-export-btn")?.addEventListener("click", async () => {
+      if (modal.kind !== "account") return;
+      await setModal({ kind: "none" });
+      await openSyncModal("file");
+    });
+
+    document.querySelector("#account-feedback-btn")?.addEventListener("click", () => {
+      if (modal.kind !== "account") return;
+      openFeedbackModal();
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-oauth-bind]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const cur = modal;
+        if (cur.kind !== "account" || cur.oauthBindBusy || cur.oauthUnbindBusy) return;
+        const provider = btn.dataset.oauthBind || "";
+        if (!provider) return;
+        cur.oauthBindBusy = provider;
+        cur.oauthUnbindConfirm = undefined;
+        cur.error = undefined;
+        cur.hint = undefined;
+        render();
+        try {
+          snapshot = await invoke<ManagerSnapshot>("account_oauth_bind", { provider });
+          syncViewModeFromSnapshot(snapshot);
+          if (modal === cur) {
+            cur.hint = t("第三方账号绑定成功");
+            await refreshAccountDevicesInModal(cur);
+          }
+        } catch (err) {
+          if (modal === cur) cur.error = commerceErrorText(err);
+        } finally {
+          if (modal === cur) {
+            cur.oauthBindBusy = undefined;
+            render();
+          }
+        }
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-oauth-unbind]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const cur = modal;
+        if (cur.kind !== "account" || cur.oauthBindBusy || cur.oauthUnbindBusy) return;
+        const provider = btn.dataset.oauthUnbind || "";
+        if (!provider) return;
+        // Two-step confirm inline (no window.confirm in the webview).
+        if (cur.oauthUnbindConfirm !== provider) {
+          cur.oauthUnbindConfirm = provider;
+          cur.error = undefined;
+          cur.hint = t("解绑后将不能再使用该第三方账号授权登录，确认请再次点击「确认解绑」。");
+          render();
+          return;
+        }
+        cur.oauthUnbindBusy = provider;
+        cur.oauthUnbindConfirm = undefined;
+        cur.error = undefined;
+        cur.hint = undefined;
+        render();
+        try {
+          snapshot = await invoke<ManagerSnapshot>("account_oauth_unbind", { provider });
+          syncViewModeFromSnapshot(snapshot);
+          if (modal === cur) {
+            cur.hint = t("已解绑第三方账号");
+            await refreshAccountDevicesInModal(cur);
+          }
+        } catch (err) {
+          if (modal === cur) cur.error = commerceErrorText(err);
+        } finally {
+          if (modal === cur) {
+            cur.oauthUnbindBusy = undefined;
+            render();
+          }
+        }
+      });
+    });
+
+    document.querySelector("#account-pwd-toggle-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "account" || cur.pwdBusy) return;
+      cur.pwdView = !cur.pwdView;
+      cur.pwdCurrent = "";
+      cur.pwdNew = "";
+      cur.pwdConfirm = "";
+      cur.error = undefined;
+      render();
+    });
+
+    const submitChangePassword = async () => {
+      const cur = modal;
+      if (cur.kind !== "account" || cur.pwdBusy) return;
+      const hasPassword = snapshot?.cloudAccount?.hasPassword !== false;
+      const currentPassword = cur.pwdCurrent ?? "";
+      const newPassword = cur.pwdNew ?? "";
+      if (hasPassword && !currentPassword) {
+        cur.error = t("请输入当前密码");
+        render();
+        return;
+      }
+      if (newPassword.length < 6) {
+        cur.error = t("新密码至少 6 位字符");
+        render();
+        return;
+      }
+      if (newPassword !== (cur.pwdConfirm ?? "")) {
+        cur.error = t("两次输入的新密码不一致");
+        render();
+        return;
+      }
+      cur.pwdBusy = true;
+      cur.error = undefined;
+      cur.hint = undefined;
+      render();
+      try {
+        snapshot = await invoke<ManagerSnapshot>("account_change_password", {
+          currentPassword,
+          newPassword,
+        });
+        syncViewModeFromSnapshot(snapshot);
+        if (modal === cur) {
+          cur.pwdView = false;
+          cur.pwdCurrent = "";
+          cur.pwdNew = "";
+          cur.pwdConfirm = "";
+          cur.hint = hasPassword ? t("密码已修改") : t("密码已设置，可使用用户名 + 密码登录");
+        }
+      } catch (err) {
+        if (modal === cur) cur.error = commerceErrorText(err);
+      } finally {
+        if (modal === cur) {
+          cur.pwdBusy = false;
+          render();
+        }
+      }
+    };
+
+    document.querySelector("#account-pwd-submit-btn")?.addEventListener("click", () => {
+      void submitChangePassword();
+    });
+
+    document
+      .querySelector<HTMLInputElement>("#account-pwd-current-input")
+      ?.addEventListener("input", (ev) => {
+        if (modal.kind === "account") {
+          modal.pwdCurrent = (ev.currentTarget as HTMLInputElement).value;
+          modal.error = undefined;
+        }
+      });
+    document
+      .querySelector<HTMLInputElement>("#account-pwd-new-input")
+      ?.addEventListener("input", (ev) => {
+        if (modal.kind === "account") {
+          modal.pwdNew = (ev.currentTarget as HTMLInputElement).value;
+          modal.error = undefined;
+        }
+      });
+    document
+      .querySelector<HTMLInputElement>("#account-pwd-confirm-input")
+      ?.addEventListener("input", (ev) => {
+        if (modal.kind === "account") {
+          modal.pwdConfirm = (ev.currentTarget as HTMLInputElement).value;
+          modal.error = undefined;
+        }
+      });
+    ["#account-pwd-current-input", "#account-pwd-new-input", "#account-pwd-confirm-input"].forEach(
+      (sel) => {
+        document.querySelector<HTMLInputElement>(sel)?.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" && !isImeComposingKeyEvent(ev)) {
+            ev.preventDefault();
+            void submitChangePassword();
           }
         });
       }

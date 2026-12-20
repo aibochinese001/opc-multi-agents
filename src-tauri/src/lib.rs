@@ -2532,6 +2532,48 @@ async fn account_bind_email(
 }
 
 #[tauri::command]
+async fn account_oauth_bind(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以绑定第三方账号".to_string());
+  }
+  mgr.account_oauth_bind(&app, provider).await
+}
+
+#[tauri::command]
+async fn account_oauth_unbind(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以解绑第三方账号".to_string());
+  }
+  mgr.account_oauth_unbind(&app, provider).await
+}
+
+#[tauri::command]
+async fn account_change_password(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  current_password: String,
+  new_password: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以修改账号密码".to_string());
+  }
+  mgr
+    .account_change_password(&app, current_password, new_password)
+    .await
+}
+
+#[tauri::command]
 async fn account_refresh_profile(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3850,6 +3892,9 @@ pub fn run() {
       account_send_email_code,
       account_login_email_code,
       account_bind_email,
+      account_oauth_bind,
+      account_oauth_unbind,
+      account_change_password,
       account_refresh_profile,
       account_upload_avatar,
       account_submit_feedback,
