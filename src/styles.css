@@ -15495,6 +15495,45 @@ body.wx-split-dragging {
   gap: 10px;
 }
 
+.account-login-method-tabs {
+  margin-top: -2px;
+}
+
+.email-code-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.email-code-row .modal-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.email-code-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.account-bind-guide {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.account-bind-guide-actions {
+  display: inline-flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.self-hosted-account-username {
+  font-weight: 400;
+  color: var(--wx-text-sub, var(--text-sub));
+}
+
 .account-advanced-toggle-row {
   display: flex;
   align-items: center;

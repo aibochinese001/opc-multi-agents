@@ -4233,9 +4233,41 @@ impl SessionManager {
     is_register: bool,
     sync_realtime_enabled: bool,
     privacy_consent_version: Option<String>,
+    email: Option<String>,
+    nickname: Option<String>,
+    email_code: Option<String>,
     totp_code: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let _ = crate::sync_bundle::validate_sync_passphrase(&sync_passphrase)?;
+    let local_dev_id = self.resolve_sync_device_id(app).await;
+    let (clean_url, auth) = crate::self_hosted_sync::auth_register_or_login(
+      app,
+      &url,
+      &username,
+      &password,
+      invite_code.as_deref(),
+      Some(&local_dev_id),
+      is_register,
+      privacy_consent_version.as_deref(),
+      email.as_deref(),
+      nickname.as_deref(),
+      email_code.as_deref(),
+      totp_code.as_deref(),
+    )
+    .await?;
+    self
+      .apply_self_hosted_auth_result(
+        app,
+        clean_url,
+        auth,
+        sync_passphrase,
+        is_register,
+        sync_realtime_enabled,
+      )
+      .await
+  }
+
+  async fn resolve_sync_device_id(&self, app: &AppHandle) -> String {
     let initial_dev_id = {
       let mut locked = self.inner.lock().await;
       let prev = locked.store.settings.webdav.sync_device_id.clone();
@@ -4252,18 +4284,43 @@ impl SessionManager {
       locked.store.settings.webdav.sync_device_id = local_dev_id.clone();
       locked.persist_or_notify(MessageWrites::Unchanged);
     }
-    let (clean_url, auth) = crate::self_hosted_sync::auth_register_or_login(
+    local_dev_id
+  }
+
+  pub async fn self_hosted_sync_login_email_code(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    url: String,
+    email: String,
+    code: String,
+    sync_passphrase: String,
+    sync_realtime_enabled: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    let _ = crate::sync_bundle::validate_sync_passphrase(&sync_passphrase)?;
+    let local_dev_id = self.resolve_sync_device_id(app).await;
+    let (clean_url, auth) = crate::self_hosted_sync::login_email_code(
       app,
       &url,
-      &username,
-      &password,
-      invite_code.as_deref(),
+      &email,
+      &code,
       Some(&local_dev_id),
-      is_register,
-      privacy_consent_version.as_deref(),
-      totp_code.as_deref(),
     )
     .await?;
+    self
+      .apply_self_hosted_auth_result(app, clean_url, auth, sync_passphrase, false, sync_realtime_enabled)
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn apply_self_hosted_auth_result(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    clean_url: String,
+    auth: crate::self_hosted_sync::SelfHostedAuthResult,
+    sync_passphrase: String,
+    is_register: bool,
+    sync_realtime_enabled: bool,
+  ) -> Result<ManagerSnapshot, String> {
 
     if auth.restricted {
       // Trial expired: keep only the account session so the payment flow
@@ -4290,6 +4347,8 @@ impl SessionManager {
         logged_in_at_ms: now_ms(),
         avatar_url: auth.avatar_url.clone().unwrap_or_default(),
         exempt: auth.exempt.unwrap_or(false),
+        email: auth.email.clone().unwrap_or_default(),
+        nickname: auth.nickname.clone().unwrap_or_default(),
       };
       let _ = locked.persist_metadata();
       let snap = Self::snapshot_from_locked(&locked);
@@ -4362,6 +4421,8 @@ impl SessionManager {
         logged_in_at_ms: now_ms(),
         avatar_url: auth.avatar_url.clone().unwrap_or_default(),
         exempt: auth.exempt.unwrap_or(false),
+        email: auth.email.clone().unwrap_or_default(),
+        nickname: auth.nickname.clone().unwrap_or_default(),
       };
       locked.store.settings.webdav = next.clone();
       if let Err(err) = locked.persist_metadata() {
@@ -4527,6 +4588,7 @@ impl SessionManager {
     Err("请先登录智能组织引擎账号".to_string())
   }
 
+  #[allow(clippy::too_many_arguments)]
   pub async fn account_auth(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -4536,8 +4598,117 @@ impl SessionManager {
     invite_code: Option<String>,
     is_register: bool,
     privacy_consent_version: Option<String>,
+    email: Option<String>,
+    nickname: Option<String>,
+    email_code: Option<String>,
     totp_code: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
+    let (resolved_url, local_dev_id) = self
+      .resolve_account_server_and_device(app, server_url)
+      .await?;
+    let (clean_url, auth) = crate::self_hosted_sync::auth_register_or_login(
+      app,
+      &resolved_url,
+      &username,
+      &password,
+      invite_code.as_deref(),
+      Some(&local_dev_id),
+      is_register,
+      privacy_consent_version.as_deref(),
+      email.as_deref(),
+      nickname.as_deref(),
+      email_code.as_deref(),
+      totp_code.as_deref(),
+    )
+    .await?;
+    self.finish_account_auth(app, clean_url, auth, is_register).await
+  }
+
+  pub async fn account_login_email_code(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    server_url: Option<String>,
+    email: String,
+    code: String,
+  ) -> Result<ManagerSnapshot, String> {
+    let (resolved_url, local_dev_id) = self
+      .resolve_account_server_and_device(app, server_url)
+      .await?;
+    let (clean_url, auth) = crate::self_hosted_sync::login_email_code(
+      app,
+      &resolved_url,
+      &email,
+      &code,
+      Some(&local_dev_id),
+    )
+    .await?;
+    self
+      .finish_account_auth(app, clean_url, auth, false)
+      .await
+  }
+
+  /// Send an email verification code (register/login/bind). For bind,
+  /// the session token is attached only when the target server matches
+  /// the logged-in account origin (same guard as payment calls).
+  pub async fn account_send_email_code(
+    &self,
+    app: &AppHandle,
+    server_url: Option<String>,
+    email: String,
+    purpose: String,
+  ) -> Result<crate::self_hosted_sync::EmailCodeResult, String> {
+    let (url, token) = self.resolve_pay_credentials(server_url).await?;
+    let is_bind = purpose.trim().eq_ignore_ascii_case("bind");
+    if is_bind && token.trim().is_empty() {
+      return Err("请先登录智能组织引擎账号".to_string());
+    }
+    crate::self_hosted_sync::send_email_code(
+      app,
+      &url,
+      &email,
+      &purpose,
+      if is_bind { Some(token.as_str()) } else { None },
+    )
+    .await
+  }
+
+  /// Bind an email to the logged-in account (legacy accounts without a
+  /// bound email). Never blocks other functionality on failure.
+  pub async fn account_bind_email(
+    &self,
+    app: &AppHandle,
+    email: String,
+    code: String,
+  ) -> Result<ManagerSnapshot, String> {
+    let (url, token, _dev_id) = self.resolve_logged_account_credentials().await?;
+    let profile = crate::self_hosted_sync::bind_email(app, &url, &token, &email, &code).await?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if let Some(bound) = profile.email.clone() {
+        locked.store.cloud_account.email = bound;
+      }
+      if let Some(nickname) = profile.nickname.clone() {
+        locked.store.cloud_account.nickname = nickname;
+      }
+      if !profile.username.trim().is_empty() {
+        locked.store.cloud_account.username = profile.username.clone();
+      }
+      if !profile.user_id.trim().is_empty() {
+        locked.store.cloud_account.user_id = profile.user_id.clone();
+      }
+      locked.persist_metadata()?;
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+
+  async fn resolve_account_server_and_device(
+    &self,
+    app: &AppHandle,
+    server_url: Option<String>,
+  ) -> Result<(String, String), String> {
     let (resolved_url, initial_dev_id) = {
       let mut locked = self.inner.lock().await;
       let prev = locked.store.settings.webdav.sync_device_id.clone();
@@ -4571,23 +4742,7 @@ impl SessionManager {
       locked.store.settings.webdav.sync_device_id = local_dev_id.clone();
       locked.persist_or_notify(MessageWrites::Unchanged);
     }
-
-    let (clean_url, auth) = crate::self_hosted_sync::auth_register_or_login(
-      app,
-      &resolved_url,
-      &username,
-      &password,
-      invite_code.as_deref(),
-      Some(&local_dev_id),
-      is_register,
-      privacy_consent_version.as_deref(),
-      totp_code.as_deref(),
-    )
-    .await?;
-
-    self
-      .finish_account_auth(app, clean_url, auth, is_register)
-      .await
+    Ok((resolved_url, local_dev_id))
   }
 
   pub async fn account_oauth_providers(
@@ -4696,6 +4851,8 @@ impl SessionManager {
           logged_in_at_ms: now_ms(),
           avatar_url: auth.avatar_url.clone().unwrap_or_default(),
           exempt: auth.exempt.unwrap_or(false),
+          email: auth.email.clone().unwrap_or_default(),
+          nickname: auth.nickname.clone().unwrap_or_default(),
         };
         locked.persist_metadata()?;
         Self::snapshot_from_locked(&locked)
@@ -4729,6 +4886,8 @@ impl SessionManager {
         logged_in_at_ms: now_ms(),
         avatar_url: auth.avatar_url.clone().unwrap_or_default(),
         exempt: auth.exempt.unwrap_or(false),
+        email: auth.email.clone().unwrap_or_default(),
+        nickname: auth.nickname.clone().unwrap_or_default(),
       };
 
       let (can_link_webdav, identity_changed) = {
@@ -4906,6 +5065,12 @@ impl SessionManager {
       }
       locked.store.cloud_account.avatar_url =
         resp.avatar_url.clone().unwrap_or_default();
+      if let Some(email) = resp.email.clone() {
+        locked.store.cloud_account.email = email;
+      }
+      if let Some(nickname) = resp.nickname.clone() {
+        locked.store.cloud_account.nickname = nickname;
+      }
       let _ = locked.persist_metadata();
       Self::snapshot_from_locked(&locked)
     };
@@ -4974,6 +5139,12 @@ impl SessionManager {
             // device; mirror it instead of keeping a stale cache.
             locked.store.cloud_account.avatar_url =
               profile.avatar_url.clone().unwrap_or_default();
+            if let Some(email) = profile.email.clone() {
+              locked.store.cloud_account.email = email;
+            }
+            if let Some(nickname) = profile.nickname.clone() {
+              locked.store.cloud_account.nickname = nickname;
+            }
             let _ = locked.persist_metadata();
             Self::snapshot_from_locked(&locked)
           };

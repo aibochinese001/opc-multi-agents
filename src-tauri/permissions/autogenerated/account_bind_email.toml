@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-account-bind-email"
+description = "Enables the account_bind_email command without any pre-configured scope."
+commands.allow = ["account_bind_email"]
+
+[[permission]]
+identifier = "deny-account-bind-email"
+description = "Denies the account_bind_email command without any pre-configured scope."
+commands.deny = ["account_bind_email"]

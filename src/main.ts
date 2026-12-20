@@ -96,6 +96,7 @@ import type {
   CloudSyncPushResult,
   CloudSyncTestResult,
   CloudAccountDevicesResponse,
+  EmailCodeResult,
   PayConfigInfo,
   LanSyncShareInfo,
   ManagerDeltaPayload,
@@ -514,6 +515,12 @@ type ModalMode =
       webdavAutoIncludeProxy: boolean;
       webdavAutoIncludeFullConfig: boolean;
       selfHostedAuthMode: "login" | "register";
+      selfHostedLoginMethod?: "password" | "emailCode";
+      selfHostedNicknameDraft?: string;
+      selfHostedEmailDraft?: string;
+      selfHostedEmailCodeDraft?: string;
+      selfHostedEmailCodeBusy?: boolean;
+      selfHostedEmailCodeCooldownUntilMs?: number;
       selfHostedPassDraft: string;
       selfHostedInviteDraft: string;
       selfHostedRealtimeEnabled: boolean;
@@ -576,6 +583,18 @@ type ModalMode =
   | {
       kind: "account";
       authTab: "login" | "register";
+      loginMethod: "password" | "emailCode";
+      nickname: string;
+      email: string;
+      emailCode: string;
+      emailCodeBusy?: boolean;
+      emailCodeCooldownUntilMs?: number;
+      bindEmail: string;
+      bindCode: string;
+      bindBusy?: boolean;
+      bindCodeBusy?: boolean;
+      bindCodeCooldownUntilMs?: number;
+      bindDismissed?: boolean;
       username: string;
       password: string;
       confirmPassword: string;
@@ -2632,6 +2651,88 @@ function renderPrivacyConsentHtml(
     </label>
   `;
 }
+// ---- Email verification code helpers ----
+function isValidEmailAddress(raw: string): boolean {
+  const email = raw.trim();
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function emailCodeCooldownRemainingSecs(cooldownUntilMs?: number): number {
+  if (!cooldownUntilMs) return 0;
+  return Math.max(0, Math.ceil((cooldownUntilMs - Date.now()) / 1000));
+}
+
+function renderEmailCodeButtonHtml(
+  buttonId: string,
+  cooldownUntilMs: number | undefined,
+  sending: boolean,
+  disabled: boolean
+): string {
+  const remaining = emailCodeCooldownRemainingSecs(cooldownUntilMs);
+  const label = sending
+    ? tHtml("发送中...")
+    : remaining > 0
+      ? tHtml("{0}秒后重发", remaining)
+      : tHtml("获取验证码");
+  return `<button id="${buttonId}" class="btn email-code-btn" data-email-code-cooldown-until="${cooldownUntilMs || 0}" type="button" ${disabled || sending || remaining > 0 ? "disabled" : ""}>${label}</button>`;
+}
+
+let emailCodeCountdownTimer: number | null = null;
+// Tick updates only the countdown buttons in place; a full render every
+// second would steal input focus while the user types the code.
+function ensureEmailCodeCountdownTimer(): void {
+  if (emailCodeCountdownTimer !== null) return;
+  emailCodeCountdownTimer = window.setInterval(() => {
+    const buttons = document.querySelectorAll<HTMLButtonElement>(
+      "[data-email-code-cooldown-until]"
+    );
+    let anyFuture = false;
+    buttons.forEach((btn) => {
+      const until = Number(btn.dataset.emailCodeCooldownUntil || 0);
+      const remaining = emailCodeCooldownRemainingSecs(until);
+      if (remaining > 0) {
+        anyFuture = true;
+        btn.disabled = true;
+        btn.textContent = t("{0}秒后重发", remaining);
+      } else if (until > 0 && btn.textContent !== t("获取验证码")) {
+        btn.disabled = false;
+        btn.textContent = t("获取验证码");
+      }
+    });
+    if (!anyFuture && emailCodeCountdownTimer !== null) {
+      window.clearInterval(emailCodeCountdownTimer);
+      emailCodeCountdownTimer = null;
+    }
+  }, 500);
+}
+
+// Legacy accounts without a bound email get a bind guide after login;
+// "稍后" snoozes the banner for 7 days (binding stays available in the
+// account panel) and never blocks other functionality.
+const BIND_EMAIL_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000;
+function bindEmailSnoozeKey(serverUrl: string, username: string): string {
+  return `maam_bind_email_snoozed:${serverUrl.trim().toLowerCase()}:${username.trim().toLowerCase()}`;
+}
+function isBindEmailSnoozed(serverUrl: string, username: string): boolean {
+  try {
+    const raw = localStorage.getItem(bindEmailSnoozeKey(serverUrl, username));
+    const ts = raw ? Number(raw) : 0;
+    return ts > 0 && Date.now() - ts < BIND_EMAIL_SNOOZE_MS;
+  } catch {
+    return false;
+  }
+}
+function snoozeBindEmail(serverUrl: string, username: string): void {
+  try {
+    localStorage.setItem(bindEmailSnoozeKey(serverUrl, username), String(Date.now()));
+  } catch {
+  }
+}
+
+function cloudAccountDisplayName(acct?: { username?: string; nickname?: string } | null): string {
+  return acct?.nickname?.trim() || acct?.username?.trim() || "";
+}
+
 // Session draft of the server-address field: once the user edits or clears
 // it, reopening the account modal in this session must not refill it.
 let accountServerUrlSessionDraft: string | null = null;
@@ -4907,13 +5008,13 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
         ${(() => {
           const acct = state.cloudAccount;
           const loggedIn = Boolean(acct?.loggedIn);
-          const acctName = acct?.username?.trim() || "";
+          const acctName = cloudAccountDisplayName(acct);
           const initial = acctName ? acctName[0].toUpperCase() : "U";
           const isPro = isEffectiveAccountPro(state);
           if (!loggedIn) {
             return `<button id="open-account-btn" class="glass-account-pill" title="${tHtml("登录或注册智能组织引擎账号")}" type="button"><span class="glass-account-icon">${ICON_ME}</span><span>${tHtml("登录")}</span></button>`;
           }
-          return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("管理智能组织引擎账号：{0}", acctName)}" type="button"><span class="glass-account-avatar">${acct?.avatarUrl ? `<img src="${escapeHtml(acct.avatarUrl)}" alt="" />` : escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
+          return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("管理智能组织引擎账号：{0}", acct?.username?.trim() || acctName)}" type="button"><span class="glass-account-avatar">${acct?.avatarUrl ? `<img src="${escapeHtml(acct.avatarUrl)}" alt="" />` : escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
         })()}
         <button id="sync-btn" class="glass-icon-pill ${syncInd?.dotClass === "online" ? "active" : ""}" title="${escapeHtml(syncInd ? syncInd.tooltip : t("多端加密同步"))}" type="button">${ICON_SYNC}</button>
         
@@ -8221,7 +8322,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="self-hosted-status-card">
               <div class="self-hosted-status-head">
                 <div>
-                  <div class="self-hosted-account-label">${tHtml("官方账号：{0}", escapeHtml(officialAcct.username))}</div>
+                  <div class="self-hosted-account-label">${tHtml("官方账号：{0}", escapeHtml(cloudAccountDisplayName(officialAcct) || officialAcct.username))}${officialAcct.nickname?.trim() && officialAcct.nickname.trim() !== officialAcct.username ? ` <span class="self-hosted-account-username">(${escapeHtml(officialAcct.username)})</span>` : ""}</div>
                   <div class="self-hosted-server-url">${tHtml("官方端到端加密实时同步 · 本地加密上传，服务端仅存密文")}</div>
                 </div>
                 <span class="self-hosted-badge ${badgeClass}">${escapeHtml(badgeLabel)}${syncActive ? ` · seq #${seqVal}` : ""}</span>
@@ -8369,10 +8470,36 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 <button class="cloud-provider-tab ${modal.selfHostedAuthMode === "login" ? "active" : ""}" data-sh-auth-mode="login" type="button" ${busyAny ? "disabled" : ""}>${tHtml("登录已有账号")}</button>
                 <button class="cloud-provider-tab ${modal.selfHostedAuthMode === "register" ? "active" : ""}" data-sh-auth-mode="register" type="button" ${busyAny ? "disabled" : ""}>${tHtml("注册新账号")}</button>
               </div>
-              <div class="sync-inline-row">
+              ${
+                modal.selfHostedAuthMode === "login"
+                  ? `<div class="self-hosted-mode-tabs">
+                <button class="cloud-provider-tab ${modal.selfHostedLoginMethod !== "emailCode" ? "active" : ""}" data-sh-login-method="password" type="button" ${busyAny ? "disabled" : ""}>${tHtml("密码登录")}</button>
+                <button class="cloud-provider-tab ${modal.selfHostedLoginMethod === "emailCode" ? "active" : ""}" data-sh-login-method="emailCode" type="button" ${busyAny ? "disabled" : ""}>${tHtml("邮箱验证码登录")}</button>
+              </div>`
+                  : ""
+              }
+              ${
+                modal.selfHostedAuthMode === "login" && modal.selfHostedLoginMethod === "emailCode"
+                  ? ""
+                  : `<div class="sync-inline-row">
                 <input id="sync-webdav-user" class="modal-input" maxlength="64" placeholder="${tHtml("同步用户名（3~64 位）")}" value="${escapeHtml(modal.webdavUserDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
                 <input id="sync-sh-pass" class="modal-input" type="password" maxlength="256" placeholder="${tHtml("账号登录密码（至少 6 位）")}" value="${escapeHtml(modal.selfHostedPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
-              </div>
+              </div>`
+              }
+              ${
+                modal.selfHostedAuthMode === "register"
+                  ? `<input id="sync-sh-nickname" class="modal-input" maxlength="64" placeholder="${tHtml("昵称")}" value="${escapeHtml(modal.selfHostedNicknameDraft || "")}" autocomplete="off" ${busyAny ? "disabled" : ""} />`
+                  : ""
+              }
+              ${
+                modal.selfHostedAuthMode === "register" || modal.selfHostedLoginMethod === "emailCode"
+                  ? `<input id="sync-sh-email" class="modal-input" type="email" maxlength="254" placeholder="${tHtml("邮箱地址")}" value="${escapeHtml(modal.selfHostedEmailDraft || "")}" autocomplete="email" autocapitalize="none" spellcheck="false" ${busyAny ? "disabled" : ""} />
+              <span class="email-code-row">
+                <input id="sync-sh-email-code" class="modal-input" maxlength="10" placeholder="${tHtml("邮箱验证码")}" value="${escapeHtml(modal.selfHostedEmailCodeDraft || "")}" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" ${busyAny ? "disabled" : ""} />
+                ${renderEmailCodeButtonHtml("sync-sh-send-email-code-btn", modal.selfHostedEmailCodeCooldownUntilMs, Boolean(modal.selfHostedEmailCodeBusy), busyAny)}
+              </span>`
+                  : ""
+              }
               ${
                 modal.selfHostedAuthMode === "register"
                   ? `<input id="sync-sh-invite" class="modal-input" maxlength="128" placeholder="${tHtml("注册邀请码（若服务端未设置 INVITE_CODE 可留空）")}" value="${escapeHtml(modal.selfHostedInviteDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />`
@@ -9596,7 +9723,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const aModal = modal;
     const acct = state.cloudAccount;
     const loggedIn = Boolean(acct?.loggedIn);
-    const anyBusy = aModal.busy || aModal.proBusy || aModal.devicesBusy || Boolean(aModal.revokingDeviceId) || Boolean(aModal.deleteBusy) || Boolean(aModal.totpBusy);
+    const anyBusy = aModal.busy || aModal.proBusy || aModal.devicesBusy || Boolean(aModal.revokingDeviceId) || Boolean(aModal.deleteBusy) || Boolean(aModal.totpBusy) || Boolean(aModal.bindBusy);
     const webdavAcct = state.settings.webdav;
     const canDeleteAccount =
       loggedIn ||
@@ -9810,6 +9937,19 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
 
     if (!loggedIn) {
       const isReg = aModal.authTab === "register";
+      const emailLogin = !isReg && aModal.loginMethod === "emailCode";
+      const emailCodeRowHtml = `
+              <label class="modal-field">
+                <span>${tHtml("邮箱")}</span>
+                <input id="account-email-input" class="modal-input" type="email" maxlength="254" autocomplete="email" autocapitalize="none" placeholder="${tHtml("请输入邮箱地址")}" value="${escapeHtml(aModal.email)}" ${anyBusy ? "disabled" : ""} />
+              </label>
+              <label class="modal-field">
+                <span>${tHtml("邮箱验证码")}</span>
+                <span class="email-code-row">
+                  <input id="account-email-code-input" class="modal-input" maxlength="10" autocomplete="one-time-code" autocapitalize="none" placeholder="${tHtml("请输入邮箱收到的验证码")}" value="${escapeHtml(aModal.emailCode)}" ${anyBusy ? "disabled" : ""} />
+                  ${renderEmailCodeButtonHtml("account-send-email-code-btn", aModal.emailCodeCooldownUntilMs, Boolean(aModal.emailCodeBusy), anyBusy)}
+                </span>
+              </label>`;
       return `
         <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
           <div class="modal-card account-modal-card">
@@ -9824,11 +9964,32 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <button class="account-auth-tab ${aModal.authTab === "login" ? "active" : ""}" data-account-auth-tab="login" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("账号登录")}</button>
               <button class="account-auth-tab ${aModal.authTab === "register" ? "active" : ""}" data-account-auth-tab="register" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("注册新账号")}</button>
             </div>
+            ${
+              isReg
+                ? ""
+                : `<div class="account-auth-tabs account-login-method-tabs" role="tablist">
+              <button class="account-auth-tab ${aModal.loginMethod === "password" ? "active" : ""}" data-account-login-method="password" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("密码登录")}</button>
+              <button class="account-auth-tab ${aModal.loginMethod === "emailCode" ? "active" : ""}" data-account-login-method="emailCode" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("邮箱验证码登录")}</button>
+            </div>`
+            }
             <div class="account-form-grid">
+              ${
+                emailLogin
+                  ? emailCodeRowHtml
+                  : `
               <label class="modal-field">
                 <span>${tHtml("用户名")}</span>
                 <input id="account-username-input" class="modal-input" maxlength="64" autocomplete="username" autocapitalize="none" placeholder="${tHtml("3~64 位字母、数字或 . _ - @")}" value="${escapeHtml(aModal.username)}" ${anyBusy ? "disabled" : ""} />
               </label>
+              ${
+                isReg
+                  ? `<label class="modal-field">
+                <span>${tHtml("昵称")}</span>
+                <input id="account-nickname-input" class="modal-input" maxlength="64" autocomplete="nickname" placeholder="${tHtml("请输入昵称")}" value="${escapeHtml(aModal.nickname)}" ${anyBusy ? "disabled" : ""} />
+              </label>
+              ${emailCodeRowHtml}`
+                  : ""
+              }
               <label class="modal-field">
                 <span>${tHtml("密码")}</span>
                 <input id="account-password-input" class="modal-input" type="password" maxlength="256" autocomplete="${isReg ? "new-password" : "current-password"}" placeholder="${tHtml("至少 6 位字符")}" value="${escapeHtml(aModal.password)}" ${anyBusy ? "disabled" : ""} />
@@ -9846,18 +10007,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 </label>
               `
                   : ""
+              }`
               }
-              
-              ${
-                true
-                  ? `
-                <label class="modal-field">
-                  <span>${tHtml("服务器地址")}</span>
-                  <input id="account-server-url-input" class="modal-input" maxlength="260" autocomplete="url" autocapitalize="none" placeholder="${tHtml("https://sync.example.com 或 http://127.0.0.1:8787")}" value="${escapeHtml(aModal.serverUrl)}" ${anyBusy ? "disabled" : ""} />
-                </label>
-              `
-                  : ""
-              }
+              <label class="modal-field">
+                <span>${tHtml("服务器地址")}</span>
+                <input id="account-server-url-input" class="modal-input" maxlength="260" autocomplete="url" autocapitalize="none" placeholder="${tHtml("https://sync.example.com 或 http://127.0.0.1:8787")}" value="${escapeHtml(aModal.serverUrl)}" ${anyBusy ? "disabled" : ""} />
+              </label>
             </div>
             ${
               !isReg && aModal.totpLoginRequired
@@ -9909,7 +10064,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     }
 
     const uname = acct?.username || "";
-    const initial = uname ? uname[0].toUpperCase() : "U";
+    const nickname = acct?.nickname?.trim() || "";
+    const boundEmail = acct?.email?.trim() || "";
+    const displayName = nickname || uname;
+    const initial = displayName ? displayName[0].toUpperCase() : "U";
+    const showBindGuide =
+      !boundEmail &&
+      !aModal.bindDismissed &&
+      !isBindEmailSnoozed(acct?.serverUrl || aModal.serverUrl, uname);
     const isPro = isEffectiveAccountPro(state);
     const showProUi = shouldShowProAccountUi(state);
     const expMs = acct?.planExpiresAtMs || proLicenseStatus?.expiresAtMs || 0;
@@ -9926,7 +10088,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="account-banner-avatar">${acct?.avatarUrl ? `<img src="${escapeHtml(acct.avatarUrl)}" alt="" />` : escapeHtml(initial)}</div>
             <div class="account-banner-main">
               <div class="account-banner-title-row">
-                <span class="account-banner-name">${escapeHtml(uname)}</span>
+                <span class="account-banner-name">${escapeHtml(displayName)}</span>
                 ${
                   showProUi
                     ? `<span class="account-pro-badge ${isPro ? "is-pro" : "is-free"}">${isPro ? tHtml("Pro 会员") : tHtml("免费版")}</span>`
@@ -9947,7 +10109,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 })()}
               </div>
               <div class="account-banner-sub">
-                ${escapeHtml(acct?.isOfficial ? t("官方服务") : acct?.serverUrl || "")}
+                ${escapeHtml(
+                  [
+                    nickname && nickname !== uname ? t("用户名：{0}", uname) : "",
+                    boundEmail ? t("邮箱：{0}", boundEmail) : "",
+                    acct?.isOfficial ? t("官方服务") : acct?.serverUrl || "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+                )}
                 ${showProUi && expLabel ? ` · ${tHtml("到期：{0}", expLabel)}` : ""}
               </div>
             </div>
@@ -9984,6 +10154,46 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           `
               : ""
           }
+
+          ${
+            showBindGuide
+              ? `<div class="update-hint-box account-bind-guide">
+              <span>${tHtml("你的账号尚未绑定邮箱。绑定后可使用邮箱验证码登录，也便于找回账号。")}</span>
+              <span class="account-bind-guide-actions">
+                <button id="account-bind-guide-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("立即绑定")}</button>
+                <button id="account-bind-later-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("稍后绑定")}</button>
+              </span>
+            </div>`
+              : ""
+          }
+
+          <div class="account-panel-section">
+            <div class="account-section-head">
+              <span class="account-section-title">${tHtml("邮箱绑定")}</span>
+              <span class="account-section-meta">${boundEmail ? tHtml("已绑定") : tHtml("未绑定")}</span>
+            </div>
+            ${
+              boundEmail
+                ? `<div class="account-section-sub">${tHtml("已绑定邮箱：{0}，可使用邮箱验证码登录。", boundEmail)}</div>`
+                : `<div class="account-section-sub">${tHtml("绑定邮箱后可使用邮箱验证码登录；不绑定不影响当前使用。")}</div>
+            <div class="account-form-grid">
+              <label class="modal-field">
+                <span>${tHtml("邮箱")}</span>
+                <input id="account-bind-email-input" class="modal-input" type="email" maxlength="254" autocomplete="email" autocapitalize="none" placeholder="${tHtml("请输入要绑定的邮箱地址")}" value="${escapeHtml(aModal.bindEmail)}" ${anyBusy ? "disabled" : ""} />
+              </label>
+              <label class="modal-field">
+                <span>${tHtml("邮箱验证码")}</span>
+                <span class="email-code-row">
+                  <input id="account-bind-code-input" class="modal-input" maxlength="10" autocomplete="one-time-code" autocapitalize="none" placeholder="${tHtml("请输入邮箱收到的验证码")}" value="${escapeHtml(aModal.bindCode)}" ${anyBusy ? "disabled" : ""} />
+                  ${renderEmailCodeButtonHtml("account-bind-send-code-btn", aModal.bindCodeCooldownUntilMs, Boolean(aModal.bindCodeBusy), anyBusy)}
+                </span>
+              </label>
+            </div>
+            <div class="sync-ops-row">
+              <button id="account-bind-submit-btn" class="btn primary" type="button" ${anyBusy ? "disabled" : ""}>${aModal.bindBusy ? tHtml("绑定中...") : tHtml("绑定邮箱")}</button>
+            </div>`
+            }
+          </div>
 
           <div class="account-panel-section">
             <div class="account-section-head">
@@ -10962,7 +11172,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
         ${(() => {
           const acct = state.cloudAccount;
           const loggedIn = Boolean(acct?.loggedIn);
-          const acctName = acct?.username?.trim() || "";
+          const acctName = cloudAccountDisplayName(acct);
           const initial = acctName ? acctName[0].toUpperCase() : "D";
           const isPro = isEffectiveAccountPro(state);
           const showProUi = shouldShowProAccountUi(state);
@@ -15049,6 +15259,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const nextModal: Extract<ModalMode, { kind: "account" }> = {
       kind: "account",
       authTab: "login",
+      loginMethod: "password",
+      nickname: "",
+      email: acct?.email || "",
+      emailCode: "",
+      bindEmail: "",
+      bindCode: "",
       username: opts?.username || acct?.username || "",
       password: "",
       confirmPassword: "",
@@ -15221,6 +15437,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       webdavAutoIncludeProxy: false,
       webdavAutoIncludeFullConfig: savedIncludeFullConfig,
       selfHostedAuthMode: "login",
+      selfHostedLoginMethod: "password",
+      selfHostedNicknameDraft: "",
+      selfHostedEmailDraft: "",
+      selfHostedEmailCodeDraft: "",
       selfHostedPassDraft: "",
       selfHostedInviteDraft: "",
       selfHostedRealtimeEnabled: state.settings.webdav?.syncRealtimeEnabled ?? true,
@@ -18120,36 +18340,112 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       }
     };
 
+    const sendAccountEmailCode = async (
+      purpose: "register" | "login" | "bind"
+    ) => {
+      const cur = modal;
+      if (cur.kind !== "account") return;
+      const isBind = purpose === "bind";
+      if (isBind ? cur.bindCodeBusy || cur.bindBusy : cur.emailCodeBusy || cur.busy) return;
+      if (!isBind && emailCodeCooldownRemainingSecs(cur.emailCodeCooldownUntilMs) > 0) return;
+      if (isBind && emailCodeCooldownRemainingSecs(cur.bindCodeCooldownUntilMs) > 0) return;
+      const email = (isBind ? cur.bindEmail : cur.email).trim();
+      if (!isValidEmailAddress(email)) {
+        cur.error = t("请输入正确的邮箱地址");
+        render();
+        return;
+      }
+      if (isBind) cur.bindCodeBusy = true;
+      else cur.emailCodeBusy = true;
+      cur.error = undefined;
+      cur.hint = undefined;
+      render();
+      try {
+        const res = await invoke<EmailCodeResult>("account_send_email_code", {
+          serverUrl: isBind ? null : cur.serverUrl.trim() || null,
+          email,
+          purpose,
+        });
+        if (modal === cur) {
+          const cooldownSecs =
+            res?.cooldownSeconds && res.cooldownSeconds > 0 ? res.cooldownSeconds : 60;
+          const until = Date.now() + cooldownSecs * 1000;
+          if (isBind) cur.bindCodeCooldownUntilMs = until;
+          else cur.emailCodeCooldownUntilMs = until;
+          cur.hint = t("验证码已发送到 {0}，请查收邮箱", email);
+          ensureEmailCodeCountdownTimer();
+        }
+      } catch (err) {
+        if (modal === cur) cur.error = commerceErrorText(err);
+      } finally {
+        if (modal === cur) {
+          if (isBind) cur.bindCodeBusy = false;
+          else cur.emailCodeBusy = false;
+          render();
+        }
+      }
+    };
+
     const submitAccountAuth = async () => {
       const cur = modal;
       if (cur.kind !== "account" || cur.busy) return;
       const username = cur.username.trim();
       const password = cur.password;
       const isReg = cur.authTab === "register";
-      if (!username) {
-        cur.error = t("请输入用户名");
-        render();
-        return;
+      const emailLogin = !isReg && cur.loginMethod === "emailCode";
+      const email = cur.email.trim();
+      const emailCode = cur.emailCode.trim();
+      if (emailLogin) {
+        if (!isValidEmailAddress(email)) {
+          cur.error = t("请输入正确的邮箱地址");
+          render();
+          return;
+        }
+        if (!emailCode) {
+          cur.error = t("请输入邮箱验证码");
+          render();
+          return;
+        }
+      } else {
+        if (!username) {
+          cur.error = t("请输入用户名");
+          render();
+          return;
+        }
+        if (!password) {
+          cur.error = t("请输入密码");
+          render();
+          return;
+        }
       }
-      if (!password) {
-        cur.error = t("请输入密码");
-        render();
-        return;
+      if (isReg) {
+        if (!cur.nickname.trim()) {
+          cur.error = t("请输入昵称");
+          render();
+          return;
+        }
+        if (!isValidEmailAddress(email)) {
+          cur.error = t("请输入正确的邮箱地址");
+          render();
+          return;
+        }
+        if (!emailCode) {
+          cur.error = t("请输入邮箱验证码");
+          render();
+          return;
+        }
+        if (password !== cur.confirmPassword) {
+          cur.error = t("两次输入的密码不一致");
+          render();
+          return;
+        }
+        if (!cur.privacyConsent) {
+          cur.error = t("请先阅读并同意《隐私政策》和《用户协议》");
+          render();
+          return;
+        }
       }
-      if (isReg && password !== cur.confirmPassword) {
-        cur.error = t("两次输入的密码不一致");
-        render();
-        return;
-      }
-      if (isReg && !cur.privacyConsent) {
-        cur.error = t("请先阅读并同意《隐私政策》和《用户协议》");
-        render();
-        return;
-      }
-      const targetUrl =
-        true
-          ? cur.serverUrl.trim() || null
-          : snapshot?.officialServerUrl?.trim() || null;
+      const targetUrl = cur.serverUrl.trim() || null;
 
       const opSeq = ++accountAuthOpSeq;
       cur.busy = true;
@@ -18157,16 +18453,23 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       cur.hint = undefined;
       render();
       try {
-        snapshot = await invoke<ManagerSnapshot>("account_auth", {
-          serverUrl: targetUrl,
-          username,
-          password,
-          inviteCode: isReg && cur.inviteCode.trim() ? cur.inviteCode.trim() : null,
-          isRegister: isReg,
-          privacyConsentVersion: isReg ? PRIVACY_CONSENT_VERSION : null,
-          totpCode:
-            !isReg && cur.totpLoginCode?.trim() ? cur.totpLoginCode.trim() : null,
-        });
+        snapshot = emailLogin
+          ? await invoke<ManagerSnapshot>("account_login_email_code", {
+              serverUrl: targetUrl,
+              email,
+              code: emailCode,
+            })
+          : await invoke<ManagerSnapshot>("account_auth", {
+              serverUrl: targetUrl,
+              username,
+              password,
+              inviteCode: isReg && cur.inviteCode.trim() ? cur.inviteCode.trim() : null,
+              isRegister: isReg,
+              privacyConsentVersion: isReg ? PRIVACY_CONSENT_VERSION : null,
+              email: isReg ? email : null,
+              nickname: isReg ? cur.nickname.trim() : null,
+              emailCode: isReg ? emailCode : null,
+            });
         if (opSeq !== accountAuthOpSeq) return;
         syncViewModeFromSnapshot(snapshot);
         await syncProLicenseStatus(true);
@@ -18177,6 +18480,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           cur.inviteCode = "";
           cur.totpLoginRequired = false;
           cur.totpLoginCode = "";
+          cur.emailCode = "";
           cur.busy = false;
           void probeTotpStatus().then((st) => {
             if (modal !== cur) return;
@@ -18192,6 +18496,12 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           }
           cur.hint = isReg ? t("注册并登录成功") : t("登录成功");
           await refreshAccountDevicesInModal(cur);
+          // Legacy account without a bound email: guide binding in the
+          // account panel below; dismissible, never locks the user out.
+          if (modal === cur && snapshot?.cloudAccount?.loggedIn && !snapshot.cloudAccount.email?.trim()) {
+            cur.bindDismissed = false;
+            render();
+          }
         }
       } catch (err) {
         if (modal === cur) {
@@ -18222,6 +18532,43 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       }
     };
 
+    const submitBindEmail = async () => {
+      const cur = modal;
+      if (cur.kind !== "account" || cur.bindBusy) return;
+      const email = cur.bindEmail.trim();
+      const code = cur.bindCode.trim();
+      if (!isValidEmailAddress(email)) {
+        cur.error = t("请输入正确的邮箱地址");
+        render();
+        return;
+      }
+      if (!code) {
+        cur.error = t("请输入邮箱验证码");
+        render();
+        return;
+      }
+      cur.bindBusy = true;
+      cur.error = undefined;
+      cur.hint = undefined;
+      render();
+      try {
+        snapshot = await invoke<ManagerSnapshot>("account_bind_email", { email, code });
+        syncViewModeFromSnapshot(snapshot);
+        if (modal === cur) {
+          cur.bindCode = "";
+          cur.bindEmail = "";
+          cur.hint = t("邮箱绑定成功");
+        }
+      } catch (err) {
+        if (modal === cur) cur.error = commerceErrorText(err);
+      } finally {
+        if (modal === cur) {
+          cur.bindBusy = false;
+          render();
+        }
+      }
+    };
+
     document.querySelectorAll<HTMLButtonElement>("[data-account-auth-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (modal.kind !== "account" || modal.busy) return;
@@ -18235,6 +18582,44 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       });
     });
 
+
+    document.querySelectorAll<HTMLButtonElement>("[data-account-login-method]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (modal.kind !== "account" || modal.busy) return;
+        modal.loginMethod = btn.dataset.accountLoginMethod === "emailCode" ? "emailCode" : "password";
+        modal.error = undefined;
+        modal.hint = undefined;
+        render();
+      });
+    });
+
+    document.querySelector("#account-send-email-code-btn")?.addEventListener("click", () => {
+      if (modal.kind !== "account") return;
+      void sendAccountEmailCode(
+        modal.authTab === "register" ? "register" : "login"
+      );
+    });
+
+    document.querySelector("#account-bind-send-code-btn")?.addEventListener("click", () => {
+      void sendAccountEmailCode("bind");
+    });
+
+    document.querySelector("#account-bind-submit-btn")?.addEventListener("click", () => {
+      void submitBindEmail();
+    });
+
+    document.querySelector("#account-bind-guide-btn")?.addEventListener("click", () => {
+      document.querySelector<HTMLInputElement>("#account-bind-email-input")?.focus();
+    });
+
+    document.querySelector("#account-bind-later-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "account") return;
+      const acct = snapshot?.cloudAccount;
+      snoozeBindEmail(acct?.serverUrl || cur.serverUrl, acct?.username || cur.username);
+      cur.bindDismissed = true;
+      render();
+    });
 
     document.querySelector<HTMLInputElement>("#account-username-input")?.addEventListener("input", (ev) => {
       if (modal.kind === "account") {
@@ -18267,6 +18652,36 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         modal.error = undefined;
       }
     });
+    document.querySelector<HTMLInputElement>("#account-nickname-input")?.addEventListener("input", (ev) => {
+      if (modal.kind === "account") {
+        modal.nickname = (ev.currentTarget as HTMLInputElement).value;
+        modal.error = undefined;
+      }
+    });
+    document.querySelector<HTMLInputElement>("#account-email-input")?.addEventListener("input", (ev) => {
+      if (modal.kind === "account") {
+        modal.email = (ev.currentTarget as HTMLInputElement).value;
+        modal.error = undefined;
+      }
+    });
+    document.querySelector<HTMLInputElement>("#account-email-code-input")?.addEventListener("input", (ev) => {
+      if (modal.kind === "account") {
+        modal.emailCode = (ev.currentTarget as HTMLInputElement).value;
+        modal.error = undefined;
+      }
+    });
+    document.querySelector<HTMLInputElement>("#account-bind-email-input")?.addEventListener("input", (ev) => {
+      if (modal.kind === "account") {
+        modal.bindEmail = (ev.currentTarget as HTMLInputElement).value;
+        modal.error = undefined;
+      }
+    });
+    document.querySelector<HTMLInputElement>("#account-bind-code-input")?.addEventListener("input", (ev) => {
+      if (modal.kind === "account") {
+        modal.bindCode = (ev.currentTarget as HTMLInputElement).value;
+        modal.error = undefined;
+      }
+    });
     document.querySelector<HTMLInputElement>("#account-pro-code-input")?.addEventListener("input", (ev) => {
       if (modal.kind === "account") {
         modal.proCode = (ev.currentTarget as HTMLInputElement).value;
@@ -18281,7 +18696,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       }
     });
 
-    ["#account-username-input", "#account-password-input", "#account-password-confirm-input", "#account-invite-input", "#account-server-url-input", "#account-totp-login-input"].forEach(
+    ["#account-username-input", "#account-nickname-input", "#account-email-input", "#account-email-code-input", "#account-password-input", "#account-password-confirm-input", "#account-invite-input", "#account-server-url-input", "#account-totp-login-input"].forEach(
       (sel) => {
         document.querySelector<HTMLInputElement>(sel)?.addEventListener("keydown", (ev) => {
           if (ev.key === "Enter" && !isImeComposingKeyEvent(ev)) {
@@ -18341,6 +18756,15 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         }
       });
     });
+
+    document
+      .querySelector<HTMLInputElement>("#account-bind-code-input")
+      ?.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" && !isImeComposingKeyEvent(ev)) {
+          ev.preventDefault();
+          void submitBindEmail();
+        }
+      });
 
     document
       .querySelector<HTMLInputElement>("#account-privacy-consent-checkbox")
@@ -19322,6 +19746,76 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-sh-login-method]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "sync") return;
+      modal.selfHostedLoginMethod =
+        btn.dataset.shLoginMethod === "emailCode" ? "emailCode" : "password";
+      modal.error = undefined;
+      render();
+    });
+  });
+
+  document.querySelector<HTMLInputElement>("#sync-sh-nickname")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "sync") return;
+    modal.selfHostedNicknameDraft = (ev.currentTarget as HTMLInputElement).value;
+    modal.error = undefined;
+  });
+
+  document.querySelector<HTMLInputElement>("#sync-sh-email")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "sync") return;
+    modal.selfHostedEmailDraft = (ev.currentTarget as HTMLInputElement).value;
+    modal.error = undefined;
+  });
+
+  document.querySelector<HTMLInputElement>("#sync-sh-email-code")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "sync") return;
+    modal.selfHostedEmailCodeDraft = (ev.currentTarget as HTMLInputElement).value;
+    modal.error = undefined;
+  });
+
+  document.querySelector("#sync-sh-send-email-code-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.selfHostedEmailCodeBusy || cur.selfHostedAuthBusy) return;
+    if (emailCodeCooldownRemainingSecs(cur.selfHostedEmailCodeCooldownUntilMs) > 0) return;
+    const email = (cur.selfHostedEmailDraft || "").trim();
+    if (!isValidEmailAddress(email)) {
+      cur.error = t("请输入正确的邮箱地址");
+      render();
+      return;
+    }
+    if (!cur.webdavUrlDraft.trim()) {
+      cur.error = t("请先填写服务器地址");
+      render();
+      return;
+    }
+    cur.selfHostedEmailCodeBusy = true;
+    cur.error = undefined;
+    cur.webdavHint = undefined;
+    render();
+    try {
+      const res = await invoke<EmailCodeResult>("account_send_email_code", {
+        serverUrl: cur.webdavUrlDraft.trim(),
+        email,
+        purpose: cur.selfHostedAuthMode === "register" ? "register" : "login",
+      });
+      if (modal === cur) {
+        const cooldownSecs =
+          res?.cooldownSeconds && res.cooldownSeconds > 0 ? res.cooldownSeconds : 60;
+        cur.selfHostedEmailCodeCooldownUntilMs = Date.now() + cooldownSecs * 1000;
+        cur.webdavHint = t("验证码已发送到 {0}，请查收邮箱", email);
+        ensureEmailCodeCountdownTimer();
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = commerceErrorText(err);
+    } finally {
+      if (modal === cur) {
+        cur.selfHostedEmailCodeBusy = false;
+        render();
+      }
+    }
+  });
+
   document.querySelector<HTMLInputElement>("#sync-sh-pass")?.addEventListener("input", (ev) => {
     if (modal.kind !== "sync") return;
     modal.selfHostedPassDraft = (ev.currentTarget as HTMLInputElement).value;
@@ -19372,29 +19866,71 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       render();
       return;
     }
+    const shEmailLogin =
+      cur.selfHostedAuthMode === "login" && cur.selfHostedLoginMethod === "emailCode";
+    const shEmail = (cur.selfHostedEmailDraft || "").trim();
+    const shEmailCode = (cur.selfHostedEmailCodeDraft || "").trim();
+    if (shEmailLogin) {
+      if (!isValidEmailAddress(shEmail)) {
+        cur.error = t("请输入正确的邮箱地址");
+        render();
+        return;
+      }
+      if (!shEmailCode) {
+        cur.error = t("请输入邮箱验证码");
+        render();
+        return;
+      }
+    }
+    if (cur.selfHostedAuthMode === "register") {
+      // Self-hosted servers may run without SMTP: email + code are
+      // sent when filled (both or neither); the server enforces its
+      // own registration policy and its error is surfaced as-is.
+      if (Boolean(shEmail) !== Boolean(shEmailCode)) {
+        cur.error = t("邮箱与验证码需同时填写");
+        render();
+        return;
+      }
+      if (shEmail && !isValidEmailAddress(shEmail)) {
+        cur.error = t("请输入正确的邮箱地址");
+        render();
+        return;
+      }
+    }
     cur.selfHostedAuthBusy = true;
     cur.error = undefined;
     cur.webdavHint = undefined;
     render();
     try {
-      snapshot = await invoke<ManagerSnapshot>("self_hosted_sync_auth", {
-        url: cur.webdavUrlDraft.trim(),
-        username: cur.webdavUserDraft.trim(),
-        password: cur.selfHostedPassDraft,
-        inviteCode:
-          cur.selfHostedAuthMode === "register" && cur.selfHostedInviteDraft.trim()
-            ? cur.selfHostedInviteDraft.trim()
-            : null,
-        syncPassphrase: cur.webdavSyncPassDraft,
-        isRegister: cur.selfHostedAuthMode === "register",
-        syncRealtimeEnabled: cur.selfHostedRealtimeEnabled,
-        privacyConsentVersion:
-          cur.selfHostedAuthMode === "register" ? PRIVACY_CONSENT_VERSION : null,
-        totpCode:
-          cur.selfHostedAuthMode === "login" && cur.selfHostedTotpCode?.trim()
-            ? cur.selfHostedTotpCode.trim()
-            : null,
-      });
+      snapshot = shEmailLogin
+        ? await invoke<ManagerSnapshot>("self_hosted_sync_login_email_code", {
+            url: cur.webdavUrlDraft.trim(),
+            email: shEmail,
+            code: shEmailCode,
+            syncPassphrase: cur.webdavSyncPassDraft,
+            syncRealtimeEnabled: cur.selfHostedRealtimeEnabled,
+          })
+        : await invoke<ManagerSnapshot>("self_hosted_sync_auth", {
+            url: cur.webdavUrlDraft.trim(),
+            username: cur.webdavUserDraft.trim(),
+            password: cur.selfHostedPassDraft,
+            inviteCode:
+              cur.selfHostedAuthMode === "register" && cur.selfHostedInviteDraft.trim()
+                ? cur.selfHostedInviteDraft.trim()
+                : null,
+            syncPassphrase: cur.webdavSyncPassDraft,
+            isRegister: cur.selfHostedAuthMode === "register",
+            syncRealtimeEnabled: cur.selfHostedRealtimeEnabled,
+            privacyConsentVersion:
+              cur.selfHostedAuthMode === "register" ? PRIVACY_CONSENT_VERSION : null,
+            email: cur.selfHostedAuthMode === "register" && shEmail ? shEmail : null,
+            nickname:
+              cur.selfHostedAuthMode === "register" && (cur.selfHostedNicknameDraft || "").trim()
+                ? (cur.selfHostedNicknameDraft || "").trim()
+                : null,
+            emailCode: cur.selfHostedAuthMode === "register" && shEmailCode ? shEmailCode : null,
+            totpCode: cur.selfHostedAuthMode !== "register" && cur.selfHostedTotpCode?.trim() ? cur.selfHostedTotpCode.trim() : null,
+          });
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         syncCloudModalDrafts(cur, snapshot);
@@ -19402,6 +19938,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         cur.selfHostedInviteDraft = "";
         cur.selfHostedTotpRequired = false;
         cur.selfHostedTotpCode = "";
+        cur.selfHostedEmailCodeDraft = "";
         cur.webdavHint =
           cur.selfHostedAuthMode === "register"
             ? t("自建同步账号注册并连接成功")
@@ -23342,7 +23879,7 @@ function syncModalVisualSignature(s: ManagerSnapshot): string {
   return JSON.stringify({
     accountsCount: s.accounts.length,
     cloudAccount: acct
-      ? [acct.loggedIn, acct.username, acct.isOfficial, acct.serverUrl, acct.planExpiresAtMs]
+      ? [acct.loggedIn, acct.username, acct.nickname, acct.email, acct.isOfficial, acct.serverUrl, acct.planExpiresAtMs]
       : null,
     webdav: wd
       ? [

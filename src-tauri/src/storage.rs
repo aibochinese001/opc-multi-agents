@@ -1818,6 +1818,11 @@ pub struct CloudAccountSession {
   /// Personal-instance exempt account: hide all commerce UI.
   #[serde(default)]
   pub exempt: bool,
+  /// Bound email (empty when unbound or not yet reported by server).
+  #[serde(default)]
+  pub email: String,
+  #[serde(default)]
+  pub nickname: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1843,6 +1848,10 @@ pub struct CloudAccountSnapshot {
   pub avatar_url: String,
   #[serde(default)]
   pub exempt: bool,
+  #[serde(default)]
+  pub email: String,
+  #[serde(default)]
+  pub nickname: String,
 }
 
 impl CloudAccountSession {
@@ -1882,6 +1891,16 @@ impl CloudAccountSession {
         String::new()
       },
       exempt: logged_in && self.exempt,
+      email: if logged_in {
+        self.email.clone()
+      } else {
+        String::new()
+      },
+      nickname: if logged_in {
+        self.nickname.clone()
+      } else {
+        String::new()
+      },
     }
   }
 }
