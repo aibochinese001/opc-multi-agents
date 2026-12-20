@@ -13275,7 +13275,7 @@ body.wx-col-resizing * {
 .glass-topbar-center {
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   min-width: 0;
   pointer-events: none;
   user-select: none;
@@ -13301,9 +13301,9 @@ body.wx-col-resizing * {
 }
 
 .glass-topbar-brand-img {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
   display: block;
   flex-shrink: 0;
 }
@@ -13347,8 +13347,28 @@ body.wx-col-resizing * {
     grid-template-columns: 1fr auto;
   }
 }
-@media (max-width: 1080px) {
-  .yunzhi-topbar-chip {
+.yunzhi-topbar-link {
+  border: none;
+  background: transparent;
+  padding: 4px 6px;
+  color: #111111;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 150ms ease;
+}
+
+.yunzhi-topbar-link:hover {
+  opacity: 0.6;
+}
+
+:root[data-theme="dark"] .yunzhi-topbar-link {
+  color: #ffffff;
+}
+
+@media (max-width: 960px) {
+  .yunzhi-topbar-link {
     display: none;
   }
 }

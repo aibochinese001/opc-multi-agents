@@ -4767,14 +4767,9 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
         <span class="glass-topbar-title">${tHtml("智能组织引擎")}</span>
       </div>
       <div class="glass-topbar-right">
-        <button class="lg-topbar-chip yunzhi-topbar-chip" data-yunzhi-url="https://it.yunzhi.dev/ide" title="${tHtml("IDE 集成开发")}" type="button">${tHtml("IDE 集成开发")}</button>
-        <button class="lg-topbar-chip yunzhi-topbar-chip" data-yunzhi-url="https://it.yunzhi.dev/merchant" title="${tHtml("商家工作坊")}" type="button">${tHtml("商家工作坊")}</button>
+        <button class="yunzhi-topbar-link" data-yunzhi-url="https://it.yunzhi.dev/ide" title="${tHtml("IDE 集成开发")}" type="button">${tHtml("IDE 集成开发")}</button>
+        <button class="yunzhi-topbar-link" data-yunzhi-url="https://it.yunzhi.dev/merchant" title="${tHtml("商家工作坊")}" type="button">${tHtml("商家工作坊")}</button>
         
-        <div class="glass-seg-pill" data-lg-lens="theme-seg" role="group" aria-label="${tHtml("主题切换")}">
-          <button class="glass-seg-btn icon-pill ${themeMode === "light" ? "active" : ""}" data-appearance-theme="light" title="${tHtml("白天")}" type="button">${ICON_THEME_LIGHT}</button>
-          <button class="glass-seg-btn icon-pill ${themeMode === "dark" ? "active" : ""}" data-appearance-theme="dark" title="${tHtml("夜晚")}" type="button">${ICON_THEME_DARK}</button>
-          <button class="glass-seg-btn icon-pill ${themeMode === "system" ? "active" : ""}" data-appearance-theme="system" title="${tHtml("跟随系统")}" type="button">${ICON_THEME_SYSTEM}</button>
-        </div>
         ${(() => {
           const acct = state.cloudAccount;
           const loggedIn = Boolean(acct?.loggedIn);
@@ -14039,17 +14034,6 @@ function render(): void {
         itemSelector: ".wx-rail-btn",
         activeSelector: ".wx-rail-btn.active",
         iconSelector: ".wx-rail-icon",
-        onSelect: (el) => el.click(),
-      }
-    );
-    attachLiquidLens(
-      document.querySelector<HTMLElement>(".glass-seg-pill[data-lg-lens='theme-seg']"),
-      "theme-seg",
-      {
-        axis: "x",
-        goo: false,
-        itemSelector: ".glass-seg-btn",
-        activeSelector: ".glass-seg-btn.active",
         onSelect: (el) => el.click(),
       }
     );
