@@ -981,7 +981,7 @@ pub fn admin_auth_settings_json(conn: &Connection) -> Value {
     "oauthProviders": providers,
     "smtp": {
       "enabled": matches!(get_setting(conn, "smtp_enabled").as_deref().map(str::trim), Some("1") | Some("true")),
-      "host": get_setting(conn, "smtp_host").unwrap_or_default(),
+      "host": get_setting(conn, "smtp_host").filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "smtp.qq.com".to_string()),
       "port": get_setting(conn, "smtp_port").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(465),
       "username": get_setting(conn, "smtp_username").unwrap_or_default(),
       "passwordSet": !smtp_password.trim().is_empty(),

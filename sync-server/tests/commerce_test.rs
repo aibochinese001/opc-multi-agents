@@ -22,6 +22,8 @@ async fn spawn_in(dir: PathBuf, mode: RegisterMode, admin_token: Option<&str>) -
     max_snapshot_bytes: 2 * 1024 * 1024,
     max_blob_bytes: 2 * 1024 * 1024,
     admin_token: admin_token.map(ToString::to_string),
+    settings_encryption_key: None,
+    email_dev_echo_code: false,
     public_base_url: Some("https://ai.example.test".to_string()),
   };
   let state = AppState::new(cfg).expect("init state");

@@ -21,6 +21,8 @@ async fn spawn_test_server(mode: RegisterMode, invite: Option<&str>) -> (String,
     max_snapshot_bytes: 2 * 1024 * 1024,
     max_blob_bytes: 2 * 1024 * 1024,
     admin_token: None,
+    settings_encryption_key: None,
+    email_dev_echo_code: false,
     public_base_url: None,
   };
   let state = AppState::new(cfg).expect("init state");

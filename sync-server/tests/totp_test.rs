@@ -18,6 +18,8 @@ async fn spawn(mode: RegisterMode, admin_token: Option<&str>) -> (String, PathBu
     max_blob_bytes: 2 * 1024 * 1024,
     admin_token: admin_token.map(ToString::to_string),
     public_base_url: None,
+    settings_encryption_key: None,
+    email_dev_echo_code: false,
   };
   let state = AppState::new(cfg).expect("init state");
   let app = build_router(state);
@@ -412,6 +414,8 @@ fn migration_adds_totp_columns_to_old_database() {
     max_blob_bytes: 2 * 1024 * 1024,
     admin_token: None,
     public_base_url: None,
+    settings_encryption_key: None,
+    email_dev_echo_code: false,
   };
   let _state = AppState::new(cfg).expect("init state migrates old db");
   let conn = rusqlite::Connection::open(dir.join("sync.db")).unwrap();

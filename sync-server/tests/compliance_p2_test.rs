@@ -18,6 +18,8 @@ async fn spawn() -> (String, PathBuf) {
     max_blob_bytes: 2 * 1024 * 1024,
     admin_token: Some(ADMIN_TOKEN.to_string()),
     public_base_url: Some("https://ai.example.test".to_string()),
+    settings_encryption_key: None,
+    email_dev_echo_code: false,
   };
   let state = AppState::new(cfg).expect("init state");
   let app = build_router(state);

@@ -22,6 +22,8 @@ fn cfg(dir: PathBuf) -> ServerConfig {
     max_snapshot_bytes: 2 * 1024 * 1024,
     max_blob_bytes: 2 * 1024 * 1024,
     admin_token: None,
+    settings_encryption_key: None,
+    email_dev_echo_code: false,
     public_base_url: Some("https://ai.example.test".to_string()),
   }
 }
