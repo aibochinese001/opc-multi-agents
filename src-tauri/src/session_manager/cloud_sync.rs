@@ -4326,6 +4326,24 @@ impl SessionManager {
       // Trial expired: keep only the account session so the payment flow
       // can create an order; sync config/credentials stay untouched.
       let mut locked = self.inner.lock().await;
+      // Unknown (unreported) profile state must not overwrite known
+      // state for the same account: login responses may omit
+      // email/bindings/passwordSet entirely.
+      let prev_known = {
+        let prev = &locked.store.cloud_account;
+        if prev.username == auth.username
+          && crate::self_hosted_sync::same_server_origin(&prev.server_url, &clean_url)
+        {
+          (
+            prev.email.clone(),
+            prev.nickname.clone(),
+            prev.bindings.clone(),
+            prev.has_password,
+          )
+        } else {
+          (String::new(), String::new(), Vec::new(), None)
+        }
+      };
       locked.store.cloud_account = crate::storage::CloudAccountSession {
         server_url: clean_url.clone(),
         user_id: auth.user_id.clone(),
@@ -4347,10 +4365,10 @@ impl SessionManager {
         logged_in_at_ms: now_ms(),
         avatar_url: auth.avatar_url.clone().unwrap_or_default(),
         exempt: auth.exempt.unwrap_or(false),
-        email: auth.email.clone().unwrap_or_default(),
-        nickname: auth.nickname.clone().unwrap_or_default(),
-        bindings: auth.bindings.clone().unwrap_or_default(),
-        has_password: auth.has_password,
+        email: auth.email.clone().unwrap_or(prev_known.0),
+        nickname: auth.nickname.clone().unwrap_or(prev_known.1),
+        bindings: auth.bindings.clone().unwrap_or(prev_known.2),
+        has_password: auth.has_password.or(prev_known.3),
       };
       let _ = locked.persist_metadata();
       let snap = Self::snapshot_from_locked(&locked);
@@ -4402,6 +4420,24 @@ impl SessionManager {
       } else {
         format!("已登录自建账号 {}", auth.username)
       };
+      // Unknown (unreported) profile state must not overwrite known
+      // state for the same account: login responses may omit
+      // email/bindings/passwordSet entirely.
+      let prev_known = {
+        let prev = &previous_account;
+        if prev.username == auth.username
+          && crate::self_hosted_sync::same_server_origin(&prev.server_url, &clean_url)
+        {
+          (
+            prev.email.clone(),
+            prev.nickname.clone(),
+            prev.bindings.clone(),
+            prev.has_password,
+          )
+        } else {
+          (String::new(), String::new(), Vec::new(), None)
+        }
+      };
       locked.store.cloud_account = crate::storage::CloudAccountSession {
         server_url: clean_url,
         user_id: auth.user_id,
@@ -4423,10 +4459,10 @@ impl SessionManager {
         logged_in_at_ms: now_ms(),
         avatar_url: auth.avatar_url.clone().unwrap_or_default(),
         exempt: auth.exempt.unwrap_or(false),
-        email: auth.email.clone().unwrap_or_default(),
-        nickname: auth.nickname.clone().unwrap_or_default(),
-        bindings: auth.bindings.clone().unwrap_or_default(),
-        has_password: auth.has_password,
+        email: auth.email.clone().unwrap_or(prev_known.0),
+        nickname: auth.nickname.clone().unwrap_or(prev_known.1),
+        bindings: auth.bindings.clone().unwrap_or(prev_known.2),
+        has_password: auth.has_password.or(prev_known.3),
       };
       locked.store.settings.webdav = next.clone();
       if let Err(err) = locked.persist_metadata() {
@@ -4804,9 +4840,10 @@ impl SessionManager {
     app: &AppHandle,
     current_password: String,
     new_password: String,
+    email_code: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
-    if new_password.chars().count() < 6 || new_password.len() > 256 {
-      return Err("新密码长度需为 6~256 个字符".to_string());
+    if new_password.chars().count() < 8 || new_password.len() > 256 {
+      return Err("新密码长度需为 8~256 个字符".to_string());
     }
     let (url, token, _dev_id) = self.resolve_logged_account_credentials().await?;
     let profile = crate::self_hosted_sync::change_password(
@@ -4815,6 +4852,7 @@ impl SessionManager {
       &token,
       &current_password,
       &new_password,
+      email_code.as_deref(),
     )
     .await?;
     self.apply_account_bindings(&profile).await;
@@ -4976,6 +5014,24 @@ impl SessionManager {
       // only; do not link sync, pull, or start realtime.
       let snap = {
         let mut locked = self.inner.lock().await;
+        // Unknown (unreported) profile state must not overwrite known
+        // state for the same account: login responses may omit
+        // email/bindings/passwordSet entirely.
+        let prev_known = {
+          let prev = &locked.store.cloud_account;
+          if prev.username == auth.username
+            && crate::self_hosted_sync::same_server_origin(&prev.server_url, &clean_url)
+          {
+            (
+              prev.email.clone(),
+              prev.nickname.clone(),
+              prev.bindings.clone(),
+              prev.has_password,
+            )
+          } else {
+            (String::new(), String::new(), Vec::new(), None)
+          }
+        };
         locked.store.cloud_account = crate::storage::CloudAccountSession {
           server_url: clean_url.clone(),
           user_id: auth.user_id,
@@ -4997,10 +5053,10 @@ impl SessionManager {
           logged_in_at_ms: now_ms(),
           avatar_url: auth.avatar_url.clone().unwrap_or_default(),
           exempt: auth.exempt.unwrap_or(false),
-          email: auth.email.clone().unwrap_or_default(),
-          nickname: auth.nickname.clone().unwrap_or_default(),
-          bindings: auth.bindings.clone().unwrap_or_default(),
-          has_password: auth.has_password,
+          email: auth.email.clone().unwrap_or(prev_known.0),
+          nickname: auth.nickname.clone().unwrap_or(prev_known.1),
+          bindings: auth.bindings.clone().unwrap_or(prev_known.2),
+          has_password: auth.has_password.or(prev_known.3),
         };
         locked.persist_metadata()?;
         Self::snapshot_from_locked(&locked)
@@ -5013,6 +5069,24 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let previous_account = locked.store.cloud_account.clone();
       let previous_webdav = locked.store.settings.webdav.clone();
+      // Unknown (unreported) profile state must not overwrite known
+      // state for the same account: login responses may omit
+      // email/bindings/passwordSet entirely.
+      let prev_known = {
+        let prev = &previous_account;
+        if prev.username == auth.username
+          && crate::self_hosted_sync::same_server_origin(&prev.server_url, &clean_url)
+        {
+          (
+            prev.email.clone(),
+            prev.nickname.clone(),
+            prev.bindings.clone(),
+            prev.has_password,
+          )
+        } else {
+          (String::new(), String::new(), Vec::new(), None)
+        }
+      };
       locked.store.cloud_account = crate::storage::CloudAccountSession {
         server_url: clean_url.clone(),
         user_id: auth.user_id,
@@ -5034,10 +5108,10 @@ impl SessionManager {
         logged_in_at_ms: now_ms(),
         avatar_url: auth.avatar_url.clone().unwrap_or_default(),
         exempt: auth.exempt.unwrap_or(false),
-        email: auth.email.clone().unwrap_or_default(),
-        nickname: auth.nickname.clone().unwrap_or_default(),
-        bindings: auth.bindings.clone().unwrap_or_default(),
-        has_password: auth.has_password,
+        email: auth.email.clone().unwrap_or(prev_known.0),
+        nickname: auth.nickname.clone().unwrap_or(prev_known.1),
+        bindings: auth.bindings.clone().unwrap_or(prev_known.2),
+        has_password: auth.has_password.or(prev_known.3),
       };
 
       let (can_link_webdav, identity_changed) = {

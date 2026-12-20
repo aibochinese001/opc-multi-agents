@@ -608,6 +608,7 @@ type ModalMode =
       busy: boolean;
       proBusy: boolean;
       devicesBusy: boolean;
+      devicesError?: string;
       revokingDeviceId: string | null;
       devices: SelfHostedDeviceInfo[] | null;
       maxDevices: number;
@@ -646,6 +647,9 @@ type ModalMode =
       pwdNew?: string;
       pwdConfirm?: string;
       pwdBusy?: boolean;
+      pwdEmailCode?: string;
+      pwdCodeBusy?: boolean;
+      pwdCodeCooldownUntilMs?: number;
       // TOTP two-factor. totpAvailable stays null until the status probe
       // answers; false (commercial instances) hides the entry entirely.
       totpLoginRequired?: boolean;
@@ -2766,10 +2770,69 @@ let webCenterBusy = false;
 // Legacy/personal accounts may have no bound email (nickname + password
 // only). The user-center entries then prominently guide binding in the
 // web user center; existing use is never locked or gated on it.
+// The account email only counts as bound when the user personally
+// verified it. Older servers copied the OAuth provider email into the
+// account email; when the account email merely equals a third-party
+// binding label it is provider-sourced, not a bound email, and must not
+// hide the bind entry or display as bound.
+function providerSourcedEmail(
+  acct: ManagerSnapshot["cloudAccount"] | undefined | null
+): string {
+  const email = acct?.email?.trim() || "";
+  if (!email) return "";
+  const lower = email.toLowerCase();
+  const fromProvider = (acct?.bindings ?? []).some(
+    (b) => (b.label?.trim().toLowerCase() || "") === lower
+  );
+  return fromProvider ? email : "";
+}
+
+function personallyBoundEmail(
+  acct: ManagerSnapshot["cloudAccount"] | undefined | null
+): string {
+  const email = acct?.email?.trim() || "";
+  return email && !providerSourcedEmail(acct) ? email : "";
+}
+
 function accountNeedsEmailBind(
   acct: ManagerSnapshot["cloudAccount"] | undefined | null
 ): boolean {
-  return Boolean(acct?.loggedIn && !acct.email?.trim());
+  return Boolean(acct?.loggedIn && !personallyBoundEmail(acct));
+}
+
+// Silent whole-profile refresh (email / bindings / password state /
+// plan), throttled and failure-tolerant: binding an email or setting a
+// password in the web user center must show up when the user returns to
+// the app or opens the user center, without a cold restart.
+let cloudProfileRefreshInFlight = false;
+let cloudProfileRefreshLastMs = 0;
+async function refreshCloudProfileThrottled(force = false): Promise<void> {
+  if (!isLoggedInForWebCenter() || cloudProfileRefreshInFlight) return;
+  const now = Date.now();
+  if (!force && now - cloudProfileRefreshLastMs < 15000) return;
+  cloudProfileRefreshInFlight = true;
+  cloudProfileRefreshLastMs = now;
+  const before = snapshot?.cloudAccount;
+  try {
+    const fresh = await invoke<ManagerSnapshot>("account_refresh_profile");
+    if (fresh?.cloudAccount?.loggedIn) {
+      snapshot = fresh;
+      const after = fresh.cloudAccount;
+      const changed =
+        !before ||
+        before.email !== after.email ||
+        before.hasPassword !== after.hasPassword ||
+        before.nickname !== after.nickname ||
+        before.plan !== after.plan ||
+        JSON.stringify(before.bindings ?? []) !==
+          JSON.stringify(after.bindings ?? []);
+      if (changed) rerenderPreservingScroll();
+    }
+  } catch {
+    // Keep the stale snapshot; never disturb the user for a refresh.
+  } finally {
+    cloudProfileRefreshInFlight = false;
+  }
 }
 
 function isLoggedInForWebCenter(): boolean {
@@ -10239,8 +10302,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               }
               <label class="modal-field">
                 <span>${tHtml("密码")}</span>
-                <input id="account-password-input" class="modal-input" type="password" maxlength="256" autocomplete="${isReg ? "new-password" : "current-password"}" placeholder="${tHtml("至少 6 位字符")}" value="${escapeHtml(aModal.password)}" ${anyBusy ? "disabled" : ""} />
+                <input id="account-password-input" class="modal-input" type="password" maxlength="256" autocomplete="${isReg ? "new-password" : "current-password"}" placeholder="${tHtml(isReg ? "至少 8 位字符" : "输入登录密码")}" value="${escapeHtml(aModal.password)}" ${anyBusy ? "disabled" : ""} />
               </label>
+              ${!isReg && emailAvail ? `<div class="modal-hint"><button id="account-forgot-password-btn" class="mini-btn primary-text" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("忘记密码？用邮箱验证码登录")}</button></div>` : ""}
               ${
                 isReg
                   ? `
@@ -10312,7 +10376,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
 
     const uname = acct?.username || "";
     const nickname = acct?.nickname?.trim() || "";
-    const boundEmail = acct?.email?.trim() || "";
+    const boundEmail = personallyBoundEmail(acct);
+    const providerEmail = providerSourcedEmail(acct);
     const displayName = nickname || uname;
     const initial = displayName ? displayName[0].toUpperCase() : "U";
     const showBindGuide =
@@ -10350,7 +10415,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       { id: "github", label: "GitHub" },
       { id: "microsoft", label: t("微软账号") },
     ];
-    const hasPassword = acct?.hasPassword !== false;
+    const hasPasswordState: boolean | null =
+      acct?.hasPassword === true ? true : acct?.hasPassword === false ? false : null;
+    const hasPassword = hasPasswordState === true;
 
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="${tHtml("用户中心")}">
@@ -10478,7 +10545,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ${
               boundEmail
                 ? `<div class="account-section-sub">${tHtml("已绑定邮箱：{0}，可使用邮箱验证码登录。", boundEmail)}</div>`
-                : `<div class="account-section-sub">${tHtml("绑定邮箱后可使用邮箱验证码登录；不绑定不影响当前使用。")}</div>
+                : `${providerEmail ? `<div class="account-section-sub">${tHtml("授权账号邮箱 {0} 只是第三方账号信息，还不是账号绑定邮箱。绑定并验证后才算绑定成功。", providerEmail)}</div>` : `<div class="account-section-sub">${tHtml("绑定邮箱后可使用邮箱验证码登录；不绑定不影响当前使用。")}</div>`}
             <div class="account-form-grid">
               <label class="modal-field">
                 <span>${tHtml("邮箱")}</span>
@@ -10551,13 +10618,17 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
 
           <div class="account-panel-section">
             <div class="account-section-head">
-              <span class="account-section-title">${tHtml(hasPassword ? "修改密码" : "设置密码")}</span>
-              <button id="account-pwd-toggle-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml(aModal.pwdView ? "收起" : hasPassword ? "去修改" : "去设置")}</button>
+              <span class="account-section-title">${tHtml(hasPasswordState === true ? "修改密码" : hasPasswordState === false ? "设置密码" : "密码")}</span>
+              ${hasPasswordState === null ? "" : `<button id="account-pwd-toggle-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml(aModal.pwdView ? "收起" : hasPassword ? "去修改" : "去设置")}</button>`}
             </div>
             ${
-              aModal.pwdView
-                ? `
-            <div class="account-section-sub">${tHtml(hasPassword ? "修改后请使用新密码登录；当前设备保持登录状态。" : "你尚未设置密码，设置后可使用用户名 + 密码登录。")}</div>
+              hasPasswordState === null
+                ? `<div class="account-section-sub">${tHtml("正在确认账号是否已设置密码；如长时间未更新，请点击上方「刷新」。")}</div>`
+                : aModal.pwdView
+                  ? hasPasswordState === false && !boundEmail
+                    ? `<div class="account-section-sub">${tHtml("设置密码需要先绑定邮箱，并用邮箱验证码确认身份。请先在上方「邮箱绑定」完成绑定，再回来设置密码。")}</div>`
+                    : `
+            <div class="account-section-sub">${tHtml(hasPassword ? "修改后请使用新密码登录；当前设备保持登录状态。" : "你尚未设置密码。验证码将发送到已绑定邮箱 {0}，设置后可使用用户名 + 密码登录。", boundEmail)}</div>
             <div class="account-form-grid">
               ${
                 hasPassword
@@ -10565,11 +10636,17 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 <span>${tHtml("当前密码")}</span>
                 <input id="account-pwd-current-input" class="modal-input" type="password" maxlength="256" autocomplete="current-password" placeholder="${tHtml("输入当前登录密码")}" value="${escapeHtml(aModal.pwdCurrent ?? "")}" ${anyBusy ? "disabled" : ""} />
               </label>`
-                  : ""
+                  : `<label class="modal-field">
+                <span>${tHtml("邮箱验证码")}</span>
+                <span class="email-code-row">
+                  <input id="account-pwd-code-input" class="modal-input" maxlength="10" autocomplete="one-time-code" autocapitalize="none" placeholder="${tHtml("请输入邮箱收到的验证码")}" value="${escapeHtml(aModal.pwdEmailCode ?? "")}" ${anyBusy ? "disabled" : ""} />
+                  ${renderEmailCodeButtonHtml("account-pwd-send-code-btn", aModal.pwdCodeCooldownUntilMs, Boolean(aModal.pwdCodeBusy), anyBusy)}
+                </span>
+              </label>`
               }
               <label class="modal-field">
                 <span>${tHtml("新密码")}</span>
-                <input id="account-pwd-new-input" class="modal-input" type="password" maxlength="256" autocomplete="new-password" placeholder="${tHtml("至少 6 位字符")}" value="${escapeHtml(aModal.pwdNew ?? "")}" ${anyBusy ? "disabled" : ""} />
+                <input id="account-pwd-new-input" class="modal-input" type="password" maxlength="256" autocomplete="new-password" placeholder="${tHtml("至少 8 位字符")}" value="${escapeHtml(aModal.pwdNew ?? "")}" ${anyBusy ? "disabled" : ""} />
               </label>
               <label class="modal-field">
                 <span>${tHtml("确认新密码")}</span>
@@ -10579,7 +10656,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="sync-ops-row">
               <button id="account-pwd-submit-btn" class="btn primary" type="button" ${anyBusy ? "disabled" : ""}>${aModal.pwdBusy ? tHtml("保存中...") : tHtml(hasPassword ? "确认修改密码" : "确认设置密码")}</button>
             </div>`
-                : `<div class="account-section-sub">${tHtml(hasPassword ? "定期修改密码可降低账号被盗风险。" : "你通过第三方账号登录，尚未设置密码。")}</div>`
+                  : `<div class="account-section-sub">${tHtml(hasPassword ? "定期修改密码可降低账号被盗风险。" : boundEmail ? "你通过第三方账号登录，尚未设置密码。" : "你通过第三方账号登录，尚未绑定邮箱和设置密码。请先绑定邮箱，再设置密码。")}</div>`
             }
           </div>
 
@@ -10601,7 +10678,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 aModal.devicesBusy && devList.length === 0
                   ? `<div class="modal-hint">${tHtml("正在加载设备列表…")}</div>`
                   : devList.length === 0
-                    ? `<div class="modal-hint">${tHtml("暂无在线设备记录")}</div>`
+                    ? `<div class="modal-hint">${aModal.devicesError ? tHtml("设备列表加载失败：{0}。点击上方「刷新」重试。", aModal.devicesError) : tHtml("暂未获取到设备记录，点击上方「刷新」重新加载。")}</div>`
                     : devList
                         .map((dev) => {
                           const revoking = aModal.revokingDeviceId === dev.deviceId;
@@ -15682,9 +15759,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       authTab: "login",
       loginMethod: "password",
       nickname: "",
-      email: acct?.email || "",
+      email: personallyBoundEmail(acct),
       emailCode: "",
-      bindEmail: "",
+      bindEmail: providerSourcedEmail(acct),
       bindCode: "",
       username: opts?.username || acct?.username || "",
       password: "",
@@ -15746,6 +15823,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       maxDevices: acct?.maxDevices || 0,
     };
     await setModal(nextModal);
+    if (loggedIn) {
+      void refreshCloudProfileThrottled(true);
+    }
     if (nextModal.payView) {
       void loadPayConfig(nextModal);
     }
@@ -18798,8 +18878,21 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       }
       const opSeq = accountAuthOpSeq;
       cur.devicesBusy = true;
+      cur.devicesError = undefined;
       render();
       try {
+        // Refresh button / post-action refresh covers the whole profile
+        // (email, bindings, password state), not only the device list.
+        try {
+          const freshProfile = await invoke<ManagerSnapshot>(
+            "account_refresh_profile"
+          );
+          if (freshProfile?.cloudAccount?.loggedIn) {
+            snapshot = freshProfile;
+          }
+        } catch {
+          // Profile refresh is best-effort; devices still refresh below.
+        }
         const res = await invoke<CloudAccountDevicesResponse>("account_list_devices");
         const freshSnap = await invoke<ManagerSnapshot>("get_manager_state");
         if (opSeq !== accountAuthOpSeq || !freshSnap.cloudAccount?.loggedIn) return;
@@ -18811,6 +18904,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       } catch (err) {
         if (opSeq !== accountAuthOpSeq) return;
         if (modal === cur) {
+          cur.devicesError = commerceErrorText(err);
           cur.error = commerceErrorText(err);
           if (parseCommerceError(err)?.code === "trial_expired") {
             enterPayView(cur);
@@ -18935,6 +19029,11 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           render();
           return;
         }
+        if (password.length < 8) {
+          cur.error = t("密码至少 8 位字符");
+          render();
+          return;
+        }
         if (password !== cur.confirmPassword) {
           cur.error = t("两次输入的密码不一致");
           render();
@@ -19004,7 +19103,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           await refreshAccountDevicesInModal(cur);
           // Legacy account without a bound email: guide binding in the
           // account panel below; dismissible, never locks the user out.
-          if (modal === cur && snapshot?.cloudAccount?.loggedIn && !snapshot.cloudAccount.email?.trim()) {
+          if (modal === cur && snapshot?.cloudAccount?.loggedIn && !personallyBoundEmail(snapshot.cloudAccount)) {
             cur.bindDismissed = false;
             render();
           }
@@ -19097,6 +19196,15 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         modal.hint = undefined;
         render();
       });
+    });
+
+    document.querySelector("#account-forgot-password-btn")?.addEventListener("click", () => {
+      if (modal.kind !== "account" || modal.busy) return;
+      modal.authTab = "login";
+      modal.loginMethod = "emailCode";
+      modal.error = undefined;
+      modal.hint = t("输入已绑定邮箱并获取验证码，即可免密码登录");
+      render();
     });
 
     document.querySelector("#account-send-email-code-btn")?.addEventListener("click", () => {
@@ -19717,6 +19825,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       cur.pwdCurrent = "";
       cur.pwdNew = "";
       cur.pwdConfirm = "";
+      cur.pwdEmailCode = "";
       cur.error = undefined;
       render();
     });
@@ -19724,16 +19833,38 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     const submitChangePassword = async () => {
       const cur = modal;
       if (cur.kind !== "account" || cur.pwdBusy) return;
-      const hasPassword = snapshot?.cloudAccount?.hasPassword !== false;
+      const hasPasswordState =
+        snapshot?.cloudAccount?.hasPassword === true
+          ? true
+          : snapshot?.cloudAccount?.hasPassword === false
+            ? false
+            : null;
+      if (hasPasswordState === null) {
+        cur.error = t("正在确认账号密码状态，请稍后再试或点击「刷新」");
+        render();
+        return;
+      }
+      const hasPassword = hasPasswordState;
       const currentPassword = cur.pwdCurrent ?? "";
       const newPassword = cur.pwdNew ?? "";
+      const emailCode = (cur.pwdEmailCode ?? "").trim();
       if (hasPassword && !currentPassword) {
         cur.error = t("请输入当前密码");
         render();
         return;
       }
-      if (newPassword.length < 6) {
-        cur.error = t("新密码至少 6 位字符");
+      if (!hasPassword && !personallyBoundEmail(snapshot?.cloudAccount)) {
+        cur.error = t("请先绑定邮箱，再用邮箱验证码设置密码");
+        render();
+        return;
+      }
+      if (!hasPassword && !emailCode) {
+        cur.error = t("请输入邮箱验证码");
+        render();
+        return;
+      }
+      if (newPassword.length < 8) {
+        cur.error = t("新密码至少 8 位字符");
         render();
         return;
       }
@@ -19750,6 +19881,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         snapshot = await invoke<ManagerSnapshot>("account_change_password", {
           currentPassword,
           newPassword,
+          emailCode: hasPassword ? null : emailCode,
         });
         syncViewModeFromSnapshot(snapshot);
         if (modal === cur) {
@@ -19757,6 +19889,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           cur.pwdCurrent = "";
           cur.pwdNew = "";
           cur.pwdConfirm = "";
+          cur.pwdEmailCode = "";
           cur.hint = hasPassword ? t("密码已修改") : t("密码已设置，可使用用户名 + 密码登录");
         }
       } catch (err) {
@@ -19772,6 +19905,52 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     document.querySelector("#account-pwd-submit-btn")?.addEventListener("click", () => {
       void submitChangePassword();
     });
+
+    document.querySelector("#account-pwd-send-code-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "account" || cur.pwdCodeBusy) return;
+      const email = personallyBoundEmail(snapshot?.cloudAccount);
+      if (!email) {
+        cur.error = t("请先绑定邮箱，再用邮箱验证码设置密码");
+        render();
+        return;
+      }
+      if (emailCodeCooldownRemainingSecs(cur.pwdCodeCooldownUntilMs) > 0) return;
+      cur.pwdCodeBusy = true;
+      cur.error = undefined;
+      cur.hint = undefined;
+      render();
+      try {
+        const res = await invoke<EmailCodeResult>("account_send_email_code", {
+          serverUrl: null,
+          email,
+          purpose: "reset_password",
+        });
+        if (modal === cur) {
+          const cooldownSecs =
+            res?.cooldownSeconds && res.cooldownSeconds > 0 ? res.cooldownSeconds : 60;
+          cur.pwdCodeCooldownUntilMs = Date.now() + cooldownSecs * 1000;
+          cur.hint = t("验证码已发送到 {0}，请查收邮箱", email);
+          ensureEmailCodeCountdownTimer();
+        }
+      } catch (err) {
+        if (modal === cur) cur.error = commerceErrorText(err);
+      } finally {
+        if (modal === cur) {
+          cur.pwdCodeBusy = false;
+          render();
+        }
+      }
+    });
+
+    document
+      .querySelector<HTMLInputElement>("#account-pwd-code-input")
+      ?.addEventListener("input", (ev) => {
+        if (modal.kind === "account") {
+          modal.pwdEmailCode = (ev.currentTarget as HTMLInputElement).value;
+          modal.error = undefined;
+        }
+      });
 
     document
       .querySelector<HTMLInputElement>("#account-pwd-current-input")
@@ -20596,6 +20775,9 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           privacyConsentVersion: PRIVACY_CONSENT_VERSION,
         });
         syncViewModeFromSnapshot(snapshot);
+        // OAuth auth responses carry no bindings/password state; pull the
+        // full profile so binding list and email state agree.
+        void refreshCloudProfileThrottled(true);
         if (modal === cur) {
           syncCloudModalDrafts(cur, snapshot);
           cur.webdavHint = t("授权登录成功");
@@ -25133,6 +25315,7 @@ async function bootstrap(): Promise<void> {
       persistMobileUiState();
     }
     if (document.visibilityState === "visible") {
+      void refreshCloudProfileThrottled();
       const clearedUnread = clearUnreadForActiveSelection(snapshot);
       if (pendingRenderWhileHidden) {
         pendingRenderWhileHidden = false;

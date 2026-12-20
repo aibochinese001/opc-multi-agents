@@ -1865,24 +1865,29 @@ pub async fn oauth_unbind(
 /// Change (or first set, for OAuth-only accounts) the account password.
 /// Primary POST /v1/auth/password/change; fallback
 /// POST /v1/auth/change-password. `current_password` is empty when the
-/// account has no password yet.
+/// account has no password yet; the server then requires an email
+/// verification code (purpose=reset_password) sent to the bound email.
 pub async fn change_password(
   app: &AppHandle,
   base_url: &str,
   token: &str,
   current_password: &str,
   new_password: &str,
+  email_code: Option<&str>,
 ) -> Result<SelfHostedProfileResponse, String> {
-  if new_password.chars().count() < 6 || new_password.len() > 256 {
-    return Err("新密码长度需为 6~256 个字符".to_string());
+  if new_password.chars().count() < 8 || new_password.len() > 256 {
+    return Err("新密码长度需为 8~256 个字符".to_string());
   }
   let clean_base = normalize_self_hosted_url(base_url)?;
-  let body = json!({
+  let mut body = json!({
     "currentPassword": current_password,
     "oldPassword": current_password,
     "newPassword": new_password,
-  })
-  .to_string();
+  });
+  if let Some(code) = email_code.map(str::trim).filter(|v| !v.is_empty()) {
+    body["emailCode"] = Value::String(code.to_string());
+  }
+  let body = body.to_string();
   let mut last_err = String::new();
   for (idx, path) in ["/v1/auth/password/change", "/v1/auth/change-password"]
     .iter()
@@ -1926,8 +1931,14 @@ pub async fn auth_register_or_login(
   if clean_user.len() < 3 || clean_user.len() > 64 {
     return Err("用户名需为 3~64 个字符".to_string());
   }
-  if password.chars().count() < 6 || password.len() > 256 {
-    return Err("登录密码长度需为 6~256 个字符".to_string());
+  // New passwords need 8+ chars; legacy short passwords must still log in.
+  let min_password_len = if is_register { 8 } else { 1 };
+  if password.chars().count() < min_password_len || password.len() > 256 {
+    return Err(if is_register {
+      "密码长度需为 8~256 个字符".to_string()
+    } else {
+      "请输入登录密码".to_string()
+    });
   }
   let endpoint = if is_register {
     format!("{clean_base}/v1/auth/register")

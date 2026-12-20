@@ -2577,12 +2577,13 @@ async fn account_change_password(
   webview: tauri::Webview,
   current_password: String,
   new_password: String,
+  email_code: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅智能组织引擎主界面可以修改账号密码".to_string());
   }
   mgr
-    .account_change_password(&app, current_password, new_password)
+    .account_change_password(&app, current_password, new_password, email_code)
     .await
 }
 
