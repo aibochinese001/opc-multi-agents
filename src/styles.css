@@ -17589,3 +17589,69 @@ body.wx-split-dragging {
   background: #171d2e;
   box-shadow: 0 24px 56px rgba(0, 0, 0, 0.62), 0 4px 16px rgba(0, 0, 0, 0.45);
 }
+
+/* ===== Floating surface opacity audit: opaque popups =====
+   Glass translucency made secondary surfaces blend into the content
+   behind them (worst: drawer/target/topics popovers resolved to
+   --lg-item-bg at 4% opacity; modal cards / plus menu / quick menu
+   used --glass-surface-strong at 72% light / 82% dark, and perf
+   mode removes the backdrop blur that masked it). Every floating
+   surface now sits on a solid background, matching the Android
+   modal precedent (98%) and the rail settings panel fix. The
+   dimming scrims behind modals stay translucent on purpose. */
+.wx-desktop > .inline-modal .modal-card,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card,
+.wx-plus-menu,
+.wx-mobile .mobile-quick-menu,
+.wx-target-popover,
+.direct-topics-popover,
+.group-mention-menu,
+.wx-detail-drawer,
+.cue-direct-drawer,
+.wx-quota-popover,
+.download-toast,
+.wx-desktop > .wx-top-toast,
+.wx-mobile > .wx-top-toast {
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  box-shadow: 0 24px 56px rgba(15, 23, 42, 0.24), 0 4px 16px rgba(15, 23, 42, 0.12);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+:root[data-theme="dark"] .wx-desktop > .inline-modal .modal-card,
+:root[data-theme="dark"] .wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card,
+:root[data-theme="dark"] .wx-plus-menu,
+:root[data-theme="dark"] .wx-mobile .mobile-quick-menu,
+:root[data-theme="dark"] .wx-target-popover,
+:root[data-theme="dark"] .direct-topics-popover,
+:root[data-theme="dark"] .group-mention-menu,
+:root[data-theme="dark"] .wx-detail-drawer,
+:root[data-theme="dark"] .cue-direct-drawer,
+:root[data-theme="dark"] .wx-quota-popover,
+:root[data-theme="dark"] .download-toast,
+:root[data-theme="dark"] .wx-desktop > .wx-top-toast,
+:root[data-theme="dark"] .wx-mobile > .wx-top-toast {
+  background: #171d2e;
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.58), 0 4px 16px rgba(0, 0, 0, 0.42);
+}
+/* Drawer inner cards/headers resolved to the same 4% tint; give them
+   a visible step above the now-solid drawer instead of see-through. */
+.wx-drawer-header,
+.wx-drawer-card,
+.wx-drawer-member-item,
+.wx-drawer-btn,
+.wx-drawer-context-box {
+  background: rgba(15, 23, 42, 0.05);
+}
+:root[data-theme="dark"] .wx-drawer-header,
+:root[data-theme="dark"] .wx-drawer-card,
+:root[data-theme="dark"] .wx-drawer-member-item,
+:root[data-theme="dark"] .wx-drawer-btn,
+:root[data-theme="dark"] .wx-drawer-context-box {
+  background: rgba(255, 255, 255, 0.06);
+}
+/* Tooltip was 90% opaque; make it solid like the rest. */
+.group-pin-icon-btn[data-tooltip]::after {
+  background: #0f172a;
+}
