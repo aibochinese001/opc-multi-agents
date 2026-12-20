@@ -1261,7 +1261,16 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(Bundle())
+        // Keep the session identity so a recreated activity (process death
+        // while backgrounded) can tell which account chat was open. The
+        // previous implementation discarded the bundle entirely.
+        currentSpec?.let { spec ->
+            outState.putString("maam_provider_id", spec.providerId)
+            outState.putString("maam_uuid", spec.uuid)
+            outState.putLong("maam_switch_seq", spec.switchSeq)
+        }
+        mainWebView?.url?.let { outState.putString("maam_current_url", it) }
+        super.onSaveInstanceState(outState)
     }
 
     override fun onResume() {

@@ -2550,6 +2550,163 @@ let mobileQuickMenuOpen = false;
 let mobileContactQuery = "";
 let mobileMessagesQuery = "";
 let mobileGroupToolsOpen = false;
+
+// Mobile UI state persistence: Android may kill the process (or recreate
+// the account activity) while the app is backgrounded, which used to drop
+// the user back to the chat list. Persist the navigation state locally
+// and restore it on the next start so returning lands in the same chat.
+// Explicitly backing out of a chat clears the saved target (the snapshot
+// then reports no active account / the group list is open), so a normal
+// cold start after backing out stays on the list.
+const MOBILE_UI_STATE_KEY = "maam.mobile.uiState.v1";
+const MOBILE_UI_STATE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+type MobileUiState = {
+  tab: MobileTab;
+  viewMode: "provider" | "groups";
+  groupListOpen: boolean;
+  account: AccountKey | null;
+  groupId: string | null;
+  updatedAt: number;
+};
+// Until the startup restore has run, persist is a no-op so the first
+// render with default state cannot overwrite the saved state.
+let mobileUiRestorePending = true;
+// Restore targets whose switch command is still in flight; persist keeps
+// them so an interim render does not clear the saved chat.
+let mobileUiRestoringAccount: AccountKey | null = null;
+let mobileUiRestoringGroupId: string | null = null;
+let lastPersistedMobileUiState = "";
+
+function persistMobileUiState(): void {
+  if (mobileUiRestorePending || !snapshot || !isMobilePlatform(snapshot.platform)) {
+    return;
+  }
+  if (
+    mobileUiRestoringAccount &&
+    snapshot.activeAccount &&
+    sameAccountKey(snapshot.activeAccount, mobileUiRestoringAccount)
+  ) {
+    mobileUiRestoringAccount = null;
+  }
+  if (mobileUiRestoringGroupId && snapshot.activeGroupId === mobileUiRestoringGroupId) {
+    mobileUiRestoringGroupId = null;
+  }
+  let account: AccountKey | null = null;
+  if (viewMode === "provider") {
+    if (modal.kind === "cue-auth") {
+      account = {
+        providerId: modal.providerId ?? snapshot.activeAccount?.providerId ?? "cue",
+        uuid: modal.uuid,
+      };
+    } else {
+      account =
+        snapshot.activeAccount ?? snapshot.switchingAccount ?? mobileUiRestoringAccount;
+    }
+  }
+  const groupId =
+    viewMode === "groups" && !mobileGroupListOpen
+      ? (snapshot.activeGroupId ?? mobileUiRestoringGroupId)
+      : null;
+  const state: MobileUiState = {
+    tab: mobileTab,
+    viewMode,
+    groupListOpen: mobileGroupListOpen,
+    account: account ? { providerId: account.providerId, uuid: account.uuid } : null,
+    groupId,
+    updatedAt: Date.now(),
+  };
+  const signature = JSON.stringify({ ...state, updatedAt: 0 });
+  if (signature === lastPersistedMobileUiState) return;
+  lastPersistedMobileUiState = signature;
+  try {
+    localStorage.setItem(MOBILE_UI_STATE_KEY, JSON.stringify(state));
+  } catch {
+    // Storage full/blocked: restore simply will not happen next start.
+  }
+}
+
+function restoreMobileUiState(state: ManagerSnapshot): void {
+  mobileUiRestorePending = false;
+  if (!isMobilePlatform(state.platform)) return;
+  let saved: MobileUiState | null = null;
+  try {
+    const raw = localStorage.getItem(MOBILE_UI_STATE_KEY);
+    if (raw) saved = JSON.parse(raw) as MobileUiState;
+  } catch {
+    saved = null;
+  }
+  if (!saved || typeof saved.updatedAt !== "number") return;
+  if (Date.now() - saved.updatedAt > MOBILE_UI_STATE_MAX_AGE_MS) {
+    try {
+      localStorage.removeItem(MOBILE_UI_STATE_KEY);
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  if (saved.tab === "messages" || saved.tab === "contacts" || saved.tab === "me") {
+    mobileTab = saved.tab;
+  }
+  // Group chat stage was open: reopen it if the group still exists.
+  if (saved.groupId && state.groupChats.some((g) => g.id === saved!.groupId)) {
+    viewMode = "groups";
+    mobileTab = "messages";
+    mobileGroupListOpen = false;
+    if (state.activeGroupId !== saved.groupId) {
+      mobileUiRestoringGroupId = saved.groupId;
+      void callCommand("select_group_chat", { groupId: saved.groupId }).then((ok) => {
+        if (!ok) mobileUiRestoringGroupId = null;
+      });
+    }
+    return;
+  }
+  // Single-account chat was open: reopen it if the account still exists.
+  if (saved.account && state.conflicts.length === 0) {
+    const target = saved.account;
+    const exists =
+      state.accounts.some(
+        (a) => a.providerId === target.providerId && a.uuid === target.uuid
+      ) || Boolean(findDirectExternalAgentById(state, target.uuid));
+    if (exists) {
+      viewMode = "provider";
+      mobileTab = "messages";
+      mobileGroupListOpen = true;
+      mobileUiRestoringAccount = target;
+      void (async () => {
+        if (!snapshot?.activeAccount || !sameAccountKey(snapshot.activeAccount, target)) {
+          const ok = await callCommand(
+            "switch_account",
+            { providerId: target.providerId, uuid: target.uuid },
+            null
+          );
+          if (!ok) {
+            mobileUiRestoringAccount = null;
+            persistMobileUiState();
+            return;
+          }
+        }
+        const refreshed = snapshot?.accounts.find(
+          (a) => a.providerId === target.providerId && a.uuid === target.uuid
+        );
+        const ext = snapshot ? findDirectExternalAgentById(snapshot, target.uuid) : null;
+        if (
+          snapshot &&
+          (usesNativeDirectStage(refreshed) || ext) &&
+          modal.kind === "none"
+        ) {
+          await setModal({
+            kind: "cue-auth",
+            providerId: target.providerId,
+            uuid: target.uuid,
+          });
+        }
+      })();
+      return;
+    }
+  }
+  viewMode = saved.viewMode === "groups" ? "groups" : "provider";
+  mobileGroupListOpen = saved.groupListOpen !== false;
+}
 const MOBILE_COLLAPSED_GROUPS_KEY = "maam.mobile.collapsedGroups";
 const DESKTOP_COLLAPSED_GROUPS_KEY = "maam.desktop.collapsedGroups";
 const DESKTOP_PINNED_IDS_KEY = "maam.desktop.pinnedIds";
@@ -13570,6 +13727,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  persistMobileUiState();
   document.documentElement.dataset.platform = snapshot.platform;
   const sameModal = modal.kind !== "none" && modal.kind === lastRenderedModalKind;
   saveScrollPosition(sameModal);
@@ -22685,7 +22843,11 @@ async function bootstrap(): Promise<void> {
 
   
 
+  window.addEventListener("pagehide", () => persistMobileUiState());
   document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      persistMobileUiState();
+    }
     if (document.visibilityState === "visible") {
       const clearedUnread = clearUnreadForActiveSelection(snapshot);
       if (pendingRenderWhileHidden) {
@@ -22946,6 +23108,7 @@ async function bootstrap(): Promise<void> {
   applyAppearance();
   await syncNativeLanguage();
   syncViewModeFromSnapshot(snapshot);
+  restoreMobileUiState(snapshot);
   if (isMobilePlatform(snapshot.platform)) {
     const syncIosViewport = () => {
       const vv = window.visualViewport;
