@@ -5,6 +5,7 @@ COPY Cargo.toml Cargo.lock* ./
 RUN mkdir src && touch src/lib.rs && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
 COPY src ./src
 COPY landing/favicon.svg ./landing/favicon.svg
+COPY landing/logos ./landing/logos
 COPY account.html ./account.html
 RUN touch src/lib.rs src/main.rs && cargo build --release
 
