@@ -2007,6 +2007,8 @@ export const english = {
   "《用户协议》": "Terms of Service",
   "请先阅读并同意《隐私政策》和《用户协议》": "Please read and agree to the Privacy Policy and Terms of Service first",
   "打开链接失败，请稍后重试。": "Could not open the link. Please try again later.",
+  "用户中心": "User Center",
+  "绑定邮箱与授权账号 · 服务与到期": "Bind email & OAuth accounts · Plan & expiry",
   "注销账号": "Delete Account",
   "账号注销": "Account Deletion",
   "删除服务器账号与云端数据，不可恢复": "Delete your server account and cloud data (irreversible)",

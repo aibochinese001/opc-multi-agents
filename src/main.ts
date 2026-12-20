@@ -2740,6 +2740,15 @@ function legalPageUrl(serverUrl: string, page: "privacy" | "terms"): string {
   return `${origin}/${page}`;
 }
 
+// Web user center lives on the account server (binding email / OAuth
+// identities happens there); the client only provides the entry point.
+// The server address decides which instance (personal vs commerce).
+function userCenterUrl(serverUrl: string): string {
+  const base = serverUrl.trim().replace(/\/+$/, "");
+  const origin = /^https?:\/\//i.test(base) ? base : DEFAULT_COMMERCE_SERVER_URL;
+  return `${origin}/account`;
+}
+
 // Registration consent row: unchecked by default, register submit stays
 // disabled until ticked; policy links open in the external browser.
 function renderPrivacyConsentHtml(
@@ -5229,6 +5238,7 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
       <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}</div>
       ${bodyHtml}
       ${renderAboutEntryHtml("rail-about-entry-btn", "rail-feedback-entry-btn", "rail-check-update-btn")}
+      <div class="about-entry-row"><button class="about-entry-btn" data-user-center="1" type="button">${tHtml("用户中心")}</button></div>
       <div class="about-entry-row"><span class="about-entry-btn" aria-hidden="true">${tHtml("云署")}</span><button class="about-entry-btn" data-yunzhi-url="https://it.yunzhi.dev/ide" type="button">${tHtml("IDE 集成开发")}</button><button class="about-entry-btn" data-yunzhi-url="https://it.yunzhi.dev/merchant" type="button">${tHtml("商家工作坊")}</button></div>
       ${renderUpdateStatusHtml("rail")}
     </div>
@@ -10265,6 +10275,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 ${showProUi && expLabel ? ` · ${tHtml("到期：{0}", expLabel)}` : ""}
               </div>
             </div>
+            <button id="account-user-center-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("用户中心")}</button>
             <button id="account-avatar-upload-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("上传头像")}</button>
             <input id="account-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
             <button id="account-refresh-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${aModal.devicesBusy ? tHtml("刷新中") : tHtml("刷新")}</button>
@@ -11364,6 +11375,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
 
         <div class="me-section-title">${tHtml("账号与协作")}</div>
         <div class="me-section">
+          <button class="me-cell" data-user-center="1" type="button">
+            <span class="me-cell-icon">${ICON_USER_PLUS}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("用户中心")}</span>
+              <span class="me-cell-sub">${tHtml("绑定邮箱与授权账号 · 服务与到期")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
           
           <button id="open-custom-provider-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_PLUS}</span>
@@ -18209,6 +18228,18 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   document.querySelector("#settings-btn")?.addEventListener("click", () => {
     void openSettingsModal();
   });
+
+  document
+    .querySelectorAll<HTMLElement>("[data-user-center], #account-user-center-btn")
+    .forEach((el) => {
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const url = userCenterUrl(state.cloudAccount?.serverUrl || "");
+        void invoke("open_external_url", { url }).catch(() => {
+          showInlineNotice(t("打开链接失败，请稍后重试。"));
+        });
+      });
+    });
 
   document.querySelectorAll<HTMLElement>("[data-yunzhi-url]").forEach((el) => {
     el.addEventListener("click", (ev) => {
