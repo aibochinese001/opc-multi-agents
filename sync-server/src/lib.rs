@@ -1466,6 +1466,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route("/v1/feedback", post(submit_feedback_handler))
     .route("/admin", get(admin_page_handler))
     .route("/account", get(account_page_handler))
+    .route("/logos/:name", get(pay_logo_handler))
     .route("/v1/auth/web-session", post(web_session_create_handler))
     .route("/v1/auth/web-session/exchange", post(web_session_exchange_handler))
     .route("/v1/admin/overview", get(admin_overview_handler))
@@ -5142,6 +5143,26 @@ async fn admin_totp_status_handler(
 // ----- web user center (/account) -----
 async fn account_page_handler() -> Response {
   axum::response::Html(include_str!("../account.html")).into_response()
+}
+/// Official payment-method icons for the web user center orders section.
+/// Same artwork the landing page ships (landing/logos/pay-*.png), embedded
+/// so the personal instance serves them too. Whitelist only.
+async fn pay_logo_handler(Path(name): Path<String>) -> Response {
+  let bytes: &'static [u8] = match name.as_str() {
+    "pay-wxpay.png" => include_bytes!("../landing/logos/pay-wxpay.png"),
+    "pay-alipay.png" => include_bytes!("../landing/logos/pay-alipay.png"),
+    "pay-ecny.png" => include_bytes!("../landing/logos/pay-ecny.png"),
+    "pay-usdt.png" => include_bytes!("../landing/logos/pay-usdt.png"),
+    _ => return json_error(StatusCode::NOT_FOUND, "not_found", "不存在"),
+  };
+  (
+    [
+      (header::CONTENT_TYPE, "image/png"),
+      (header::CACHE_CONTROL, "public, max-age=86400"),
+    ],
+    bytes,
+  )
+    .into_response()
 }
 async fn web_session_create_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
   let authed = match authenticate_request(&state, &headers, None) { Ok(a) => a, Err(r) => return r };
