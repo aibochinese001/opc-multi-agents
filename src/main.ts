@@ -606,6 +606,9 @@ type ModalMode =
       deletePassword?: string;
       deleteAck?: boolean;
       deleteBusy?: boolean;
+      // OAuth authorization login (only server-configured providers).
+      oauthProviders?: string[];
+      oauthBusy?: string;
     };
 
 const groupApprovalInputDrafts: Record<string, string> = {};
@@ -9692,6 +9695,28 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               }
             </div>
             ${isReg ? renderPrivacyConsentHtml("account-privacy-consent-checkbox", Boolean(aModal.privacyConsent), anyBusy) : ""}
+            ${
+              (aModal.oauthProviders || []).length
+                ? `<div class="account-oauth-divider"><span>${tHtml("或使用授权登录（免验证码）")}</span></div>
+                   <div class="account-oauth-row">
+                     ${(aModal.oauthProviders || [])
+                       .map(
+                         (provider) =>
+                           `<button class="btn account-oauth-btn" type="button" data-oauth-provider="${escapeHtml(provider)}" ${anyBusy || aModal.oauthBusy ? "disabled" : ""}>${escapeHtml(
+                             aModal.oauthBusy === provider
+                               ? t("等待浏览器授权…")
+                               : provider === "github"
+                                 ? t("GitHub 授权登录")
+                                 : provider === "google"
+                                   ? t("谷歌授权登录")
+                                   : t("微软授权登录")
+                           )}</button>`
+                       )
+                       .join("")}
+                   </div>
+                   ${aModal.oauthBusy ? `<div class="update-hint-box">${tHtml("已打开浏览器，请完成授权后返回本应用，正在自动登录…")}</div>` : ""}`
+                : ""
+            }
             ${aModal.hint ? `<div class="update-hint-box">${escapeHtml(tBackend(aModal.hint))}</div>` : ""}
             ${aModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.error))}</div>` : ""}
             <div class="modal-footer">
@@ -14897,6 +14922,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       }
     } else {
+      void invoke<string[]>("account_oauth_providers", { serverUrl: nextModal.serverUrl || null })
+        .then((providers) => {
+          if ((modal as ModalMode) === nextModal && Array.isArray(providers) && providers.length) {
+            nextModal.oauthProviders = providers;
+            render();
+          }
+        })
+        .catch(() => {});
       const opSeq = accountAuthOpSeq;
       const prevProSig = JSON.stringify(proLicenseStatus ?? null);
       void syncProLicenseStatus(false).then((nextPro) => {
@@ -17995,6 +18028,52 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
 
     document.querySelector("#account-auth-submit-btn")?.addEventListener("click", () => {
       void submitAccountAuth();
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-oauth-provider]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const cur = modal;
+        if (cur.kind !== "account" || cur.busy || cur.oauthBusy) return;
+        const provider = btn.dataset.oauthProvider || "";
+        if (!provider) return;
+        if (cur.authTab === "register" && !cur.privacyConsent) {
+          cur.error = t("请先阅读并同意《隐私政策》和《用户协议》");
+          render();
+          return;
+        }
+        const opSeq = ++accountAuthOpSeq;
+        cur.oauthBusy = provider;
+        cur.error = undefined;
+        cur.hint = undefined;
+        render();
+        try {
+          snapshot = await invoke<ManagerSnapshot>("account_oauth_login", {
+            serverUrl: cur.serverUrl.trim() || null,
+            provider,
+            privacyConsentVersion: PRIVACY_CONSENT_VERSION,
+          });
+          if (opSeq !== accountAuthOpSeq) return;
+          syncViewModeFromSnapshot(snapshot);
+          await syncProLicenseStatus(true);
+          if (opSeq !== accountAuthOpSeq) return;
+          if (modal === cur) {
+            cur.oauthBusy = undefined;
+            if (snapshot && isTrialExpiredAccount(snapshot)) {
+              cur.error = t("试用或服务已到期，开通或续费 3 年服务后即可继续使用");
+              enterPayView(cur);
+              return;
+            }
+            cur.hint = t("授权登录成功");
+            await refreshAccountDevicesInModal(cur);
+          }
+        } catch (err) {
+          if (modal === cur) {
+            cur.oauthBusy = undefined;
+            cur.error = commerceErrorText(err);
+            render();
+          }
+        }
+      });
     });
 
     document

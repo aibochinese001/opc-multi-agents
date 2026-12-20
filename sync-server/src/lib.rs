@@ -25,6 +25,8 @@ use tokio::sync::mpsc;
 use tower_http::cors::{Any, CorsLayer};
 use uuid::Uuid;
 
+mod oauth;
+
 const PASSWORD_PBKDF2_ITERS: u32 = 200_000;
 /// Well-formed but never-matching password hash for timing equalization.
 const DUMMY_PASSWORD_HASH: &str =
@@ -377,6 +379,7 @@ impl AppState {
     }
     seed_default_settings(&conn)
       .map_err(|e| format!("failed to seed default settings: {e}"))?;
+    oauth::init_schema(&conn)?;
     if config.allow_register != RegisterMode::FirstOnly {
       // Existing paid (formerly buyout) accounts move to the 3-year
       // service model from their latest paid order. Grandfathered /
@@ -681,6 +684,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route("/v1/auth/devices/:device_id", delete(revoke_device_handler))
     .route("/v1/auth/logout", post(logout_handler))
     .route("/v1/auth/delete-account", post(delete_account_handler))
+    .route("/v1/auth/oauth/providers", get(oauth::providers_handler))
+    .route("/v1/auth/oauth/start", post(oauth::start_handler))
+    .route("/v1/auth/oauth/poll", post(oauth::poll_handler))
+    .route(
+      "/v1/auth/oauth/:provider/callback",
+      get(oauth::callback_handler),
+    )
     .route("/v1/auth/profile", get(profile_handler))
     .route(
       "/v1/auth/avatar",
@@ -1590,17 +1600,34 @@ async fn profile_handler(State(state): State<Arc<AppState>>, headers: HeaderMap)
     Ok(a) => a,
     Err(resp) => return resp,
   };
-  let avatar = {
+  let (avatar, email, nickname) = {
     let conn = match state.db.lock() {
       Ok(c) => c,
       Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
     };
-    user_avatar_url(&conn, &authed.user_id)
+    let (email, nickname) = conn
+      .query_row(
+        "SELECT email, nickname FROM users WHERE id = ?1",
+        params![authed.user_id],
+        |r| {
+          Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+          ))
+        },
+      )
+      .optional()
+      .ok()
+      .flatten()
+      .unwrap_or((None, None));
+    (user_avatar_url(&conn, &authed.user_id), email, nickname)
   };
   let mut body = json!({
     "userId": authed.user_id,
     "username": authed.username,
     "avatarUrl": avatar,
+    "email": email,
+    "nickname": nickname,
   });
   add_entitlement_fields(&mut body, &authed.entitlement);
   Json(body).into_response()
@@ -3663,6 +3690,12 @@ async fn admin_get_settings_handler(
     Ok(conn) => {
       let mut value = admin_settings_json(&load_settings(&conn));
       value["adminPasswordSet"] = json!(admin_password_hash(&conn).is_some());
+      if let (Some(obj), Some(auth)) = (
+        value.as_object_mut(),
+        oauth::admin_auth_settings_json(&conn).as_object().cloned(),
+      ) {
+        obj.extend(auth);
+      }
       Json(value).into_response()
     }
     Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
@@ -4045,7 +4078,17 @@ async fn admin_put_settings_handler(
     .map(|o| o.keys().map(|k| k.as_str()).collect())
     .unwrap_or_default();
   audit_admin(&conn, "settings_update", "", &changed.join(","));
-  Json(admin_settings_json(&load_settings(&conn))).into_response()
+  if let Err(resp) = oauth::apply_admin_auth_settings(&conn, &body) {
+    return resp;
+  }
+  let mut value = admin_settings_json(&load_settings(&conn));
+  if let (Some(obj), Some(auth)) = (
+    value.as_object_mut(),
+    oauth::admin_auth_settings_json(&conn).as_object().cloned(),
+  ) {
+    obj.extend(auth);
+  }
+  Json(value).into_response()
 }
 
 fn admin_user_json(
@@ -4783,6 +4826,14 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   .tabs::-webkit-scrollbar{display:none}
   .tab{flex:0 0 auto;background:#121722;border:1px solid #2a3347;color:#c7cedb;border-radius:99px;padding:8px 16px;font-size:14px;white-space:nowrap}
   .tab.active{background:#2f6fed;border-color:#2f6fed;color:#fff}
+  .subtabs{display:flex;gap:6px;overflow-x:auto;padding-bottom:8px;margin-bottom:12px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+  .subtabs::-webkit-scrollbar{display:none}
+  .subtab{flex:0 0 auto;background:#0b0e14;border:1px solid #2a3347;color:#9aa3b2;border-radius:8px;padding:6px 14px;font-size:13px;white-space:nowrap}
+  .subtab.active{background:#1c2434;color:#fff;border-color:#2f6fed}
+  .guide{background:#0b0e14;border:1px solid #1e2533;border-radius:8px;padding:12px 14px;font-size:13px;color:#9aa3b2;line-height:1.8;margin-bottom:6px}
+  .guide ol{margin:4px 0;padding-left:20px}
+  .guide code{background:#1c2434;color:#8ec1ff;border-radius:4px;padding:1px 6px;font-size:12px;word-break:break-all}
+  .guide a{color:#8ec1ff}
   .badge{display:inline-block;min-width:18px;text-align:center;background:#e5484d;color:#fff;border-radius:99px;font-size:11px;padding:1px 5px;margin-left:5px;vertical-align:1px}
 </style>
 </head>
@@ -4802,6 +4853,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
     <nav class="tabs">
       <button class="tab active" data-tab="settings" onclick="switchTab('settings')">商用设置</button>
       <button class="tab" data-tab="payment" onclick="switchTab('payment')">支付配置</button>
+      <button class="tab" data-tab="auth" onclick="switchTab('auth')">授权登录</button>
       <button class="tab" data-tab="users" onclick="switchTab('users')">用户管理</button>
       <button class="tab" data-tab="orders" onclick="switchTab('orders')">订单</button>
       <button class="tab" data-tab="feedback" onclick="switchTab('feedback')">意见反馈<span class="badge hidden" id="feedbackTabBadge"></span></button>
@@ -4858,6 +4910,88 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       </table></div>
       <p class="hint">记录设置修改、用户权益、补单、反馈处理与改密等管理员操作（不记录密钥/密码值），保留 365 天。</p>
     </section>
+
+    <section class="card tab-panel hidden" data-panel="auth">
+      <h2>授权登录</h2>
+      <p class="hint" style="margin:0 0 12px">配置 GitHub / 谷歌 / 微软授权登录与邮箱 SMTP。未启用或未填 Client ID / Secret 的方式不会出现在客户端登录页。密钥加密存储，留空表示不修改。</p>
+      <nav class="subtabs">
+        <button class="subtab active" data-subtab="github" onclick="switchSubTab('github')">GitHub</button>
+        <button class="subtab" data-subtab="google" onclick="switchSubTab('google')">谷歌</button>
+        <button class="subtab" data-subtab="microsoft" onclick="switchSubTab('microsoft')">微软</button>
+        <button class="subtab" data-subtab="smtp" onclick="switchSubTab('smtp')">邮箱 SMTP</button>
+      </nav>
+      <div class="subpanel" data-subpanel="github">
+        <div class="guide"><b>GitHub 操作指引</b>
+          <ol>
+            <li>打开 <a href="https://github.com/settings/developers" target="_blank" rel="noopener">github.com/settings/developers</a> → OAuth Apps → New OAuth App。</li>
+            <li>Application name 填「智能组织引擎」，Homepage URL 填 <code class="site-origin"></code>。</li>
+            <li>Authorization callback URL 填 <code class="cb-url" data-provider="github"></code>（必须一字不差）。</li>
+            <li>创建后复制 Client ID，再点 Generate a new client secret 生成 Client Secret，填到下方并启用。</li>
+          </ol>
+        </div>
+        <label style="display:flex;gap:8px;align-items:center;color:#e6e9f0;font-size:14px"><input type="checkbox" id="oauth_github_enabled"> 启用 GitHub 授权登录</label>
+        <div class="row">
+          <div><label>Client ID</label><input type="text" id="oauth_github_clientId" autocomplete="off"></div>
+          <div><label>Client Secret（留空不修改）</label><input type="password" id="oauth_github_clientSecret" autocomplete="new-password"></div>
+        </div>
+        <p class="hint" id="oauth_github_state"></p>
+      </div>
+      <div class="subpanel hidden" data-subpanel="google">
+        <div class="guide"><b>谷歌操作指引</b>
+          <ol>
+            <li>打开 <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener">Google Cloud Console → API 和服务 → 凭据</a>，先在「OAuth 同意屏幕」填应用名「智能组织引擎」与支持邮箱并发布。</li>
+            <li>创建凭据 → OAuth 客户端 ID → 应用类型选「Web 应用」。</li>
+            <li>已获授权的重定向 URI 填 <code class="cb-url" data-provider="google"></code>（必须一字不差）。</li>
+            <li>复制生成的 Client ID 与 Client Secret 填到下方并启用。</li>
+          </ol>
+        </div>
+        <label style="display:flex;gap:8px;align-items:center;color:#e6e9f0;font-size:14px"><input type="checkbox" id="oauth_google_enabled"> 启用谷歌授权登录</label>
+        <div class="row">
+          <div><label>Client ID</label><input type="text" id="oauth_google_clientId" autocomplete="off"></div>
+          <div><label>Client Secret（留空不修改）</label><input type="password" id="oauth_google_clientSecret" autocomplete="new-password"></div>
+        </div>
+        <p class="hint" id="oauth_google_state"></p>
+      </div>
+      <div class="subpanel hidden" data-subpanel="microsoft">
+        <div class="guide"><b>微软操作指引</b>
+          <ol>
+            <li>打开 <a href="https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade" target="_blank" rel="noopener">Azure 门户 → Microsoft Entra ID → 应用注册</a> → 新注册。</li>
+            <li>名称填「智能组织引擎」，受支持的账户类型选「任何组织目录中的帐户和个人 Microsoft 帐户」。</li>
+            <li>重定向 URI 平台选 Web，填 <code class="cb-url" data-provider="microsoft"></code>（必须一字不差）。</li>
+            <li>注册后在「概述」复制应用程序(客户端) ID；到「证书和密码」新建客户端密码，复制其「值」填到下方并启用。</li>
+          </ol>
+        </div>
+        <label style="display:flex;gap:8px;align-items:center;color:#e6e9f0;font-size:14px"><input type="checkbox" id="oauth_microsoft_enabled"> 启用微软授权登录</label>
+        <div class="row">
+          <div><label>Client ID（应用程序 ID）</label><input type="text" id="oauth_microsoft_clientId" autocomplete="off"></div>
+          <div><label>Client Secret（客户端密码的值，留空不修改）</label><input type="password" id="oauth_microsoft_clientSecret" autocomplete="new-password"></div>
+        </div>
+        <p class="hint" id="oauth_microsoft_state"></p>
+      </div>
+      <div class="subpanel hidden" data-subpanel="smtp">
+        <div class="guide"><b>邮箱 SMTP 操作指引</b>（邮箱验证码注册/登录发信）
+          <ol>
+            <li>在邮箱服务商处开通 SMTP 并生成授权码（QQ/163 邮箱在设置中开启 SMTP 服务后获取授权码；企业邮箱或云邮件服务按其文档创建发信账号）。</li>
+            <li>常用参数：QQ 邮箱 smtp.qq.com:465（SSL）；163 邮箱 smtp.163.com:465（SSL）；Gmail smtp.gmail.com:465（SSL，需应用专用密码）。</li>
+            <li>用户名填完整邮箱地址，密码填授权码（不是登录密码），发件人填同一邮箱或已验证的发信地址。</li>
+          </ol>
+        </div>
+        <label style="display:flex;gap:8px;align-items:center;color:#e6e9f0;font-size:14px"><input type="checkbox" id="smtp_enabled"> 启用邮箱 SMTP</label>
+        <div class="row">
+          <div><label>SMTP 服务器（host）</label><input type="text" id="smtp_host" placeholder="smtp.qq.com" autocomplete="off"></div>
+          <div><label>端口（port，SSL 常用 465，STARTTLS 常用 587）</label><input type="number" id="smtp_port" min="1" max="65535" step="1"></div>
+          <div><label>用户名（完整邮箱）</label><input type="text" id="smtp_username" autocomplete="off"></div>
+          <div><label>密码 / 授权码（留空不修改）</label><input type="password" id="smtp_password" autocomplete="new-password"></div>
+          <div><label>发件人（from）</label><input type="text" id="smtp_from" placeholder="智能组织引擎 &lt;noreply@example.com&gt;" autocomplete="off"></div>
+          <div><label>加密方式</label><select id="smtp_secure" style="width:100%;background:#0b0e14;border:1px solid #2a3347;border-radius:8px;color:#e6e9f0;padding:9px 11px;font-size:14px"><option value="ssl">SSL</option><option value="starttls">STARTTLS</option><option value="none">无加密（不推荐）</option></select></div>
+        </div>
+        <p class="hint" id="smtp_state"></p>
+      </div>
+      <div style="margin-top:14px;display:flex;gap:10px">
+        <button onclick="saveSettings()">保存设置</button>
+        <button class="ghost" onclick="loadAll()">刷新</button>
+      </div>
+    </section>
     <section class="card tab-panel hidden" data-panel="password">
       <h2>修改管理员密码</h2>
       <div class="row">
@@ -4913,6 +5047,12 @@ function switchTab(name){
   document.querySelectorAll(".tab").forEach(b=>b.classList.toggle("active",b.dataset.tab===name));
   document.querySelectorAll(".tab-panel").forEach(pn=>pn.classList.toggle("hidden",pn.dataset.panel!==name));
 }
+function switchSubTab(name){
+  document.querySelectorAll(".subtab").forEach(b=>b.classList.toggle("active",b.dataset.subtab===name));
+  document.querySelectorAll(".subpanel").forEach(pn=>pn.classList.toggle("hidden",pn.dataset.subpanel!==name));
+}
+document.querySelectorAll(".cb-url").forEach(el=>{el.textContent=location.origin+"/v1/auth/oauth/"+el.dataset.provider+"/callback"});
+document.querySelectorAll(".site-origin").forEach(el=>{el.textContent=location.origin});
 function show(){$("loginCard").classList.add("hidden");$("panel").classList.remove("hidden");$("logoutBtn").classList.remove("hidden")}
 async function loadAll(){try{await Promise.all([loadSettings(),loadUsers(),loadOrders(),loadFeedback(),loadAudit()]);msg("已刷新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false}))}catch(e){msg("加载失败："+e.message)}}
 async function loadSettings(){
@@ -4932,6 +5072,21 @@ async function loadSettings(){
       '<input type="text" id="m_'+m+'_type" placeholder="type，如 '+m+'" value="'+esc(cfg.type||"")+'"></div>';
   }).join("");
   $("adminPasswordState").textContent=s.adminPasswordSet?"当前使用后台设置的管理员密码（初始令牌已失效）。":"当前使用初始令牌登录，建议立即改为自己的密码。";
+  for(const p of ["github","google","microsoft"]){
+    const cfg=(s.oauthProviders||{})[p]||{};
+    $("oauth_"+p+"_enabled").checked=!!cfg.enabled;
+    $("oauth_"+p+"_clientId").value=cfg.clientId||"";
+    $("oauth_"+p+"_clientSecret").value="";
+    $("oauth_"+p+"_clientSecret").placeholder=cfg.clientSecretSet?"已设置（********），留空不修改":"尚未设置";
+    $("oauth_"+p+"_state").textContent=cfg.configured?"已配置完整，客户端登录页会显示该授权按钮。":"尚未配置完整（启用 + Client ID + Client Secret 缺一不可），客户端不显示该按钮。";
+  }
+  const smtp=s.smtp||{};
+  $("smtp_enabled").checked=!!smtp.enabled;
+  $("smtp_host").value=smtp.host||"";$("smtp_port").value=smtp.port||465;
+  $("smtp_username").value=smtp.username||"";$("smtp_from").value=smtp.from||"";
+  $("smtp_secure").value=smtp.secure||"ssl";
+  $("smtp_password").value="";$("smtp_password").placeholder=smtp.passwordSet?"已设置（********），留空不修改":"尚未设置";
+  $("smtp_state").textContent=(smtp.enabled&&smtp.host&&smtp.username&&smtp.passwordSet)?"SMTP 已配置完整。":"SMTP 尚未配置完整，邮箱验证码暂不能发送。";
   $("payState").textContent=s.epayConfigured?"易支付已配置完整。":"易支付尚未配置完整（接口地址/商户ID/密钥缺一不可），用户暂不能下单。";
 }
 async function saveSettings(){
@@ -4948,6 +5103,13 @@ async function saveSettings(){
     announcement:$("announcement").value.trim(),
     payMethods};
   const key=$("epayKey").value.trim();if(key)body.epayKey=key;
+  body.oauthProviders={};
+  for(const p of ["github","google","microsoft"]){
+    body.oauthProviders[p]={enabled:$("oauth_"+p+"_enabled").checked,clientId:$("oauth_"+p+"_clientId").value.trim()};
+    const sec=$("oauth_"+p+"_clientSecret").value.trim();if(sec)body.oauthProviders[p].clientSecret=sec;
+  }
+  body.smtp={enabled:$("smtp_enabled").checked,host:$("smtp_host").value.trim(),port:parseInt($("smtp_port").value,10)||465,username:$("smtp_username").value.trim(),from:$("smtp_from").value.trim(),secure:$("smtp_secure").value};
+  const smtpPw=$("smtp_password").value.trim();if(smtpPw)body.smtp.password=smtpPw;
   try{await api("/v1/admin/settings",{method:"PUT",body:JSON.stringify(body)});msg("设置已保存");loadSettings();}
   catch(e){msg("保存失败："+e.message)}
 }

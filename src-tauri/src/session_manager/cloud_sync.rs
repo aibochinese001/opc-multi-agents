@@ -4581,6 +4581,91 @@ impl SessionManager {
     )
     .await?;
 
+    self
+      .finish_account_auth(app, clean_url, auth, is_register)
+      .await
+  }
+
+  pub async fn account_oauth_providers(
+    &self,
+    app: &AppHandle,
+    server_url: Option<String>,
+  ) -> Result<Vec<String>, String> {
+    let url = {
+      let locked = self.inner.lock().await;
+      server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .or_else(crate::self_hosted_sync::official_server_url)
+        .or_else(|| {
+          let u = locked.store.cloud_account.server_url.trim();
+          (!u.is_empty()).then(|| u.to_string())
+        })
+        .ok_or_else(|| "请先填写服务器地址".to_string())?
+    };
+    crate::self_hosted_sync::oauth_providers(app, &url).await
+  }
+
+  pub async fn account_oauth_login(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    server_url: Option<String>,
+    provider: String,
+    privacy_consent_version: Option<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    if !matches!(provider.as_str(), "github" | "google" | "microsoft") {
+      return Err("不支持的授权登录方式".to_string());
+    }
+    let (resolved_url, initial_dev_id) = {
+      let mut locked = self.inner.lock().await;
+      let prev = locked.store.settings.webdav.sync_device_id.clone();
+      let dev_id = locked.store.settings.webdav.ensure_device_id();
+      if locked.store.settings.webdav.sync_device_id != prev {
+        locked.persist_or_notify(MessageWrites::Unchanged);
+      }
+      let url = server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .or_else(crate::self_hosted_sync::official_server_url)
+        .or_else(|| {
+          let u = locked.store.cloud_account.server_url.trim();
+          (!u.is_empty()).then(|| u.to_string())
+        })
+        .ok_or_else(|| "请先填写服务器地址".to_string())?;
+      (url, dev_id)
+    };
+    let (local_dev_id, _) =
+      crate::self_hosted_sync::resolve_stable_device_identity(app, &initial_dev_id).await;
+    if local_dev_id != initial_dev_id {
+      let mut locked = self.inner.lock().await;
+      locked.store.settings.webdav.sync_device_id = local_dev_id.clone();
+      locked.persist_or_notify(MessageWrites::Unchanged);
+    }
+    let (clean_url, start) = crate::self_hosted_sync::oauth_start(
+      app,
+      &resolved_url,
+      &provider,
+      Some(&local_dev_id),
+      privacy_consent_version.as_deref(),
+    )
+    .await?;
+    crate::updater::open_external_url(app, &start.authorize_url).await?;
+    let auth =
+      crate::self_hosted_sync::oauth_poll(app, &clean_url, &start.poll_token).await?;
+    self.finish_account_auth(app, clean_url, auth, false).await
+  }
+
+  async fn finish_account_auth(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    clean_url: String,
+    auth: crate::self_hosted_sync::SelfHostedAuthResult,
+    is_register: bool,
+  ) -> Result<ManagerSnapshot, String> {
     if auth.restricted {
       // Trial expired: save the restricted session for the payment flow
       // only; do not link sync, pull, or start realtime.

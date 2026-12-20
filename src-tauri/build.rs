@@ -135,6 +135,8 @@ const APP_COMMANDS: &[&str] = &[
   "self_hosted_sync_logout",
   "self_hosted_sync_pull_events_now",
   "account_auth",
+  "account_oauth_providers",
+  "account_oauth_login",
   "account_refresh_profile",
   "account_list_devices",
   "account_revoke_device",

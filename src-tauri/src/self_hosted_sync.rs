@@ -990,6 +990,150 @@ pub async fn resolve_stable_device_identity(app: &AppHandle, fallback_id: &str) 
   (id, name)
 }
 
+
+// ---- OAuth authorization login (GitHub / Google / Microsoft) ----
+
+/// Providers the server has fully configured; empty when none, so the
+/// login page only shows buttons that actually work.
+pub async fn oauth_providers(app: &AppHandle, base_url: &str) -> Result<Vec<String>, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let url = format!("{clean_base}/v1/auth/oauth/providers");
+  let (status, body) = cloud_http_request(app, "GET", &url, HashMap::new(), None, false).await?;
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(&body, format!("获取授权登录方式失败（HTTP {status}）")));
+  }
+  let parsed: Value = serde_json::from_str(&body).map_err(|_| "解析授权登录方式失败".to_string())?;
+  let mut out = Vec::new();
+  if let Some(list) = parsed.get("providers").and_then(|v| v.as_array()) {
+    for item in list {
+      if let Some(id) = item.get("id").and_then(|v| v.as_str()).map(str::trim) {
+        if matches!(id, "github" | "google" | "microsoft") {
+          out.push(id.to_string());
+        }
+      }
+    }
+  }
+  Ok(out)
+}
+
+pub struct OAuthStart {
+  pub authorize_url: String,
+  pub poll_token: String,
+}
+
+pub async fn oauth_start(
+  app: &AppHandle,
+  base_url: &str,
+  provider: &str,
+  device_id: Option<&str>,
+  privacy_consent_version: Option<&str>,
+) -> Result<(String, OAuthStart), String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let fallback_id = device_id.map(str::trim).unwrap_or("");
+  let (resolved_device_id, resolved_device_name) =
+    resolve_stable_device_identity(app, fallback_id).await;
+  let mut body = json!({
+    "provider": provider,
+    "deviceName": resolved_device_name,
+    "platform": crate::platform::current_platform_name(),
+  });
+  let effective_did = if resolved_device_id.trim().len() >= 8 {
+    resolved_device_id.trim()
+  } else {
+    fallback_id
+  };
+  if effective_did.len() >= 8 {
+    body["deviceId"] = Value::String(effective_did.to_string());
+  }
+  if let Some(version) = privacy_consent_version.map(str::trim).filter(|v| !v.is_empty()) {
+    body["privacyConsentVersion"] = Value::String(version.to_string());
+  }
+  let mut headers = HashMap::new();
+  headers.insert(
+    "Content-Type".to_string(),
+    "application/json; charset=utf-8".to_string(),
+  );
+  let endpoint = format!("{clean_base}/v1/auth/oauth/start");
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", &endpoint, headers, Some(body.to_string()), false).await?;
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &resp_body,
+      format!("发起授权登录失败（HTTP {status}）"),
+    ));
+  }
+  let parsed: Value =
+    serde_json::from_str(&resp_body).map_err(|_| "解析授权登录响应失败".to_string())?;
+  let authorize_url = parsed
+    .get("authorizeUrl")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|v| v.starts_with("https://"))
+    .ok_or_else(|| "服务端未返回授权地址".to_string())?
+    .to_string();
+  let poll_token = parsed
+    .get("pollToken")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
+    .ok_or_else(|| "服务端未返回授权会话".to_string())?
+    .to_string();
+  Ok((clean_base, OAuthStart { authorize_url, poll_token }))
+}
+
+/// Poll until the browser authorization completes (server delivers the
+/// session exactly once). Returns the same auth result as password login.
+pub async fn oauth_poll(
+  app: &AppHandle,
+  clean_base: &str,
+  poll_token: &str,
+) -> Result<SelfHostedAuthResult, String> {
+  let endpoint = format!("{clean_base}/v1/auth/oauth/poll");
+  for _ in 0..150 {
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let mut headers = HashMap::new();
+    headers.insert(
+      "Content-Type".to_string(),
+      "application/json; charset=utf-8".to_string(),
+    );
+    let body = json!({ "pollToken": poll_token }).to_string();
+    let Ok((status, resp_body)) =
+      cloud_http_request(app, "POST", &endpoint, headers, Some(body), false).await
+    else {
+      continue;
+    };
+    if !(200..300).contains(&status) {
+      continue;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(&resp_body) else {
+      continue;
+    };
+    match parsed.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+      "done" => {
+        let auth_value = parsed.get("auth").cloned().unwrap_or_else(|| json!({}));
+        let mut auth: SelfHostedAuthResult = serde_json::from_value(auth_value)
+          .map_err(|_| "解析授权登录结果失败".to_string())?;
+        auth.normalize_times();
+        return Ok(auth);
+      }
+      "error" => {
+        return Err(
+          parsed
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("授权登录失败")
+            .to_string(),
+        );
+      }
+      "expired" => return Err("授权已超时，请重新发起授权登录".to_string()),
+      _ => {}
+    }
+  }
+  Err("授权等待超时，请确认已在浏览器完成授权后重试".to_string())
+}
+
 pub async fn auth_register_or_login(
   app: &AppHandle,
   base_url: &str,

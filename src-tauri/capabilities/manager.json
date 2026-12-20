@@ -144,6 +144,8 @@
     "allow-self-hosted-sync-logout",
     "allow-self-hosted-sync-pull-events-now",
     "allow-account-auth",
+    "allow-account-oauth-providers",
+    "allow-account-oauth-login",
     "allow-account-refresh-profile",
     "allow-account-list-devices",
     "allow-account-revoke-device",

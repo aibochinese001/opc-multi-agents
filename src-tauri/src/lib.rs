@@ -2416,6 +2416,36 @@ async fn account_auth(
 }
 
 #[tauri::command]
+async fn account_oauth_providers(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  server_url: Option<String>,
+) -> Result<Vec<String>, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以查询授权登录方式".to_string());
+  }
+  mgr.account_oauth_providers(&app, server_url).await
+}
+
+#[tauri::command]
+async fn account_oauth_login(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  server_url: Option<String>,
+  provider: String,
+  privacy_consent_version: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以授权登录智能组织引擎账号".to_string());
+  }
+  mgr
+    .account_oauth_login(&app, server_url, provider, privacy_consent_version)
+    .await
+}
+
+#[tauri::command]
 async fn account_refresh_profile(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3677,6 +3707,8 @@ pub fn run() {
       self_hosted_sync_logout,
       self_hosted_sync_pull_events_now,
       account_auth,
+      account_oauth_providers,
+      account_oauth_login,
       account_refresh_profile,
       account_upload_avatar,
       account_submit_feedback,

@@ -15438,6 +15438,30 @@ body.wx-split-dragging {
   flex: 1;
 }
 
+.account-oauth-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 16px 0 12px;
+  color: var(--text-muted, #8a93a6);
+  font-size: 12px;
+}
+.account-oauth-divider::before,
+.account-oauth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border, rgba(128, 140, 160, 0.25));
+}
+.account-oauth-row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.account-oauth-btn {
+  flex: 1 1 30%;
+  min-width: 120px;
+}
 .account-auth-tabs {
   display: grid;
   grid-template-columns: 1fr 1fr;
