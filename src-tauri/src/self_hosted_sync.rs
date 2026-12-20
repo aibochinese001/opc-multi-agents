@@ -27,6 +27,10 @@ const RAW_OFFICIAL_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
   None => "",
 };
 
+/// Commerce server: the one place release info (latest_version +
+/// installers) is published, and the fixed target of update checks.
+pub const COMMERCE_SERVER_URL: &str = "https://ai.opcgrow.org";
+
 pub fn official_server_url() -> Option<String> {
   let clean = RAW_OFFICIAL_SERVER_URL.trim().trim_end_matches('/');
   if clean.starts_with("https://") || clean.starts_with("http://") {

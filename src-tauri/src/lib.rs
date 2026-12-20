@@ -2770,12 +2770,11 @@ async fn check_app_update(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
-  server_url: Option<String>,
 ) -> Result<self_hosted_sync::AppVersionInfo, String> {
   if webview.label() != "manager" {
     return Err("仅智能组织引擎主界面可以检查更新".to_string());
   }
-  mgr.check_app_update(&app, server_url).await
+  mgr.check_app_update(&app).await
 }
 
 #[tauri::command]

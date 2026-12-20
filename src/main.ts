@@ -2567,8 +2567,8 @@ type AppUpdateState = {
   checked: boolean;
   checking: boolean;
   error: boolean;
-  // Server answered but published no latest_version (e.g. a personal
-  // self-hosted instance): not the same as "already up to date".
+  // Commerce server answered but published no latest_version: not the
+  // same as "already up to date".
   unpublished: boolean;
   currentVersion: string;
   latestVersion: string;
@@ -2628,13 +2628,14 @@ function openFeedbackModal(): void {
 }
 
 // ----- App update check (server-published latest_version) -----
-// The admin fills latest_version/download_url/changelog on the commerce
-// server; clients poll GET /v1/app/version through the backend command
-// (frontend CSP forbids direct external fetch). Logged-in clients ask
-// their login server, everyone else the commerce domain. The reminder
-// is deliberately non-intrusive: no modal and no forced update (the
-// server force_update field is ignored); a new version is announced
-// once per version and downloading is entirely the user's choice.
+// Release info is published only to the commerce server (the release
+// workflow syncs installers + latest_version to ai.opcgrow.org), so
+// update checks always query that fixed address through the backend
+// command (frontend CSP forbids direct external fetch), regardless of
+// which server the account is logged into. The reminder is deliberately
+// non-intrusive: no modal and no forced update (the server
+// force_update field is ignored); a new version is announced once per
+// version and downloading is entirely the user's choice.
 type AppVersionInfo = {
   latestVersion?: string;
   downloadUrl?: string;
@@ -2687,32 +2688,10 @@ async function checkAppUpdate(manual: boolean): Promise<void> {
   appUpdateState = { ...appUpdateState, checking: true, error: false, unpublished: false };
   if (manual) rerenderPreservingScroll();
   try {
-    const acct = snapshot?.cloudAccount;
-    const webdav = snapshot?.settings.webdav;
-    const serverUrl =
-      (acct?.loggedIn && acct.serverUrl?.trim() ? acct.serverUrl.trim() : "") ||
-      (webdav?.provider === "self_hosted" && webdav.url?.trim() && webdav.authToken?.trim()
-        ? webdav.url.trim()
-        : "") ||
-      DEFAULT_COMMERCE_SERVER_URL;
-    const [primaryInfo, currentVersionRaw] = await Promise.all([
-      invoke<AppVersionInfo>("check_app_update", { serverUrl }),
+    const [info, currentVersionRaw] = await Promise.all([
+      invoke<AppVersionInfo>("check_app_update"),
       getVersion(),
     ]);
-    // Release info is published only to the commerce server (release
-    // workflow syncs installers + latest_version there). A personal /
-    // self-hosted login server answers with an empty latest_version,
-    // which used to be misread as "already up to date" and hid real
-    // updates. Fall back to the commerce server in that case.
-    let info = primaryInfo;
-    if (
-      !(info.latestVersion ?? "").trim() &&
-      serverUrl.replace(/\/+$/, "") !== DEFAULT_COMMERCE_SERVER_URL
-    ) {
-      info = await invoke<AppVersionInfo>("check_app_update", {
-        serverUrl: DEFAULT_COMMERCE_SERVER_URL,
-      });
-    }
     const currentVersion = currentVersionRaw.trim();
     const latestVersion = (info.latestVersion ?? "").trim().replace(/^[vV]/, "");
     const downloadUrl = (info.downloadUrl ?? "").trim();

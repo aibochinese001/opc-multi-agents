@@ -5478,10 +5478,17 @@ impl SessionManager {
   pub async fn check_app_update(
     &self,
     app: &AppHandle,
-    server_url: Option<String>,
   ) -> Result<crate::self_hosted_sync::AppVersionInfo, String> {
-    let (url, token) = self.resolve_pay_credentials(server_url).await?;
-    let mut info = crate::self_hosted_sync::app_version(app, &url, &token).await?;
+    // Release info is published only to the commerce server, so update
+    // checks always query it directly, regardless of which server the
+    // account is logged into (personal / self-hosted instances publish
+    // no version info). The endpoint is public; no token is sent.
+    let mut info = crate::self_hosted_sync::app_version(
+      app,
+      crate::self_hosted_sync::COMMERCE_SERVER_URL,
+      "",
+    )
+    .await?;
     // Pick this platform's installer; legacy single link stays fallback.
     let platform_url = if cfg!(target_os = "android") {
       info.download_url_android.trim()
