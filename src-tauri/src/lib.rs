@@ -2613,6 +2613,19 @@ async fn account_upload_avatar(
 }
 
 #[tauri::command]
+async fn account_update_nickname(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  nickname: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以修改昵称".to_string());
+  }
+  mgr.account_update_nickname(&app, nickname).await
+}
+
+#[tauri::command]
 async fn account_submit_feedback(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3924,6 +3937,7 @@ pub fn run() {
       account_change_password,
       account_refresh_profile,
       account_upload_avatar,
+      account_update_nickname,
       account_submit_feedback,
       account_web_center_token,
       account_list_devices,

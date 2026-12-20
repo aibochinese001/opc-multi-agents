@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-account-update-nickname"
+description = "Enables the account_update_nickname command without any pre-configured scope."
+commands.allow = ["account_update_nickname"]
+
+[[permission]]
+identifier = "deny-account-update-nickname"
+description = "Denies the account_update_nickname command without any pre-configured scope."
+commands.deny = ["account_update_nickname"]

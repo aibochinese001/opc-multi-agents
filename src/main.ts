@@ -597,6 +597,8 @@ type ModalMode =
       bindBusy?: boolean;
       bindCodeBusy?: boolean;
       bindCodeCooldownUntilMs?: number;
+      profileNickname?: string;
+      profileNicknameBusy?: boolean;
       bindDismissed?: boolean;
       username: string;
       password: string;
@@ -10073,7 +10075,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const aModal = modal;
     const acct = state.cloudAccount;
     const loggedIn = Boolean(acct?.loggedIn);
-    const anyBusy = aModal.busy || aModal.proBusy || aModal.devicesBusy || Boolean(aModal.revokingDeviceId) || Boolean(aModal.deleteBusy) || Boolean(aModal.totpBusy) || Boolean(aModal.bindBusy) || Boolean(aModal.pwdBusy) || Boolean(aModal.oauthBindBusy) || Boolean(aModal.oauthUnbindBusy);
+    const anyBusy = aModal.busy || aModal.proBusy || aModal.devicesBusy || Boolean(aModal.revokingDeviceId) || Boolean(aModal.deleteBusy) || Boolean(aModal.totpBusy) || Boolean(aModal.bindBusy) || Boolean(aModal.pwdBusy) || Boolean(aModal.oauthBindBusy) || Boolean(aModal.oauthUnbindBusy) || Boolean(aModal.profileNicknameBusy);
     const webdavAcct = state.settings.webdav;
     const canDeleteAccount =
       loggedIn ||
@@ -10368,10 +10370,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   : ""
               }`
               }
-              <label class="modal-field">
-                <span>${tHtml("服务器地址")}</span>
-                <input id="account-server-url-input" class="modal-input" maxlength="260" autocomplete="url" autocapitalize="none" placeholder="${tHtml("https://sync.example.com 或 http://127.0.0.1:8787")}" value="${escapeHtml(aModal.serverUrl)}" ${anyBusy ? "disabled" : ""} />
-              </label>
+              <details id="account-advanced-server" class="account-advanced-server" ${aModal.showAdvancedServer ? "open" : ""}>
+                <summary class="account-advanced-summary">${tHtml("高级设置")}</summary>
+                <label class="modal-field">
+                  <span>${tHtml("服务器地址")}</span>
+                  <input id="account-server-url-input" class="modal-input" maxlength="260" autocomplete="url" autocapitalize="none" placeholder="https://ai.opcgrow.org" value="${escapeHtml(aModal.serverUrl)}" ${anyBusy ? "disabled" : ""} />
+                </label>
+                <div class="modal-hint">${tHtml("默认使用官方服务器；自建或个人版服务器请在此填写地址。")}</div>
+              </details>
             </div>
             ${
               !isReg && aModal.totpLoginRequired
@@ -10431,7 +10437,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const isPro = isEffectiveAccountPro(state);
     const showProUi = shouldShowProAccountUi(state);
     const expMs = acct?.planExpiresAtMs || proLicenseStatus?.expiresAtMs || 0;
-    const expLabel = formatAccountExpiryLabel(expMs);
     const maxDevs = aModal.maxDevices || acct?.maxDevices || 0;
     const devList = aModal.devices ?? [];
     const syncInd = getCloudSyncIndicator(state);
@@ -10462,6 +10467,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const hasPasswordState: boolean | null =
       acct?.hasPassword === true ? true : acct?.hasPassword === false ? false : null;
     const hasPassword = hasPasswordState === true;
+    const expLabel = formatAccountExpiryLabel(expMs);
 
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="${tHtml("用户中心")}">
@@ -10524,7 +10530,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <span class="account-section-meta">${escapeHtml(acct?.isOfficial ? t("官方服务") : acct?.serverUrl || "")}</span>
             </div>
             <div class="user-center-profile-rows">
-              <div class="user-center-profile-row"><span>${tHtml("昵称")}</span><span>${escapeHtml(nickname || displayName || "-")}</span></div>
+              <div class="user-center-profile-row"><span>${tHtml("昵称")}</span><span class="account-nickname-edit"><input id="account-profile-nickname-input" class="modal-input account-nickname-input" maxlength="32" autocomplete="nickname" placeholder="${tHtml("请输入昵称")}" value="${escapeHtml(aModal.profileNickname ?? nickname)}" ${anyBusy ? "disabled" : ""} /><button id="account-profile-nickname-save-btn" class="mini-btn" type="button" ${anyBusy || !(aModal.profileNickname ?? nickname).trim() || (aModal.profileNickname ?? nickname).trim() === nickname ? "disabled" : ""}>${aModal.profileNicknameBusy ? tHtml("保存中...") : tHtml("保存")}</button></span></div>
               <div class="user-center-profile-row"><span>${tHtml("用户名")}</span><span>${escapeHtml(uname || "-")}</span></div>
               <div class="user-center-profile-row"><span>${tHtml("邮箱")}</span><span>${escapeHtml(boundEmail || t("未绑定"))}</span></div>
             </div>
@@ -10543,10 +10549,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   : tHtml("当前账号可正常使用多端同步与设备管理。")
             }</div>
             ${commerce?.notice ? `<div class="modal-hint">${escapeHtml(commerce.notice)}</div>` : ""}
-            <div class="sync-ops-row">
-              ${commerce ? `<button id="account-service-renew-btn" class="btn primary account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml(commerce.plan === "buyout" ? "续费 3 年" : "立即开通")}</button>` : ""}
-              <button id="account-service-export-btn" class="btn account-buy-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("导出数据")}</button>
-            </div>
           </div>
 
           ${
@@ -15810,11 +15812,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         ? snapshot.settings.webdav.url?.trim() || ""
         : "") ||
       DEFAULT_COMMERCE_SERVER_URL;
+    const initialServerUrl =
+      opts?.serverUrl ||
+      (accountServerUrlSessionDraft !== null
+        ? accountServerUrlSessionDraft
+        : defaultUrl);
     const nextModal: Extract<ModalMode, { kind: "account" }> = {
       kind: "account",
       authTab: "login",
       loginMethod: "password",
       nickname: "",
+      profileNickname: acct?.nickname || "",
+      profileNicknameBusy: false,
       email: personallyBoundEmail(acct),
       emailCode: "",
       bindEmail: providerSourcedEmail(acct),
@@ -15823,7 +15832,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       password: "",
       confirmPassword: "",
       inviteCode: "",
-      serverUrl: opts?.serverUrl || (accountServerUrlSessionDraft !== null ? accountServerUrlSessionDraft : defaultUrl),
+      serverUrl: initialServerUrl,
       payView: Boolean(opts?.payView) || (snapshot ? isTrialExpiredAccount(snapshot) : false),
       privacyConsent: false,
       deleteView:
@@ -15869,7 +15878,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       payConfig: null,
       payMethod: "",
       payStatus: "",
-      showAdvancedServer: true,
+      showAdvancedServer:
+        initialServerUrl.trim().replace(/\/+$/, "") !==
+        DEFAULT_COMMERCE_SERVER_URL,
       proCode: "",
       busy: false,
       proBusy: false,
@@ -19278,6 +19289,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       void submitBindEmail();
     });
 
+
     document.querySelector("#account-bind-guide-btn")?.addEventListener("click", () => {
       document.querySelector<HTMLInputElement>("#account-bind-email-input")?.focus();
     });
@@ -20185,6 +20197,63 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         } finally {
           if (modal === cur) {
             cur.busy = false;
+            render();
+          }
+        }
+      });
+
+    document
+      .querySelector<HTMLDetailsElement>("#account-advanced-server")
+      ?.addEventListener("toggle", (ev) => {
+        if (modal.kind === "account") {
+          modal.showAdvancedServer = (ev.currentTarget as HTMLDetailsElement).open;
+        }
+      });
+
+    document
+      .querySelector<HTMLInputElement>("#account-profile-nickname-input")
+      ?.addEventListener("input", (ev) => {
+        if (modal.kind !== "account") return;
+        modal.profileNickname = (ev.currentTarget as HTMLInputElement).value;
+        modal.error = undefined;
+        const saveBtn = document.querySelector<HTMLButtonElement>(
+          "#account-profile-nickname-save-btn"
+        );
+        if (saveBtn) {
+          const draft = (modal.profileNickname || "").trim();
+          const current = snapshot?.cloudAccount?.nickname?.trim() || "";
+          saveBtn.disabled = !draft || draft === current;
+        }
+      });
+
+    document
+      .querySelector("#account-profile-nickname-save-btn")
+      ?.addEventListener("click", async () => {
+        const cur = modal;
+        if (cur.kind !== "account" || cur.profileNicknameBusy) return;
+        const value = (cur.profileNickname || "").trim();
+        if (!value || Array.from(value).length > 32) {
+          cur.error = t("昵称需在 1~32 个字符之间");
+          render();
+          return;
+        }
+        cur.profileNicknameBusy = true;
+        cur.error = undefined;
+        cur.hint = undefined;
+        render();
+        try {
+          snapshot = await invoke<ManagerSnapshot>("account_update_nickname", {
+            nickname: value,
+          });
+          if (modal === cur) {
+            cur.profileNickname = snapshot?.cloudAccount?.nickname || value;
+            cur.hint = t("昵称已更新");
+          }
+        } catch (err) {
+          if (modal === cur) cur.error = commerceErrorText(err);
+        } finally {
+          if (modal === cur) {
+            cur.profileNicknameBusy = false;
             render();
           }
         }
