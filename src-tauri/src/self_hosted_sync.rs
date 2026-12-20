@@ -3593,7 +3593,7 @@ mod tests {
       "accessToken": "tok",
       "passwordSet": true,
       "oauthIdentities": [
-        {"provider": "google", "label": "谷歌", "bound": true, "email": "g@example.com", "nickname": null, "boundAtMs": 1700000004000},
+        {"provider": "google", "label": "谷歌", "bound": true, "email": "g@example.com", "nickname": null, "boundAtMs": 1700000004000i64},
         {"provider": "github", "label": "GitHub", "bound": false, "email": null, "nickname": null, "boundAtMs": null}
       ]
     }))
