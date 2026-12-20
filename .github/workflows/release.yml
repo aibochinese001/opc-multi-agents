@@ -11,6 +11,11 @@ on:
         options: [release, debug]
         default: release
         required: true
+      only_macos:
+        description: Only build macOS (test, no publish)
+        type: boolean
+        default: false
+        required: false
       publish_release:
         description: Publish GitHub Release
         type: boolean
@@ -22,6 +27,7 @@ permissions:
 
 jobs:
   desktop:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.only_macos != true || matrix.name == 'macOS' }}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 70
@@ -136,6 +142,7 @@ jobs:
           if-no-files-found: error
 
   android:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.only_macos != true }}
     name: Android
     runs-on: ubuntu-24.04
     timeout-minutes: 70
