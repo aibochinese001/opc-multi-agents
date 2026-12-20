@@ -5401,8 +5401,6 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
     <div class="rail-settings-panel" role="dialog" aria-label="${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}">
       <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}</div>
       ${bodyHtml}
-      <div class="about-entry-row"><button id="rail-user-center-btn" class="about-entry-btn" type="button">${tHtml("用户中心")}</button></div>
-      <div class="about-entry-row"><button class="about-entry-btn" data-web-center-btn type="button" ${webCenterBusy ? "disabled" : ""}>${webCenterBusy ? tHtml("打开中...") : accountNeedsEmailBind(state.cloudAccount) ? tHtml("用户中心 · 待绑定邮箱") : tHtml("网页用户中心")}</button></div>
       ${renderAboutEntryHtml("rail-about-entry-btn", "rail-feedback-entry-btn", "rail-check-update-btn")}
       <div class="about-entry-row"><span class="about-entry-btn" aria-hidden="true">${tHtml("云署")}</span><button class="about-entry-btn" data-yunzhi-url="https://it.yunzhi.dev/ide" type="button">${tHtml("IDE 集成开发")}</button><button class="about-entry-btn" data-yunzhi-url="https://it.yunzhi.dev/merchant" type="button">${tHtml("商家工作坊")}</button></div>
       ${renderUpdateStatusHtml("rail")}
@@ -9064,34 +9062,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="modal-hint">${tHtml("切换后界面即时生效并保存在本地；选择「跟随系统」将清除手动设置。")}</div>
     `;
 
-    const commerce = commerceStatusOf(state);
-    const settingsAccountRowHtml = commerce
-      ? `
-        <div class="settings-account-row ${commerce.urgent ? "is-warn" : ""}">
-          <span class="settings-account-label">${tHtml("账号状态")}：<span class="account-plan-badge ${commerce.plan === "buyout" ? "is-buyout" : commerce.urgent ? "is-warn" : "is-trial"}">${escapeHtml(commerce.label)}</span></span>
-          <button id="settings-buy-btn" class="btn primary account-buy-btn" type="button" ${saving ? "disabled" : ""}>${tHtml(commerce.plan === "buyout" ? "续费 3 年" : "立即开通")}</button>
-          <button id="settings-export-btn" class="btn account-buy-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("导出数据")}</button>
-        </div>
-        ${commerce.notice ? `<div class="modal-hint">${escapeHtml(commerce.notice)}</div>` : ""}
-      `
-      : "";
-
-    const accountLoggedIn =
-      Boolean(state.cloudAccount?.loggedIn) ||
-      (state.settings.webdav?.provider === "self_hosted" &&
-        Boolean(state.settings.webdav.url?.trim()) &&
-        Boolean(state.settings.webdav.authToken?.trim()));
-    const totpCache = totpStatusCache;
-    const settingsTotpRowHtml =
-      accountLoggedIn && totpCache?.available && totpCache.key === totpCacheKeyOf(state)
-        ? `
-        <div class="settings-account-row">
-          <span class="settings-account-label">${tHtml("二次验证（TOTP）")}：<span class="modal-hint">${tHtml(totpCache.enabled ? "已开启，登录时需输入动态码" : "未开启")}</span></span>
-          <button id="settings-totp-btn" class="btn account-buy-btn" type="button" ${saving ? "disabled" : ""}>${tHtml(totpCache.enabled ? "管理" : "去绑定")}</button>
-        </div>
-      `
-        : "";
-
     const tabBodyHtml =
       activeTab === "notifications"
         ? notificationsTabHtml
@@ -9121,8 +9091,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </aside>
               <div class="settings-content-col">
                 <div class="settings-content-head">${escapeHtml(activeTabObj.label)}</div>
-                ${settingsAccountRowHtml}
-                ${settingsTotpRowHtml}
                 <div class="settings-tab-body" role="tabpanel">
                   ${tabBodyHtml}
                 </div>
@@ -9155,8 +9123,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               )
               .join("")}
           </div>
-          ${settingsAccountRowHtml}
-          ${settingsTotpRowHtml}
           <div class="settings-tab-body" role="tabpanel">
             ${tabBodyHtml}
           </div>
@@ -10336,6 +10302,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             }
             ${aModal.hint ? `<div class="update-hint-box">${escapeHtml(tBackend(aModal.hint))}</div>` : ""}
             ${aModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.error))}</div>` : ""}
+            ${
+              canDeleteAccount
+                ? `<div class="about-entry-row"><button class="about-entry-btn" data-web-center-btn type="button" ${anyBusy || webCenterBusy ? "disabled" : ""}>${webCenterBusy ? tHtml("打开中...") : tHtml("网页用户中心")}</button><button id="account-delete-open-btn" class="about-entry-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("注销账号")}</button></div>`
+                : ""
+            }
             <div class="modal-footer">
               <button id="modal-cancel-btn" class="btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("取消")}</button>
               <button id="account-auth-submit-btn" class="btn primary" type="button" ${anyBusy || (isReg && !aModal.privacyConsent) ? "disabled" : ""}>${
@@ -18595,11 +18566,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     ev.stopPropagation();
     toggleRailSettingsPanel("notifications");
   });
-  document.querySelector("#rail-user-center-btn")?.addEventListener("click", (ev) => {
-    ev.stopPropagation();
-    desktopRailSettingsPanel = null;
-    void openAccountModal();
-  });
   document.querySelector("#rail-about-entry-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     desktopRailSettingsPanel = null;
@@ -18738,24 +18704,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       if (label) label.textContent = `${appearanceConfig.glassBlurPx}px`;
     });
   
-
-  document.querySelector("#settings-buy-btn")?.addEventListener("click", async () => {
-    if (modal.kind !== "settings") return;
-    await setModal({ kind: "none" });
-    await openAccountModal({ payView: true });
-  });
-
-  document.querySelector("#settings-export-btn")?.addEventListener("click", async () => {
-    if (modal.kind !== "settings") return;
-    await setModal({ kind: "none" });
-    await openSyncModal("file");
-  });
-
-  document.querySelector("#settings-totp-btn")?.addEventListener("click", async () => {
-    if (modal.kind !== "settings" || modal.saving) return;
-    await setModal({ kind: "none" });
-    await openAccountModal({ totpView: true });
-  });
 
   // Privacy policy / terms links (register consent row, about dialog):
   // open externally; base follows the account server being registered
