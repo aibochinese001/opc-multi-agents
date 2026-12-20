@@ -230,6 +230,8 @@ impl AppState {
           token_hash TEXT UNIQUE NOT NULL,
           created_at_ms INTEGER NOT NULL,
           last_seen_ms INTEGER NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'client',
+          expires_at_ms INTEGER,
           FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
         );
 
@@ -318,7 +320,7 @@ impl AppState {
         CREATE INDEX IF NOT EXISTS idx_email_codes_email_created
           ON email_codes(email, created_at_ms);
 
-        CREATE TABLE IF NOT EXISTS web_sessions (code_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at_ms INTEGER NOT NULL, consumed_at_ms INTEGER);
+        CREATE TABLE IF NOT EXISTS web_sessions (code_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at_ms INTEGER NOT NULL, consumed_at_ms INTEGER, device_id TEXT);
         CREATE INDEX IF NOT EXISTS idx_feedback_created ON feedback(created_at_ms);
         CREATE INDEX IF NOT EXISTS idx_feedback_user_created ON feedback(user_id, created_at_ms);
 
@@ -408,6 +410,54 @@ impl AppState {
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique          ON users(email) WHERE email IS NOT NULL AND email <> '';",
       )
       .map_err(|e| format!("failed to create users email unique index: {e}"))?;
+    // Migration: web user-center sessions get their own device kind with
+    // an expiry, and one-time web codes remember the issuing device so
+    // logout/kick/password changes can revoke unredeemed codes.
+    for (table, col, ddl) in [
+      (
+        "devices",
+        "kind",
+        "ALTER TABLE devices ADD COLUMN kind TEXT NOT NULL DEFAULT 'client'",
+      ),
+      (
+        "devices",
+        "expires_at_ms",
+        "ALTER TABLE devices ADD COLUMN expires_at_ms INTEGER",
+      ),
+      (
+        "web_sessions",
+        "device_id",
+        "ALTER TABLE web_sessions ADD COLUMN device_id TEXT",
+      ),
+    ] {
+      let cols: HashSet<String> = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .and_then(|mut stmt| {
+          let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+          Ok(rows.flatten().collect::<HashSet<String>>())
+        })
+        .unwrap_or_default();
+      if !cols.contains(col) {
+        conn
+          .execute(ddl, [])
+          .map_err(|e| format!("failed to migrate {table}.{col}: {e}"))?;
+      }
+    }
+    // Adopt legacy web rows (created per entry, full-power, no expiry):
+    // mark them web, expire 7 days after last use, and keep only the
+    // most recent one per user so stale browser tokens stop working.
+    let _ = conn.execute(
+      "UPDATE devices SET kind = 'web', expires_at_ms = COALESCE(expires_at_ms, last_seen_ms + 604800000) WHERE kind = 'client' AND platform = 'web' AND name = 'Web User Center'",
+      [],
+    );
+    let _ = conn.execute(
+      "DELETE FROM devices WHERE kind = 'web' AND id NOT IN (SELECT id FROM devices d WHERE d.kind = 'web' AND d.last_seen_ms = (SELECT MAX(last_seen_ms) FROM devices WHERE user_id = d.user_id AND kind = 'web'))",
+      [],
+    );
+    let _ = conn.execute(
+      "DELETE FROM web_sessions WHERE consumed_at_ms IS NOT NULL OR expires_at_ms <= ?1",
+      params![now_ms() as i64],
+    );
     // Migration: orders.user_id must be nullable so account deletion can
     // anonymize orders (keep amount/time for accounting, drop the user
     // link) instead of cascade-deleting financial records. SQLite cannot
@@ -1466,6 +1516,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route("/v1/feedback", post(submit_feedback_handler))
     .route("/admin", get(admin_page_handler))
     .route("/account", get(account_page_handler))
+    .route("/logos/:name", get(pay_logo_handler))
     .route("/v1/auth/web-session", post(web_session_create_handler))
     .route("/v1/auth/web-session/exchange", post(web_session_exchange_handler))
     .route("/v1/admin/overview", get(admin_overview_handler))
@@ -1491,6 +1542,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
       post(admin_extend_trial_handler),
     )
     .route("/v1/admin/users/:id/revoke", post(admin_revoke_user_handler))
+    .route(
+      "/v1/admin/users/:id/reset-password",
+      post(admin_reset_password_handler),
+    )
+    .route(
+      "/v1/admin/users/:id/unbind-oauth",
+      post(admin_unbind_oauth_handler),
+    )
     .route("/v1/admin/orders", get(admin_list_orders_handler))
     .route(
       "/v1/admin/orders/:id/mark-paid",
@@ -1646,7 +1705,48 @@ struct AuthedDevice {
   user_id: String,
   username: String,
   device_id: String,
+  /// 'client' for app device sessions, 'web' for the browser user
+  /// center. Web sessions expire and have a reduced scope.
+  kind: String,
   entitlement: Entitlement,
+}
+
+/// Web user-center sessions live 7 days, then the user re-enters from
+/// the client (which mints a fresh one-time code).
+const WEB_SESSION_TTL_MS: i64 = 7 * 86_400_000;
+
+/// Reject browser user-center tokens on client-only surfaces (sync
+/// data, device management, minting new web codes, ...). User-center
+/// functions (profile, bind email/OAuth, password, orders, export,
+/// delete account) stay available to web sessions.
+fn require_client_scope(authed: &AuthedDevice) -> Result<(), Response> {
+  if authed.kind == "web" {
+    return Err(json_error(
+      StatusCode::FORBIDDEN,
+      "web_session_scope",
+      "网页用户中心会话不能执行此操作，请在客户端操作",
+    ));
+  }
+  Ok(())
+}
+
+/// Drop unredeemed one-time web codes. With `device_id`, only codes
+/// issued by that device; without, every code of the user.
+fn delete_web_codes(conn: &Connection, user_id: &str, device_id: Option<&str>) {
+  match device_id {
+    Some(device_id) => {
+      let _ = conn.execute(
+        "DELETE FROM web_sessions WHERE user_id = ?1 AND device_id = ?2 AND consumed_at_ms IS NULL",
+        params![user_id, device_id],
+      );
+    }
+    None => {
+      let _ = conn.execute(
+        "DELETE FROM web_sessions WHERE user_id = ?1 AND consumed_at_ms IS NULL",
+        params![user_id],
+      );
+    }
+  }
 }
 
 fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Option<&str>) -> Result<AuthedDevice, Response> {
@@ -1661,12 +1761,13 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Opti
   let conn = state.db.lock().map_err(|_| {
     json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务内部繁忙")
   })?;
-  let row: Option<(String, String, String, String, Option<i64>, Option<i64>, Option<i64>, i64, i64)> = conn
+  let row: Option<(String, String, String, String, Option<i64>, Option<i64>, Option<i64>, i64, i64, String, Option<i64>)> = conn
     .query_row(
       r#"
       SELECT d.id, d.user_id, u.username, u.plan, u.trial_expires_at_ms,
              u.paid_at_ms, u.paid_until_ms, u.disabled,
-             (u.id = (SELECT id FROM users ORDER BY created_at_ms ASC, id ASC LIMIT 1))
+             (u.id = (SELECT id FROM users ORDER BY created_at_ms ASC, id ASC LIMIT 1)),
+             d.kind, d.expires_at_ms
       FROM devices d
       JOIN users u ON u.id = d.user_id
       WHERE d.token_hash = ?1
@@ -1683,12 +1784,14 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Opti
           r.get(6)?,
           r.get(7)?,
           r.get(8)?,
+          r.get(9)?,
+          r.get(10)?,
         ))
       },
     )
     .optional()
     .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "数据库读取失败"))?;
-  let Some((device_id, user_id, username, plan, trial_expires_at_ms, paid_at_ms, paid_until_ms, disabled, is_first)) =
+  let Some((device_id, user_id, username, plan, trial_expires_at_ms, paid_at_ms, paid_until_ms, disabled, is_first, kind, expires_at_ms)) =
     row
   else {
     return Err(json_error(
@@ -1697,6 +1800,20 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Opti
       "登录令牌已失效或设备已被下线",
     ));
   };
+  if let Some(expires_at_ms) = expires_at_ms {
+    if expires_at_ms <= now_ms() as i64 {
+      // Expired (web) session: remove the row so the token stays dead.
+      let _ = conn.execute(
+        "DELETE FROM devices WHERE id = ?1 AND user_id = ?2",
+        params![device_id, user_id],
+      );
+      return Err(json_error(
+        StatusCode::UNAUTHORIZED,
+        "invalid_token",
+        "登录令牌已失效，请从客户端重新进入",
+      ));
+    }
+  }
   let entitlement = Entitlement {
     plan,
     trial_expires_at_ms,
@@ -1716,6 +1833,7 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap, query_token: Opti
     user_id,
     username,
     device_id,
+    kind,
     entitlement,
   })
 }
@@ -1775,7 +1893,7 @@ fn upsert_device_session(
 
   if let Some(ref existing_id) = req_id {
     let updated = conn.execute(
-      "UPDATE devices SET name = ?1, platform = ?2, token_hash = ?3, last_seen_ms = ?4 WHERE id = ?5 AND user_id = ?6",
+      "UPDATE devices SET name = ?1, platform = ?2, token_hash = ?3, last_seen_ms = ?4 WHERE id = ?5 AND user_id = ?6 AND kind = 'client'",
       params![clean_name, clean_platform, token_hash, ts, existing_id, user_id],
     )?;
     if updated > 0 {
@@ -1786,7 +1904,7 @@ fn upsert_device_session(
   let stale_cutoff = ts - 7 * 86_400_000;
   let same_kind_ids: Vec<String> = {
     let mut stmt = conn.prepare(
-      "SELECT id FROM devices WHERE user_id = ?1 AND name = ?2 AND platform = ?3 AND last_seen_ms < ?4",
+      "SELECT id FROM devices WHERE user_id = ?1 AND name = ?2 AND platform = ?3 AND last_seen_ms < ?4 AND kind = 'client'",
     )?;
     let rows = stmt.query_map(
       params![user_id, clean_name, clean_platform, stale_cutoff],
@@ -1818,7 +1936,7 @@ fn upsert_device_session(
   };
 
   conn.execute(
-    "INSERT INTO devices (id, user_id, name, platform, token_hash, created_at_ms, last_seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    "INSERT INTO devices (id, user_id, name, platform, token_hash, created_at_ms, last_seen_ms, kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'client')",
     params![device_id, user_id, clean_name, clean_platform, token_hash, ts, ts],
   )?;
   Ok((device_id, token))
@@ -2296,6 +2414,9 @@ async fn list_devices_handler(State(state): State<Arc<AppState>>, headers: Heade
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
   if let Err(resp) = require_entitlement(&authed) {
     return resp;
   }
@@ -2304,7 +2425,7 @@ async fn list_devices_handler(State(state): State<Arc<AppState>>, headers: Heade
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   };
   let mut stmt = match conn.prepare(
-    "SELECT id, name, platform, created_at_ms, last_seen_ms FROM devices WHERE user_id = ?1 ORDER BY last_seen_ms DESC",
+    "SELECT id, name, platform, created_at_ms, last_seen_ms, kind, expires_at_ms FROM devices WHERE user_id = ?1 ORDER BY last_seen_ms DESC",
   ) {
     Ok(s) => s,
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
@@ -2315,12 +2436,16 @@ async fn list_devices_handler(State(state): State<Arc<AppState>>, headers: Heade
     let platform: String = r.get(2)?;
     let created_at_ms: i64 = r.get(3)?;
     let last_seen_ms: i64 = r.get(4)?;
+    let kind: String = r.get(5)?;
+    let expires_at_ms: Option<i64> = r.get(6)?;
     Ok(json!({
       "deviceId": id,
-      "deviceName": name,
+      "deviceName": if kind == "web" { "网页用户中心".to_string() } else { name },
       "platform": platform,
+      "kind": kind,
       "createdAtMs": created_at_ms,
       "lastSeenMs": last_seen_ms,
+      "expiresAtMs": expires_at_ms,
       "current": id == authed.device_id,
     }))
   });
@@ -2349,18 +2474,26 @@ async fn revoke_device_handler(
   if let Err(resp) = require_entitlement(&authed) {
     return resp;
   }
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
   let clean_target = device_id.trim().to_string();
   let changed = {
     let conn = match state.db.lock() {
       Ok(c) => c,
       Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
     };
-    conn
+    let changed = conn
       .execute(
         "DELETE FROM devices WHERE id = ?1 AND user_id = ?2",
         params![clean_target, authed.user_id],
       )
-      .unwrap_or(0)
+      .unwrap_or(0);
+    if changed > 0 {
+      // Kicking a device also revokes web codes it issued.
+      delete_web_codes(&conn, &authed.user_id, Some(&clean_target));
+    }
+    changed
   };
   if changed == 0 {
     return json_error(StatusCode::NOT_FOUND, "device_not_found", "未找到目标设备");
@@ -2379,6 +2512,9 @@ async fn logout_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) 
       "DELETE FROM devices WHERE id = ?1 AND user_id = ?2",
       params![authed.device_id, authed.user_id],
     );
+    // Logging out revokes web codes this device issued but nobody
+    // redeemed yet.
+    delete_web_codes(&conn, &authed.user_id, Some(&authed.device_id));
   }
   state.disconnect_device(&authed.user_id, &authed.device_id);
   Json(json!({ "ok": true })).into_response()
@@ -2490,6 +2626,7 @@ async fn delete_account_handler(
       tx.execute("DELETE FROM blobs WHERE user_id = ?1", params![authed.user_id])?;
       tx.execute("DELETE FROM events WHERE user_id = ?1", params![authed.user_id])?;
       tx.execute("DELETE FROM snapshots WHERE user_id = ?1", params![authed.user_id])?;
+      tx.execute("DELETE FROM web_sessions WHERE user_id = ?1", params![authed.user_id])?;
       tx.execute("DELETE FROM devices WHERE user_id = ?1", params![authed.user_id])?;
       tx.execute("DELETE FROM users WHERE id = ?1", params![authed.user_id])?;
       Ok(())
@@ -2663,6 +2800,9 @@ async fn put_avatar_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
   let avatar = match validate_avatar_data_url(&req.avatar_url) {
     Ok(v) => v,
     Err(resp) => return resp,
@@ -2690,6 +2830,9 @@ async fn delete_avatar_handler(State(state): State<Arc<AppState>>, headers: Head
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
   if let Ok(conn) = state.db.lock() {
     let _ = conn.execute(
       "UPDATE users SET avatar_url = NULL WHERE id = ?1",
@@ -2824,6 +2967,9 @@ async fn change_password_handler(
       "DELETE FROM devices WHERE user_id = ?1 AND id <> ?2",
       params![authed.user_id, authed.device_id],
     );
+    // Password change revokes every unredeemed web code, including
+    // ones the current device issued; it can mint a fresh code.
+    delete_web_codes(&conn, &authed.user_id, None);
     others
   };
   for device_id in &revoked_devices {
@@ -2906,6 +3052,7 @@ async fn reset_password_handler(
       return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "重置密码失败");
     }
     let _ = conn.execute("DELETE FROM devices WHERE user_id = ?1", params![user_id]);
+    delete_web_codes(&conn, &user_id, None);
     user_id
   };
   state.disconnect_user(&user_id);
@@ -2969,6 +3116,9 @@ async fn put_snapshot_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
   if let Err(resp) = require_entitlement(&authed) {
     return resp;
   }
@@ -3094,6 +3244,9 @@ async fn post_events_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
   if let Err(resp) = require_entitlement(&authed) {
     return resp;
   }
@@ -3210,6 +3363,9 @@ async fn get_events_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
   if let Err(resp) = require_entitlement(&authed) {
     return resp;
   }
@@ -3277,6 +3433,9 @@ async fn ws_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
   if let Err(resp) = require_entitlement(&authed) {
     return resp;
   }
@@ -3423,6 +3582,9 @@ async fn head_blob_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
   if let Err(resp) = require_entitlement(&authed) {
     return resp;
   }
@@ -3448,6 +3610,9 @@ async fn put_blob_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
   if let Err(resp) = require_entitlement(&authed) {
     return resp;
   }
@@ -3500,6 +3665,9 @@ async fn get_blob_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
   if let Err(resp) = require_entitlement(&authed) {
     return resp;
   }
@@ -5143,36 +5311,169 @@ async fn admin_totp_status_handler(
 async fn account_page_handler() -> Response {
   axum::response::Html(include_str!("../account.html")).into_response()
 }
+/// Official payment-method icons for the web user center orders section.
+/// Same artwork the landing page ships (landing/logos/pay-*.png), embedded
+/// so the personal instance serves them too. Whitelist only.
+async fn pay_logo_handler(Path(name): Path<String>) -> Response {
+  let bytes: &'static [u8] = match name.as_str() {
+    "pay-wxpay.png" => include_bytes!("../landing/logos/pay-wxpay.png"),
+    "pay-alipay.png" => include_bytes!("../landing/logos/pay-alipay.png"),
+    "pay-ecny.png" => include_bytes!("../landing/logos/pay-ecny.png"),
+    "pay-usdt.png" => include_bytes!("../landing/logos/pay-usdt.png"),
+    _ => return json_error(StatusCode::NOT_FOUND, "not_found", "不存在"),
+  };
+  (
+    [
+      (header::CONTENT_TYPE, "image/png"),
+      (header::CACHE_CONTROL, "public, max-age=86400"),
+    ],
+    bytes,
+  )
+    .into_response()
+}
 async fn web_session_create_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
   let authed = match authenticate_request(&state, &headers, None) { Ok(a) => a, Err(r) => return r };
+  // Only a real client session may mint web entry codes; a web
+  // session must not chain itself into fresh codes.
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
   let code = generate_access_token();
   let hash = sha256_hex(code.as_bytes());
   let exp = now_ms() as i64 + 5 * 60 * 1000;
-  if let Ok(conn) = state.db.lock() {
-    let _ = conn.execute("INSERT INTO web_sessions(code_hash,user_id,expires_at_ms) VALUES(?1,?2,?3)", params![hash, authed.user_id, exp]);
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  // Only the newest code per issuing device stays redeemable.
+  delete_web_codes(&conn, &authed.user_id, Some(&authed.device_id));
+  if conn
+    .execute(
+      "INSERT INTO web_sessions(code_hash,user_id,expires_at_ms,device_id) VALUES(?1,?2,?3,?4)",
+      params![hash, authed.user_id, exp, authed.device_id],
+    )
+    .is_err()
+  {
+    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "创建用户中心链接失败");
   }
   Json(json!({"code": code, "expiresInSeconds": 300, "path": format!("/account?code={code}")})).into_response()
+}
+
+/// Issue (or rotate) the single web user-center session for a user:
+/// one device row per user, token rotated on every entry, 7-day
+/// expiry. Older duplicate web rows are deleted, revoking their
+/// tokens.
+fn issue_web_session_token(conn: &Connection, user_id: &str) -> Result<(String, i64), rusqlite::Error> {
+  let token = generate_access_token();
+  let token_hash = sha256_hex(token.as_bytes());
+  let now = now_ms() as i64;
+  let expires_at_ms = now + WEB_SESSION_TTL_MS;
+  // Adopt any legacy per-entry web rows first.
+  conn.execute(
+    "UPDATE devices SET kind = 'web' WHERE user_id = ?1 AND kind = 'client' AND platform = 'web' AND name = 'Web User Center'",
+    params![user_id],
+  )?;
+  let existing: Option<String> = conn
+    .query_row(
+      "SELECT id FROM devices WHERE user_id = ?1 AND kind = 'web' ORDER BY last_seen_ms DESC LIMIT 1",
+      params![user_id],
+      |r| r.get(0),
+    )
+    .optional()?;
+  match existing {
+    Some(device_id) => {
+      conn.execute(
+        "DELETE FROM devices WHERE user_id = ?1 AND kind = 'web' AND id <> ?2",
+        params![user_id, device_id],
+      )?;
+      conn.execute(
+        "UPDATE devices SET name = '网页用户中心', platform = 'web', token_hash = ?1, last_seen_ms = ?2, expires_at_ms = ?3 WHERE id = ?4 AND user_id = ?5",
+        params![token_hash, now, expires_at_ms, device_id, user_id],
+      )?;
+    }
+    None => {
+      conn.execute(
+        "INSERT INTO devices (id, user_id, name, platform, token_hash, created_at_ms, last_seen_ms, kind, expires_at_ms) VALUES (?1, ?2, '网页用户中心', 'web', ?3, ?4, ?4, 'web', ?5)",
+        params![Uuid::new_v4().to_string(), user_id, token_hash, now, expires_at_ms],
+      )?;
+    }
+  }
+  Ok((token, expires_at_ms))
 }
 #[derive(Deserialize)]
 struct WebExchangeReq { code: String }
 async fn web_session_exchange_handler(State(state): State<Arc<AppState>>, Json(req): Json<WebExchangeReq>) -> Response {
   let hash = sha256_hex(req.code.trim().as_bytes());
   let now = now_ms() as i64;
-  let user_id: Option<String> = {
-    let Ok(conn) = state.db.lock() else { return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙") };
-    let uid: Option<String> = conn.query_row("SELECT user_id FROM web_sessions WHERE code_hash=?1 AND consumed_at_ms IS NULL AND expires_at_ms>?2", params![hash, now], |r| r.get(0)).optional().ok().flatten();
-    if uid.is_some() { let _ = conn.execute("UPDATE web_sessions SET consumed_at_ms=?1 WHERE code_hash=?2", params![now, hash]); }
-    uid
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   };
-  let Some(user_id) = user_id else { return json_error(StatusCode::UNAUTHORIZED, "invalid_code", "链接已失效，请从客户端重新进入") };
-  let token = {
-    let Ok(conn) = state.db.lock() else { return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙") };
-    match upsert_device_session(&conn, &HashSet::new(), &user_id, Some("Web User Center"), Some("web"), None) {
-      Ok((_, t)) => t,
-      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "session", "创建会话失败"),
+  // Atomic one-time consumption: exactly one redemption can win.
+  let consumed = conn.execute(
+    "UPDATE web_sessions SET consumed_at_ms = ?1 WHERE code_hash = ?2 AND consumed_at_ms IS NULL AND expires_at_ms > ?1",
+    params![now, hash],
+  );
+  match consumed {
+    Ok(1) => {}
+    Ok(_) => {
+      return json_error(
+        StatusCode::UNAUTHORIZED,
+        "invalid_code",
+        "链接已失效，请从客户端重新进入",
+      )
     }
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "创建会话失败"),
+  }
+  let row: Option<(String, Option<String>)> = conn
+    .query_row(
+      "SELECT user_id, device_id FROM web_sessions WHERE code_hash = ?1",
+      params![hash],
+      |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .ok()
+    .flatten();
+  let Some((user_id, issuing_device_id)) = row else {
+    return json_error(StatusCode::UNAUTHORIZED, "invalid_code", "链接已失效，请从客户端重新进入");
   };
-  Json(json!({"token": token})).into_response()
+  // The issuing client session must still exist (logout/kick/password
+  // change revoke it, and with it any unredeemed code), and the
+  // account must not be disabled. Legacy codes without a device
+  // binding (issued before this column existed, 5-minute lifetime)
+  // only get the disabled check.
+  let disabled: Option<i64> = match &issuing_device_id {
+    Some(device_id) => conn
+      .query_row(
+        "SELECT u.disabled FROM users u WHERE u.id = ?1 AND EXISTS (SELECT 1 FROM devices d WHERE d.id = ?2 AND d.user_id = u.id AND d.kind = 'client')",
+        params![user_id, device_id],
+        |r| r.get(0),
+      )
+      .optional()
+      .ok()
+      .flatten(),
+    None => conn
+      .query_row(
+        "SELECT disabled FROM users WHERE id = ?1",
+        params![user_id],
+        |r| r.get(0),
+      )
+      .optional()
+      .ok()
+      .flatten(),
+  };
+  let Some(disabled) = disabled else {
+    return json_error(StatusCode::UNAUTHORIZED, "invalid_code", "链接已失效，请从客户端重新进入");
+  };
+  if disabled != 0 {
+    return json_error(StatusCode::FORBIDDEN, "account_disabled", "账号已被禁用，请联系管理员");
+  }
+  let (token, expires_at_ms) = match issue_web_session_token(&conn, &user_id) {
+    Ok(v) => v,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "session", "创建会话失败"),
+  };
+  let _ = conn.execute("DELETE FROM web_sessions WHERE code_hash = ?1", params![hash]);
+  Json(json!({"token": token, "expiresAtMs": expires_at_ms})).into_response()
 }
 
 async fn admin_page_handler(State(state): State<Arc<AppState>>) -> Response {
@@ -5889,16 +6190,26 @@ async fn admin_put_settings_handler(
   Json(admin_settings_response(&state, &headers, &conn)).into_response()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn admin_user_json(
   state: &AppState,
+  conn: &Connection,
   user_id: &str,
   username: &str,
   created_at_ms: i64,
   device_count: i64,
   ent: &Entitlement,
   email: &Option<String>,
+  email_verified: bool,
   nickname: &Option<String>,
+  password_set: bool,
 ) -> Value {
+  // True account state for the admin panel: only a verified email counts
+  // as bound. An unverified users.email (legacy provider fill) is
+  // reported separately and must never render as 绑定邮箱; provider
+  // emails live in oauthIdentities and are labeled 授权邮箱 by the page.
+  let bound_email = if email_verified { email.clone() } else { None };
+  let unverified_email = if email_verified { None } else { email.clone() };
   let mut body = json!({
     "userId": user_id,
     "id": user_id,
@@ -5906,39 +6217,60 @@ fn admin_user_json(
     "createdAtMs": created_at_ms,
     "deviceCount": device_count,
     "allowRegisterMode": state.config.allow_register,
+    "email": bound_email,
+    "emailBound": bound_email.is_some(),
+    "unverifiedEmail": unverified_email,
+    "nickname": nickname,
+    "passwordSet": password_set,
+    "hasPassword": password_set,
+    "oauthIdentities": oauth::identities_json(conn, user_id),
   });
-  add_email_fields(&mut body, email, nickname);
   add_entitlement_fields(&mut body, ent);
   body
 }
 
 fn load_admin_user(state: &AppState, conn: &Connection, user_id: &str) -> Option<Value> {
-  let row: Option<(String, i64, i64, Option<String>, Option<String>)> = conn
+  let row: Option<(String, i64, i64, Option<String>, Option<String>, i64, i64)> = conn
     .query_row(
-      "SELECT username, created_at_ms, (SELECT COUNT(*) FROM devices WHERE user_id = users.id), email, nickname FROM users WHERE id = ?1",
+      "SELECT username, created_at_ms, (SELECT COUNT(*) FROM devices WHERE user_id = users.id), email, nickname, email_verified, password_set FROM users WHERE id = ?1",
       params![user_id],
-      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+      |r| {
+        Ok((
+          r.get(0)?,
+          r.get(1)?,
+          r.get(2)?,
+          r.get(3)?,
+          r.get(4)?,
+          r.get(5)?,
+          r.get(6)?,
+        ))
+      },
     )
     .optional()
     .ok()
     .flatten();
-  let (username, created_at_ms, device_count, email, nickname) = row?;
+  let (username, created_at_ms, device_count, email, nickname, email_verified, password_set) =
+    row?;
   let ent = load_entitlement(conn, state, user_id)?;
   Some(admin_user_json(
     state,
+    conn,
     user_id,
     &username,
     created_at_ms,
     device_count,
     &ent,
     &email.filter(|v| !v.trim().is_empty()),
+    email_verified != 0,
     &nickname.filter(|v| !v.trim().is_empty()),
+    password_set != 0,
   ))
 }
 
 #[derive(Deserialize)]
 struct AdminListQuery {
   limit: Option<i64>,
+  offset: Option<i64>,
   q: Option<String>,
   status: Option<String>,
 }
@@ -5956,6 +6288,7 @@ async fn admin_list_users_handler(
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   };
   let limit = query.limit.unwrap_or(500).clamp(1, 2000);
+  let offset = query.offset.unwrap_or(0).clamp(0, 1_000_000);
   let q_escaped = query
     .q
     .unwrap_or_default()
@@ -5965,14 +6298,31 @@ async fn admin_list_users_handler(
     .replace('%', "\\%")
     .replace('_', "\\_");
   let pattern = format!("%{q_escaped}%");
+  // Search username, nickname, account email (bound or legacy
+  // unverified) and provider identity email/nickname. Newest first.
+  const USER_SEARCH_WHERE: &str = "username LIKE ?1 ESCAPE '\\' \
+    OR IFNULL(nickname, '') LIKE ?1 ESCAPE '\\' \
+    OR IFNULL(email, '') LIKE ?1 ESCAPE '\\' \
+    OR EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = users.id \
+      AND (IFNULL(oi.email, '') LIKE ?1 ESCAPE '\\' \
+        OR IFNULL(oi.nickname, '') LIKE ?1 ESCAPE '\\'))";
+  let total: i64 = conn
+    .query_row(
+      &format!("SELECT COUNT(*) FROM users WHERE {USER_SEARCH_WHERE}"),
+      params![pattern],
+      |r| r.get(0),
+    )
+    .unwrap_or(0);
   let ids: Vec<String> = {
-    let mut stmt = match conn.prepare(
-      "SELECT id FROM users WHERE username LIKE ?1 ESCAPE '\\' ORDER BY created_at_ms ASC, id ASC LIMIT ?2",
-    ) {
+    let sql = format!(
+      "SELECT id FROM users WHERE {USER_SEARCH_WHERE} \
+       ORDER BY created_at_ms DESC, id DESC LIMIT ?2 OFFSET ?3"
+    );
+    let mut stmt = match conn.prepare(&sql) {
       Ok(s) => s,
       Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
     };
-    let rows = stmt.query_map(params![pattern, limit], |r| r.get::<_, String>(0));
+    let rows = stmt.query_map(params![pattern, limit, offset], |r| r.get::<_, String>(0));
     match rows {
       Ok(mapped) => mapped.flatten().collect(),
       Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
@@ -5982,7 +6332,14 @@ async fn admin_list_users_handler(
     .iter()
     .filter_map(|id| load_admin_user(&state, &conn, id))
     .collect();
-  Json(json!({ "users": users, "total": users.len() })).into_response()
+  Json(json!({
+    "users": users,
+    "total": total,
+    "limit": limit,
+    "offset": offset,
+    "serviceYears": load_settings(&conn).service_years,
+  }))
+  .into_response()
 }
 
 fn admin_update_user(
@@ -5990,7 +6347,7 @@ fn admin_update_user(
   headers: &HeaderMap,
   user_id: &str,
   action: &str,
-  update: impl FnOnce(&Connection, &Entitlement) -> Result<(), Response>,
+  update: impl FnOnce(&Connection, &Entitlement) -> Result<String, Response>,
 ) -> Response {
   if let Err(resp) = require_admin(state, headers) {
     return resp;
@@ -6002,10 +6359,11 @@ fn admin_update_user(
   let Some(ent) = load_entitlement(&conn, state, user_id) else {
     return json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在");
   };
-  if let Err(resp) = update(&conn, &ent) {
-    return resp;
-  }
-  audit_admin(&conn, action, user_id, "");
+  let detail = match update(&conn, &ent) {
+    Ok(detail) => detail,
+    Err(resp) => return resp,
+  };
+  audit_admin(&conn, action, user_id, &detail);
   match load_admin_user(state, &conn, user_id) {
     Some(user) => Json(json!({ "ok": true, "user": user })).into_response(),
     None => json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在"),
@@ -6019,7 +6377,14 @@ async fn admin_disable_user_handler(
 ) -> Response {
   let resp = admin_update_user(&state, &headers, id.trim(), "user_disable", |conn, _| {
     let _ = conn.execute("UPDATE users SET disabled = 1 WHERE id = ?1", params![id.trim()]);
-    Ok(())
+    // Disabling revokes unredeemed web codes and live web sessions so
+    // re-enabling later cannot resurrect them.
+    delete_web_codes(conn, id.trim(), None);
+    let _ = conn.execute(
+      "DELETE FROM devices WHERE user_id = ?1 AND kind = 'web'",
+      params![id.trim()],
+    );
+    Ok(String::new())
   });
   if resp.status() == StatusCode::OK {
     state.disconnect_user(id.trim());
@@ -6034,7 +6399,7 @@ async fn admin_enable_user_handler(
 ) -> Response {
   admin_update_user(&state, &headers, id.trim(), "user_enable", |conn, _| {
     let _ = conn.execute("UPDATE users SET disabled = 0 WHERE id = ?1", params![id.trim()]);
-    Ok(())
+    Ok(String::new())
   })
 }
 
@@ -6042,8 +6407,34 @@ async fn admin_grant_buyout_handler(
   State(state): State<Arc<AppState>>,
   headers: HeaderMap,
   Path(id): Path<String>,
+  body: Option<Json<Value>>,
 ) -> Response {
+  // Idempotency / explicit extend-from semantics: the page sends the
+  // paidUntilMs it showed in the confirmation dialog. If the stored
+  // value no longer matches (double-click, second admin, payment in
+  // between), refuse instead of silently stacking another period.
+  let expected: Option<Option<i64>> = body.as_ref().and_then(|Json(v)| {
+    v.as_object()
+      .filter(|o| o.contains_key("expectedPaidUntilMs"))
+      .map(|o| o.get("expectedPaidUntilMs").and_then(|x| x.as_i64()))
+  });
   admin_update_user(&state, &headers, id.trim(), "user_grant_buyout", |conn, ent| {
+    if ent.exempt || ent.plan == "buyout" {
+      return Err(json_error(
+        StatusCode::CONFLICT,
+        "already_permanent",
+        "该用户为永久权益（买断/豁免），无需开通/续期，已阻止把永久权益降级为限期服务",
+      ));
+    }
+    if let Some(expected_until) = expected {
+      if ent.paid_until_ms != expected_until {
+        return Err(json_error(
+          StatusCode::CONFLICT,
+          "grant_conflict",
+          "该用户服务到期时间已变化（可能刚刚已开通/续期），请刷新列表后重新确认",
+        ));
+      }
+    }
     let settings = load_settings(conn);
     let now = now_ms() as i64;
     let base = ent.paid_until_ms.unwrap_or(now).max(now);
@@ -6052,7 +6443,10 @@ async fn admin_grant_buyout_handler(
       "UPDATE users SET plan = 'paid', paid_at_ms = ?1, paid_until_ms = ?2 WHERE id = ?3",
       params![now, paid_until, id.trim()],
     );
-    Ok(())
+    Ok(format!(
+      "paidUntilMs={paid_until} disabled={}",
+      ent.disabled
+    ))
   })
 }
 
@@ -6089,7 +6483,7 @@ async fn admin_extend_trial_handler(
       "UPDATE users SET trial_expires_at_ms = ?1 WHERE id = ?2",
       params![next, id.trim()],
     );
-    Ok(())
+    Ok(format!("days={} trialExpiresAtMs={next}", req.days))
   });
   if resp.status() == StatusCode::OK {
     state.disconnect_user_if_restricted(id.trim());
@@ -6109,12 +6503,169 @@ async fn admin_revoke_user_handler(
       "UPDATE users SET plan = 'trial', trial_expires_at_ms = ?1, paid_at_ms = NULL, paid_until_ms = NULL WHERE id = ?2",
       params![now_ms() as i64, id.trim()],
     );
-    Ok(())
+    Ok(String::new())
   });
   if resp.status() == StatusCode::OK {
     state.disconnect_user_if_restricted(id.trim());
   }
   resp
+}
+
+fn generate_temporary_password() -> String {
+  // Unambiguous alphabet (no 0/O/1/l/I) so the admin can read it aloud
+  // or paste it into a chat without transcription errors.
+  const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+  // Derive the modulus from the alphabet itself (55 chars): a hardcoded
+  // 56 indexed one past the end and panicked on ~1/56 of draws.
+  let n = ALPHABET.len() as u8;
+  let limit = (256u16 / n as u16) * n as u16; // largest multiple of n within a byte range
+  let mut out = String::with_capacity(16);
+  while out.len() < 16 {
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    for b in raw {
+      // Rejection sampling keeps the distribution uniform.
+      if (b as u16) < limit && out.len() < 16 {
+        out.push(ALPHABET[(b % n) as usize] as char);
+      }
+    }
+  }
+  out
+}
+
+/// POST /v1/admin/users/:id/reset-password (admin auth): rescue tool.
+/// Sets a one-time-shown temporary password, clears user TOTP, and
+/// revokes every device/web session. Audited; the password itself is
+/// never written to the audit log.
+async fn admin_reset_password_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(id): Path<String>,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let user_id = id.trim().to_string();
+  let temporary_password = generate_temporary_password();
+  let resp = {
+    let conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    if load_entitlement(&conn, &state, &user_id).is_none() {
+      return json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在");
+    }
+    let _ = conn.execute(
+      "UPDATE users SET password_hash = ?1, password_set = 1, totp_enabled = 0, totp_secret_enc = NULL, recovery_codes_hash = NULL WHERE id = ?2",
+      params![hash_password(&temporary_password), user_id],
+    );
+    let _ = conn.execute("DELETE FROM devices WHERE user_id = ?1", params![user_id]);
+    let _ = conn.execute(
+      "DELETE FROM web_sessions WHERE user_id = ?1",
+      params![user_id],
+    );
+    audit_admin(
+      &conn,
+      "user_password_reset",
+      &user_id,
+      "temporary_password_issued sessions_revoked totp_cleared",
+    );
+    match load_admin_user(&state, &conn, &user_id) {
+      Some(user) => Json(json!({
+        "ok": true,
+        "temporaryPassword": temporary_password,
+        "user": user,
+      }))
+      .into_response(),
+      None => json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在"),
+    }
+  };
+  if resp.status() == StatusCode::OK {
+    state.disconnect_user(&user_id);
+  }
+  resp
+}
+
+#[derive(Deserialize)]
+struct AdminUnbindOauthReq {
+  provider: String,
+}
+
+/// POST /v1/admin/users/:id/unbind-oauth (admin auth) {provider}:
+/// rescue tool. Refuses to remove the account's last login method
+/// (no password set, no bound email, no other identity).
+async fn admin_unbind_oauth_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(id): Path<String>,
+  Json(req): Json<AdminUnbindOauthReq>,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let user_id = id.trim().to_string();
+  let provider = req.provider.trim().to_ascii_lowercase();
+  if !oauth::OAUTH_PROVIDERS.iter().any(|(pid, _)| *pid == provider) {
+    return json_error(StatusCode::BAD_REQUEST, "invalid_provider", "未知授权方式");
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let row: Option<(i64, Option<String>, i64)> = conn
+    .query_row(
+      "SELECT password_set, email, email_verified FROM users WHERE id = ?1",
+      params![user_id],
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .ok()
+    .flatten();
+  let Some((password_set, email, email_verified)) = row else {
+    return json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在");
+  };
+  let identity_count: i64 = conn
+    .query_row(
+      "SELECT COUNT(*) FROM oauth_identities WHERE user_id = ?1",
+      params![user_id],
+      |r| r.get(0),
+    )
+    .unwrap_or(0);
+  let bound: i64 = conn
+    .query_row(
+      "SELECT COUNT(*) FROM oauth_identities WHERE user_id = ?1 AND provider = ?2",
+      params![user_id, provider],
+      |r| r.get(0),
+    )
+    .unwrap_or(0);
+  if bound == 0 {
+    return json_error(
+      StatusCode::NOT_FOUND,
+      "identity_not_bound",
+      "该用户未绑定此授权方式",
+    );
+  }
+  let has_bound_email = email_verified != 0
+    && email.as_deref().map(|v| !v.trim().is_empty()).unwrap_or(false);
+  let remaining_methods = (password_set != 0) as i64
+    + has_bound_email as i64
+    + (identity_count - 1).max(0);
+  if remaining_methods == 0 {
+    return json_error(
+      StatusCode::CONFLICT,
+      "last_login_method",
+      "这是该账号唯一的登录方式，解绑后将无法登录，已阻止；请先让用户设置密码或绑定邮箱",
+    );
+  }
+  let _ = conn.execute(
+    "DELETE FROM oauth_identities WHERE user_id = ?1 AND provider = ?2",
+    params![user_id, provider],
+  );
+  audit_admin(&conn, "user_oauth_unbind", &user_id, &provider);
+  match load_admin_user(&state, &conn, &user_id) {
+    Some(user) => Json(json!({ "ok": true, "user": user })).into_response(),
+    None => json_error(StatusCode::NOT_FOUND, "user_not_found", "用户不存在"),
+  }
 }
 
 async fn admin_list_orders_handler(
@@ -6250,6 +6801,9 @@ async fn submit_feedback_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
   let Some(content_raw) = body.get("content").and_then(|v| v.as_str()) else {
     return json_error(
       StatusCode::BAD_REQUEST,
@@ -6624,6 +7178,9 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   .tag.trial_expired,.tag.service_expired,.tag.disabled{background:#4a1f28;color:#ffb3bc}.tag.paid{background:#14351f;color:#7ee2a0}
   .actions{display:flex;gap:6px;flex-wrap:wrap}
   .actions button{padding:5px 9px;font-size:12px}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .sub{color:#7c8698;font-size:12px;margin-top:3px;line-height:1.7}
+  .pager{display:flex;gap:10px;align-items:center;margin-top:12px;font-size:13px;color:#9aa3b2}
   .hint{color:#7c8698;font-size:12px;margin-top:6px;line-height:1.6}
   .method{display:grid;grid-template-columns:130px 1fr;gap:12px;align-items:center;margin:8px 0}
   .method label{margin:0;color:#e6e9f0;font-size:14px;display:flex;gap:8px;align-items:center}
@@ -6844,10 +7401,22 @@ const ADMIN_HTML: &str = r##"<!doctype html>
     </section>
     <section class="card tab-panel hidden" data-panel="users">
       <h2>用户管理</h2>
+      <div style="display:flex;gap:10px;margin-bottom:12px;flex-wrap:wrap">
+        <input type="text" id="userSearch" placeholder="搜索用户名 / 昵称 / 绑定邮箱 / 授权邮箱" style="flex:1;min-width:220px" onkeydown="if(event.key==='Enter')searchUsers()">
+        <button class="ghost" onclick="searchUsers()">搜索</button>
+        <button class="ghost" onclick="clearUserSearch()">清空</button>
+      </div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>用户名</th><th>权益</th><th>试用到期</th><th>服务到期</th><th>设备</th><th>注册</th><th>操作</th></tr></thead>
+        <thead><tr><th>用户</th><th>账号状态</th><th>权益</th><th>设备</th><th>注册</th><th>操作</th></tr></thead>
         <tbody id="usersBody"></tbody>
       </table></div>
+      <div class="pager">
+        <button class="ghost" id="usersPrev" onclick="usersGoPage(-1)">上一页</button>
+        <span id="usersPageInfo"></span>
+        <button class="ghost" id="usersNext" onclick="usersGoPage(1)">下一页</button>
+      </div>
+      <div id="usersSecret"></div>
+      <p class="hint">绑定邮箱仅指用户亲自验证码确认过的邮箱；授权邮箱是第三方账号带过来的邮箱，不算绑定。重置密码会生成一次性显示的临时密码，并撤销该用户全部设备会话。</p>
     </section>
     <section class="card tab-panel hidden" data-panel="orders" data-commercial="1">
       <h2>订单</h2>
@@ -7040,35 +7609,141 @@ async function changeAdminPassword(){
     msg("管理员密码已修改，旧令牌/旧密码已失效");loadSettings();
   }catch(e){msg("修改失败："+e.message)}
 }
-const STATUS_LABEL={buyout:"豁免/旧权益",paid:"服务有效",service_expired:"服务到期",trial:"试用中",trial_expired:"试用到期",disabled:"已禁用"};
+const STATUS_LABEL={buyout:"永久权益",paid:"服务有效",service_expired:"服务到期",trial:"试用中",trial_expired:"试用到期",disabled:"已禁用"};
+const USERS_PAGE_SIZE=50;
+let usersPage=0,usersQuery="",usersTotal=0,serviceYears=3;
+let usersById={};
+const busyUsers=new Set();
+function isPermanent(u){return !!(u.exempt||u.plan==="buyout")}
+function grantResultMs(u){
+  const base=Math.max(Date.now(),u.paidUntilMs||0);
+  const d=new Date(base);d.setFullYear(d.getFullYear()+serviceYears);return d.getTime();
+}
+function searchUsers(){usersQuery=$("userSearch").value.trim();usersPage=0;loadUsers()}
+function clearUserSearch(){$("userSearch").value="";usersQuery="";usersPage=0;loadUsers()}
+function usersGoPage(delta){
+  const pages=Math.max(1,Math.ceil(usersTotal/USERS_PAGE_SIZE));
+  usersPage=Math.min(pages-1,Math.max(0,usersPage+delta));loadUsers();
+}
 async function loadUsers(){
-  const d=await api("/v1/admin/users?limit=500");
+  const q=usersQuery?"&q="+encodeURIComponent(usersQuery):"";
+  const d=await api("/v1/admin/users?limit="+USERS_PAGE_SIZE+"&offset="+(usersPage*USERS_PAGE_SIZE)+q);
+  usersTotal=d.total||0;
+  if(d.serviceYears)serviceYears=d.serviceYears;
+  const pages=Math.max(1,Math.ceil(usersTotal/USERS_PAGE_SIZE));
+  if(usersPage>pages-1){usersPage=pages-1;return loadUsers()}
+  $("usersPageInfo").textContent="共 "+usersTotal+" 位用户 · 第 "+(usersPage+1)+" / "+pages+" 页（每页 "+USERS_PAGE_SIZE+"，最新注册在前）";
+  $("usersPrev").disabled=usersPage<=0;
+  $("usersNext").disabled=usersPage>=pages-1;
+  usersById={};
+  (d.users||[]).forEach(u=>{usersById[u.userId]=u});
   $("usersBody").innerHTML=(d.users||[]).map(u=>{
     const st=u.entitlementStatus||u.plan;
-    return "<tr><td>"+esc(u.username)+(u.exempt?' <span class="tag">首用户豁免</span>':"")+"</td>"+
-      '<td><span class="tag '+esc(st)+'">'+esc(STATUS_LABEL[st]||st)+"</span></td>"+
-      "<td>"+fmt(u.trialExpiresAtMs)+"</td><td>"+fmt(u.paidUntilMs)+"</td><td>"+esc(u.deviceCount)+"</td><td>"+fmt(u.createdAtMs)+"</td>"+
+    const busy=busyUsers.has(u.userId);
+    const dis=busy?" disabled":"";
+    const boundIds=(u.oauthIdentities||[]).filter(i=>i.bound);
+    const loginMethods=(u.passwordSet?1:0)+(u.emailBound?1:0)+boundIds.length;
+    const stateLines=[];
+    stateLines.push(u.emailBound
+      ?"绑定邮箱："+esc(u.email)
+      :'<span class="tag trial_expired">邮箱未绑定</span>');
+    if(u.unverifiedEmail)stateLines.push("未验证邮箱："+esc(u.unverifiedEmail)+"（不算绑定）");
+    stateLines.push(u.passwordSet?"已设密码":'<span class="tag trial_expired">未设密码</span>');
+    boundIds.forEach(i=>{
+      const lastMethod=loginMethods<=1;
+      stateLines.push(esc(i.label)+"授权"+(i.email?" · 授权邮箱："+esc(i.email):"")+
+        ' <button class="ghost" style="padding:2px 8px;font-size:11px"'+(busy||lastMethod?" disabled":"")+
+        (lastMethod?' title="唯一登录方式，不能解绑"':"")+
+        ' onclick="unbindOauth(\''+u.userId+'\',\''+esc(i.provider)+'\',\''+esc(i.label)+'\')">解绑</button>');
+    });
+    if(!boundIds.length)stateLines.push("未绑定第三方授权");
+    const entLines=['<span class="tag '+esc(st)+'">'+esc(STATUS_LABEL[st]||st)+"</span>"];
+    if(isPermanent(u))entLines.push("永久有效，无需续期");
+    else{
+      if(u.paidUntilMs)entLines.push("服务到期："+fmt(u.paidUntilMs));
+      if(u.trialExpiresAtMs)entLines.push("试用到期："+fmt(u.trialExpiresAtMs));
+    }
+    if(u.disabled)entLines.push('<span class="tag disabled">已禁用</span>');
+    return "<tr><td>"+esc(u.username)+(u.nickname?'<div class="sub">昵称：'+esc(u.nickname)+"</div>":"")+
+      (u.exempt?' <span class="tag">首用户豁免</span>':"")+"</td>"+
+      '<td><div class="sub" style="margin-top:0;color:#c7cedb">'+stateLines.join("<br>")+"</div></td>"+
+      '<td><div class="sub" style="margin-top:0;color:#c7cedb">'+entLines.join("<br>")+"</div></td>"+
+      "<td>"+esc(u.deviceCount)+"</td><td>"+fmt(u.createdAtMs)+"</td>"+
       '<td><div class="actions">'+
-      (isPersonal()?"":'<button class="ghost" onclick="userAction(\''+u.userId+'\',\'grant-buyout\')">开通/续期服务</button>'+
-      '<button class="ghost" onclick="extendTrial(\''+u.userId+'\')">延长试用</button>'+
-      '<button class="ghost" onclick="userAction(\''+u.userId+'\',\'revoke\')">撤销权益</button>')+
+      (isPersonal()?"":
+        (isPermanent(u)?"":'<button class="ghost"'+dis+' onclick="grantService(\''+u.userId+'\')">开通/续期服务</button>')+
+        '<button class="ghost"'+dis+' onclick="extendTrial(\''+u.userId+'\')">延长试用</button>'+
+        '<button class="ghost"'+dis+' onclick="userAction(\''+u.userId+'\',\'revoke\')">撤销权益</button>')+
+      '<button class="ghost"'+dis+' onclick="resetUserPassword(\''+u.userId+'\')">重置密码</button>'+
       (u.disabled
-        ?'<button class="ghost" onclick="userAction(\''+u.userId+'\',\'enable\')">启用</button>'
-        :'<button class="danger" onclick="userAction(\''+u.userId+'\',\'disable\')">禁用</button>')+
+        ?'<button class="ghost"'+dis+' onclick="userAction(\''+u.userId+'\',\'enable\')">启用</button>'
+        :'<button class="danger"'+dis+' onclick="userAction(\''+u.userId+'\',\'disable\')">禁用</button>')+
       "</div></td></tr>";
-  }).join("")||'<tr><td colspan="7">暂无用户</td></tr>';
+  }).join("")||'<tr><td colspan="6">暂无符合条件的用户</td></tr>';
+}
+async function withUserBusy(id,fn){
+  if(busyUsers.has(id))return;
+  busyUsers.add(id);
+  document.querySelectorAll("#usersBody button").forEach(b=>{b.disabled=true});
+  try{await fn()}finally{busyUsers.delete(id);loadUsers().catch(()=>{})}
+}
+async function grantService(id){
+  const u=usersById[id];if(!u)return;
+  if(isPermanent(u)){msg("该用户为永久权益，无需开通/续期");return}
+  const result=grantResultMs(u);
+  let text="为用户 "+u.username+" 开通/续期 "+serviceYears+" 年服务？\n"+
+    "当前服务到期："+(u.paidUntilMs?fmt(u.paidUntilMs):"无")+"\n"+
+    "开通后服务到期："+fmt(result);
+  if(u.disabled)text+="\n\n注意：该用户当前处于禁用状态，开通后仍不能使用，需再点「启用」。";
+  if(!confirm(text))return;
+  await withUserBusy(id,async()=>{
+    try{
+      const d=await api("/v1/admin/users/"+id+"/grant-buyout",{method:"POST",
+        body:JSON.stringify({expectedPaidUntilMs:u.paidUntilMs||null})});
+      const nu=d.user||{};
+      msg("已开通/续期，服务到期："+fmt(nu.paidUntilMs)+
+        (nu.disabled?"。注意：该用户仍处于禁用状态，需点「启用」后才能使用。":""));
+    }catch(e){msg("开通/续期失败："+e.message)}
+  });
 }
 async function userAction(id,action){
-  if(action==="revoke"&&!confirm("撤销该用户服务权益并置为试用到期？"))return;
-  if(action==="disable"&&!confirm("禁用该用户？其现有令牌将立即失效。"))return;
-  try{await api("/v1/admin/users/"+id+"/"+action,{method:"POST",body:"{}"});msg("操作成功");loadUsers();}
-  catch(e){msg("操作失败："+e.message)}
+  const u=usersById[id]||{};
+  if(action==="revoke"&&!confirm("撤销用户 "+(u.username||"")+" 的服务权益并置为试用到期？"))return;
+  if(action==="disable"&&!confirm("禁用用户 "+(u.username||"")+"？其现有令牌将立即失效。"))return;
+  await withUserBusy(id,async()=>{
+    try{await api("/v1/admin/users/"+id+"/"+action,{method:"POST",body:"{}"});msg("操作成功")}
+    catch(e){msg("操作失败："+e.message)}
+  });
 }
 async function extendTrial(id){
   const v=prompt("延长试用天数（可为负数）","7");if(v===null)return;
   const days=parseInt(v,10);if(!days){msg("天数无效");return}
-  try{await api("/v1/admin/users/"+id+"/extend-trial",{method:"POST",body:JSON.stringify({days})});msg("已延长试用");loadUsers();}
-  catch(e){msg("操作失败："+e.message)}
+  await withUserBusy(id,async()=>{
+    try{await api("/v1/admin/users/"+id+"/extend-trial",{method:"POST",body:JSON.stringify({days})});msg("已延长试用")}
+    catch(e){msg("操作失败："+e.message)}
+  });
+}
+async function resetUserPassword(id){
+  const u=usersById[id]||{};
+  if(!confirm("重置用户 "+(u.username||"")+" 的密码？\n将生成一次性显示的临时密码，并撤销其全部设备会话、清除其两步验证。"))return;
+  await withUserBusy(id,async()=>{
+    try{
+      const d=await api("/v1/admin/users/"+id+"/reset-password",{method:"POST",body:"{}"});
+      $("usersSecret").innerHTML='<div class="secret-box">用户 '+esc(u.username||"")+
+        ' 的临时密码（仅显示这一次，请转交用户并提醒登录后立即修改）：<code>'+esc(d.temporaryPassword)+"</code></div>";
+      msg("密码已重置，全部会话已撤销");
+    }catch(e){msg("重置失败："+e.message)}
+  });
+}
+async function unbindOauth(id,provider,label){
+  const u=usersById[id]||{};
+  if(!confirm("解绑用户 "+(u.username||"")+" 的"+label+"授权？解绑后不能再用该方式登录。"))return;
+  await withUserBusy(id,async()=>{
+    try{
+      await api("/v1/admin/users/"+id+"/unbind-oauth",{method:"POST",body:JSON.stringify({provider})});
+      msg("已解绑"+label+"授权");
+    }catch(e){msg("解绑失败："+e.message)}
+  });
 }
 async function loadOrders(){
   const d=await api("/v1/admin/orders?limit=200");
@@ -7141,6 +7816,9 @@ const EMAIL_CODE_TTL_MS: i64 = 10 * 60 * 1000;
 const EMAIL_CODE_RESEND_MS: i64 = 60 * 1000;
 const EMAIL_CODE_DAILY_LIMIT: i64 = 10;
 const EMAIL_CODE_MAX_ATTEMPTS: i64 = 5;
+// Customer-facing mail failure: never leak SMTP host/port/field names or
+// raw server errors; details go to the server log for the admin.
+const EMAIL_SEND_FAILED_MESSAGE: &str = "验证码暂时发不出去，是我们这边的问题，请稍后再试";
 
 fn normalize_email(raw: &str) -> Result<String, Response> {
   let clean = raw.trim().to_ascii_lowercase();
@@ -7448,7 +8126,7 @@ async fn send_email_code_handler(
   let code = generate_email_code();
   let code_id = Uuid::new_v4().to_string();
   let ts = now_ms() as i64;
-  let smtp = {
+  let (smtp, owner_password_set) = {
     let conn = match state.db.lock() {
       Ok(c) => c,
       Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
@@ -7585,17 +8263,19 @@ async fn send_email_code_handler(
       match load_smtp_settings(&conn, &state.config) {
         Ok(Some(settings)) => Some(settings),
         Ok(None) => {
+          eprintln!("email code not sent: SMTP not configured (purpose={purpose})");
           return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "smtp_not_configured",
-            "服务端尚未配置邮件发送（SMTP），暂时无法发送验证码，请联系管理员",
+            EMAIL_SEND_FAILED_MESSAGE,
           );
         }
         Err(reason) => {
+          eprintln!("email code not sent: SMTP misconfigured (purpose={purpose}): {reason}");
           return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "smtp_misconfigured",
-            format!("服务端邮件配置有误：{reason}"),
+            EMAIL_SEND_FAILED_MESSAGE,
           );
         }
       }
@@ -7626,7 +8306,7 @@ return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_insert", "验证码生�
       "DELETE FROM email_codes WHERE expires_at_ms <?1 AND consumed_at_ms IS NOT NULL",
       params![ts - 7 * 86_400_000],
     );
-    smtp
+    (smtp, owner.as_ref().map(|(_, password_set, _)| *password_set))
   };
 
   if state.config.email_dev_echo_code {
@@ -7643,32 +8323,69 @@ return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_insert", "验证码生�
     .into_response();
   }
   let Some(smtp) = smtp else {
+    eprintln!("email code not sent: SMTP not configured (purpose={purpose})");
     return json_error(
       StatusCode::SERVICE_UNAVAILABLE,
       "smtp_not_configured",
-      "服务端尚未配置邮件发送（SMTP），暂时无法发送验证码，请联系管理员",
+      EMAIL_SEND_FAILED_MESSAGE,
     );
   };
-  let purpose_label = match purpose {
-    "register" => "注册",
-    "login" => "登录",
-    "reset_password" => "重置密码",
-    _ => "绑定邮箱",
+  // reset_password doubles as set-first-password for OAuth accounts that
+  // never set one; word the email by the account's actual state.
+  let (purpose_label, purpose_label_en) = match purpose {
+    "register" => ("注册", "registration"),
+    "login" => ("登录", "sign-in"),
+    "bind" => ("绑定邮箱", "email binding"),
+    "delete_account" => ("注销账号", "account deletion"),
+    "reset_password" if owner_password_set == Some(0) => ("设置密码", "password setup"),
+    "reset_password" => ("重置密码", "password reset"),
+    _ => ("账号验证", "account verification"),
   };
-  let subject = format!("{purpose_label}验证码：{code}");
+  let base_url = public_base_url(&state, &headers);
+  let domain = base_url
+    .split("://")
+    .nth(1)
+    .unwrap_or(&base_url)
+    .split('/')
+    .next()
+    .unwrap_or("")
+    .trim()
+    .to_string();
+  let show_domain = !domain.is_empty()
+    && !domain.starts_with("localhost")
+    && !domain.starts_with("127.");
+  let subject = if show_domain {
+    format!("【智能组织引擎】{purpose_label}验证码（{domain}）")
+  } else {
+    format!("【智能组织引擎】{purpose_label}验证码")
+  };
+  let (warning_zh, warning_en) = if purpose == "delete_account" {
+    (
+      "\n警告：注销账号不可恢复，账号与同步数据将被永久删除。如非本人操作，请勿填写此验证码。\n",
+      "\nWarning: account deletion is irreversible. Your account and synced data will be permanently deleted. If you did not request this, do not enter this code.\n",
+    )
+  } else {
+    ("", "")
+  };
+  let domain_line = if show_domain {
+    format!("\n{domain}")
+  } else {
+    String::new()
+  };
   let body = format!(
-"您好，\n\n您正在进行{purpose_label}操作，验证码为：{code}\n验证码 10 分钟内有效，请勿泄露给他人。\n\n如非本人操作，请忽略本邮件。\n\n智能组织引擎\n"
-);
+    "您好，\n\n您正在进行{purpose_label}操作，验证码为：\n\n    {code}\n\n验证码 10 分钟内有效，请勿泄露给他人。重新获取验证码后，旧验证码将失效。{warning_zh}\n如非本人操作，请忽略本邮件。\n\n——\n\nHello,\n\nYou are performing {purpose_label_en}. Your verification code is:\n\n    {code}\n\nThe code is valid for 10 minutes. Do not share it with anyone. Requesting a new code invalidates the previous one.{warning_en}\nIf you did not request this, please ignore this email.\n\n智能组织引擎 Smart Organization Engine{domain_line}\n"
+  );
   if let Err(reason) = send_email(&smtp, &email, &subject, &body).await {
     // Delivery failed: drop the row so the user can retry immediately
     // instead of waiting out the resend cooldown for a code never sent.
     if let Ok(conn) = state.db.lock() {
       let _ = conn.execute("DELETE FROM email_codes WHERE id =?1", params![code_id]);
     }
+    eprintln!("email code send failed (purpose={purpose}): {reason}");
     return json_error(
       StatusCode::BAD_GATEWAY,
       "smtp_send_failed",
-      format!("验证码邮件发送失败：{reason}"),
+      EMAIL_SEND_FAILED_MESSAGE,
     );
   }
   Json(json!({
@@ -7920,6 +8637,9 @@ async fn put_profile_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
   let nickname = match normalize_nickname(req.nickname.as_deref()) {
     Ok(v) => v,
     Err(resp) => return resp,
@@ -8524,7 +9244,7 @@ async fn admin_smtp_test_handler(
   match send_email(
 &smtp,
 &to,
-"SMTP 测试邮件",
+"【智能组织引擎】SMTP 测试邮件",
 "您好，\n\n这是一封来自智能组织引擎管理后台的 SMTP 测试邮件。收到它说明邮件发送配置可用，邮箱验证码可以正常发送。\n",
 )
 .await
