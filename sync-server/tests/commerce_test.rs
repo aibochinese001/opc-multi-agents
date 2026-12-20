@@ -78,8 +78,8 @@ async fn open_register_grants_trial_and_pay_config_defaults() {
   assert_eq!(reg["plan"], json!("trial"));
   assert_eq!(reg["entitlementStatus"], json!("trial"));
   assert_eq!(reg["restricted"], json!(false));
-  assert_eq!(reg["paidAt"], Value::Null);
-  let expires = reg["trialExpiresAt"].as_i64().unwrap();
+  assert_eq!(reg["paidAtMs"], Value::Null);
+  let expires = reg["trialExpiresAtMs"].as_i64().unwrap();
   let now = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
     .unwrap()
@@ -192,7 +192,7 @@ async fn trial_expired_restricts_sync_but_allows_profile_and_pay() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["error"], json!("trial_expired"));
     assert_eq!(body["plan"], json!("trial"));
-    assert!(body["trialExpiresAt"].as_i64().is_some());
+    assert!(body["trialExpiresAtMs"].as_i64().is_some());
   }
 
   // Profile and pay config stay usable.
@@ -297,8 +297,8 @@ async fn first_only_first_user_is_buyout_and_exempt() {
   assert_eq!(status, 200);
   assert_eq!(reg["plan"], json!("buyout"));
   assert_eq!(reg["exempt"], json!(true));
-  assert_eq!(reg["trialExpiresAt"], Value::Null);
-  assert!(reg["paidAt"].as_i64().is_some());
+  assert_eq!(reg["trialExpiresAtMs"], Value::Null);
+  assert!(reg["paidAtMs"].as_i64().is_some());
   let tok = reg["accessToken"].as_str().unwrap().to_string();
   let user_id = reg["userId"].as_str().unwrap().to_string();
 
@@ -650,7 +650,7 @@ async fn legacy_database_users_are_grandfathered_buyout() {
   assert_eq!(users["users"][0]["username"], json!("legacy"));
   assert_eq!(users["users"][0]["plan"], json!("buyout"));
   assert_eq!(users["users"][0]["restricted"], json!(false));
-  assert_eq!(users["users"][0]["paidAt"], json!(1700000000000i64));
+  assert_eq!(users["users"][0]["paidAtMs"], json!(1700000000000i64));
 
   // New registrations on the migrated DB still get a normal trial.
   let (status, reg) = register(&http, &base, "newcomer").await;

@@ -1906,12 +1906,13 @@ fn add_entitlement_fields(body: &mut Value, ent: &Entitlement) {
   if let Some(obj) = body.as_object_mut() {
     obj.insert("plan".to_string(), json!(ent.plan));
     obj.insert("effectivePlan".to_string(), json!(ent.effective_plan()));
-    obj.insert("trialExpiresAt".to_string(), json!(ent.trial_expires_at_ms));
+    // Only the Ms-suffixed names: shipping both trialExpiresAt and
+    // trialExpiresAtMs makes the client's serde alias reject the body
+    // as a duplicate field (register/login parse failure).
     obj.insert(
       "trialExpiresAtMs".to_string(),
       json!(ent.trial_expires_at_ms),
     );
-    obj.insert("paidAt".to_string(), json!(ent.paid_at_ms));
     obj.insert("paidAtMs".to_string(), json!(ent.paid_at_ms));
     obj.insert("disabled".to_string(), json!(ent.disabled));
     obj.insert("exempt".to_string(), json!(ent.exempt));
@@ -4109,7 +4110,7 @@ async function loadUsers(){
     const st=u.entitlementStatus||u.plan;
     return "<tr><td>"+esc(u.username)+(u.exempt?' <span class="tag">首用户豁免</span>':"")+"</td>"+
       '<td><span class="tag '+esc(st)+'">'+esc(STATUS_LABEL[st]||st)+"</span></td>"+
-      "<td>"+fmt(u.trialExpiresAt)+"</td><td>"+fmt(u.paidAt)+"</td><td>"+esc(u.deviceCount)+"</td><td>"+fmt(u.createdAtMs)+"</td>"+
+      "<td>"+fmt(u.trialExpiresAtMs)+"</td><td>"+fmt(u.paidAtMs)+"</td><td>"+esc(u.deviceCount)+"</td><td>"+fmt(u.createdAtMs)+"</td>"+
       '<td><div class="actions">'+
       '<button class="ghost" onclick="userAction(\''+u.userId+'\',\'grant-buyout\')">开通买断</button>'+
       '<button class="ghost" onclick="extendTrial(\''+u.userId+'\')">延长试用</button>'+

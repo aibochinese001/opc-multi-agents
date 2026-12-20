@@ -195,10 +195,17 @@ pub struct SelfHostedAuthResult {
   pub exempt: Option<bool>,
   #[serde(default)]
   pub plan_expires_at_ms: u64,
-  #[serde(default, alias = "trialExpiresAt", deserialize_with = "de_time_ms")]
+  // Server sends both trialExpiresAt and trialExpiresAtMs; an alias for
+  // the legacy name makes serde reject the pair as a duplicate field, so
+  // capture legacy names in shadow fields and merge in normalize_times().
+  #[serde(default, deserialize_with = "de_time_ms")]
   pub trial_expires_at_ms: u64,
-  #[serde(default, alias = "paidAt", deserialize_with = "de_time_ms")]
+  #[serde(default, rename = "trialExpiresAt", deserialize_with = "de_time_ms", skip_serializing)]
+  pub trial_expires_at_legacy_ms: u64,
+  #[serde(default, deserialize_with = "de_time_ms")]
   pub paid_at_ms: u64,
+  #[serde(default, rename = "paidAt", deserialize_with = "de_time_ms", skip_serializing)]
+  pub paid_at_legacy_ms: u64,
   #[serde(default)]
   pub avatar_url: Option<String>,
   /// Trial expired: session may only be used to reach the payment flow,
@@ -224,10 +231,17 @@ pub struct SelfHostedDevicesResponse {
   pub exempt: Option<bool>,
   #[serde(default)]
   pub plan_expires_at_ms: u64,
-  #[serde(default, alias = "trialExpiresAt", deserialize_with = "de_time_ms")]
+  // Server sends both trialExpiresAt and trialExpiresAtMs; an alias for
+  // the legacy name makes serde reject the pair as a duplicate field, so
+  // capture legacy names in shadow fields and merge in normalize_times().
+  #[serde(default, deserialize_with = "de_time_ms")]
   pub trial_expires_at_ms: u64,
-  #[serde(default, alias = "paidAt", deserialize_with = "de_time_ms")]
+  #[serde(default, rename = "trialExpiresAt", deserialize_with = "de_time_ms", skip_serializing)]
+  pub trial_expires_at_legacy_ms: u64,
+  #[serde(default, deserialize_with = "de_time_ms")]
   pub paid_at_ms: u64,
+  #[serde(default, rename = "paidAt", deserialize_with = "de_time_ms", skip_serializing)]
+  pub paid_at_legacy_ms: u64,
   #[serde(default)]
   pub max_devices: u32,
   #[serde(default)]
@@ -255,15 +269,43 @@ pub struct SelfHostedProfileResponse {
   pub exempt: Option<bool>,
   #[serde(default)]
   pub plan_expires_at_ms: u64,
-  #[serde(default, alias = "trialExpiresAt", deserialize_with = "de_time_ms")]
+  // Server sends both trialExpiresAt and trialExpiresAtMs; an alias for
+  // the legacy name makes serde reject the pair as a duplicate field, so
+  // capture legacy names in shadow fields and merge in normalize_times().
+  #[serde(default, deserialize_with = "de_time_ms")]
   pub trial_expires_at_ms: u64,
-  #[serde(default, alias = "paidAt", deserialize_with = "de_time_ms")]
+  #[serde(default, rename = "trialExpiresAt", deserialize_with = "de_time_ms", skip_serializing)]
+  pub trial_expires_at_legacy_ms: u64,
+  #[serde(default, deserialize_with = "de_time_ms")]
   pub paid_at_ms: u64,
+  #[serde(default, rename = "paidAt", deserialize_with = "de_time_ms", skip_serializing)]
+  pub paid_at_legacy_ms: u64,
   #[serde(default)]
   pub max_devices: u32,
   #[serde(default)]
   pub avatar_url: Option<String>,
 }
+
+
+macro_rules! normalize_legacy_times {
+  ($($t:ty),+) => {$(
+    impl $t {
+      pub fn normalize_times(&mut self) {
+        if self.trial_expires_at_ms == 0 {
+          self.trial_expires_at_ms = self.trial_expires_at_legacy_ms;
+        }
+        if self.paid_at_ms == 0 {
+          self.paid_at_ms = self.paid_at_legacy_ms;
+        }
+      }
+    }
+  )+};
+}
+normalize_legacy_times!(
+  SelfHostedAuthResult,
+  SelfHostedDevicesResponse,
+  SelfHostedProfileResponse
+);
 
 // ---- Commerce payment (buyout) ----
 
@@ -705,6 +747,8 @@ fn extract_restricted_auth(
       let a = pick_str(&["avatarUrl"]);
       if a.is_empty() { None } else { Some(a) }
     },
+    trial_expires_at_legacy_ms: 0,
+    paid_at_legacy_ms: 0,
     restricted: true,
   })
 }
@@ -1002,6 +1046,7 @@ pub async fn auth_register_or_login(
   }
   let mut parsed: SelfHostedAuthResult = serde_json::from_str(&resp_body)
     .map_err(|_| "解析自建同步登录响应失败".to_string())?;
+  parsed.normalize_times();
   let effective = if parsed.effective_plan.trim().is_empty() {
     parsed.plan.as_str()
   } else {
@@ -1031,8 +1076,10 @@ pub async fn list_devices_with_profile(
   if !(200..300).contains(&status) {
     return Err(commerce_or_message(&body, format!("获取设备列表失败（HTTP {status}）")));
   }
-  serde_json::from_str::<SelfHostedDevicesResponse>(&body)
-    .map_err(|_| "解析账号与设备列表响应失败".to_string())
+  let mut parsed = serde_json::from_str::<SelfHostedDevicesResponse>(&body)
+    .map_err(|_| "解析账号与设备列表响应失败".to_string())?;
+  parsed.normalize_times();
+  Ok(parsed)
 }
 
 pub async fn list_devices(
@@ -1069,7 +1116,8 @@ pub async fn fetch_profile(
   if let Ok(val) = serde_json::from_str::<Value>(&body) {
     for key in ["user", "profile", "account", "data"] {
       if let Some(inner) = val.get(key).filter(|v| v.is_object()) {
-        if let Ok(parsed) = serde_json::from_value::<SelfHostedProfileResponse>(inner.clone()) {
+        if let Ok(mut parsed) = serde_json::from_value::<SelfHostedProfileResponse>(inner.clone()) {
+          parsed.normalize_times();
           if !parsed.plan.trim().is_empty() || !parsed.username.trim().is_empty() {
             return Ok(parsed);
           }
@@ -1077,8 +1125,10 @@ pub async fn fetch_profile(
       }
     }
   }
-  serde_json::from_str::<SelfHostedProfileResponse>(&body)
-    .map_err(|_| "解析账号状态响应失败".to_string())
+  let mut parsed = serde_json::from_str::<SelfHostedProfileResponse>(&body)
+    .map_err(|_| "解析账号状态响应失败".to_string())?;
+  parsed.normalize_times();
+  Ok(parsed)
 }
 
 fn pay_headers(token: &str, json_body: bool) -> HashMap<String, String> {
@@ -2093,5 +2143,21 @@ mod tests {
     let f2 = format_stable_device_id("mac", "ABC-123");
     assert_eq!(f1, f2);
     assert_eq!(f1.len(), 32);
+  }
+
+  #[test]
+  fn auth_result_parses_dual_time_fields() {
+    // Commerce server sends both legacy and Ms-suffixed time fields.
+    let body = r#"{"userId":"u1","username":"probe","deviceId":"d1","accessToken":"t","plan":"trial","effectivePlan":"trial","trialExpiresAt":1893456000000,"trialExpiresAtMs":1893456000000,"paidAt":null,"paidAtMs":null,"exempt":false,"restricted":false,"entitlementStatus":"trial","avatarUrl":null}"#;
+    let mut parsed: SelfHostedAuthResult = serde_json::from_str(body).unwrap();
+    parsed.normalize_times();
+    assert_eq!(parsed.trial_expires_at_ms, 1893456000000);
+    assert_eq!(parsed.paid_at_ms, 0);
+    // Legacy-only servers still parse via the shadow fields.
+    let legacy = r#"{"userId":"u1","username":"probe","deviceId":"d1","accessToken":"t","trialExpiresAt":1893456000000,"paidAt":1700000000000}"#;
+    let mut parsed: SelfHostedAuthResult = serde_json::from_str(legacy).unwrap();
+    parsed.normalize_times();
+    assert_eq!(parsed.trial_expires_at_ms, 1893456000000);
+    assert_eq!(parsed.paid_at_ms, 1700000000000);
   }
 }
