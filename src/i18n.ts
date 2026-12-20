@@ -95,6 +95,11 @@ const CJK_RE = /[\u4e00-\u9fff]/;
 
 const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "请先填写服务器地址": "Please enter the server address first",
+  "仅智能组织引擎主界面可以注销账号": "Account deletion is only available from the main Smart Organization Engine interface",
+  "请输入密码确认注销": "Please enter your password to confirm deletion",
+  "密码不正确，注销未执行": "Incorrect password; account was not deleted",
+  "账号不存在或已注销": "Account not found or already deleted",
+  "注销失败，请稍后重试": "Deletion failed. Please try again later.",
   "仅智能组织引擎主界面可以手动确认登录": "Only the Smart Organization Engine main window can manually confirm sign-in",
   "仅智能组织引擎主界面可以修改账号头像": "Only the Smart Organization Engine main window can change the account avatar",
   "当前账号操作未获授权（HTTP 403）": "This account is not authorized for this action (HTTP 403)",

@@ -2330,6 +2330,7 @@ async fn self_hosted_sync_auth(
   sync_passphrase: String,
   is_register: bool,
   sync_realtime_enabled: Option<bool>,
+  privacy_consent_version: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅智能组织引擎主界面可以登录自建同步服务".to_string());
@@ -2344,6 +2345,7 @@ async fn self_hosted_sync_auth(
       sync_passphrase,
       is_register,
       sync_realtime_enabled.unwrap_or(true),
+      privacy_consent_version,
     )
     .await
 }
@@ -2395,12 +2397,21 @@ async fn account_auth(
   password: String,
   invite_code: Option<String>,
   is_register: bool,
+  privacy_consent_version: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅智能组织引擎主界面可以登录智能组织引擎账号".to_string());
   }
   mgr
-    .account_auth(&app, server_url, username, password, invite_code, is_register)
+    .account_auth(
+      &app,
+      server_url,
+      username,
+      password,
+      invite_code,
+      is_register,
+      privacy_consent_version,
+    )
     .await
 }
 
@@ -2478,6 +2489,19 @@ async fn account_logout(
     return Err("仅智能组织引擎主界面可以退出智能组织引擎账号".to_string());
   }
   mgr.account_logout(&app).await
+}
+
+#[tauri::command]
+async fn account_delete_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  password: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以注销账号".to_string());
+  }
+  mgr.account_delete_account(&app, password).await
 }
 
 #[tauri::command]
@@ -3659,6 +3683,7 @@ pub fn run() {
       account_list_devices,
       account_revoke_device,
       account_logout,
+      account_delete_account,
       pay_config,
       check_app_update,
       pay_create_order,

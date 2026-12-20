@@ -141,6 +141,7 @@ const APP_COMMANDS: &[&str] = &[
   "account_logout",
   "account_upload_avatar",
   "account_submit_feedback",
+  "account_delete_account",
   "check_app_update",
   "confirm_account_logged_in",
   "open_battery_optimization_settings",

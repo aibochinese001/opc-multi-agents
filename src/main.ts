@@ -524,6 +524,7 @@ type ModalMode =
       selfHostedDevices?: SelfHostedDeviceInfo[] | null;
       selfHostedRevokingId?: string | null;
       selfHostedLogoutBusy?: boolean;
+      selfHostedPrivacyConsent?: boolean;
       webdavTestBusy?: boolean;
       webdavPushBusy?: boolean;
       webdavPullBusy?: boolean;
@@ -599,6 +600,12 @@ type ModalMode =
       payStatus?: "" | "pending" | "paid" | "timeout";
       payError?: string;
       payPollDeadlineMs?: number;
+      // Compliance: registration privacy consent + account deletion view.
+      privacyConsent?: boolean;
+      deleteView?: boolean;
+      deletePassword?: string;
+      deleteAck?: boolean;
+      deleteBusy?: boolean;
     };
 
 const groupApprovalInputDrafts: Record<string, string> = {};
@@ -2304,6 +2311,8 @@ function renderAboutSectionHtml(): string {
       <div class="about-text">${tHtml("本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发，原项目采用 Apache License 2.0。")}</div>
       <div class="about-text">${tHtml("改动说明：在原项目基础上增加了商用买断与试用、账号权益状态与支付等功能，并调整了部分界面文案。")}</div>
       <div class="about-text">${tHtml("商标声明：各智能体平台的名称与图标归其各自权利人所有；本软件与这些平台无合作或授权关系，相关名称与图标仅作入口标识。")}</div>
+      <div class="about-text">${tHtml("数据导出：你可随时导出自己的数据。在「同步」→「加密备份文件」中可导出加密备份（.maam，包含账号、群聊与登录态），也可在同步设置中上传或拉取全量快照；注销账号前建议先导出备份。")}</div>
+      <div class="about-text"><button class="legal-link-btn" data-legal-page="privacy" type="button" style="background:none;border:none;padding:0;color:var(--accent,#2563eb);cursor:pointer;font:inherit;text-decoration:underline;">${tHtml("《隐私政策》")}</button> <button class="legal-link-btn" data-legal-page="terms" type="button" style="background:none;border:none;padding:0;color:var(--accent,#2563eb);cursor:pointer;font:inherit;text-decoration:underline;">${tHtml("《用户协议》")}</button></div>
       <div class="about-title">Apache License 2.0</div>
       <pre class="license-text">${escapeHtml(licenseText)}</pre>
     </div>
@@ -2498,6 +2507,36 @@ function formatLastSeenTime(ms: number): string {
 // Commercial server prefilled in the login/register form when no server
 // address has been saved yet; users can delete it and fill their own.
 const DEFAULT_COMMERCE_SERVER_URL = "https://ai.opcgrow.org";
+
+// Privacy-policy version recorded server-side at registration; bump when
+// the published policy text changes so consent stays versioned.
+const PRIVACY_CONSENT_VERSION = "2026-12-20";
+
+// Legal pages live on the account server: the commerce domain by default,
+// or the user's own server address when registering against a self-hosted
+// instance (that server's /privacy and /terms govern the account).
+function legalPageUrl(serverUrl: string, page: "privacy" | "terms"): string {
+  const base = serverUrl.trim().replace(/\/+$/, "");
+  const origin = /^https?:\/\//i.test(base) ? base : DEFAULT_COMMERCE_SERVER_URL;
+  return `${origin}/${page}`;
+}
+
+// Registration consent row: unchecked by default, register submit stays
+// disabled until ticked; policy links open in the external browser.
+function renderPrivacyConsentHtml(
+  checkboxId: string,
+  checked: boolean,
+  busy: boolean
+): string {
+  const linkStyle =
+    "background:none;border:none;padding:0;color:var(--accent,#2563eb);cursor:pointer;font:inherit;text-decoration:underline;";
+  return `
+    <label class="modal-check-row">
+      <input id="${checkboxId}" class="setting-checkbox" type="checkbox" ${checked ? "checked" : ""} ${busy ? "disabled" : ""} />
+      <span>${tHtml("我已阅读并同意")}<button class="legal-link-btn" data-legal-page="privacy" type="button" style="${linkStyle}">${tHtml("《隐私政策》")}</button>${tHtml("和")}<button class="legal-link-btn" data-legal-page="terms" type="button" style="${linkStyle}">${tHtml("《用户协议》")}</button></span>
+    </label>
+  `;
+}
 // Session draft of the server-address field: once the user edits or clears
 // it, reopening the account modal in this session must not refill it.
 let accountServerUrlSessionDraft: string | null = null;
@@ -7457,7 +7496,7 @@ function isModalCloseBlocked(m: ModalMode): boolean {
   }
   
   if (m.kind === "account") {
-    return Boolean(m.busy || m.proBusy || m.devicesBusy || m.revokingDeviceId);
+    return Boolean(m.busy || m.proBusy || m.devicesBusy || m.revokingDeviceId || m.deleteBusy);
   }
   if (m.kind === "settings") {
     return Boolean(m.saving || m.bridgeSaving || m.imSaving || m.pickingDownloadDirectory);
@@ -8244,9 +8283,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   ? `<input id="sync-sh-invite" class="modal-input" maxlength="128" placeholder="${tHtml("注册邀请码（若服务端未设置 INVITE_CODE 可留空）")}" value="${escapeHtml(modal.selfHostedInviteDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />`
                   : ""
               }
+              ${modal.selfHostedAuthMode === "register" ? renderPrivacyConsentHtml("sync-sh-privacy-consent-checkbox", Boolean(modal.selfHostedPrivacyConsent), busyAny) : ""}
               <input id="sync-sh-e2ee-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("端到端加密口令（至少 4 位，本机加密不传服务端）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
               <div class="sync-ops-row">
-                <button id="sync-sh-submit-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.selfHostedAuthBusy ? t("连接中...") : modal.selfHostedAuthMode === "register" ? t("注册并连接同步") : t("登录并连接同步")}</button>
+                <button id="sync-sh-submit-btn" class="btn primary" type="button" ${busyAny || (modal.selfHostedAuthMode === "register" && !modal.selfHostedPrivacyConsent) ? "disabled" : ""}>${modal.selfHostedAuthBusy ? t("连接中...") : modal.selfHostedAuthMode === "register" ? t("注册并连接同步") : t("登录并连接同步")}</button>
               </div>
             </div>
             ${modal.webdavHint ? `<div class="modal-hint">${escapeHtml(tBackend(modal.webdavHint))}</div>` : ""}
@@ -8329,6 +8369,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="sync-section">
             <div class="sync-section-title">${tHtml("导出加密备份（.maam）")}</div>
             <div class="modal-hint">${tHtml("AES-256-GCM 端到端加密包含所有账号、时区、群聊与 Cookie 登录态（代理配置按上方开关决定）。")}</div>
+            <div class="modal-hint">${tHtml("数据导出说明：此加密备份即你的数据导出文件，可随时自行导出并妥善保管解密口令；注销账号前建议先导出一份。")}</div>
             <div class="sync-inline-row">
               <input id="sync-file-export-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置加密口令（至少 4 位）")}" value="${escapeHtml(modal.fileExportPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
               <button id="sync-file-export-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.fileExportBusy ? t("导出中...") : t("导出备份")}</button>
@@ -8521,6 +8562,20 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       `
       : "";
 
+    const accountLoggedIn =
+      Boolean(state.cloudAccount?.loggedIn) ||
+      (state.settings.webdav?.provider === "self_hosted" &&
+        Boolean(state.settings.webdav.url?.trim()) &&
+        Boolean(state.settings.webdav.authToken?.trim()));
+    const settingsDeleteAccountRowHtml = accountLoggedIn
+      ? `
+        <div class="settings-account-row">
+          <span class="settings-account-label">${tHtml("账号注销")}：<span class="modal-hint">${tHtml("删除服务器账号与云端数据，不可恢复")}</span></span>
+          <button id="settings-delete-account-btn" class="btn danger account-buy-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("注销账号")}</button>
+        </div>
+      `
+      : "";
+
     const tabBodyHtml =
       activeTab === "notifications"
         ? notificationsTabHtml
@@ -8551,6 +8606,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <div class="settings-content-col">
                 <div class="settings-content-head">${escapeHtml(activeTabObj.label)}</div>
                 ${settingsAccountRowHtml}
+                ${settingsDeleteAccountRowHtml}
                 <div class="settings-tab-body" role="tabpanel">
                   ${tabBodyHtml}
                 </div>
@@ -8584,6 +8640,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               .join("")}
           </div>
           ${settingsAccountRowHtml}
+          ${settingsDeleteAccountRowHtml}
           <div class="settings-tab-body" role="tabpanel">
             ${tabBodyHtml}
           </div>
@@ -9428,7 +9485,42 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const aModal = modal;
     const acct = state.cloudAccount;
     const loggedIn = Boolean(acct?.loggedIn);
-    const anyBusy = aModal.busy || aModal.proBusy || aModal.devicesBusy || Boolean(aModal.revokingDeviceId);
+    const anyBusy = aModal.busy || aModal.proBusy || aModal.devicesBusy || Boolean(aModal.revokingDeviceId) || Boolean(aModal.deleteBusy);
+    const webdavAcct = state.settings.webdav;
+    const canDeleteAccount =
+      loggedIn ||
+      (webdavAcct?.provider === "self_hosted" &&
+        Boolean(webdavAcct.url?.trim()) &&
+        Boolean(webdavAcct.authToken?.trim()));
+
+    if (aModal.deleteView && canDeleteAccount) {
+      const deleteBusy = Boolean(aModal.deleteBusy);
+      const canSubmitDelete = !deleteBusy && Boolean(aModal.deleteAck) && Boolean(aModal.deletePassword);
+      return `
+        <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+          <div class="modal-card account-modal-card">
+            <div class="modal-title">${tHtml("注销账号")}</div>
+            <div class="update-error-box" role="alert">${tHtml("注销后，服务器上的账号、云端同步数据（快照、事件与附件）与意见反馈将被删除且不可恢复；已支付订单将匿名化保留（仅保留金额、时间与状态，不再关联你的账号）。已买断权益随账号注销失效。本机已添加的智能体账号与本地数据不会被删除。")}</div>
+            <div class="modal-hint">${tHtml("注销前建议先导出数据：「同步」→「加密备份文件」可导出加密备份（.maam），或在同步设置中上传全量快照。")}</div>
+            <div class="account-form-grid">
+              <label class="modal-field">
+                <span>${tHtml("账号登录密码")}</span>
+                <input id="account-delete-password-input" class="modal-input" type="password" maxlength="256" autocomplete="current-password" placeholder="${tHtml("输入账号登录密码以确认注销")}" value="${escapeHtml(aModal.deletePassword ?? "")}" ${deleteBusy ? "disabled" : ""} />
+              </label>
+            </div>
+            <label class="modal-check-row">
+              <input id="account-delete-ack-checkbox" class="setting-checkbox" type="checkbox" ${aModal.deleteAck ? "checked" : ""} ${deleteBusy ? "disabled" : ""} />
+              <span>${tHtml("我已知晓注销后果，确认继续")}</span>
+            </label>
+            ${aModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.error))}</div>` : ""}
+            <div class="modal-footer">
+              <button id="account-delete-back-btn" class="btn" type="button" ${deleteBusy ? "disabled" : ""}>${tHtml("返回")}</button>
+              <button id="account-delete-submit-btn" class="btn danger" type="button" ${canSubmitDelete ? "" : "disabled"}>${deleteBusy ? tHtml("注销中...") : tHtml("确认注销")}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
 
     if (aModal.payView) {
       const cfg = aModal.payConfig;
@@ -9565,11 +9657,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   : ""
               }
             </div>
+            ${isReg ? renderPrivacyConsentHtml("account-privacy-consent-checkbox", Boolean(aModal.privacyConsent), anyBusy) : ""}
             ${aModal.hint ? `<div class="update-hint-box">${escapeHtml(tBackend(aModal.hint))}</div>` : ""}
             ${aModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.error))}</div>` : ""}
             <div class="modal-footer">
               <button id="modal-cancel-btn" class="btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("取消")}</button>
-              <button id="account-auth-submit-btn" class="btn primary" type="button" ${anyBusy ? "disabled" : ""}>${
+              <button id="account-auth-submit-btn" class="btn primary" type="button" ${anyBusy || (isReg && !aModal.privacyConsent) ? "disabled" : ""}>${
                 aModal.busy
                   ? tHtml(isReg ? "注册中..." : "登录中...")
                   : tHtml(isReg ? "立即注册并登录" : "立即登录")
@@ -9699,6 +9792,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         .join("")
               }
             </div>
+          </div>
+
+          <div class="account-panel-section">
+            <div class="account-section-head">
+              <span class="account-section-title">${tHtml("账号注销")}</span>
+              <button id="account-delete-open-btn" class="mini-btn danger" type="button" ${anyBusy ? "disabled" : ""}>${tHtml("注销账号")}</button>
+            </div>
+            <div class="account-section-sub">${tHtml("删除服务器账号与云端数据，不可恢复；订单将匿名化保留。")}</div>
           </div>
 
           ${aModal.hint ? `<div class="update-hint-box">${escapeHtml(tBackend(aModal.hint))}</div>` : ""}
@@ -14676,6 +14777,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   const openAccountModal = async (opts?: {
     payView?: boolean;
+    deleteView?: boolean;
     serverUrl?: string;
     username?: string;
   }) => {
@@ -14704,6 +14806,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       inviteCode: "",
       serverUrl: opts?.serverUrl || (accountServerUrlSessionDraft !== null ? accountServerUrlSessionDraft : defaultUrl),
       payView: Boolean(opts?.payView) || (snapshot ? isTrialExpiredAccount(snapshot) : false),
+      privacyConsent: false,
+      deleteView:
+        Boolean(opts?.deleteView) &&
+        (loggedIn ||
+          (snapshot?.settings.webdav?.provider === "self_hosted" &&
+            Boolean(snapshot.settings.webdav.url?.trim()) &&
+            Boolean(snapshot.settings.webdav.authToken?.trim()))),
+      deletePassword: "",
+      deleteAck: false,
+      deleteBusy: false,
       payConfig: null,
       payMethod: "",
       payStatus: "",
@@ -17599,6 +17711,35 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     await openAccountModal({ payView: true });
   });
 
+  document.querySelector("#settings-delete-account-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings" || modal.saving) return;
+    await setModal({ kind: "none" });
+    await openAccountModal({ deleteView: true });
+  });
+
+  // Privacy policy / terms links (register consent row, about dialog):
+  // open externally; base follows the account server being registered
+  // against, so self-hosted accounts see that server's legal pages.
+  document.querySelectorAll<HTMLButtonElement>("[data-legal-page]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const page = btn.dataset.legalPage === "terms" ? "terms" : "privacy";
+      const serverUrl =
+        modal.kind === "account"
+          ? modal.serverUrl
+          : modal.kind === "sync"
+            ? modal.webdavUrlDraft
+            : snapshot?.cloudAccount?.serverUrl ||
+              (snapshot?.settings.webdav?.provider === "self_hosted"
+                ? snapshot.settings.webdav.url || ""
+                : "");
+      void invoke("open_external_url", { url: legalPageUrl(serverUrl, page) }).catch(() => {
+        showInlineNotice(t("打开链接失败，请稍后重试。"));
+      });
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-language-pref]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "settings" || modal.saving) return;
@@ -17692,6 +17833,11 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         render();
         return;
       }
+      if (isReg && !cur.privacyConsent) {
+        cur.error = t("请先阅读并同意《隐私政策》和《用户协议》");
+        render();
+        return;
+      }
       const targetUrl =
         true
           ? cur.serverUrl.trim() || null
@@ -17709,6 +17855,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           password,
           inviteCode: isReg && cur.inviteCode.trim() ? cur.inviteCode.trim() : null,
           isRegister: isReg,
+          privacyConsentVersion: isReg ? PRIVACY_CONSENT_VERSION : null,
         });
         if (opSeq !== accountAuthOpSeq) return;
         syncViewModeFromSnapshot(snapshot);
@@ -17808,6 +17955,116 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     document.querySelector("#account-auth-submit-btn")?.addEventListener("click", () => {
       void submitAccountAuth();
     });
+
+    document
+      .querySelector<HTMLInputElement>("#account-privacy-consent-checkbox")
+      ?.addEventListener("change", (ev) => {
+        if (modal.kind !== "account" || modal.busy) return;
+        modal.privacyConsent = (ev.currentTarget as HTMLInputElement).checked;
+        modal.error = undefined;
+        render();
+      });
+
+    document.querySelector("#account-delete-open-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "account" || cur.deleteBusy) return;
+      cur.deleteView = true;
+      cur.deletePassword = "";
+      cur.deleteAck = false;
+      cur.error = undefined;
+      cur.hint = undefined;
+      render();
+    });
+
+    document.querySelector("#account-delete-back-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "account" || cur.deleteBusy) return;
+      cur.deleteView = false;
+      cur.deletePassword = "";
+      cur.deleteAck = false;
+      cur.error = undefined;
+      render();
+    });
+
+    document
+      .querySelector<HTMLInputElement>("#account-delete-ack-checkbox")
+      ?.addEventListener("change", (ev) => {
+        if (modal.kind !== "account" || modal.deleteBusy) return;
+        modal.deleteAck = (ev.currentTarget as HTMLInputElement).checked;
+        modal.error = undefined;
+        render();
+      });
+
+    document
+      .querySelector<HTMLInputElement>("#account-delete-password-input")
+      ?.addEventListener("input", (ev) => {
+        if (modal.kind !== "account") return;
+        modal.deletePassword = (ev.currentTarget as HTMLInputElement).value;
+        modal.error = undefined;
+        const btn = document.querySelector<HTMLButtonElement>("#account-delete-submit-btn");
+        if (btn) {
+          btn.disabled = !(modal.deleteAck && modal.deletePassword) || Boolean(modal.deleteBusy);
+        }
+      });
+
+    const submitDeleteAccount = async () => {
+      const cur = modal;
+      if (cur.kind !== "account" || cur.deleteBusy) return;
+      if (!cur.deleteAck) {
+        cur.error = t("请先勾选确认已知晓注销后果");
+        render();
+        return;
+      }
+      if (!cur.deletePassword) {
+        cur.error = t("请输入密码确认注销");
+        render();
+        return;
+      }
+      stopPayPolling();
+      accountAuthOpSeq += 1;
+      cur.deleteBusy = true;
+      cur.error = undefined;
+      cur.hint = undefined;
+      render();
+      try {
+        snapshot = await invoke<ManagerSnapshot>("account_delete_account", {
+          password: cur.deletePassword,
+        });
+        syncViewModeFromSnapshot(snapshot);
+        await syncProLicenseStatus(false);
+        if (modal === cur) {
+          cur.deleteView = false;
+          cur.deletePassword = "";
+          cur.deleteAck = false;
+          cur.devices = null;
+          cur.password = "";
+          cur.confirmPassword = "";
+          cur.inviteCode = "";
+          cur.authTab = "login";
+          cur.hint = t("账号已注销，本地登录态已清除");
+        }
+      } catch (err) {
+        if (modal === cur) cur.error = commerceErrorText(err);
+      } finally {
+        if (modal === cur) {
+          cur.deleteBusy = false;
+          render();
+        }
+      }
+    };
+
+    document.querySelector("#account-delete-submit-btn")?.addEventListener("click", () => {
+      void submitDeleteAccount();
+    });
+
+    document
+      .querySelector<HTMLInputElement>("#account-delete-password-input")
+      ?.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" && !isImeComposingKeyEvent(ev)) {
+          ev.preventDefault();
+          void submitDeleteAccount();
+        }
+      });
 
     document.querySelector("#account-buy-btn")?.addEventListener("click", () => {
       const cur = modal;
@@ -18460,9 +18717,23 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     modal.selfHostedRealtimeEnabled = (ev.currentTarget as HTMLInputElement).checked;
   });
 
+  document
+    .querySelector<HTMLInputElement>("#sync-sh-privacy-consent-checkbox")
+    ?.addEventListener("change", (ev) => {
+      if (modal.kind !== "sync" || modal.selfHostedAuthBusy) return;
+      modal.selfHostedPrivacyConsent = (ev.currentTarget as HTMLInputElement).checked;
+      modal.error = undefined;
+      render();
+    });
+
   document.querySelector("#sync-sh-submit-btn")?.addEventListener("click", async () => {
     const cur = modal;
     if (cur.kind !== "sync" || cur.selfHostedAuthBusy) return;
+    if (cur.selfHostedAuthMode === "register" && !cur.selfHostedPrivacyConsent) {
+      cur.error = t("请先阅读并同意《隐私政策》和《用户协议》");
+      render();
+      return;
+    }
     cur.selfHostedAuthBusy = true;
     cur.error = undefined;
     cur.webdavHint = undefined;
@@ -18479,6 +18750,8 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         syncPassphrase: cur.webdavSyncPassDraft,
         isRegister: cur.selfHostedAuthMode === "register",
         syncRealtimeEnabled: cur.selfHostedRealtimeEnabled,
+        privacyConsentVersion:
+          cur.selfHostedAuthMode === "register" ? PRIVACY_CONSENT_VERSION : null,
       });
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {

@@ -987,6 +987,7 @@ pub async fn auth_register_or_login(
   invite_code: Option<&str>,
   device_id: Option<&str>,
   is_register: bool,
+  privacy_consent_version: Option<&str>,
 ) -> Result<(String, SelfHostedAuthResult), String> {
   let clean_base = normalize_self_hosted_url(base_url)?;
   let clean_user = username.trim();
@@ -1021,6 +1022,12 @@ pub async fn auth_register_or_login(
   if is_register {
     if let Some(code) = invite_code.map(str::trim).filter(|s| !s.is_empty()) {
       body["inviteCode"] = Value::String(code.to_string());
+    }
+    if let Some(version) = privacy_consent_version
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      body["privacyConsentVersion"] = Value::String(version.to_string());
     }
   }
   let mut headers = HashMap::new();
@@ -1344,6 +1351,33 @@ pub async fn submit_feedback(
     return Err(parse_error_message(
       &body,
       format!("提交意见反馈失败（HTTP {status}）"),
+    ));
+  }
+  Ok(())
+}
+
+/// Irreversible account deletion: POST /v1/auth/delete-account with the
+/// bearer token plus a password re-check. Server cascade-deletes the
+/// account and cloud data and anonymizes orders.
+pub async fn delete_account(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  password: &str,
+) -> Result<(), String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  if password.is_empty() {
+    return Err("请输入密码确认注销".to_string());
+  }
+  let headers = bearer_headers(token, true)?;
+  let url = format!("{clean_base}/v1/auth/delete-account");
+  let payload = json!({ "password": password }).to_string();
+  let (status, body) =
+    cloud_http_request(app, "POST", &url, headers, Some(payload), false).await?;
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &body,
+      format!("注销账号失败（HTTP {status}）"),
     ));
   }
   Ok(())

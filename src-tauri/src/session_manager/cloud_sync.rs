@@ -4232,6 +4232,7 @@ impl SessionManager {
     sync_passphrase: String,
     is_register: bool,
     sync_realtime_enabled: bool,
+    privacy_consent_version: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let _ = crate::sync_bundle::validate_sync_passphrase(&sync_passphrase)?;
     let initial_dev_id = {
@@ -4258,6 +4259,7 @@ impl SessionManager {
       invite_code.as_deref(),
       Some(&local_dev_id),
       is_register,
+      privacy_consent_version.as_deref(),
     )
     .await?;
 
@@ -4529,6 +4531,7 @@ impl SessionManager {
     password: String,
     invite_code: Option<String>,
     is_register: bool,
+    privacy_consent_version: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let (resolved_url, initial_dev_id) = {
       let mut locked = self.inner.lock().await;
@@ -4572,6 +4575,7 @@ impl SessionManager {
       invite_code.as_deref(),
       Some(&local_dev_id),
       is_register,
+      privacy_consent_version.as_deref(),
     )
     .await?;
 
@@ -5063,6 +5067,43 @@ impl SessionManager {
         self.self_hosted_rt.stop();
         locked.store.settings.webdav.auth_token.clear();
         locked.store.settings.webdav.last_sync_status = "已退出账号登录".to_string();
+        locked.remote_hosts.clear();
+      }
+      locked.persist_metadata()?;
+      locked.self_hosted_sync_status = self.self_hosted_rt.status();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn account_delete_account(
+    &self,
+    app: &AppHandle,
+    password: String,
+  ) -> Result<ManagerSnapshot, String> {
+    if password.is_empty() {
+      return Err("请输入密码确认注销".to_string());
+    }
+    let (url, token, _dev_id) = self.resolve_logged_account_credentials().await?;
+    crate::self_hosted_sync::delete_account(app, &url, &token, &password).await?;
+    // Server account is gone: clear every local trace of the session the
+    // same way logout does (cloud account + linked self-hosted sync
+    // token), so the UI falls back to the login form. Local agent
+    // accounts and data on this device are untouched.
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.store.cloud_account = crate::storage::CloudAccountSession::default();
+      let link_matches = locked.store.settings.webdav.provider
+        == CloudSyncProvider::SelfHosted
+        && crate::self_hosted_sync::same_server_origin(
+          &locked.store.settings.webdav.url,
+          &url,
+        );
+      if link_matches {
+        self.self_hosted_rt.stop();
+        locked.store.settings.webdav.auth_token.clear();
+        locked.store.settings.webdav.last_sync_status = "账号已注销".to_string();
         locked.remote_hosts.clear();
       }
       locked.persist_metadata()?;
