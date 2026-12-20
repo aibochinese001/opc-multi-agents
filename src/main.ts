@@ -1747,6 +1747,8 @@ const ICON_WIN_CLOSE = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="
 
 const ICON_HISTORY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`;
 const ICON_BRAIN = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/></svg>`;
+const ICON_CODE = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>`;
+const ICON_STORE = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l1.7-5h14.6L21 9"/><path d="M3 9a2.7 2.7 0 0 0 5.4 0 2.7 2.7 0 0 0 5.4 0 2.7 2.7 0 0 0 5.4 0 2.7 2.7 0 0 0 1.8 2.6V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V11.6A2.7 2.7 0 0 0 3 9z"/><path d="M9 21v-6h6v6"/></svg>`;
 
 
 const CUSTOM_SITE_PRESETS: Array<{ name: string; shortName: string; entryUrl: string; allowedHosts: string }> = [
@@ -4890,6 +4892,7 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
       <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒")}</div>
       ${bodyHtml}
       ${renderAboutEntryHtml("rail-about-entry-btn", "rail-feedback-entry-btn", "rail-check-update-btn")}
+      <div class="about-entry-row"><span class="about-entry-btn" aria-hidden="true">${tHtml("云署")}</span><button class="about-entry-btn" data-yunzhi-url="https://it.yunzhi.dev/ide" type="button">${tHtml("IDE 集成开发")}</button><button class="about-entry-btn" data-yunzhi-url="https://it.yunzhi.dev/merchant" type="button">${tHtml("商家工作坊")}</button></div>
       ${renderUpdateStatusHtml("rail")}
     </div>
   `;
@@ -10735,9 +10738,26 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-val">${themeLabel(themeMode)}</span>
             <span class="me-cell-arrow">›</span>
           </button>
-          
-          
-          
+        </div>
+
+        <div class="me-section-title">${tHtml("云署")}</div>
+        <div class="me-section">
+          <button class="me-cell" data-yunzhi-url="https://it.yunzhi.dev/ide" type="button">
+            <span class="me-cell-icon">${ICON_CODE}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("IDE 集成开发")}</span>
+              <span class="me-cell-sub">${tHtml("让人人掌握 AI 编程")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button class="me-cell" data-yunzhi-url="https://it.yunzhi.dev/merchant" type="button">
+            <span class="me-cell-icon">${ICON_STORE}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("商家工作坊")}</span>
+              <span class="me-cell-sub">${tHtml("把你的成果分享到全世界")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
         </div>
       </div>
     </div>
@@ -17420,6 +17440,17 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
 
   document.querySelector("#settings-btn")?.addEventListener("click", () => {
     void openSettingsModal();
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-yunzhi-url]").forEach((el) => {
+    el.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const url = el.dataset.yunzhiUrl;
+      if (!url) return;
+      void invoke("open_external_url", { url }).catch(() => {
+        showInlineNotice(t("打开链接失败，请稍后重试。"));
+      });
+    });
   });
 
   // PC rail inline settings (appearance / notifications). The settings
