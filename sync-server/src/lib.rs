@@ -3520,7 +3520,12 @@ fn add_entitlement_fields(body: &mut Value, ent: &Entitlement) {
     );
     obj.insert("paidAtMs".to_string(), json!(ent.paid_at_ms));
     obj.insert("paidUntilMs".to_string(), json!(ent.paid_until_ms));
-    obj.insert("planExpiresAtMs".to_string(), json!(ent.paid_until_ms));
+    // Never null: the client's plan_expires_at_ms is a plain u64 and
+    // serde rejects null, breaking auth parsing for trial/buyout users.
+    obj.insert(
+      "planExpiresAtMs".to_string(),
+      json!(ent.paid_until_ms.unwrap_or(0)),
+    );
     obj.insert(
       "dataDeletionAtMs".to_string(),
       json!(ent.paid_until_ms.map(|until| until + DATA_GRACE_DAYS * 86_400_000)),

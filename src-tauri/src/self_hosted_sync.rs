@@ -531,7 +531,7 @@ pub struct SelfHostedAuthResult {
   /// Option so responses without entitlement fields don't clear it.
   #[serde(default)]
   pub exempt: Option<bool>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_time_ms")]
   pub plan_expires_at_ms: u64,
   // Server sends both trialExpiresAt and trialExpiresAtMs; an alias for
   // the legacy name makes serde reject the pair as a duplicate field, so
@@ -602,7 +602,7 @@ pub struct SelfHostedDevicesResponse {
   /// Option so responses without entitlement fields don't clear it.
   #[serde(default)]
   pub exempt: Option<bool>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_time_ms")]
   pub plan_expires_at_ms: u64,
   // Server sends both trialExpiresAt and trialExpiresAtMs; an alias for
   // the legacy name makes serde reject the pair as a duplicate field, so
@@ -671,7 +671,7 @@ pub struct SelfHostedProfileResponse {
   /// Option so responses without entitlement fields don't clear it.
   #[serde(default)]
   pub exempt: Option<bool>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_time_ms")]
   pub plan_expires_at_ms: u64,
   // Server sends both trialExpiresAt and trialExpiresAtMs; an alias for
   // the legacy name makes serde reject the pair as a duplicate field, so
