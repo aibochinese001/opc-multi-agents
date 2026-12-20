@@ -82,7 +82,7 @@ async function renderOrders(p){
   const renew=p.entitlementStatus==='paid'||p.entitlementStatus==='buyout';
   const orig=payCfg.originalPriceCents&&payCfg.originalPriceCents>payCfg.priceCents?`<span class="strike">¥${(payCfg.originalPriceCents/100).toFixed(2)}</span>`:'';
   $('payBox').innerHTML=`<div class="row"><span>${renew?'续费':'开通'}服务（${payCfg.serviceYears} 年）</span><span><span class="price">¥${esc(payCfg.money)}</span>${orig}</span></div>`+
-   (payCfg.payReady&&methods.length?methods.map(m=>`<button class="ghost${m.method===payMethod?' sel':''}" onclick="pickMethod('${esc(m.method)}')">${esc(m.label)}</button>`).join('')+`<br><button onclick="payNow()">${renew?'立即续费':'立即开通'}</button> <span id="payState" class="muted"></span>`
+   (payCfg.payReady&&methods.length?methods.map(m=>`<button class="ghost${m.method===payMethod?' sel':''}" onclick="pickMethod('${esc(m.method)}')"><img src="/logos/pay-${esc(m.method)}.png" alt="${esc(m.label)}" style="height:20px;vertical-align:-4px;margin-right:6px">${esc(m.label)}</button>`).join('')+`<br><button onclick="payNow()">${renew?'立即续费':'立即开通'}</button> <span id="payState" class="muted"></span>`
     :'<p class="muted">支付通道暂未开通，请联系管理员。</p>');
  }catch(e){$('payBox').innerHTML='<p class="muted">服务信息加载失败。</p>'}
  try{

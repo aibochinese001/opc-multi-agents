@@ -1099,3 +1099,116 @@ async fn expired_service_data_deleted_after_grace() {
   assert!(!blob_dir.exists(), "blob files removed");
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn list_my_orders_for_web_user_center() {
+  let (base, dir) = spawn(RegisterMode::True, Some(ADMIN_TOKEN)).await;
+  let http = reqwest::Client::new();
+  let (_, reg) = register(&http, &base, "orderlister").await;
+  let tok = reg["accessToken"].as_str().unwrap().to_string();
+  let (_, reg2) = register(&http, &base, "orderother").await;
+  let tok2 = reg2["accessToken"].as_str().unwrap().to_string();
+
+  // Unauthenticated list is rejected.
+  let anon = http
+    .get(format!("{base}/v1/pay/orders"))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(anon.status().as_u16(), 401);
+
+  // Empty before any order.
+  let empty: Value = http
+    .get(format!("{base}/v1/pay/orders"))
+    .bearer_auth(&tok)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(empty["orders"], json!([]));
+
+  let (status, _) = admin_put_settings(
+    &http,
+    &base,
+    json!({
+      "epayApiUrl": "https://pay.example.test/",
+      "epayPid": "1001",
+      "epayKey": "testkey123",
+      "payMethods": {
+        "wxpay": { "enabled": true, "type": "wxpay" },
+        "alipay": { "enabled": true, "type": "alipay" },
+        "ecny": { "enabled": false, "type": "" },
+        "usdt": { "enabled": false, "type": "" }
+      }
+    }),
+  )
+  .await;
+  assert_eq!(status, 200);
+
+  let order: Value = http
+    .post(format!("{base}/v1/pay/orders"))
+    .bearer_auth(&tok)
+    .json(&json!({ "method": "alipay" }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let order_id = order["orderId"].as_str().unwrap().to_string();
+
+  // Owner sees the pending order with display fields.
+  let mine: Value = http
+    .get(format!("{base}/v1/pay/orders"))
+    .bearer_auth(&tok)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let orders = mine["orders"].as_array().unwrap();
+  assert_eq!(orders.len(), 1);
+  assert_eq!(orders[0]["orderId"], json!(order_id));
+  assert_eq!(orders[0]["status"], json!("pending"));
+  assert_eq!(orders[0]["method"], json!("alipay"));
+  assert_eq!(orders[0]["methodLabel"], json!("支付宝"));
+  assert_eq!(orders[0]["amountCents"], json!(9900));
+  assert_eq!(orders[0]["money"], json!("99.00"));
+  assert!(orders[0]["createdAtMs"].as_i64().unwrap() > 0);
+  assert_eq!(orders[0]["paidAtMs"], Value::Null);
+
+  // Another user sees none of it.
+  let theirs: Value = http
+    .get(format!("{base}/v1/pay/orders"))
+    .bearer_auth(&tok2)
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(theirs["orders"], json!([]));
+
+  // Official pay icons are served; unknown names 404.
+  let icon = http
+    .get(format!("{base}/logos/pay-alipay.png"))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(icon.status().as_u16(), 200);
+  assert_eq!(
+    icon.headers()[reqwest::header::CONTENT_TYPE],
+    "image/png"
+  );
+  let missing = http
+    .get(format!("{base}/logos/pay-nope.png"))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(missing.status().as_u16(), 404);
+
+  let _ = std::fs::remove_dir_all(dir);
+}
