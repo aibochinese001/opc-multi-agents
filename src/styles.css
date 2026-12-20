@@ -1518,11 +1518,11 @@ body,
 }
 
 .account-avatar-preview.avatar {
-  width: 64px;
-  height: 64px;
-  min-width: 64px;
+  width: 52px;
+  height: 52px;
+  min-width: 52px;
   border-radius: 50%;
-  font-size: 24px;
+  font-size: 20px;
 }
 
 .account-avatar-preview .avatar-photo {
@@ -7338,8 +7338,8 @@ body,
 }
 
 .me-profile-logo {
-  width: 44px;
-  height: 44px;
+  width: 40px;
+  height: 40px;
   border-radius: 12px;
   flex-shrink: 0;
 }
@@ -15206,12 +15206,12 @@ body.wx-split-dragging {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 56px;
+  min-height: 44px;
   background: #fff;
 }
 
 .pay-method-icon {
-  height: 34px;
+  height: 22px;
   max-width: 82%;
   object-fit: contain;
   pointer-events: none;
@@ -15380,12 +15380,12 @@ body.wx-split-dragging {
 }
 
 .me-profile-avatar {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
   background: var(--primary, #2563eb);
   color: #fff;
-  font-size: 18px;
+  font-size: 16px;
   font-weight: 700;
   display: flex;
   align-items: center;
@@ -15427,9 +15427,9 @@ body.wx-split-dragging {
 }
 
 .account-modal-logo {
-  width: 40px;
-  height: 40px;
-  border-radius: 11px;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
   flex-shrink: 0;
 }
 
@@ -15461,11 +15461,11 @@ body.wx-split-dragging {
   flex: 1 1 0;
   min-width: 0;
   height: auto;
-  min-height: 84px;
-  padding: 16px 8px 12px;
+  min-height: 52px;
+  padding: 8px 6px;
   flex-direction: column;
-  gap: 8px;
-  border-radius: 16px;
+  gap: 4px;
+  border-radius: 12px;
   background: var(--wx-card-bg, var(--list-bg));
   color: var(--text-main);
   transition:
@@ -15519,9 +15519,9 @@ body.wx-split-dragging {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 38px;
-  height: 38px;
-  border-radius: 11px;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
   flex-shrink: 0;
   background: var(--wx-card-bg, var(--list-bg));
   border: 1px solid var(--wx-border, var(--border));
@@ -15632,12 +15632,12 @@ body.wx-split-dragging {
 }
 
 .account-banner-avatar {
-  width: 44px;
-  height: 44px;
+  width: 40px;
+  height: 40px;
   border-radius: 50%;
   background: var(--primary, #2563eb);
   color: #fff;
-  font-size: 18px;
+  font-size: 16px;
   font-weight: 700;
   display: flex;
   align-items: center;
@@ -15975,8 +15975,8 @@ body.wx-split-dragging {
 }
 
 .thanks-avatar-circle {
-  width: 46px;
-  height: 46px;
+  width: 40px;
+  height: 40px;
   border-radius: 999px;
   display: flex;
   align-items: center;
@@ -17190,4 +17190,217 @@ body.wx-split-dragging {
 }
 .appearance-seg-btn.active {
   color: var(--accent);
+}
+
+/* ===== Secondary popup shrink pass 2 (real-device feedback) =====
+   Login/register still occupied most of the phone screen at 92vw/85dvh.
+   All mobile secondary popups: narrower, shorter, tighter, smaller type.
+   Fullscreen direct chat stays excluded. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) {
+  padding: max(28px, env(safe-area-inset-top, 0px)) 0
+    max(28px, env(safe-area-inset-bottom, 0px));
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card {
+  width: min(380px, 88vw);
+  max-width: 88vw;
+  max-height: 78vh;
+  max-height: 78dvh;
+  padding: 14px 13px 12px;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  border-radius: 18px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-title { font-size: 13px; }
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-desc { font-size: 11px; }
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-hint { font-size: 10px; }
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-input {
+  height: 32px;
+  font-size: 12px;
+  padding-inline: 10px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-textarea { font-size: 12px; }
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .btn {
+  height: 30px;
+  font-size: 11.5px;
+  padding-inline: 10px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-auth-tab,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .settings-tab-btn {
+  font-size: 11.5px;
+  padding: 6px 8px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-banner-name { font-size: 13px; }
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-section-title,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .user-center-profile-row,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .feedback-modal-card .modal-field {
+  font-size: 11.5px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-modal-logo {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-modal-head { gap: 9px; }
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-field { gap: 4px; }
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-oauth-divider {
+  margin: 10px 0 8px;
+  font-size: 11px;
+  gap: 8px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-oauth-row { gap: 8px; }
+
+/* OAuth logos: half size, normal proportions (login + user center). */
+.account-oauth-btn {
+  min-height: 56px;
+  padding: 9px 6px 8px;
+  gap: 4px;
+  border-radius: 12px;
+}
+.account-oauth-logo svg,
+.account-oauth-logo img {
+  width: 16px;
+  height: 16px;
+}
+.account-oauth-caption { font-size: 10.5px; }
+.account-oauth-bind-logo {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+}
+.account-oauth-bind-logo svg,
+.account-oauth-bind-logo img {
+  width: 14px;
+  height: 14px;
+}
+
+/* Desktop account popup: same secondary-level restraint. */
+.wx-desktop > .inline-modal .account-modal-card {
+  width: min(420px, calc(100vw - 64px));
+  max-height: min(80vh, 640px);
+}
+
+/* ===== Mobile modal audit round 2: truly secondary size =====
+   Round 1 (92vw x 85dvh) still read as a near-fullscreen page on a phone
+   (login popup covered ~9/10 of the screen). Round 2 caps every mobile
+   .inline-modal popup at 86vw x 76dvh with visible page margin on all
+   four sides, internal scrolling, and one more type step down. Small
+   popups (about/feedback/filter) go narrower/shorter; media preview
+   keeps a touch more width but the same height cap. Fullscreen direct
+   chat (.direct-fullscreen-overlay) stays excluded. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) {
+  padding: max(28px, env(safe-area-inset-top, 0px)) 0
+    max(28px, env(safe-area-inset-bottom, 0px));
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card {
+  width: min(360px, 86vw);
+  max-width: 86vw;
+  max-height: 76vh;
+  max-height: 76dvh;
+  border-radius: 18px;
+  padding: 14px 13px 13px;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+/* Small popups: narrower and shorter still. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card.about-modal-card,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card.feedback-modal-card,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card.filter-cfg-modal-card {
+  width: min(330px, 82vw);
+  max-width: 82vw;
+  max-height: 70vh;
+  max-height: 70dvh;
+}
+/* Media preview: slightly wider, same height cap; stage shrinks with it. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card.media-preview-modal-card {
+  width: min(380px, 88vw);
+  max-width: 88vw;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .media-preview-stage {
+  max-height: 46dvh;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .media-preview-img,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .media-preview-video {
+  max-height: 42dvh;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .media-preview-pdf {
+  height: 40dvh;
+}
+/* One more type/control step down inside mobile popups. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-title {
+  font-size: 13px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-desc {
+  font-size: 11px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-hint {
+  font-size: 10px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-input {
+  height: 32px;
+  font-size: 12px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-textarea {
+  font-size: 12px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .btn {
+  height: 30px;
+  font-size: 11.5px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-auth-tab,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .settings-tab-btn {
+  font-size: 11.5px;
+  padding: 6px 8px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-banner-name {
+  font-size: 13px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-section-title,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .user-center-profile-row,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .feedback-modal-card .modal-field {
+  font-size: 11.5px;
+}
+/* Oversized OAuth logo buttons were inflating the login popup height. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-oauth-btn {
+  min-height: 56px;
+  padding: 9px 6px 8px;
+  gap: 5px;
+  border-radius: 13px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-oauth-logo svg,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-oauth-logo img {
+  width: 22px;
+  height: 22px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-oauth-caption {
+  font-size: 10.5px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-oauth-bind-logo {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-oauth-bind-logo svg,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-oauth-bind-logo img {
+  width: 16px;
+  height: 16px;
+}
+/* Floating menus/popovers: same secondary proportion. */
+.wx-mobile .mobile-quick-menu {
+  max-width: min(300px, 82vw);
+  max-height: min(62dvh, 460px);
+}
+.wx-mobile .mobile-quick-item {
+  font-size: 12px;
+  padding: 7px 9px;
+}
+.wx-mobile .direct-topics-popover {
+  width: min(260px, 78vw);
+  max-height: min(280px, 52dvh);
+}
+.wx-mobile .group-mention-menu {
+  max-width: 82vw;
+  max-height: min(190px, 34dvh);
+  font-size: 12px;
 }

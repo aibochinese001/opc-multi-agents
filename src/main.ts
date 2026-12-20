@@ -1811,7 +1811,7 @@ function oauthLoginButtonHtml(
   disabled: boolean
 ): string {
   const label = oauthProviderLoginLabel(provider);
-  return `<button class="btn account-oauth-btn${busy ? " is-busy" : ""}" type="button" ${dataAttr}="${escapeHtml(provider)}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}" ${disabled ? "disabled" : ""}><span class="account-oauth-logo">${oauthProviderLogoHtml(provider, 32)}</span><span class="account-oauth-caption">${escapeHtml(busy ? t("等待浏览器授权…") : oauthProviderName(provider))}</span></button>`;
+  return `<button class="btn account-oauth-btn${busy ? " is-busy" : ""}" type="button" ${dataAttr}="${escapeHtml(provider)}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}" ${disabled ? "disabled" : ""}><span class="account-oauth-logo">${oauthProviderLogoHtml(provider, 16)}</span><span class="account-oauth-caption">${escapeHtml(busy ? t("等待浏览器授权…") : oauthProviderName(provider))}</span></button>`;
 }
 
 const ICON_REFRESH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>`;
@@ -10653,7 +10653,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   const confirming = aModal.oauthUnbindConfirm === row.id;
                   return `
                     <div class="account-device-row">
-                      <span class="account-oauth-bind-logo${bound ? "" : " is-unbound"}">${oauthProviderLogoHtml(row.id, 22)}</span>
+                      <span class="account-oauth-bind-logo${bound ? "" : " is-unbound"}">${oauthProviderLogoHtml(row.id, 18)}</span>
                       <div class="account-device-info">
                         <div class="account-device-name-row">
                           <span class="account-device-name">${escapeHtml(row.label)}</span>

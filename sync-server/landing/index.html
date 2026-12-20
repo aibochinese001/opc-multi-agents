@@ -122,7 +122,7 @@
     border:1px solid var(--border);border-radius:var(--radius);padding:28px 26px;
     transition:transform .2s,border-color .2s}
   .card:hover{transform:translateY(-3px);border-color:var(--border-strong)}
-  .card .icon{width:46px;height:46px;border-radius:13px;display:flex;align-items:center;justify-content:center;
+  .card .icon{width:40px;height:40px;border-radius:11px;display:flex;align-items:center;justify-content:center;
     background:rgba(94,168,255,.12);border:1px solid rgba(94,168,255,.25);margin-bottom:18px;color:var(--accent)}
   .card:nth-child(2) .icon{background:rgba(139,123,255,.12);border-color:rgba(139,123,255,.28);color:var(--accent-2)}
   .card:nth-child(3) .icon{background:rgba(52,211,184,.10);border-color:rgba(52,211,184,.26);color:var(--accent-3)}
@@ -149,12 +149,12 @@
   .price-list li{display:flex;gap:11px;align-items:flex-start;color:#d7e0ef}
   .price-list svg{flex:none;margin-top:4px;color:var(--accent-3)}
   .pay-label{margin-top:30px;font-size:13px;letter-spacing:.2em;color:var(--faint)}
-  .pay-methods{display:flex;flex-wrap:nowrap;gap:8px;justify-content:center;margin-top:14px;min-height:38px}
+  .pay-methods{display:flex;flex-wrap:nowrap;gap:8px;justify-content:center;margin-top:14px;min-height:34px}
   .pay-chip{padding:8px 18px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border-strong);
     font-size:14.5px;font-weight:600}
   .pay-badge{display:inline-flex;align-items:center;justify-content:center;background:#fff;border-radius:12px;
-    padding:6px 12px;min-width:54px;height:36px;box-shadow:0 4px 16px rgba(0,0,0,.25)}
-  .pay-badge img{height:24px;width:auto;max-width:52px;object-fit:contain;display:block}
+    padding:5px 10px;min-width:48px;height:32px;box-shadow:0 4px 16px rgba(0,0,0,.25)}
+  .pay-badge img{height:20px;width:auto;max-width:44px;object-fit:contain;display:block}
   .price-cta{margin-top:32px}
   .price-cta .btn{padding:14px 34px;font-size:16px;border-radius:14px}
 
@@ -253,25 +253,25 @@
   .grid .reveal:nth-child(6){transition-delay:.16s}
   /* provider logo wall */
   .logo-wall{display:grid;grid-template-columns:repeat(7,1fr);gap:14px;max-width:980px;margin:0 auto}
-  .logo-tile{display:flex;flex-direction:column;align-items:center;gap:11px;padding:24px 8px 18px;
+  .logo-tile{display:flex;flex-direction:column;align-items:center;gap:8px;padding:18px 8px 14px;
     background:linear-gradient(165deg,var(--surface-2),var(--surface) 60%);
     border:1px solid var(--border);border-radius:18px;backdrop-filter:blur(8px);
     transition:transform .25s ease,border-color .25s ease,box-shadow .25s ease}
   .logo-tile:hover{transform:translateY(-6px);border-color:rgba(120,170,255,.55);
     box-shadow:0 16px 38px rgba(70,110,255,.22)}
-  .logo-tile img{width:52px;height:52px;object-fit:contain;border-radius:14px;
+  .logo-tile img{width:40px;height:40px;object-fit:contain;border-radius:11px;
     filter:drop-shadow(0 6px 16px rgba(0,0,0,.45))}
-  .logo-tile img.hark-logo{background:#f2f5fb;padding:10px;box-shadow:0 0 0 1px rgba(255,255,255,.35),0 6px 22px rgba(160,190,255,.35)}
+  .logo-tile img.hark-logo{background:#f2f5fb;padding:7px;box-shadow:0 0 0 1px rgba(255,255,255,.35),0 6px 22px rgba(160,190,255,.35)}
   .logo-tile span{font-size:14.5px;font-weight:600;color:#d7e0ef}
   .logo-tile.more{justify-content:center;border-style:dashed;color:var(--muted)}
-  .logo-tile.more .more-mark{width:52px;height:52px;border-radius:14px;display:flex;align-items:center;justify-content:center;
-    font-size:24px;font-weight:300;color:var(--accent);background:rgba(94,168,255,.10);
+  .logo-tile.more .more-mark{width:40px;height:40px;border-radius:11px;display:flex;align-items:center;justify-content:center;
+    font-size:20px;font-weight:300;color:var(--accent);background:rgba(94,168,255,.10);
     border:1px solid rgba(94,168,255,.25)}
   @media (max-width:900px){.logo-wall{grid-template-columns:repeat(4,1fr)}}
   @media (max-width:600px){
     .logo-wall{grid-template-columns:repeat(3,1fr);gap:10px}
     .logo-tile{padding:18px 4px 14px;border-radius:15px}
-    .logo-tile img,.logo-tile.more .more-mark{width:44px;height:44px}
+    .logo-tile img,.logo-tile.more .more-mark{width:36px;height:36px}
     .logo-tile span{font-size:13px}
     .aurora i{filter:blur(64px)}
   }
@@ -299,7 +299,7 @@
 <header>
   <div class="wrap nav">
     <a class="brand" href="#top" data-i18n-aria="brandAria" aria-label="智能组织引擎 OPCGROW">
-      <svg class="orbit" width="36" height="36" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+      <svg class="orbit" width="30" height="30" viewBox="0 0 48 48" fill="none" aria-hidden="true">
         <defs>
           <linearGradient id="lg-nav" x1="0" y1="0" x2="48" y2="48">
             <stop offset="0" stop-color="#5ea8ff"/><stop offset=".55" stop-color="#8b7bff"/><stop offset="1" stop-color="#34d3b8"/>
