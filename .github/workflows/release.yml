@@ -345,6 +345,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -435,6 +436,9 @@ jobs:
               }
             }' > "$pub_dir/latest.json"
 
+          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "RELEASE_WIN_SHA=$win_sha" >> "$GITHUB_ENV"
+          echo "RELEASE_APK_SHA=$apk_sha" >> "$GITHUB_ENV"
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
           echo "RELEASE_WIN_NAME=$win_name" >> "$GITHUB_ENV"
           echo "RELEASE_APK_NAME=$apk_name" >> "$GITHUB_ENV"
@@ -462,3 +466,56 @@ jobs:
               --title "智能组织引擎 $RELEASE_TAG" \
               --notes-file "$pub_dir/release-notes.txt"
           fi
+      # Mirror the installers to the commerce server so the landing page
+      # and in-client update check use ai.opcgrow.org direct links. Auth
+      # is the GitHub Actions OIDC token (verified server-side against
+      # GitHub JWKS); no stored secret. The server updates the admin
+      # latest_version/download links and keeps only the newest 5
+      # version directories. See scripts/release-sync/README.md.
+      - name: Sync installers to commerce server
+        if: github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          pub_dir="$RUNNER_TEMP/publish"
+          base="https://ai.opcgrow.org/release-sync/v${RELEASE_VERSION}"
+          oidc_token=$(curl -fsS \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=ai.opcgrow.org-release-sync" \
+            | jq -r .value)
+          echo "::add-mask::${oidc_token}"
+          upload() {
+            file="$1"; name="$2"; sha="$3"
+            for attempt in 1 2 3; do
+              if curl -fsS -X PUT \
+                  -H "Authorization: Bearer ${oidc_token}" \
+                  -H "X-Content-Sha256: ${sha}" \
+                  -H "Content-Type: application/octet-stream" \
+                  --data-binary "@${file}" \
+                  "${base}/${name}"; then
+                echo
+                return 0
+              fi
+              echo "upload ${name} failed (attempt ${attempt}), retrying..." >&2
+              sleep 15
+            done
+            return 1
+          }
+          upload "$pub_dir/$RELEASE_APK_NAME" "$RELEASE_APK_NAME" "$RELEASE_APK_SHA"
+          upload "$pub_dir/$RELEASE_WIN_NAME" "$RELEASE_WIN_NAME" "$RELEASE_WIN_SHA"
+          latest_sha=$(sha256sum "$pub_dir/latest.json" | awk '{print $1}')
+          upload "$pub_dir/latest.json" "latest.json" "$latest_sha"
+          jq -n \
+            --arg version "$RELEASE_VERSION" \
+            --arg changelog "$(cat "$pub_dir/release-notes.txt")" \
+            --arg androidSha256 "$RELEASE_APK_SHA" \
+            --arg windowsSha256 "$RELEASE_WIN_SHA" \
+            '{version: $version, changelog: $changelog,
+              androidSha256: $androidSha256, windowsSha256: $windowsSha256}' \
+            > "$RUNNER_TEMP/finalize.json"
+          curl -fsS -X POST \
+            -H "Authorization: Bearer ${oidc_token}" \
+            -H "Content-Type: application/json" \
+            --data-binary "@$RUNNER_TEMP/finalize.json" \
+            "${base}/finalize"
+          echo
+          echo "Synced v${RELEASE_VERSION} to https://ai.opcgrow.org/downloads/v${RELEASE_VERSION}/"

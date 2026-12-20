@@ -1,0 +1,21 @@
+[Unit]
+Description=Smart Organization Engine release download sync (GitHub Actions OIDC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /www/wwwroot/ai-sync/release-sync/release_sync_server.py
+Environment=RELEASE_SYNC_DOWNLOADS_ROOT=/www/wwwroot/ai.opcgrow.org/downloads
+Environment=RELEASE_SYNC_DB_PATH=/www/wwwroot/ai-sync/data/sync.db
+Environment=RELEASE_SYNC_PUBLIC_BASE=https://ai.opcgrow.org
+Environment=RELEASE_SYNC_KEEP_VERSIONS=5
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/www/wwwroot/ai.opcgrow.org/downloads /www/wwwroot/ai-sync/data
+
+[Install]
+WantedBy=multi-user.target
