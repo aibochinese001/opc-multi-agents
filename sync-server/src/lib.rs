@@ -61,6 +61,13 @@ pub struct ServerConfig {
   /// Public base URL (PUBLIC_BASE_URL) used for epay notify/return URLs.
   /// Falls back to Host / X-Forwarded-Proto of the order request.
   pub public_base_url: Option<String>,
+  /// Key material for encrypting secrets at rest in settings
+  /// (SETTINGS_ENCRYPTION_KEY); currently the SMTP password. None means
+  /// the admin API refuses to save an SMTP password (no plaintext).
+  pub settings_encryption_key: Option<String>,
+  /// Dev only (EMAIL_DEV_ECHO_CODE=1): send-code returns the code in the
+  /// response instead of mailing it. Default off; never enable in prod.
+  pub email_dev_echo_code: bool,
 }
 
 impl ServerConfig {
@@ -98,6 +105,18 @@ impl ServerConfig {
       .ok()
       .map(|s| s.trim().trim_end_matches('/').to_string())
       .filter(|s| !s.is_empty());
+    let settings_encryption_key = std::env::var("SETTINGS_ENCRYPTION_KEY")
+      .ok()
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty());
+    let email_dev_echo_code = matches!(
+      std::env::var("EMAIL_DEV_ECHO_CODE")
+        .ok()
+        .as_deref()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref(),
+      Some("1") | Some("true") | Some("yes")
+    );
     Self {
       data_dir,
       allow_register,
@@ -106,6 +125,8 @@ impl ServerConfig {
       max_blob_bytes,
       admin_token,
       public_base_url,
+      settings_encryption_key,
+      email_dev_echo_code,
     }
   }
 }
@@ -174,7 +195,9 @@ impl AppState {
           paid_at_ms INTEGER,
           disabled INTEGER NOT NULL DEFAULT 0,
           privacy_consent_at INTEGER,
-          privacy_consent_version TEXT
+          privacy_consent_version TEXT,
+          email TEXT,
+          nickname TEXT
         );
 
         CREATE TABLE IF NOT EXISTS devices (
@@ -257,6 +280,22 @@ impl AppState {
           read_at_ms INTEGER
         );
 
+        CREATE TABLE IF NOT EXISTS email_codes (
+          id TEXT PRIMARY KEY,
+          email TEXT NOT NULL,
+          purpose TEXT NOT NULL,
+          code_hash TEXT NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          created_at_ms INTEGER NOT NULL,
+          expires_at_ms INTEGER NOT NULL,
+          consumed_at_ms INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_email_codes_lookup
+          ON email_codes(email, purpose, created_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_email_codes_email_created
+          ON email_codes(email, created_at_ms);
+
         CREATE INDEX IF NOT EXISTS idx_feedback_created ON feedback(created_at_ms);
         CREATE INDEX IF NOT EXISTS idx_feedback_user_created ON feedback(user_id, created_at_ms);
         "#,
@@ -294,6 +333,8 @@ impl AppState {
         "privacy_consent_version",
         "ALTER TABLE users ADD COLUMN privacy_consent_version TEXT",
       ),
+      ("email", "ALTER TABLE users ADD COLUMN email TEXT"),
+      ("nickname", "ALTER TABLE users ADD COLUMN nickname TEXT"),
     ] {
       if !existing_cols.contains(col) {
         conn
@@ -315,6 +356,12 @@ impl AppState {
         )
         .map_err(|e| format!("failed to grandfather existing users: {e}"))?;
     }
+    // One account per email; legacy rows keep email NULL and never clash.
+    conn
+      .execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique          ON users(email) WHERE email IS NOT NULL AND email <> '';",
+      )
+      .map_err(|e| format!("failed to create users email unique index: {e}"))?;
     // Migration: orders.user_id must be nullable so account deletion can
     // anonymize orders (keep amount/time for accounting, drop the user
     // link) instead of cascade-deleting financial records. SQLite cannot
@@ -452,11 +499,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route("/favicon.svg", get(favicon_handler))
     .route("/v1/auth/register", post(register_handler))
     .route("/v1/auth/login", post(login_handler))
+    .route("/v1/auth/email/code", post(send_email_code_handler))
+    .route("/v1/auth/email/login", post(email_login_handler))
+    .route("/v1/auth/email/bind", post(bind_email_handler))
     .route("/v1/auth/devices", get(list_devices_handler))
     .route("/v1/auth/devices/:device_id", delete(revoke_device_handler))
     .route("/v1/auth/logout", post(logout_handler))
     .route("/v1/auth/delete-account", post(delete_account_handler))
-    .route("/v1/auth/profile", get(profile_handler))
+    .route(
+      "/v1/auth/profile",
+      get(profile_handler).put(put_profile_handler),
+    )
     .route(
       "/v1/auth/avatar",
       axum::routing::put(put_avatar_handler).delete(delete_avatar_handler),
@@ -481,6 +534,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
       get(admin_get_settings_handler).put(admin_put_settings_handler),
     )
     .route("/v1/admin/password", post(admin_change_password_handler))
+    .route("/v1/admin/smtp/test", post(admin_smtp_test_handler))
     .route("/v1/admin/users", get(admin_list_users_handler))
     .route("/v1/admin/users/:id/disable", post(admin_disable_user_handler))
     .route("/v1/admin/users/:id/enable", post(admin_enable_user_handler))
@@ -824,7 +878,7 @@ fn upsert_device_session(
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
-  let (has_users, commerce) = match state.db.lock() {
+  let (has_users, commerce, email_auth) = match state.db.lock() {
     Ok(conn) => {
       let has_users = conn
         .query_row("SELECT EXISTS(SELECT 1 FROM users LIMIT 1)", [], |r| {
@@ -833,15 +887,21 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         .map(|v| v != 0)
         .unwrap_or(false);
       let settings = load_settings(&conn);
+      let email_auth = json!({
+        "smtpConfigured": smtp_configured(&conn, &state.config),
+        "devEchoCode": state.config.email_dev_echo_code,
+        "emailRequiredForRegister": state.config.allow_register == RegisterMode::True
+          && email_auth_ready(&state, &conn),
+      });
       let commerce = json!({
         "trialDays": settings.trial_days,
         "priceCents": settings.price_cents,
         "payReady": settings.epay_configured(),
         "adminEnabled": state.config.admin_token.is_some() || admin_password_hash(&conn).is_some(),
       });
-      (has_users, commerce)
+      (has_users, commerce, email_auth)
     }
-    Err(_) => (false, json!({})),
+    Err(_) => (false, json!({}), json!({})),
   };
   let registration_open = match state.config.allow_register {
     RegisterMode::True => true,
@@ -855,6 +915,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
     "registrationOpen": registration_open,
     "hasUsers": has_users,
     "requiresInviteCode": state.config.invite_code.is_some(),
+    "emailAuth": email_auth,
     "commerce": commerce,
   }))
   .into_response()
@@ -872,6 +933,12 @@ struct RegisterReq {
   /// Privacy-policy version the user consented to at registration.
   /// Optional so old clients that do not send it still register.
   privacy_consent_version: Option<String>,
+  /// Email + verification code (purpose=register). Required once email
+  /// auth is usable and registration is open; verified whenever sent.
+  email: Option<String>,
+  nickname: Option<String>,
+  #[serde(alias = "code")]
+  email_code: Option<String>,
 }
 
 async fn register_handler(
@@ -884,6 +951,17 @@ async fn register_handler(
   };
   let password = match validate_password(&req.password) {
     Ok(p) => p.to_string(),
+    Err(resp) => return resp,
+  };
+  let reg_email = match req.email.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+    Some(raw) => match normalize_email(raw) {
+      Ok(v) => Some(v),
+      Err(resp) => return resp,
+    },
+    None => None,
+  };
+  let reg_nickname = match normalize_nickname(req.nickname.as_deref()) {
+    Ok(v) => v,
     Err(resp) => return resp,
   };
   if let Some(expected_invite) = &state.config.invite_code {
@@ -930,6 +1008,40 @@ async fn register_handler(
     return json_error(StatusCode::CONFLICT, "username_taken", "用户名已存在");
   }
 
+  let email_required = state.config.allow_register == RegisterMode::True
+    && email_auth_ready(&state, &tx);
+  if email_required && reg_email.is_none() {
+    return json_error(
+      StatusCode::BAD_REQUEST,
+      "email_required",
+      "注册需要填写邮箱并通过验证码验证",
+    );
+  }
+  if let Some(email) = &reg_email {
+    let email_taken: i64 = tx
+      .query_row(
+        "SELECT COUNT(*) FROM users WHERE email = ?1",
+        params![email],
+        |r| r.get(0),
+      )
+      .unwrap_or(0);
+    if email_taken > 0 {
+      return json_error(StatusCode::CONFLICT, "email_taken", "该邮箱已注册，请直接登录");
+    }
+    let Some(code) = req.email_code.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "email_code_required",
+        "请填写邮箱验证码",
+      );
+    };
+    if let Err(resp) = verify_email_code(&tx, email, "register", code) {
+      // Commit so the failed-attempt increment is not rolled back.
+      let _ = tx.commit();
+      return resp;
+    }
+  }
+
   let user_id = Uuid::new_v4().to_string();
   let ts = now_ms() as i64;
   // first_only: the sole first user is buyout/exempt (personal instance).
@@ -955,8 +1067,8 @@ async fn register_handler(
   let consent_at = consent_version.as_ref().map(|_| ts);
   if tx
     .execute(
-      "INSERT INTO users (id, username, password_hash, created_at_ms, plan, trial_expires_at_ms, paid_at_ms, disabled, privacy_consent_at, privacy_consent_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
-      params![user_id, username, pwd_hash, ts, plan, trial_expires_at_ms, paid_at_ms, consent_at, consent_version],
+      "INSERT INTO users (id, username, password_hash, created_at_ms, plan, trial_expires_at_ms, paid_at_ms, disabled, privacy_consent_at, privacy_consent_version, email, nickname) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11)",
+      params![user_id, username, pwd_hash, ts, plan, trial_expires_at_ms, paid_at_ms, consent_at, consent_version, reg_email, reg_nickname],
     )
     .is_err()
   {
@@ -991,6 +1103,7 @@ async fn register_handler(
     "accessToken": token,
     "avatarUrl": Value::Null,
   });
+  add_email_fields(&mut body, &reg_email, &reg_nickname);
   add_entitlement_fields(&mut body, &entitlement);
   Json(body).into_response()
 }
@@ -1061,6 +1174,7 @@ async fn login_handler(
     return account_disabled_error(&entitlement);
   }
   let avatar_url = user_avatar_url(&conn, &user_id);
+  let (login_email, login_nickname) = user_email_nickname(&conn, &user_id);
   let active_ids = active_device_ids_for_user(&state, &user_id);
   let Ok((device_id, token)) = upsert_device_session(
     &conn,
@@ -1079,6 +1193,7 @@ async fn login_handler(
     "accessToken": token,
     "avatarUrl": avatar_url,
   });
+  add_email_fields(&mut body, &login_email, &login_nickname);
   add_entitlement_fields(&mut body, &entitlement);
   if entitlement.trial_expired() {
     // Restricted state: token is still issued (in this body) so the client
@@ -1246,6 +1361,10 @@ async fn delete_account_handler(
         params![authed.user_id],
       )?;
       tx.execute("DELETE FROM feedback WHERE user_id = ?1", params![authed.user_id])?;
+      tx.execute(
+        "DELETE FROM email_codes WHERE email = (SELECT email FROM users WHERE id = ?1)",
+        params![authed.user_id],
+      )?;
       tx.execute("DELETE FROM blobs WHERE user_id = ?1", params![authed.user_id])?;
       tx.execute("DELETE FROM events WHERE user_id = ?1", params![authed.user_id])?;
       tx.execute("DELETE FROM snapshots WHERE user_id = ?1", params![authed.user_id])?;
@@ -1348,18 +1467,20 @@ async fn profile_handler(State(state): State<Arc<AppState>>, headers: HeaderMap)
     Ok(a) => a,
     Err(resp) => return resp,
   };
-  let avatar = {
+  let (avatar, email, nickname) = {
     let conn = match state.db.lock() {
       Ok(c) => c,
       Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
     };
-    user_avatar_url(&conn, &authed.user_id)
+    let (email, nickname) = user_email_nickname(&conn, &authed.user_id);
+    (user_avatar_url(&conn, &authed.user_id), email, nickname)
   };
   let mut body = json!({
     "userId": authed.user_id,
     "username": authed.username,
     "avatarUrl": avatar,
   });
+  add_email_fields(&mut body, &email, &nickname);
   add_entitlement_fields(&mut body, &authed.entitlement);
   Json(body).into_response()
 }
@@ -2187,6 +2308,12 @@ fn seed_default_settings(conn: &Connection) -> Result<(), rusqlite::Error> {
     ("latest_version", String::new()),
     ("update_changelog", String::new()),
     ("force_update", "0".to_string()),
+    ("smtp_host", String::new()),
+    ("smtp_port", "465".to_string()),
+    ("smtp_username", String::new()),
+    ("smtp_password_enc", String::new()),
+    ("smtp_from", String::new()),
+    ("smtp_security", "ssl".to_string()),
   ] {
     conn.execute(
       "INSERT OR IGNORE INTO settings (key, value, updated_at_ms) VALUES (?1, ?2, ?3)",
@@ -3264,6 +3391,8 @@ async fn admin_page_handler(State(state): State<Arc<AppState>>) -> Response {
 }
 
 fn admin_settings_json(settings: &CommerceSettings) -> Value {
+  // SMTP fields are merged in by callers via smtp_settings_json (they need
+  // the DB connection + server config, which this pure formatter lacks).
   let mut methods = json!({});
   for (method, label) in PAY_METHODS {
     let (enabled, epay_type) = settings.method_config(method);
@@ -3302,6 +3431,12 @@ async fn admin_get_settings_handler(
     Ok(conn) => {
       let mut value = admin_settings_json(&load_settings(&conn));
       value["adminPasswordSet"] = json!(admin_password_hash(&conn).is_some());
+      if let (Some(obj), Some(smtp)) = (
+        value.as_object_mut(),
+        smtp_settings_json(&conn, &state.config).as_object().cloned(),
+      ) {
+        obj.extend(smtp);
+      }
       Json(value).into_response()
     }
     Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
@@ -3563,6 +3698,122 @@ async fn admin_put_settings_handler(
       }
     }
   }
+  // --- SMTP (email verification codes) ---
+  let mut smtp_host: Option<String> = None;
+  if body.get("smtpHost").is_some() || body.get("smtp_host").is_some() {
+    let Some(host) = body_string(&body, &["smtpHost", "smtp_host"]) else {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_smtp_host", "SMTP 服务器地址无效");
+    };
+    let clean = host.trim().to_string();
+    if clean.len() > 255 || clean.chars().any(|c| c.is_whitespace() || c.is_control()) {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_smtp_host", "SMTP 服务器地址无效");
+    }
+    smtp_host = Some(clean);
+  }
+  let mut smtp_port: Option<i64> = None;
+  if body.get("smtpPort").is_some() || body.get("smtp_port").is_some() {
+    let parsed = body_i64(&body, &["smtpPort", "smtp_port"]).or_else(|| {
+      body_string(&body, &["smtpPort", "smtp_port"])
+        .and_then(|v| v.trim().parse::<i64>().ok())
+    });
+    match parsed {
+      Some(port) if (1..=65535).contains(&port) => smtp_port = Some(port),
+      _ => {
+        return json_error(
+          StatusCode::BAD_REQUEST,
+          "invalid_smtp_port",
+          "SMTP 端口需在 1~65535 之间",
+        )
+      }
+    }
+  }
+  let mut smtp_username: Option<String> = None;
+  if body.get("smtpUsername").is_some() || body.get("smtp_username").is_some() {
+    let Some(username) = body_string(&body, &["smtpUsername", "smtp_username"]) else {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_smtp_username", "SMTP 用户名无效");
+    };
+    let clean = username.trim().to_string();
+    if clean.len() > 255 || clean.chars().any(|c| c.is_control()) {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_smtp_username", "SMTP 用户名无效");
+    }
+    smtp_username = Some(clean);
+  }
+  let mut smtp_from: Option<String> = None;
+  if body.get("smtpFrom").is_some() || body.get("smtp_from").is_some() {
+    let Some(from) = body_string(&body, &["smtpFrom", "smtp_from"]) else {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_smtp_from", "发件人邮箱格式不正确");
+    };
+    let clean = from.trim().to_string();
+    if clean.is_empty() {
+      smtp_from = Some(String::new());
+    } else {
+      match normalize_email(&clean) {
+        Ok(v) => smtp_from = Some(v),
+        Err(_) => {
+          return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_smtp_from",
+            "发件人邮箱格式不正确",
+          )
+        }
+      }
+    }
+  }
+  let mut smtp_security: Option<String> = None;
+  if body.get("smtpSecurity").is_some() || body.get("smtp_security").is_some() {
+    let Some(raw) = body_string(&body, &["smtpSecurity", "smtp_security"]) else {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_smtp_security",
+        "SMTP 加密方式需为 ssl / starttls / none",
+      );
+    };
+    match SmtpSecurity::parse(&raw) {
+      Some(security) => smtp_security = Some(security.as_str().to_string()),
+      None => {
+        return json_error(
+          StatusCode::BAD_REQUEST,
+          "invalid_smtp_security",
+          "SMTP 加密方式需为 ssl / starttls / none",
+        )
+      }
+    }
+  }
+  // Password is write-only like epayKey; stored AES-256-GCM encrypted.
+  // Encrypt during validation so a missing SETTINGS_ENCRYPTION_KEY rejects
+  // the whole request instead of half-applying it.
+  let mut smtp_password_enc: Option<String> = None;
+  if let Some(clear) = body.get("smtpPasswordClear") {
+    match clear.as_bool() {
+      Some(true) => smtp_password_enc = Some(String::new()),
+      Some(false) => {}
+      None => {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_smtp_password", "SMTP 密码无效");
+      }
+    }
+  }
+  if smtp_password_enc.is_none()
+    && (body.get("smtpPassword").is_some() || body.get("smtp_password").is_some())
+  {
+    let Some(password) = body_string(&body, &["smtpPassword", "smtp_password"]) else {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_smtp_password", "SMTP 密码无效");
+    };
+    if password.len() > 512 {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_smtp_password", "SMTP 密码过长");
+    }
+    if !password.is_empty() {
+      match encrypt_setting(&state.config, &password) {
+        Ok(enc) => smtp_password_enc = Some(enc),
+        Err(reason) => {
+          return json_error(
+            StatusCode::BAD_REQUEST,
+            "settings_encryption_key_missing",
+            reason,
+          )
+        }
+      }
+    }
+  }
   let pay_methods = body.get("payMethods").or_else(|| body.get("pay_methods"));
   if let Some(methods) = pay_methods {
     if !methods.is_object() {
@@ -3643,7 +3894,32 @@ async fn admin_put_settings_handler(
     }
     let _ = set_setting(&conn, "pay_methods", &merged.to_string());
   }
-  Json(admin_settings_json(&load_settings(&conn))).into_response()
+  if let Some(host) = smtp_host {
+    let _ = set_setting(&conn, "smtp_host", &host);
+  }
+  if let Some(port) = smtp_port {
+    let _ = set_setting(&conn, "smtp_port", &port.to_string());
+  }
+  if let Some(username) = smtp_username {
+    let _ = set_setting(&conn, "smtp_username", &username);
+  }
+  if let Some(from) = smtp_from {
+    let _ = set_setting(&conn, "smtp_from", &from);
+  }
+  if let Some(security) = smtp_security {
+    let _ = set_setting(&conn, "smtp_security", &security);
+  }
+  if let Some(enc) = smtp_password_enc {
+    let _ = set_setting(&conn, "smtp_password_enc", &enc);
+  }
+  let mut value = admin_settings_json(&load_settings(&conn));
+  if let (Some(obj), Some(smtp)) = (
+    value.as_object_mut(),
+    smtp_settings_json(&conn, &state.config).as_object().cloned(),
+  ) {
+    obj.extend(smtp);
+  }
+  Json(value).into_response()
 }
 
 fn admin_user_json(
@@ -3653,6 +3929,8 @@ fn admin_user_json(
   created_at_ms: i64,
   device_count: i64,
   ent: &Entitlement,
+  email: &Option<String>,
+  nickname: &Option<String>,
 ) -> Value {
   let mut body = json!({
     "userId": user_id,
@@ -3662,23 +3940,33 @@ fn admin_user_json(
     "deviceCount": device_count,
     "allowRegisterMode": state.config.allow_register,
   });
+  add_email_fields(&mut body, email, nickname);
   add_entitlement_fields(&mut body, ent);
   body
 }
 
 fn load_admin_user(state: &AppState, conn: &Connection, user_id: &str) -> Option<Value> {
-  let row: Option<(String, i64, i64)> = conn
+  let row: Option<(String, i64, i64, Option<String>, Option<String>)> = conn
     .query_row(
-      "SELECT username, created_at_ms, (SELECT COUNT(*) FROM devices WHERE user_id = users.id) FROM users WHERE id = ?1",
+      "SELECT username, created_at_ms, (SELECT COUNT(*) FROM devices WHERE user_id = users.id), email, nickname FROM users WHERE id = ?1",
       params![user_id],
-      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )
     .optional()
     .ok()
     .flatten();
-  let (username, created_at_ms, device_count) = row?;
+  let (username, created_at_ms, device_count, email, nickname) = row?;
   let ent = load_entitlement(conn, state, user_id)?;
-  Some(admin_user_json(state, user_id, &username, created_at_ms, device_count, &ent))
+  Some(admin_user_json(
+    state,
+    user_id,
+    &username,
+    created_at_ms,
+    device_count,
+    &ent,
+    &email.filter(|v| !v.trim().is_empty()),
+    &nickname.filter(|v| !v.trim().is_empty()),
+  ))
 }
 
 #[derive(Deserialize)]
@@ -4223,7 +4511,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
   .card{background:#121722;border:1px solid #1e2533;border-radius:12px;padding:18px;margin-bottom:18px}
   .card h2{font-size:15px;margin:0 0 14px}
   label{display:block;font-size:13px;color:#9aa3b2;margin:10px 0 5px}
-  input[type=text],input[type=password],input[type=number],input[type=url],textarea{width:100%;background:#0b0e14;border:1px solid #2a3347;border-radius:8px;color:#e6e9f0;padding:9px 11px;font-size:14px;box-sizing:border-box;font-family:inherit}
+  input[type=text],input[type=password],input[type=number],input[type=url],textarea,select{width:100%;background:#0b0e14;border:1px solid #2a3347;border-radius:8px;color:#e6e9f0;padding:9px 11px;font-size:14px;box-sizing:border-box;font-family:inherit}
   .row{display:grid;grid-template-columns:1fr 1fr;gap:14px}
   @media(max-width:640px){.row{grid-template-columns:1fr}}
   button{background:#2f6fed;border:0;color:#fff;border-radius:8px;padding:8px 14px;font-size:13px;cursor:pointer}
@@ -4269,6 +4557,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
     <nav class="tabs">
       <button class="tab active" data-tab="settings" onclick="switchTab('settings')">商用设置</button>
       <button class="tab" data-tab="payment" onclick="switchTab('payment')">支付配置</button>
+      <button class="tab" data-tab="smtp" onclick="switchTab('smtp')">邮箱 SMTP</button>
       <button class="tab" data-tab="users" onclick="switchTab('users')">用户管理</button>
       <button class="tab" data-tab="orders" onclick="switchTab('orders')">订单</button>
       <button class="tab" data-tab="feedback" onclick="switchTab('feedback')">意见反馈<span class="badge hidden" id="feedbackTabBadge"></span></button>
@@ -4311,6 +4600,33 @@ const ADMIN_HTML: &str = r##"<!doctype html>
         <button class="ghost" onclick="loadAll()">刷新</button>
       </div>
       <p class="hint" id="payState"></p>
+    </section>
+    <section class="card tab-panel hidden" data-panel="smtp">
+      <h2>邮箱 SMTP（注册 / 登录 / 绑定邮箱验证码）</h2>
+      <div class="row">
+        <div><label>SMTP 服务器地址（smtp_host，如 smtp.qq.com）</label><input type="text" id="smtpHost" placeholder="smtp.example.com"></div>
+        <div><label>端口（smtp_port，SSL 常用 465，STARTTLS 常用 587）</label><input type="number" id="smtpPort" min="1" max="65535" step="1"></div>
+      </div>
+      <div class="row">
+        <div><label>用户名（smtp_username，通常为发件邮箱）</label><input type="text" id="smtpUsername" autocomplete="off"></div>
+        <div><label>密码 / 授权码（smtp_password，加密存储，留空不修改）</label><input type="password" id="smtpPassword" autocomplete="new-password" placeholder=""></div>
+      </div>
+      <div class="row">
+        <div><label>发件人邮箱（smtp_from）</label><input type="text" id="smtpFrom" placeholder="noreply@example.com"></div>
+        <div><label>加密方式（smtp_security）</label>
+          <select id="smtpSecurity">
+            <option value="ssl">SSL/TLS 直连（465）</option>
+            <option value="starttls">STARTTLS（587）</option>
+            <option value="none">无加密（仅本地中继）</option>
+          </select></div>
+      </div>
+      <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap">
+        <button onclick="saveSettings()">保存设置</button>
+        <button class="ghost" onclick="testSmtp()">发送测试邮件</button>
+        <button class="ghost" onclick="loadAll()">刷新</button>
+      </div>
+      <p class="hint" id="smtpState"></p>
+      <p class="hint">测试邮件默认发到发件人邮箱（smtp_from）。密码以 AES-256-GCM 加密存入数据库，密钥来自服务端环境变量 SETTINGS_ENCRYPTION_KEY；未设置该变量时后台拒绝保存密码（不落明文），且更换该变量后需重新填写密码。SMTP 配置完整后，开放注册将强制邮箱验证码；未配置前注册仍走用户名+密码，不锁死存量用户。</p>
     </section>
     <section class="card tab-panel hidden" data-panel="password">
       <h2>修改管理员密码</h2>
@@ -4384,6 +4700,15 @@ async function loadSettings(){
     return '<div class="method"><label><input type="checkbox" id="m_'+m+'_enabled" '+(cfg.enabled?"checked":"")+'> '+label+'</label>'+
       '<input type="text" id="m_'+m+'_type" placeholder="type，如 '+m+'" value="'+esc(cfg.type||"")+'"></div>';
   }).join("");
+  $("smtpHost").value=s.smtpHost||"";$("smtpPort").value=s.smtpPort||465;
+  $("smtpUsername").value=s.smtpUsername||"";$("smtpFrom").value=s.smtpFrom||"";
+  $("smtpSecurity").value=s.smtpSecurity||"ssl";
+  $("smtpPassword").value="";$("smtpPassword").placeholder=s.smtpPasswordSet?"已设置（********），留空不修改":"尚未设置";
+  $("smtpState").textContent=s.smtpConfigured
+    ?"SMTP 已配置完整，邮箱验证码可发送；开放注册将强制邮箱验证。"
+    :(s.smtpConfigError?("SMTP 配置有误："+s.smtpConfigError):"SMTP 尚未配置完整，验证码暂无法发送（接口会明确报错，不会假装成功）。")
+    +(s.settingsEncryptionKeySet?"":" 服务端未设置 SETTINGS_ENCRYPTION_KEY，暂不能保存 SMTP 密码。")
+    +(s.emailDevEchoCode?" 警告：EMAIL_DEV_ECHO_CODE 开发回显已开启，生产环境务必关闭！":"");
   $("adminPasswordState").textContent=s.adminPasswordSet?"当前使用后台设置的管理员密码（初始令牌已失效）。":"当前使用初始令牌登录，建议立即改为自己的密码。";
   $("payState").textContent=s.epayConfigured?"易支付已配置完整。":"易支付尚未配置完整（接口地址/商户ID/密钥缺一不可），用户暂不能下单。";
 }
@@ -4398,10 +4723,23 @@ async function saveSettings(){
     downloadUrl:$("downloadUrlAndroid").value.trim()||$("downloadUrlWindows").value.trim(),
     latestVersion:$("latestVersion").value.trim(),
     changelog:$("changelog").value.trim(),
+    smtpHost:$("smtpHost").value.trim(),
+    smtpPort:parseInt($("smtpPort").value,10)||465,
+    smtpUsername:$("smtpUsername").value.trim(),
+    smtpFrom:$("smtpFrom").value.trim(),
+    smtpSecurity:$("smtpSecurity").value,
     payMethods};
   const key=$("epayKey").value.trim();if(key)body.epayKey=key;
+  const smtpPassword=$("smtpPassword").value;if(smtpPassword)body.smtpPassword=smtpPassword;
   try{await api("/v1/admin/settings",{method:"PUT",body:JSON.stringify(body)});msg("设置已保存");loadSettings();}
   catch(e){msg("保存失败："+e.message)}
+}
+async function testSmtp(){
+  const to=prompt("测试邮件收件邮箱（留空发到发件人邮箱）","");if(to===null)return;
+  try{
+    const d=await api("/v1/admin/smtp/test",{method:"POST",body:JSON.stringify(to.trim()?{to:to.trim()}:{})});
+    msg("测试邮件已发送至 "+d.to+"，请查收（包括垃圾箱）");
+  }catch(e){msg("测试发送失败："+e.message)}
 }
 async function changeAdminPassword(){
   const next=$("newAdminPassword").value,confirm=$("confirmAdminPassword").value;
@@ -4486,6 +4824,1328 @@ if(token){api("/v1/admin/settings").then(()=>{show();loadAll()}).catch(()=>{toke
 </body>
 </html>
 "##;
+
+// ---------------------------------------------------------------------------
+// Email verification codes: register / login / bind.
+//
+// Codes are 6 digits, stored only as a salted PBKDF2 hash (bound to
+// email+purpose), valid 10 minutes, at most
+// 5 verify attempts, 60s resend cooldown per (email, purpose) and at most
+// 10 sends per email per rolling 24h. Sending a new code supersedes any
+// still-unused code for the same (email, purpose).
+//
+// Registration compatibility: accounts predating email have email/nickname
+// NULL and keep working (password login, profile emailBound=false). New
+// registrations must verify an email code only once email auth is actually
+// usable (SMTP configured, or the dev echo switch on) and registration is
+// open; before SMTP is filled in, legacy username+password registration
+// keeps working so nobody is locked out by an unconfigured mail server.
+// If a client sends an email at registration it is always verified.
+// ---------------------------------------------------------------------------
+
+const EMAIL_CODE_TTL_MS: i64 = 10 * 60 * 1000;
+const EMAIL_CODE_RESEND_MS: i64 = 60 * 1000;
+const EMAIL_CODE_DAILY_LIMIT: i64 = 10;
+const EMAIL_CODE_MAX_ATTEMPTS: i64 = 5;
+
+fn normalize_email(raw: &str) -> Result<String, Response> {
+  let clean = raw.trim().to_ascii_lowercase();
+  let invalid = || json_error(StatusCode::BAD_REQUEST, "invalid_email", "邮箱格式不正确");
+  if clean.len() < 3
+    || clean.len() > 254
+    || clean.chars().any(|c| c.is_whitespace() || c.is_control())
+  {
+    return Err(invalid());
+  }
+  let mut parts = clean.split('@');
+  let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+    return Err(invalid());
+  };
+  if local.is_empty()
+    || local.len() > 64
+    || local.starts_with('.')
+    || local.ends_with('.')
+    || !local
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'%'))
+  {
+    return Err(invalid());
+  }
+  if domain.len() < 4
+    || !domain.contains('.')
+    || domain.starts_with(['.', '-'])
+    || domain.ends_with(['.', '-'])
+    || !domain
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    || domain
+      .rsplit('.')
+      .next()
+      .map(|tld| tld.len() < 2)
+      .unwrap_or(true)
+  {
+    return Err(invalid());
+  }
+  Ok(clean)
+}
+
+fn normalize_nickname(raw: Option<&str>) -> Result<Option<String>, Response> {
+  let Some(raw) = raw else { return Ok(None) };
+  let clean = raw.trim();
+  if clean.is_empty() {
+    return Ok(None);
+  }
+  if clean.chars().count() > 32 || clean.chars().any(|c| c.is_control()) {
+    return Err(json_error(
+      StatusCode::BAD_REQUEST,
+      "invalid_nickname",
+      "昵称需在 1~32 个字符之间",
+    ));
+  }
+  Ok(Some(clean.to_string()))
+}
+
+fn normalize_email_purpose(raw: &str) -> Result<&'static str, Response> {
+  match raw.trim().to_ascii_lowercase().as_str() {
+    "register" => Ok("register"),
+    "login" => Ok("login"),
+    "bind" => Ok("bind"),
+    _ => Err(json_error(
+      StatusCode::BAD_REQUEST,
+      "invalid_purpose",
+      "验证码用途需为 register / login / bind",
+    )),
+  }
+}
+
+fn generate_email_code() -> String {
+  // Rejection-sample to avoid modulo bias on the 6-digit space.
+  loop {
+    let mut raw = [0u8; 4];
+    OsRng.fill_bytes(&mut raw);
+    let n = u32::from_le_bytes(raw);
+    if n < 4_294_000_000 {
+      return format!("{:06}", n % 1_000_000);
+    }
+  }
+}
+
+const EMAIL_CODE_PBKDF2_ITERS: u32 = 10_000;
+
+fn email_code_hash(email: &str, purpose: &str, code: &str) -> String {
+  let mut salt = [0u8; 16];
+  OsRng.fill_bytes(&mut salt);
+  let mut out = [0u8; 32];
+  let _ = pbkdf2::<Hmac<Sha256>>(
+    format!("{email}:{purpose}:{code}").as_bytes(),
+    &salt,
+    EMAIL_CODE_PBKDF2_ITERS,
+    &mut out,
+  );
+  format!(
+    "c1${}${}",
+    URL_SAFE_NO_PAD.encode(salt),
+    URL_SAFE_NO_PAD.encode(out)
+  )
+}
+
+fn email_code_matches(email: &str, purpose: &str, code: &str, stored: &str) -> bool {
+  let parts: Vec<&str> = stored.split('$').collect();
+  if parts.len() != 3 || parts[0] != "c1" {
+    return false;
+  }
+  let (Ok(salt), Ok(expected)) = (
+    URL_SAFE_NO_PAD.decode(parts[1]),
+    URL_SAFE_NO_PAD.decode(parts[2]),
+  ) else {
+    return false;
+  };
+  if expected.len() != 32 {
+    return false;
+  }
+  let mut actual = [0u8; 32];
+  let _ = pbkdf2::<Hmac<Sha256>>(
+    format!("{email}:{purpose}:{code}").as_bytes(),
+    &salt,
+    EMAIL_CODE_PBKDF2_ITERS,
+    &mut actual,
+  );
+  constant_time_eq(&actual, &expected)
+}
+
+/// Verify and consume a code inside the caller's transaction/connection.
+/// Wrong codes burn one of EMAIL_CODE_MAX_ATTEMPTS attempts; the attempt
+/// increment is written even when verification fails, so callers must not
+/// roll back on Err (register runs this before inserting the user and
+/// commits the attempt bump by returning the error response after commit;
+/// see register_handler).
+fn verify_email_code(
+  conn: &Connection,
+  email: &str,
+  purpose: &str,
+  code: &str,
+) -> Result<(), Response> {
+  let clean_code = code.trim();
+  if clean_code.len() != 6 || !clean_code.bytes().all(|b| b.is_ascii_digit()) {
+    return Err(json_error(
+      StatusCode::BAD_REQUEST,
+      "invalid_email_code",
+      "验证码为 6 位数字",
+    ));
+  }
+  let row: Option<(String, String, i64, i64)> = conn
+    .query_row(
+      r#"
+SELECT id, code_hash, attempts, expires_at_ms FROM email_codes
+WHERE email =?1 AND purpose =?2 AND consumed_at_ms IS NULL
+ORDER BY created_at_ms DESC, id DESC LIMIT 1
+"#,
+      params![email, purpose],
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .optional()
+    .map_err(|_| {
+      json_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "db_error",
+        "数据库读取失败",
+      )
+    })?;
+  let Some((id, stored_hash, attempts, expires_at_ms)) = row else {
+    return Err(json_error(
+      StatusCode::BAD_REQUEST,
+      "email_code_not_found",
+      "验证码不存在或已被使用，请重新获取",
+    ));
+  };
+  if expires_at_ms <= now_ms() as i64 {
+    let _ = conn.execute(
+      "UPDATE email_codes SET consumed_at_ms =?1 WHERE id =?2",
+      params![now_ms() as i64, id],
+    );
+    return Err(json_error(
+      StatusCode::BAD_REQUEST,
+      "email_code_expired",
+      "验证码已过期，请重新获取",
+    ));
+  }
+  if attempts >= EMAIL_CODE_MAX_ATTEMPTS {
+    let _ = conn.execute(
+      "UPDATE email_codes SET consumed_at_ms =?1 WHERE id =?2",
+      params![now_ms() as i64, id],
+    );
+    return Err(json_error(
+      StatusCode::TOO_MANY_REQUESTS,
+      "email_code_attempts_exceeded",
+      "验证码尝试次数过多，请重新获取",
+    ));
+  }
+  if !email_code_matches(email, purpose, clean_code, &stored_hash) {
+    let _ = conn.execute(
+      "UPDATE email_codes SET attempts = attempts + 1 WHERE id =?1",
+      params![id],
+    );
+    return Err(json_error(
+      StatusCode::BAD_REQUEST,
+      "email_code_incorrect",
+      "验证码不正确",
+    ));
+  }
+  conn
+    .execute(
+      "UPDATE email_codes SET consumed_at_ms =?1 WHERE id =?2 AND consumed_at_ms IS NULL",
+      params![now_ms() as i64, id],
+    )
+    .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "操作失败"))?;
+  Ok(())
+}
+
+fn user_email_nickname(conn: &Connection, user_id: &str) -> (Option<String>, Option<String>) {
+  conn
+    .query_row(
+      "SELECT email, nickname FROM users WHERE id =?1",
+      params![user_id],
+      |r| {
+        Ok((
+          r.get::<_, Option<String>>(0)?,
+          r.get::<_, Option<String>>(1)?,
+        ))
+      },
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .map(|(email, nickname)| {
+      (
+        email.filter(|v| !v.trim().is_empty()),
+        nickname.filter(|v| !v.trim().is_empty()),
+      )
+    })
+    .unwrap_or((None, None))
+}
+
+fn add_email_fields(body: &mut Value, email: &Option<String>, nickname: &Option<String>) {
+  if let Some(obj) = body.as_object_mut() {
+    obj.insert("email".to_string(), json!(email));
+    obj.insert("nickname".to_string(), json!(nickname));
+    obj.insert("emailBound".to_string(), json!(email.is_some()));
+  }
+}
+
+/// True when a code can actually be delivered (SMTP configured) or the
+/// explicit dev echo switch is on. Drives both the send-code endpoint and
+/// whether open registration requires email verification.
+fn email_auth_ready(state: &AppState, conn: &Connection) -> bool {
+  state.config.email_dev_echo_code || smtp_configured(conn, &state.config)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendEmailCodeReq {
+  email: String,
+  purpose: String,
+}
+
+async fn send_email_code_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<SendEmailCodeReq>,
+) -> Response {
+  let email = match normalize_email(&req.email) {
+    Ok(v) => v,
+    Err(resp) => return resp,
+  };
+  let purpose = match normalize_email_purpose(&req.purpose) {
+    Ok(v) => v,
+    Err(resp) => return resp,
+  };
+  // Binding a code to an account only makes sense logged in; requiring the
+  // session also stops anonymous bind-code spam to arbitrary addresses.
+  let bind_user_id = if purpose == "bind" {
+    match authenticate_request(&state, &headers, None) {
+      Ok(authed) => Some(authed.user_id),
+      Err(resp) => return resp,
+    }
+  } else {
+    None
+  };
+
+  let code = generate_email_code();
+  let code_id = Uuid::new_v4().to_string();
+  let ts = now_ms() as i64;
+  let smtp = {
+    let conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    // Purpose-specific account checks (explicit errors over silent drops:
+    // this product's clients need to tell the user what to fix).
+    let owner: Option<String> = conn
+      .query_row(
+        "SELECT id FROM users WHERE email =?1",
+        params![email],
+        |r| r.get(0),
+      )
+      .optional()
+      .ok()
+      .flatten();
+    match purpose {
+      "register" if owner.is_some() => {
+        return json_error(
+          StatusCode::CONFLICT,
+          "email_taken",
+          "该邮箱已注册，请直接登录",
+        );
+      }
+      "login" if owner.is_none() => {
+        return json_error(
+          StatusCode::NOT_FOUND,
+          "email_not_registered",
+          "该邮箱尚未注册或未绑定账号",
+        );
+      }
+      "bind" => {
+        if let Some(owner_id) = &owner {
+          if Some(owner_id.as_str()) != bind_user_id.as_deref() {
+            return json_error(
+              StatusCode::CONFLICT,
+              "email_taken",
+              "该邮箱已被其他账号绑定",
+            );
+          }
+          return json_error(
+            StatusCode::CONFLICT,
+            "email_already_bound",
+            "该邮箱已绑定当前账号",
+          );
+        }
+      }
+      _ => {}
+    }
+    // Resend cooldown per (email, purpose).
+    let last_sent: Option<i64> = conn
+      .query_row(
+        "SELECT MAX(created_at_ms) FROM email_codes WHERE email =?1 AND purpose =?2",
+        params![email, purpose],
+        |r| r.get::<_, Option<i64>>(0),
+      )
+      .optional()
+      .ok()
+      .flatten()
+      .flatten();
+    if let Some(last) = last_sent {
+      let elapsed = ts - last;
+      if elapsed < EMAIL_CODE_RESEND_MS {
+        let retry_after = ((EMAIL_CODE_RESEND_MS - elapsed) + 999) / 1000;
+        let mut resp = json_error(
+          StatusCode::TOO_MANY_REQUESTS,
+          "email_code_resend_too_soon",
+          format!("发送过于频繁，请 {retry_after} 秒后再试"),
+        );
+        if let Ok(value) = header::HeaderValue::from_str(&retry_after.to_string()) {
+          resp.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return resp;
+      }
+    }
+    // Daily cap per email across purposes (rolling 24h).
+    let sent_today: i64 = conn
+      .query_row(
+        "SELECT COUNT(*) FROM email_codes WHERE email =?1 AND created_at_ms >?2",
+        params![email, ts - 86_400_000],
+        |r| r.get(0),
+      )
+      .unwrap_or(0);
+    if sent_today >= EMAIL_CODE_DAILY_LIMIT {
+      return json_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "email_code_daily_limit",
+        "该邮箱今日验证码发送次数已达上限，请明日再试",
+      );
+    }
+    // Resolve SMTP before recording the code: when mail is not configured
+    // we fail loudly and leave no row behind, so a retry after the admin
+    // fills SMTP in is not eaten by the cooldown.
+    let smtp = if state.config.email_dev_echo_code {
+      None
+    } else {
+      match load_smtp_settings(&conn, &state.config) {
+        Ok(Some(settings)) => Some(settings),
+        Ok(None) => {
+          return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "smtp_not_configured",
+            "服务端尚未配置邮件发送（SMTP），暂时无法发送验证码，请联系管理员",
+          );
+        }
+        Err(reason) => {
+          return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "smtp_misconfigured",
+            format!("服务端邮件配置有误：{reason}"),
+          );
+        }
+      }
+    };
+    // Supersede older unused codes, then store only the hash.
+    let _ = conn.execute(
+"UPDATE email_codes SET consumed_at_ms =?1 WHERE email =?2 AND purpose =?3 AND consumed_at_ms IS NULL",
+params![ts, email, purpose],
+);
+    if conn
+.execute(
+"INSERT INTO email_codes (id, email, purpose, code_hash, attempts, created_at_ms, expires_at_ms, consumed_at_ms) VALUES (?1,?2,?3,?4, 0,?5,?6, NULL)",
+params![
+code_id,
+email,
+purpose,
+email_code_hash(&email, purpose, &code),
+ts,
+ts + EMAIL_CODE_TTL_MS
+],
+)
+.is_err()
+{
+return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_insert", "验证码生成失败");
+}
+    // Opportunistic cleanup of long-dead rows.
+    let _ = conn.execute(
+      "DELETE FROM email_codes WHERE expires_at_ms <?1 AND consumed_at_ms IS NOT NULL",
+      params![ts - 7 * 86_400_000],
+    );
+    smtp
+  };
+
+  if state.config.email_dev_echo_code {
+    // Dev-only echo (EMAIL_DEV_ECHO_CODE, default off): no mail is sent.
+    return Json(json!({
+    "ok": true,
+    "email": email,
+    "purpose": purpose,
+    "expiresInSeconds": EMAIL_CODE_TTL_MS / 1000,
+    "resendAfterSeconds": EMAIL_CODE_RESEND_MS / 1000,
+    "devEcho": true,
+    "devCode": code,
+    }))
+    .into_response();
+  }
+  let Some(smtp) = smtp else {
+    return json_error(
+      StatusCode::SERVICE_UNAVAILABLE,
+      "smtp_not_configured",
+      "服务端尚未配置邮件发送（SMTP），暂时无法发送验证码，请联系管理员",
+    );
+  };
+  let purpose_label = match purpose {
+    "register" => "注册",
+    "login" => "登录",
+    _ => "绑定邮箱",
+  };
+  let subject = format!("{purpose_label}验证码：{code}");
+  let body = format!(
+"您好，\n\n您正在进行{purpose_label}操作，验证码为：{code}\n验证码 10 分钟内有效，请勿泄露给他人。\n\n如非本人操作，请忽略本邮件。\n\n智能组织引擎\n"
+);
+  if let Err(reason) = send_email(&smtp, &email, &subject, &body).await {
+    // Delivery failed: drop the row so the user can retry immediately
+    // instead of waiting out the resend cooldown for a code never sent.
+    if let Ok(conn) = state.db.lock() {
+      let _ = conn.execute("DELETE FROM email_codes WHERE id =?1", params![code_id]);
+    }
+    return json_error(
+      StatusCode::BAD_GATEWAY,
+      "smtp_send_failed",
+      format!("验证码邮件发送失败：{reason}"),
+    );
+  }
+  Json(json!({
+  "ok": true,
+  "email": email,
+  "purpose": purpose,
+  "expiresInSeconds": EMAIL_CODE_TTL_MS / 1000,
+  "resendAfterSeconds": EMAIL_CODE_RESEND_MS / 1000,
+  }))
+  .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EmailLoginReq {
+  email: String,
+  #[serde(alias = "emailCode")]
+  code: String,
+  device_id: Option<String>,
+  device_name: Option<String>,
+  platform: Option<String>,
+}
+
+async fn email_login_handler(
+  State(state): State<Arc<AppState>>,
+  Json(req): Json<EmailLoginReq>,
+) -> Response {
+  let email = match normalize_email(&req.email) {
+    Ok(v) => v,
+    Err(resp) => return resp,
+  };
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let row: Option<(
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<i64>,
+    Option<i64>,
+    i64,
+    i64,
+  )> = conn
+    .query_row(
+      r#"
+SELECT id, username, nickname, plan, trial_expires_at_ms, paid_at_ms, disabled,
+(id = (SELECT id FROM users ORDER BY created_at_ms ASC, id ASC LIMIT 1))
+FROM users WHERE email =?1
+"#,
+      params![email],
+      |r| {
+        Ok((
+          r.get(0)?,
+          r.get(1)?,
+          r.get(2)?,
+          r.get(3)?,
+          r.get(4)?,
+          r.get(5)?,
+          r.get(6)?,
+          r.get(7)?,
+        ))
+      },
+    )
+    .optional()
+    .ok()
+    .flatten();
+  let Some((
+    user_id,
+    username,
+    nickname,
+    plan,
+    trial_expires_at_ms,
+    paid_at_ms,
+    disabled,
+    is_first,
+  )) = row
+  else {
+    return json_error(
+      StatusCode::NOT_FOUND,
+      "email_not_registered",
+      "该邮箱尚未注册或未绑定账号",
+    );
+  };
+  if let Err(resp) = verify_email_code(&conn, &email, "login", &req.code) {
+    return resp;
+  }
+  let entitlement = Entitlement {
+    plan,
+    trial_expires_at_ms,
+    paid_at_ms,
+    disabled: disabled != 0,
+    exempt: state.config.allow_register == RegisterMode::FirstOnly && is_first != 0,
+  };
+  if entitlement.disabled {
+    return account_disabled_error(&entitlement);
+  }
+  let avatar_url = user_avatar_url(&conn, &user_id);
+  let active_ids = active_device_ids_for_user(&state, &user_id);
+  let Ok((device_id, token)) = upsert_device_session(
+    &conn,
+    &active_ids,
+    &user_id,
+    req.device_name.as_deref(),
+    req.platform.as_deref(),
+    req.device_id.as_deref(),
+  ) else {
+    return json_error(
+      StatusCode::INTERNAL_SERVER_ERROR,
+      "db_device",
+      "签发设备令牌失败",
+    );
+  };
+  let mut body = json!({
+  "userId": user_id,
+  "username": username,
+  "deviceId": device_id,
+  "accessToken": token,
+  "avatarUrl": avatar_url,
+  });
+  add_email_fields(&mut body, &Some(email), &nickname);
+  add_entitlement_fields(&mut body, &entitlement);
+  if entitlement.trial_expired() {
+    if let Some(obj) = body.as_object_mut() {
+      obj.insert("error".to_string(), json!("trial_expired"));
+      obj.insert(
+        "message".to_string(),
+        json!("试用已到期，买断后可继续同步；当前仅可查看账号与完成支付"),
+      );
+    }
+    return (StatusCode::FORBIDDEN, Json(body)).into_response();
+  }
+  Json(body).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BindEmailReq {
+  email: String,
+  #[serde(alias = "emailCode")]
+  code: String,
+  nickname: Option<String>,
+}
+
+async fn bind_email_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<BindEmailReq>,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  let email = match normalize_email(&req.email) {
+    Ok(v) => v,
+    Err(resp) => return resp,
+  };
+  let nickname = match normalize_nickname(req.nickname.as_deref()) {
+    Ok(v) => v,
+    Err(resp) => return resp,
+  };
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let owner: Option<String> = conn
+    .query_row(
+      "SELECT id FROM users WHERE email =?1",
+      params![email],
+      |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten();
+  if let Some(owner_id) = &owner {
+    if owner_id != &authed.user_id {
+      return json_error(
+        StatusCode::CONFLICT,
+        "email_taken",
+        "该邮箱已被其他账号绑定",
+      );
+    }
+    return json_error(
+      StatusCode::CONFLICT,
+      "email_already_bound",
+      "该邮箱已绑定当前账号",
+    );
+  }
+  if let Err(resp) = verify_email_code(&conn, &email, "bind", &req.code) {
+    return resp;
+  }
+  let updated = match &nickname {
+    Some(nick) => conn.execute(
+      "UPDATE users SET email =?1, nickname =?2 WHERE id =?3",
+      params![email, nick, authed.user_id],
+    ),
+    None => conn.execute(
+      "UPDATE users SET email =?1 WHERE id =?2",
+      params![email, authed.user_id],
+    ),
+  };
+  match updated {
+    Ok(0) => json_error(StatusCode::NOT_FOUND, "user_not_found", "账号不存在"),
+    Ok(_) => {
+      let (email_now, nickname_now) = user_email_nickname(&conn, &authed.user_id);
+      let mut body = json!({ "ok": true});
+      add_email_fields(&mut body, &email_now, &nickname_now);
+      Json(body).into_response()
+    }
+    // Unique-index race with a concurrent bind/register of the same email.
+    Err(_) => json_error(
+      StatusCode::CONFLICT,
+      "email_taken",
+      "该邮箱已被其他账号绑定",
+    ),
+  }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PutProfileReq {
+  nickname: Option<String>,
+}
+
+async fn put_profile_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<PutProfileReq>,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  let nickname = match normalize_nickname(req.nickname.as_deref()) {
+    Ok(v) => v,
+    Err(resp) => return resp,
+  };
+  let Some(nickname) = nickname else {
+    return json_error(StatusCode::BAD_REQUEST, "invalid_nickname", "昵称不能为空");
+  };
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  match conn.execute(
+    "UPDATE users SET nickname =?1 WHERE id =?2",
+    params![nickname, authed.user_id],
+  ) {
+    Ok(0) => json_error(StatusCode::NOT_FOUND, "user_not_found", "账号不存在"),
+    Ok(_) => {
+      let (email, nickname_now) = user_email_nickname(&conn, &authed.user_id);
+      let mut body = json!({
+      "userId": authed.user_id,
+      "username": authed.username,
+      "avatarUrl": user_avatar_url(&conn, &authed.user_id),
+      });
+      add_email_fields(&mut body, &email, &nickname_now);
+      add_entitlement_fields(&mut body, &authed.entitlement);
+      Json(body).into_response()
+    }
+    Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "操作失败"),
+  }
+}
+
+// ----- SMTP settings + sending (hand-rolled over tokio-rustls) -----
+//
+// Why not lettre: tokio-rustls / rustls / webpki-roots are already in
+// Cargo.lock (via the reqwest dev-dependency), so promoting them to direct
+// dependencies adds zero new crates and keeps the lockfile dependency set
+// unchanged for merging. lettre would pull ~15 new crates for a protocol
+// surface we only use in one fixed shape (AUTH LOGIN + one text part).
+// The client below handles implicit TLS (ssl, typically 465), STARTTLS
+// (typically 587) and plain (none, local relays only), multiline replies,
+// AUTH LOGIN, RFC 2047 subject/display-name and base64 UTF-8 body.
+//
+// The SMTP password is stored AES-256-GCM encrypted in settings
+// (smtp_password_enc). The key is derived with PBKDF2-HMAC-SHA256 from the
+// SETTINGS_ENCRYPTION_KEY environment variable; existing settings had no
+// encryption scheme to reuse (epay_key is plaintext). Without the env key
+// the admin API refuses to save an SMTP password instead of storing it in
+// plaintext, and a stored password that cannot be decrypted makes SMTP
+// report misconfigured rather than silently failing at send time.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SmtpSecurity {
+  Ssl,
+  StartTls,
+  None,
+}
+
+impl SmtpSecurity {
+  fn parse(raw: &str) -> Option<Self> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+      "ssl" | "tls" | "implicit" => Some(Self::Ssl),
+      "starttls" => Some(Self::StartTls),
+      "none" | "plain" => Some(Self::None),
+      _ => None,
+    }
+  }
+
+  fn as_str(&self) -> &'static str {
+    match self {
+      Self::Ssl => "ssl",
+      Self::StartTls => "starttls",
+      Self::None => "none",
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+struct SmtpSettings {
+  host: String,
+  port: u16,
+  username: String,
+  password: String,
+  from: String,
+  security: SmtpSecurity,
+}
+
+fn settings_encryption_key(config: &ServerConfig) -> Option<[u8; 32]> {
+  let raw = config.settings_encryption_key.as_deref()?.trim();
+  if raw.is_empty() {
+    return None;
+  }
+  // Cache by digest of the raw key material: derivation is PBKDF2 100k and
+  // this runs on health/settings/send paths.
+  static CACHE: std::sync::OnceLock<Mutex<Option<(String, [u8; 32])>>> =
+    std::sync::OnceLock::new();
+  let digest = sha256_hex(raw.as_bytes());
+  let cache = CACHE.get_or_init(|| Mutex::new(None));
+  if let Ok(guard) = cache.lock() {
+    if let Some((cached_digest, key)) = guard.as_ref() {
+      if *cached_digest == digest {
+        return Some(*key);
+      }
+    }
+  }
+  let mut key = [0u8; 32];
+  let _ = pbkdf2::<Hmac<Sha256>>(
+    raw.as_bytes(),
+    b"diehao-settings-encryption-v1",
+    100_000,
+    &mut key,
+  );
+  if let Ok(mut guard) = cache.lock() {
+    *guard = Some((digest, key));
+  }
+  Some(key)
+}
+
+fn encrypt_setting(config: &ServerConfig, plaintext: &str) -> Result<String, String> {
+  use aes_gcm::aead::Aead as _;
+  use aes_gcm::{Aes256Gcm, KeyInit as _, Nonce};
+  let key = settings_encryption_key(config).ok_or_else(|| {
+    "服务端未设置环境变量 SETTINGS_ENCRYPTION_KEY，拒绝以明文保存 SMTP 密码".to_string()
+  })?;
+  let cipher = Aes256Gcm::new((&key).into());
+  let mut nonce = [0u8; 12];
+  OsRng.fill_bytes(&mut nonce);
+  let ciphertext = cipher
+    .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
+    .map_err(|_| "SMTP 密码加密失败".to_string())?;
+  Ok(format!(
+    "v1:{}:{}",
+    BASE64_STANDARD.encode(nonce),
+    BASE64_STANDARD.encode(ciphertext)
+  ))
+}
+
+fn decrypt_setting(config: &ServerConfig, stored: &str) -> Result<String, String> {
+  use aes_gcm::aead::Aead as _;
+  use aes_gcm::{Aes256Gcm, KeyInit as _, Nonce};
+  let key = settings_encryption_key(config)
+    .ok_or_else(|| "已保存的 SMTP 密码需要环境变量 SETTINGS_ENCRYPTION_KEY 才能解密".to_string())?;
+  let mut parts = stored.split(':');
+  let (Some("v1"), Some(nonce_b64), Some(ciphertext_b64), None) =
+    (parts.next(), parts.next(), parts.next(), parts.next())
+  else {
+    return Err("已保存的 SMTP 密码格式损坏，请在后台重新填写".to_string());
+  };
+  let nonce = BASE64_STANDARD
+    .decode(nonce_b64)
+    .map_err(|_| "已保存的 SMTP 密码格式损坏，请在后台重新填写".to_string())?;
+  let ciphertext = BASE64_STANDARD
+    .decode(ciphertext_b64)
+    .map_err(|_| "已保存的 SMTP 密码格式损坏，请在后台重新填写".to_string())?;
+  if nonce.len() != 12 {
+    return Err("已保存的 SMTP 密码格式损坏，请在后台重新填写".to_string());
+  }
+  let cipher = Aes256Gcm::new((&key).into());
+  let plaintext = cipher
+.decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
+.map_err(|_| {
+"SMTP 密码解密失败（SETTINGS_ENCRYPTION_KEY 与保存时不一致？），请核对环境变量或在后台重新填写密码"
+.to_string()
+})?;
+  String::from_utf8(plaintext).map_err(|_| "SMTP 密码解密结果无效".to_string())
+}
+
+/// Ok(None) = SMTP not filled in yet; Err(reason) = filled in but unusable
+/// (bad port/security, username without password, undecryptable password).
+fn load_smtp_settings(
+  conn: &Connection,
+  config: &ServerConfig,
+) -> Result<Option<SmtpSettings>, String> {
+  let host = get_setting(conn, "smtp_host").unwrap_or_default();
+  let host = host.trim().to_string();
+  let from = get_setting(conn, "smtp_from").unwrap_or_default();
+  let from = from.trim().to_ascii_lowercase();
+  if host.is_empty() && from.is_empty() {
+    return Ok(None);
+  }
+  if host.is_empty() {
+    return Err("SMTP 服务器地址（smtp_host）未填写".to_string());
+  }
+  if from.is_empty() {
+    return Err("发件人邮箱（smtp_from）未填写".to_string());
+  }
+  let port_raw = get_setting(conn, "smtp_port").unwrap_or_default();
+  let port: u16 = match port_raw.trim() {
+    "" => 465,
+    raw => raw
+      .parse()
+      .ok()
+      .filter(|p| *p > 0)
+      .ok_or_else(|| format!("SMTP 端口无效：{raw}"))?,
+  };
+  let security_raw = get_setting(conn, "smtp_security").unwrap_or_default();
+  let security = match security_raw.trim() {
+    "" => SmtpSecurity::Ssl,
+    raw => SmtpSecurity::parse(raw)
+      .ok_or_else(|| format!("SMTP 加密方式无效：{raw}（应为 ssl / starttls / none）"))?,
+  };
+  let username = get_setting(conn, "smtp_username")
+    .unwrap_or_default()
+    .trim()
+    .to_string();
+  let password_enc = get_setting(conn, "smtp_password_enc").unwrap_or_default();
+  let password = if password_enc.trim().is_empty() {
+    String::new()
+  } else {
+    decrypt_setting(config, password_enc.trim())?
+  };
+  if !username.is_empty() && password.is_empty() {
+    return Err("已填写 SMTP 用户名但密码为空，请在后台填写密码（授权码）".to_string());
+  }
+  Ok(Some(SmtpSettings {
+    host,
+    port,
+    username,
+    password,
+    from,
+    security,
+  }))
+}
+
+fn smtp_configured(conn: &Connection, config: &ServerConfig) -> bool {
+  matches!(load_smtp_settings(conn, config), Ok(Some(_)))
+}
+
+fn smtp_settings_json(conn: &Connection, config: &ServerConfig) -> Value {
+  let password_set = get_setting(conn, "smtp_password_enc")
+    .map(|v| !v.trim().is_empty())
+    .unwrap_or(false);
+  let (configured, config_error) = match load_smtp_settings(conn, config) {
+    Ok(Some(_)) => (true, Value::Null),
+    Ok(None) => (false, Value::Null),
+    Err(reason) => (false, json!(reason)),
+  };
+  json!({
+  "smtpHost": get_setting(conn, "smtp_host").unwrap_or_default(),
+  "smtpPort": get_setting(conn, "smtp_port")
+  .and_then(|v| v.trim().parse::<i64>().ok())
+  .unwrap_or(465),
+  "smtpUsername": get_setting(conn, "smtp_username").unwrap_or_default(),
+  "smtpPasswordSet": password_set,
+  "smtpPasswordMasked": if password_set { "********"} else { ""},
+  "smtpFrom": get_setting(conn, "smtp_from").unwrap_or_default(),
+  "smtpSecurity": get_setting(conn, "smtp_security")
+  .map(|v| v.trim().to_ascii_lowercase())
+  .filter(|v|!v.is_empty())
+  .unwrap_or_else(|| "ssl".to_string()),
+  "smtpConfigured": configured,
+  "smtpConfigError": config_error,
+  "settingsEncryptionKeySet": settings_encryption_key(config).is_some(),
+  "emailDevEchoCode": config.email_dev_echo_code,
+  })
+}
+
+fn rfc2047_encode(text: &str) -> String {
+  if text.is_ascii() {
+    return text.to_string();
+  }
+  format!("=?UTF-8?B?{}?=", BASE64_STANDARD.encode(text.as_bytes()))
+}
+
+fn smtp_date_header() -> String {
+  // Civil-from-days conversion (Howard Hinnant's algorithm), UTC.
+  let secs = (now_ms() / 1000) as i64;
+  let days = secs.div_euclid(86_400);
+  let secs_of_day = secs.rem_euclid(86_400);
+  let (hour, minute, second) = (
+    secs_of_day / 3600,
+    (secs_of_day % 3600) / 60,
+    secs_of_day % 60,
+  );
+  let z = days + 719_468;
+  let era = z.div_euclid(146_097);
+  let doe = z.rem_euclid(146_097);
+  let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+  let y = yoe + era * 400;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let day = doy - (153 * mp + 2) / 5 + 1;
+  let month = if mp < 10 { mp + 3 } else { mp - 9 };
+  let year = if month <= 2 { y + 1 } else { y };
+  const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+  const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+  ];
+  let weekday = WEEKDAYS[days.rem_euclid(7) as usize];
+  format!(
+    "{weekday}, {day:02} {} {year} {hour:02}:{minute:02}:{second:02} +0000",
+    MONTHS[(month - 1) as usize]
+  )
+}
+
+enum SmtpStream {
+  Plain(tokio::net::TcpStream),
+  Tls(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
+}
+
+impl tokio::io::AsyncRead for SmtpStream {
+  fn poll_read(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &mut tokio::io::ReadBuf<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    match self.get_mut() {
+      SmtpStream::Plain(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+      SmtpStream::Tls(stream) => std::pin::Pin::new(stream.as_mut()).poll_read(cx, buf),
+    }
+  }
+}
+
+impl tokio::io::AsyncWrite for SmtpStream {
+  fn poll_write(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &[u8],
+  ) -> std::task::Poll<std::io::Result<usize>> {
+    match self.get_mut() {
+      SmtpStream::Plain(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+      SmtpStream::Tls(stream) => std::pin::Pin::new(stream.as_mut()).poll_write(cx, buf),
+    }
+  }
+
+  fn poll_flush(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    match self.get_mut() {
+      SmtpStream::Plain(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+      SmtpStream::Tls(stream) => std::pin::Pin::new(stream.as_mut()).poll_flush(cx),
+    }
+  }
+
+  fn poll_shutdown(
+    self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    match self.get_mut() {
+      SmtpStream::Plain(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+      SmtpStream::Tls(stream) => std::pin::Pin::new(stream.as_mut()).poll_shutdown(cx),
+    }
+  }
+}
+
+struct SmtpConn {
+  stream: SmtpStream,
+  buf: Vec<u8>,
+}
+
+impl SmtpConn {
+  async fn read_line(&mut self) -> Result<String, String> {
+    use tokio::io::AsyncReadExt as _;
+    loop {
+      if let Some(pos) = self.buf.windows(2).position(|w| w == b"\r\n") {
+        let line: Vec<u8> = self.buf.drain(..pos + 2).collect();
+        return Ok(String::from_utf8_lossy(&line[..line.len() - 2]).to_string());
+      }
+      if self.buf.len() > 8192 {
+        return Err("SMTP 服务器响应过长".to_string());
+      }
+      let mut chunk = [0u8; 1024];
+      let read = tokio::time::timeout(Duration::from_secs(15), self.stream.read(&mut chunk))
+        .await
+        .map_err(|_| "SMTP 服务器响应超时".to_string())?
+        .map_err(|e| format!("SMTP 连接读取失败：{e}"))?;
+      if read == 0 {
+        return Err("SMTP 服务器关闭了连接".to_string());
+      }
+      self.buf.extend_from_slice(&chunk[..read]);
+    }
+  }
+
+  /// Read a (possibly multiline) SMTP reply; returns (code, full text).
+  async fn read_reply(&mut self) -> Result<(u16, String), String> {
+    let mut text = String::new();
+    loop {
+      let line = self.read_line().await?;
+      if line.len() < 3 || !line.as_bytes()[..3].iter().all(|b| b.is_ascii_digit()) {
+        return Err(format!("SMTP 服务器响应无法解析：{}", line.trim()));
+      }
+      let code: u16 = line[..3].parse().unwrap_or(0);
+      let more = line.as_bytes().get(3) == Some(&b'-');
+      if !text.is_empty() {
+        text.push('\n');
+      }
+      text.push_str(line.trim());
+      if !more {
+        return Ok((code, text));
+      }
+    }
+  }
+
+  async fn command(&mut self, line: &str, expect: &[u16]) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt as _;
+    tokio::time::timeout(
+      Duration::from_secs(15),
+      self.stream.write_all(format!("{line}\r\n").as_bytes()),
+    )
+    .await
+    .map_err(|_| "SMTP 发送超时".to_string())?
+    .map_err(|e| format!("SMTP 发送失败：{e}"))?;
+    let (code, text) = self.read_reply().await?;
+    if expect.contains(&code) {
+      Ok(text)
+    } else {
+      // Server text is safe to surface (it never contains our credentials);
+      // cap it so a hostile/broken server cannot flood the client.
+      Err(format!(
+        "SMTP 服务器拒绝（{code}）：{}",
+        text.chars().take(300).collect::<String>()
+      ))
+    }
+  }
+}
+
+async fn smtp_tls_wrap(stream: tokio::net::TcpStream, host: &str) -> Result<SmtpStream, String> {
+  let mut roots = rustls::RootCertStore::empty();
+  roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+  let client_config = rustls::ClientConfig::builder()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+  let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+  let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+    .map_err(|_| format!("SMTP 服务器地址不是有效的主机名：{host}"))?;
+  let tls = tokio::time::timeout(
+    Duration::from_secs(15),
+    connector.connect(server_name, stream),
+  )
+  .await
+  .map_err(|_| "SMTP TLS 握手超时".to_string())?
+  .map_err(|e| format!("SMTP TLS 握手失败：{e}"))?;
+  Ok(SmtpStream::Tls(Box::new(tls)))
+}
+
+async fn send_email(
+  smtp: &SmtpSettings,
+  to: &str,
+  subject: &str,
+  body: &str,
+) -> Result<(), String> {
+  use tokio::io::AsyncWriteExt as _;
+  let tcp = tokio::time::timeout(
+    Duration::from_secs(15),
+    tokio::net::TcpStream::connect((smtp.host.as_str(), smtp.port)),
+  )
+  .await
+  .map_err(|_| format!("连接 SMTP 服务器 {}:{} 超时", smtp.host, smtp.port))?
+  .map_err(|e| format!("连接 SMTP 服务器 {}:{} 失败：{e}", smtp.host, smtp.port))?;
+  let stream: SmtpStream = if smtp.security == SmtpSecurity::Ssl {
+    smtp_tls_wrap(tcp, &smtp.host).await?
+  } else {
+    SmtpStream::Plain(tcp)
+  };
+  let mut conn = SmtpConn {
+    stream,
+    buf: Vec::new(),
+  };
+  let (code, text) = conn.read_reply().await?;
+  if code != 220 {
+    return Err(format!(
+      "SMTP 服务器问候异常（{code}）：{}",
+      text.chars().take(300).collect::<String>()
+    ));
+  }
+  conn.command("EHLO localhost", &[250]).await?;
+  if smtp.security == SmtpSecurity::StartTls {
+    conn.command("STARTTLS", &[220]).await?;
+    if !conn.buf.is_empty() {
+      return Err("SMTP STARTTLS 响应后有未预期数据，已中止".to_string());
+    }
+    // Recover the plain TCP stream for the TLS upgrade.
+    let SmtpStream::Plain(tcp) = conn.stream else {
+      return Err("SMTP STARTTLS 内部状态异常".to_string());
+    };
+    conn = SmtpConn {
+      stream: smtp_tls_wrap(tcp, &smtp.host).await?,
+      buf: Vec::new(),
+    };
+    conn.command("EHLO localhost", &[250]).await?;
+  }
+  if !smtp.username.is_empty() {
+    conn.command("AUTH LOGIN", &[334]).await?;
+    conn
+      .command(&BASE64_STANDARD.encode(smtp.username.as_bytes()), &[334])
+      .await?;
+    conn
+      .command(&BASE64_STANDARD.encode(smtp.password.as_bytes()), &[235])
+      .await
+      .map_err(|e| format!("SMTP 登录失败（请核对用户名与授权码）：{e}"))?;
+  }
+  conn
+    .command(&format!("MAIL FROM:<{}>", smtp.from), &[250])
+    .await?;
+  conn
+    .command(&format!("RCPT TO:<{to}>"), &[250, 251])
+    .await?;
+  conn.command("DATA", &[354]).await?;
+  let from_domain = smtp.from.rsplit('@').next().unwrap_or("localhost");
+  let body_b64 = BASE64_STANDARD.encode(body.as_bytes());
+  let mut body_wrapped = String::new();
+  let mut rest = body_b64.as_str();
+  while !rest.is_empty() {
+    let take = rest.len().min(76);
+    body_wrapped.push_str(&rest[..take]);
+    body_wrapped.push_str("\r\n");
+    rest = &rest[take..];
+  }
+  let message = format!(
+"From: {} <{}>\r\nTo: <{}>\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: <{}@{}>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}.\r\n",
+rfc2047_encode("智能组织引擎"),
+smtp.from,
+to,
+rfc2047_encode(subject),
+smtp_date_header(),
+Uuid::new_v4().simple(),
+from_domain,
+body_wrapped,
+);
+  tokio::time::timeout(
+    Duration::from_secs(15),
+    conn.stream.write_all(message.as_bytes()),
+  )
+  .await
+  .map_err(|_| "SMTP 发送超时".to_string())?
+  .map_err(|e| format!("SMTP 发送失败：{e}"))?;
+  let (code, text) = conn.read_reply().await?;
+  if code != 250 {
+    return Err(format!(
+      "SMTP 服务器未接受邮件（{code}）：{}",
+      text.chars().take(300).collect::<String>()
+    ));
+  }
+  let _ = conn.command("QUIT", &[221]).await;
+  Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminSmtpTestReq {
+  to: Option<String>,
+}
+
+async fn admin_smtp_test_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<AdminSmtpTestReq>,
+) -> Response {
+  if let Err(resp) = require_admin(&state, &headers) {
+    return resp;
+  }
+  let smtp = {
+    let conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    match load_smtp_settings(&conn, &state.config) {
+      Ok(Some(settings)) => settings,
+      Ok(None) => {
+        return json_error(
+          StatusCode::SERVICE_UNAVAILABLE,
+          "smtp_not_configured",
+          "SMTP 尚未配置：请先填写服务器地址、端口、用户名、密码（授权码）与发件人邮箱并保存",
+        );
+      }
+      Err(reason) => {
+        return json_error(
+          StatusCode::SERVICE_UNAVAILABLE,
+          "smtp_misconfigured",
+          format!("SMTP 配置有误：{reason}"),
+        );
+      }
+    }
+  };
+  let to = match req.to.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+    Some(raw) => match normalize_email(raw) {
+      Ok(v) => v,
+      Err(resp) => return resp,
+    },
+    None => smtp.from.clone(),
+  };
+  match send_email(
+&smtp,
+&to,
+"SMTP 测试邮件",
+"您好，\n\n这是一封来自智能组织引擎管理后台的 SMTP 测试邮件。收到它说明邮件发送配置可用，邮箱验证码可以正常发送。\n",
+)
+.await
+{
+Ok(()) => Json(json!({ "ok": true, "to": to})).into_response(),
+Err(reason) => json_error(
+StatusCode::BAD_GATEWAY,
+"smtp_send_failed",
+format!("测试邮件发送失败：{reason}"),
+),
+}
+}
 
 #[cfg(test)]
 mod commerce_unit_tests {

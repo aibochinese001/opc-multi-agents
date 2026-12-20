@@ -7,6 +7,7 @@ description = "Self-hosted zero-knowledge sync server for Diehao (Multi-Agent Ac
 
 [dependencies]
 axum = { version = "0.7", features = ["ws"] }
+aes-gcm = "0.10"
 base64 = "0.22"
 futures-util = "0.3"
 hmac = "0.12"
@@ -19,6 +20,11 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.5", features = ["cors", "limit"] }
 uuid = { version = "1", features = ["v4"] }
+# SMTP sending (hand-rolled): already in Cargo.lock via reqwest dev-dep,
+# so these add no new crates to the lockfile dependency set.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+webpki-roots = "1"
 
 [dev-dependencies]
 tokio-tungstenite = "0.26"
