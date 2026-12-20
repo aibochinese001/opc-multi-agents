@@ -2813,6 +2813,67 @@ function accountNeedsEmailBind(
   return Boolean(acct?.loggedIn && !personallyBoundEmail(acct));
 }
 
+// account_refresh_profile only refreshes cloudAccount on the backend
+// (email / bindings / password state / plan / avatar); every other
+// domain in its returned snapshot is a copy of backend state at
+// snapshot-creation time. Wholesale-replacing the global snapshot with
+// it races manager-state-changed events delivered while the invoke is
+// in flight: a just-sent message can vanish or a done reply can revert
+// to streaming, after which stream chunks find no (or a reverted)
+// message and the UI can sit in "thinking" forever with sending blocked
+// by the stop button. Merge only the refreshed cloudAccount into the
+// CURRENT snapshot instead, so message state that arrived during the
+// invoke is never touched.
+//
+// A plain "discard if snapshotEventSeq moved" guard (the pattern used
+// for resolve_group_approval) is not safe here: the backend emits its
+// own snapshot for this refresh before the invoke resolves, so the seq
+// almost always moves, and on desktop that emit is coalesced/delta-only
+// -- discarding on seq alone would put email-binding refresh at the
+// mercy of emit delivery. Instead, discard only when the account state
+// itself has moved on:
+// - Identity: the signed-in account changed (logout / account switch)
+//   while the invoke was in flight, so the result belongs to the old
+//   account.
+// - Newer account state: snapshot events arrived during the invoke
+//   (seq moved) or a command return replaced the snapshot, and the
+//   current cloudAccount already differs from both the pre-invoke one
+//   and this result -- that state is newer than this refresh, keep it.
+//   Message-only events leave cloudAccount equal to the pre-invoke one
+//   and the backend's own emit leaves it equal to this result; in both
+//   cases the merge applies, which is what keeps email-binding refresh
+//   working on foreground return / user-center open.
+// Returns true when the refreshed cloudAccount was merged.
+function mergeRefreshedCloudAccount(
+  fresh: ManagerSnapshot | null | undefined,
+  before: ManagerSnapshot["cloudAccount"] | undefined,
+  seqBefore: number
+): boolean {
+  if (!snapshot || !fresh?.cloudAccount) return false;
+  const current = snapshot.cloudAccount;
+  const sameAccount = (
+    a: ManagerSnapshot["cloudAccount"] | undefined,
+    b: ManagerSnapshot["cloudAccount"] | undefined
+  ): boolean => {
+    if (!a?.loggedIn || !b?.loggedIn) return false;
+    if ((a.serverUrl || "") !== (b.serverUrl || "")) return false;
+    if (a.userId && b.userId) return a.userId === b.userId;
+    return (a.username || "") === (b.username || "");
+  };
+  if (before?.loggedIn && !sameAccount(before, current)) return false;
+  const currentJson = JSON.stringify(current ?? null);
+  const beforeJson = JSON.stringify(before ?? null);
+  if (
+    (snapshotEventSeq !== seqBefore || currentJson !== beforeJson) &&
+    currentJson !== beforeJson &&
+    currentJson !== JSON.stringify(fresh.cloudAccount)
+  ) {
+    return false;
+  }
+  snapshot = { ...snapshot, cloudAccount: fresh.cloudAccount };
+  return true;
+}
+
 // Silent whole-profile refresh (email / bindings / password state /
 // plan), throttled and failure-tolerant: binding an email or setting a
 // password in the web user center must show up when the user returns to
@@ -2826,10 +2887,13 @@ async function refreshCloudProfileThrottled(force = false): Promise<void> {
   cloudProfileRefreshInFlight = true;
   cloudProfileRefreshLastMs = now;
   const before = snapshot?.cloudAccount;
+  const seqBefore = snapshotEventSeq;
   try {
     const fresh = await invoke<ManagerSnapshot>("account_refresh_profile");
-    if (fresh?.cloudAccount?.loggedIn) {
-      snapshot = fresh;
+    if (
+      fresh?.cloudAccount?.loggedIn &&
+      mergeRefreshedCloudAccount(fresh, before, seqBefore)
+    ) {
       const after = fresh.cloudAccount;
       const changed =
         !before ||
@@ -15551,11 +15615,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       // refresh instead of being offered a second payment.
       let confirmed = false;
       try {
-        snapshot = await invoke<ManagerSnapshot>("account_refresh_profile");
+        const before = snapshot?.cloudAccount;
+        const seqBefore = snapshotEventSeq;
+        const fresh = await invoke<ManagerSnapshot>("account_refresh_profile");
+        mergeRefreshedCloudAccount(fresh, before, seqBefore);
         syncViewModeFromSnapshot(snapshot);
-        confirmed =
-          Boolean(snapshot.cloudAccount?.exempt) ||
-          commercePlanOf(snapshot) === "buyout";
+        confirmed = Boolean(
+          snapshot &&
+            (snapshot.cloudAccount?.exempt ||
+              commercePlanOf(snapshot) === "buyout")
+        );
       } catch {
       }
       if (modal !== cur) return;
@@ -18756,11 +18825,13 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         // Refresh button / post-action refresh covers the whole profile
         // (email, bindings, password state), not only the device list.
         try {
+          const before = snapshot?.cloudAccount;
+          const seqBefore = snapshotEventSeq;
           const freshProfile = await invoke<ManagerSnapshot>(
             "account_refresh_profile"
           );
           if (freshProfile?.cloudAccount?.loggedIn) {
-            snapshot = freshProfile;
+            mergeRefreshedCloudAccount(freshProfile, before, seqBefore);
           }
         } catch {
           // Profile refresh is best-effort; devices still refresh below.
@@ -20107,7 +20178,12 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           token: code,
         });
         proPluginAvailable = true;
-        snapshot = await invoke<ManagerSnapshot>("account_refresh_profile");
+        const before = snapshot?.cloudAccount;
+        const seqBefore = snapshotEventSeq;
+        const freshProfile = await invoke<ManagerSnapshot>(
+          "account_refresh_profile"
+        );
+        mergeRefreshedCloudAccount(freshProfile, before, seqBefore);
         if (modal === cur) {
           cur.proCode = "";
           cur.hint = t("服务权益授权激活成功");
@@ -24899,7 +24975,20 @@ async function bootstrap(): Promise<void> {
     );
     const message = (group ?? chat)?.messages.find((entry) => entry.id === id)
       ?? chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
-    if (!message || message.status !== "streaming") return;
+    if (!message) return;
+    // A stale snapshot can leave this message in a non-streaming state
+    // (queued/sending, or done with the reply body missing) while the
+    // backend is still emitting full-text chunks for it; dropping the
+    // chunk would lose the reply. Store it whenever it carries more
+    // text than we have. A shorter/equal chunk for a non-streaming
+    // message is a late chunk behind a terminal snapshot, so keep the
+    // existing (final) content instead of truncating it.
+    if (
+      message.status !== "streaming" &&
+      content.length <= message.content.length
+    ) {
+      return;
+    }
     message.content = content;
     const desktopGate = isDesktopPerfGate();
     if (desktopGate && document.hidden) {
@@ -25593,7 +25682,10 @@ async function bootstrap(): Promise<void> {
     await syncProLicenseStatus(Boolean(snapshot?.cloudAccount?.loggedIn));
     if (snapshot?.cloudAccount?.loggedIn) {
       try {
-        snapshot = await invoke<ManagerSnapshot>("account_refresh_profile");
+        const before = snapshot?.cloudAccount;
+        const seqBefore = snapshotEventSeq;
+        const fresh = await invoke<ManagerSnapshot>("account_refresh_profile");
+        mergeRefreshedCloudAccount(fresh, before, seqBefore);
         await syncProLicenseStatus(true);
       } catch {
       }
