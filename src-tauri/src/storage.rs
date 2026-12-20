@@ -1842,6 +1842,9 @@ pub struct CloudAccountSession {
   /// when none bound or the server does not report bindings yet.
   #[serde(default)]
   pub bindings: Vec<OAuthBinding>,
+  /// Server-reported verified-email-bound state. None = not reported.
+  #[serde(default)]
+  pub email_bound: Option<bool>,
   /// Whether the account has a password credential (OAuth-only accounts
   /// may not). None = server has not reported it.
   #[serde(default)]
@@ -1877,6 +1880,8 @@ pub struct CloudAccountSnapshot {
   pub nickname: String,
   #[serde(default)]
   pub bindings: Vec<OAuthBinding>,
+  #[serde(default)]
+  pub email_bound: Option<bool>,
   #[serde(default)]
   pub has_password: Option<bool>,
 }
@@ -1933,6 +1938,7 @@ impl CloudAccountSession {
       } else {
         Vec::new()
       },
+      email_bound: if logged_in { self.email_bound } else { None },
       has_password: if logged_in { self.has_password } else { None },
     }
   }

@@ -552,6 +552,10 @@ pub struct SelfHostedAuthResult {
   /// servers), Some("") when the account has no email bound yet.
   #[serde(default, deserialize_with = "de_opt_string_present")]
   pub email: Option<String>,
+  /// Server truth: a verified email is bound. The client must trust
+  /// this over heuristics (bound email may equal a provider email).
+  #[serde(default, deserialize_with = "de_opt_bool_present", skip_serializing)]
+  pub email_bound: Option<bool>,
   #[serde(default, deserialize_with = "de_opt_string_present")]
   pub nickname: Option<String>,
   /// Third-party bindings reported by the server profile; None when the
@@ -623,6 +627,10 @@ pub struct SelfHostedDevicesResponse {
   pub avatar_url: Option<String>,
   #[serde(default, deserialize_with = "de_opt_string_present")]
   pub email: Option<String>,
+  /// Server truth: a verified email is bound. The client must trust
+  /// this over heuristics (bound email may equal a provider email).
+  #[serde(default, deserialize_with = "de_opt_bool_present", skip_serializing)]
+  pub email_bound: Option<bool>,
   #[serde(default, deserialize_with = "de_opt_string_present")]
   pub nickname: Option<String>,
   #[serde(default, deserialize_with = "de_bindings_present", skip_serializing)]
@@ -692,6 +700,10 @@ pub struct SelfHostedProfileResponse {
   pub avatar_url: Option<String>,
   #[serde(default, deserialize_with = "de_opt_string_present")]
   pub email: Option<String>,
+  /// Server truth: a verified email is bound. The client must trust
+  /// this over heuristics (bound email may equal a provider email).
+  #[serde(default, deserialize_with = "de_opt_bool_present", skip_serializing)]
+  pub email_bound: Option<bool>,
   #[serde(default, deserialize_with = "de_opt_string_present")]
   pub nickname: Option<String>,
   #[serde(default, deserialize_with = "de_bindings_present", skip_serializing)]
@@ -1202,6 +1214,7 @@ fn extract_restricted_auth(
       if a.is_empty() { None } else { Some(a) }
     },
     email: Some(pick_str(&["email"])),
+    email_bound: scopes.iter().find_map(|s| s.get("emailBound").and_then(|v| v.as_bool())),
     nickname: Some(pick_str(&["nickname"])),
     bindings: scopes
       .iter()

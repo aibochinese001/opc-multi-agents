@@ -2824,7 +2824,7 @@ function providerSourcedEmail(
   acct: ManagerSnapshot["cloudAccount"] | undefined | null
 ): string {
   const email = acct?.email?.trim() || "";
-  if (!email) return "";
+  if (!email || acct?.emailBound === true) return "";
   const lower = email.toLowerCase();
   const fromProvider = (acct?.bindings ?? []).some(
     (b) => (b.label?.trim().toLowerCase() || "") === lower
@@ -2836,6 +2836,10 @@ function personallyBoundEmail(
   acct: ManagerSnapshot["cloudAccount"] | undefined | null
 ): string {
   const email = acct?.email?.trim() || "";
+  // Server truth wins: a verified bound email may equal the provider
+  // email (e.g. bind the same Gmail used for Google sign-in).
+  if (acct?.emailBound === true) return email;
+  if (acct?.emailBound === false) return "";
   return email && !providerSourcedEmail(acct) ? email : "";
 }
 
@@ -2866,6 +2870,7 @@ async function refreshCloudProfileThrottled(force = false): Promise<void> {
       const changed =
         !before ||
         before.email !== after.email ||
+        before.emailBound !== after.emailBound ||
         before.hasPassword !== after.hasPassword ||
         before.nickname !== after.nickname ||
         before.plan !== after.plan ||
@@ -10614,6 +10619,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 </span>
               </label>
             </div>
+            ${aModal.bindCodeBusy ? `<div class="update-hint-box">${tHtml("正在发送验证码…")}</div>` : ""}
+            ${aModal.hint ? `<div class="update-hint-box">${escapeHtml(tBackend(aModal.hint))}</div>` : ""}
+            ${aModal.error ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.error))}</div>` : ""}
             <div class="sync-ops-row">
               <button id="account-bind-submit-btn" class="btn primary" type="button" ${anyBusy ? "disabled" : ""}>${aModal.bindBusy ? tHtml("绑定中...") : tHtml("绑定邮箱")}</button>
             </div>`
@@ -10709,6 +10717,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 <input id="account-pwd-confirm-input" class="modal-input" type="password" maxlength="256" autocomplete="new-password" placeholder="${tHtml("再次输入新密码")}" value="${escapeHtml(aModal.pwdConfirm ?? "")}" ${anyBusy ? "disabled" : ""} />
               </label>
             </div>
+            ${aModal.pwdCodeBusy ? `<div class="update-hint-box">${tHtml("正在发送验证码…")}</div>` : ""}
+            ${aModal.hint ? `<div class="update-hint-box">${escapeHtml(tBackend(aModal.hint))}</div>` : ""}
+            ${aModal.error ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.error))}</div>` : ""}
             <div class="sync-ops-row">
               <button id="account-pwd-submit-btn" class="btn primary" type="button" ${anyBusy ? "disabled" : ""}>${aModal.pwdBusy ? tHtml("保存中...") : tHtml(hasPassword ? "确认修改密码" : "确认设置密码")}</button>
             </div>`
@@ -19021,7 +19032,15 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           ensureEmailCodeCountdownTimer();
         }
       } catch (err) {
-        if (modal === cur) cur.error = commerceErrorText(err);
+        if (modal === cur) {
+          if (isBind && /email_already_bound|已绑定/.test(String(err ?? ""))) {
+            cur.error = undefined;
+            cur.hint = t("该邮箱已绑定，正在刷新账号状态…");
+            void refreshCloudProfileThrottled(true);
+          } else {
+            cur.error = commerceErrorText(err);
+          }
+        }
       } finally {
         if (modal === cur) {
           if (isBind) cur.bindCodeBusy = false;
@@ -19232,7 +19251,15 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           cur.hint = t("邮箱绑定成功");
         }
       } catch (err) {
-        if (modal === cur) cur.error = commerceErrorText(err);
+        if (modal === cur) {
+          if (/email_already_bound|已绑定/.test(String(err ?? ""))) {
+            cur.error = undefined;
+            cur.hint = t("该邮箱已绑定，正在刷新账号状态…");
+            void refreshCloudProfileThrottled(true);
+          } else {
+            cur.error = commerceErrorText(err);
+          }
+        }
       } finally {
         if (modal === cur) {
           cur.bindBusy = false;

@@ -4339,9 +4339,10 @@ impl SessionManager {
             prev.nickname.clone(),
             prev.bindings.clone(),
             prev.has_password,
+            prev.email_bound,
           )
         } else {
-          (String::new(), String::new(), Vec::new(), None)
+          (String::new(), String::new(), Vec::new(), None, None)
         }
       };
       locked.store.cloud_account = crate::storage::CloudAccountSession {
@@ -4368,6 +4369,7 @@ impl SessionManager {
         email: auth.email.clone().unwrap_or(prev_known.0),
         nickname: auth.nickname.clone().unwrap_or(prev_known.1),
         bindings: auth.bindings.clone().unwrap_or(prev_known.2),
+        email_bound: auth.email_bound.or(prev_known.4),
         has_password: auth.has_password.or(prev_known.3),
       };
       let _ = locked.persist_metadata();
@@ -4433,9 +4435,10 @@ impl SessionManager {
             prev.nickname.clone(),
             prev.bindings.clone(),
             prev.has_password,
+            prev.email_bound,
           )
         } else {
-          (String::new(), String::new(), Vec::new(), None)
+          (String::new(), String::new(), Vec::new(), None, None)
         }
       };
       locked.store.cloud_account = crate::storage::CloudAccountSession {
@@ -4462,6 +4465,7 @@ impl SessionManager {
         email: auth.email.clone().unwrap_or(prev_known.0),
         nickname: auth.nickname.clone().unwrap_or(prev_known.1),
         bindings: auth.bindings.clone().unwrap_or(prev_known.2),
+        email_bound: auth.email_bound.or(prev_known.4),
         has_password: auth.has_password.or(prev_known.3),
       };
       locked.store.settings.webdav = next.clone();
@@ -4736,6 +4740,9 @@ impl SessionManager {
       if profile.has_password.is_some() {
         locked.store.cloud_account.has_password = profile.has_password;
       }
+      if profile.email_bound.is_some() {
+        locked.store.cloud_account.email_bound = profile.email_bound;
+      }
       if !profile.username.trim().is_empty() {
         locked.store.cloud_account.username = profile.username.clone();
       }
@@ -4770,6 +4777,9 @@ impl SessionManager {
     }
     if profile.has_password.is_some() {
       locked.store.cloud_account.has_password = profile.has_password;
+    }
+    if profile.email_bound.is_some() {
+      locked.store.cloud_account.email_bound = profile.email_bound;
     }
     let _ = locked.persist_metadata();
     true
@@ -5027,9 +5037,10 @@ impl SessionManager {
               prev.nickname.clone(),
               prev.bindings.clone(),
               prev.has_password,
+              prev.email_bound,
             )
           } else {
-            (String::new(), String::new(), Vec::new(), None)
+            (String::new(), String::new(), Vec::new(), None, None)
           }
         };
         locked.store.cloud_account = crate::storage::CloudAccountSession {
@@ -5056,7 +5067,8 @@ impl SessionManager {
           email: auth.email.clone().unwrap_or(prev_known.0),
           nickname: auth.nickname.clone().unwrap_or(prev_known.1),
           bindings: auth.bindings.clone().unwrap_or(prev_known.2),
-          has_password: auth.has_password.or(prev_known.3),
+          email_bound: auth.email_bound.or(prev_known.4),
+        has_password: auth.has_password.or(prev_known.3),
         };
         locked.persist_metadata()?;
         Self::snapshot_from_locked(&locked)
@@ -5082,9 +5094,10 @@ impl SessionManager {
             prev.nickname.clone(),
             prev.bindings.clone(),
             prev.has_password,
+            prev.email_bound,
           )
         } else {
-          (String::new(), String::new(), Vec::new(), None)
+          (String::new(), String::new(), Vec::new(), None, None)
         }
       };
       locked.store.cloud_account = crate::storage::CloudAccountSession {
@@ -5111,6 +5124,7 @@ impl SessionManager {
         email: auth.email.clone().unwrap_or(prev_known.0),
         nickname: auth.nickname.clone().unwrap_or(prev_known.1),
         bindings: auth.bindings.clone().unwrap_or(prev_known.2),
+        email_bound: auth.email_bound.or(prev_known.4),
         has_password: auth.has_password.or(prev_known.3),
       };
 
@@ -5301,6 +5315,9 @@ impl SessionManager {
       if resp.has_password.is_some() {
         locked.store.cloud_account.has_password = resp.has_password;
       }
+      if resp.email_bound.is_some() {
+        locked.store.cloud_account.email_bound = resp.email_bound;
+      }
       let _ = locked.persist_metadata();
       Self::snapshot_from_locked(&locked)
     };
@@ -5380,6 +5397,9 @@ impl SessionManager {
             }
             if profile.has_password.is_some() {
               locked.store.cloud_account.has_password = profile.has_password;
+            }
+            if profile.email_bound.is_some() {
+              locked.store.cloud_account.email_bound = profile.email_bound;
             }
             let _ = locked.persist_metadata();
             Self::snapshot_from_locked(&locked)

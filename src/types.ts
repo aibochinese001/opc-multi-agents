@@ -770,6 +770,7 @@ export interface CloudAccountSnapshot {
   email?: string;
   nickname?: string;
   bindings?: OAuthBindingInfo[];
+  emailBound?: boolean | null;
   hasPassword?: boolean | null;
 }
 
