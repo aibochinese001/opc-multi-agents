@@ -17404,3 +17404,161 @@ body.wx-split-dragging {
   max-height: min(190px, 34dvh);
   font-size: 12px;
 }
+
+/* ===== Popup size final audit: hard 88vw x 78vh ceiling =====
+   Final guarantee for every secondary popup surface. Mobile cards are
+   already 86vw x 76dvh (media preview 88vw wide); this ceiling also
+   closes desktop cards (previously 86vh) and floating menus/popovers
+   that bypass .inline-modal. The deliberate fullscreen direct-chat
+   stage (.direct-fullscreen-overlay) is a page, not a popup, and stays
+   excluded. Content scrolls inside each capped surface. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card {
+  max-width: 88vw;
+  max-height: 76vh;
+  max-height: 76dvh;
+}
+.wx-desktop > .inline-modal .modal-card {
+  max-width: 88vw;
+  max-height: 78vh;
+  max-height: 78dvh;
+}
+.wx-mobile .wx-target-popover {
+  max-width: 88vw;
+  max-height: min(320px, 60dvh);
+  margin-inline: auto;
+  overflow-y: auto;
+}
+.wx-mobile .mobile-quick-menu,
+.wx-mobile .direct-topics-popover,
+.wx-mobile .group-mention-menu,
+.wx-plus-menu,
+.wx-quota-popover,
+.rail-settings-panel {
+  max-width: 88vw;
+  max-height: 78vh;
+  max-height: 78dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.rail-settings-panel {
+  max-width: min(88vw, calc(100vw - 108px));
+}
+.wx-mobile > .wx-top-toast,
+.wx-desktop > .download-toast {
+  max-width: 88vw;
+}
+
+/* ===== Logo size final normalization (swarm B audit) =====
+   Normal sizes only: oauth/bind 16, brand 26-28, me-page 44. */
+.wx-mobile .me-profile-logo { width: 44px; height: 44px; }
+.stage-logo-orbit { width: 56px; height: 56px; }
+.stage-logo-tile { width: 42px; height: 42px; border-radius: 12px; }
+.stage-logo-tile img { width: 27px; height: 27px; }
+.stage-logo-tile img.full-bleed { width: 42px; height: 42px; }
+.account-oauth-btn { min-height: 46px; padding: 7px 6px; }
+.account-oauth-bind-logo svg, .account-oauth-bind-logo img { width: 16px; height: 16px; }
+.cue-direct-logo { width: 28px; height: 28px; }
+.cue-stage-avatar-img { width: 48px; height: 48px; }
+.account-avatar-preview { width: 46px; height: 46px; }
+
+/* ===== Settings tabs layout audit (appearance/notifications/language) =====
+   Swarm audit: theme/language rows squeezed in the narrow secondary
+   popup, account-row labels folded into vertical strips, switch rows
+   and seg controls missed the popup type step-down. CSS only. */
+/* Account rows: label column takes remaining width, hint on its own
+   line instead of competing with the button for horizontal space. */
+.settings-modal-card .settings-account-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  margin-bottom: 0;
+}
+.settings-modal-card .settings-account-label {
+  display: block;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.settings-modal-card .settings-account-label .modal-hint {
+  display: block;
+  margin-top: 2px;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+/* Seg controls (theme/language): equal widths, clear selected state,
+   visible keyboard focus. */
+.appearance-seg-btn { font-weight: 500; white-space: nowrap; }
+.appearance-seg-btn.active { font-weight: 650; }
+.appearance-seg-btn:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+.rail-settings-panel .appearance-seg { display: flex; width: 100%; }
+.rail-settings-panel .appearance-seg-btn { flex: 1 1 0; min-height: 30px; }
+/* PC two-col: content groups capped so controls stay near labels. */
+.settings-modal-card.is-two-col .appearance-section,
+.settings-modal-card.is-two-col .setting-field { max-width: 440px; }
+.settings-modal-card.is-two-col .appearance-seg-btn { min-width: 64px; }
+.settings-modal-card.is-two-col .settings-tab-body { padding: 2px 2px 4px 0; }
+/* Mobile: stack title over a full-width equal seg; step type down. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .appearance-section {
+  padding: 9px 10px;
+  border-radius: 10px;
+  gap: 6px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .appearance-row-head {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .appearance-title { font-size: 12px; }
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .appearance-sub { font-size: 10.5px; line-height: 1.4; }
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .appearance-seg { display: flex; }
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .appearance-seg-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 32px;
+  padding: 6px 4px;
+  font-size: 11px;
+}
+/* Mobile settings tabs: three equal columns, no hidden h-scroll. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .settings-tabs { overflow-x: hidden; }
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .settings-tab-btn {
+  flex: 1 1 0;
+  min-width: 0;
+}
+/* Mobile tab body aligns with account rows; no gutter offset. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .settings-tab-body {
+  padding: 2px 0 4px;
+  margin-right: 0;
+  scrollbar-gutter: auto;
+  overscroll-behavior: contain;
+  gap: 8px;
+}
+/* Notifications switch rows join the popup type scale. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .setting-row {
+  padding: 7px 9px;
+  min-height: 38px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .setting-label { font-size: 12px; }
+.settings-modal-card .setting-field { gap: 6px; }
+.settings-modal-card .setting-field .modal-hint { margin-top: 0; }
+.settings-modal-card .setting-row:has(input:disabled) { opacity: 0.55; cursor: default; }
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .settings-modal-card .mini-btn {
+  min-height: 30px;
+  padding: 6px 12px;
+}
+/* Mobile settings footer: divider + equal full-width actions. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .settings-modal-card > .modal-footer {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  gap: 8px;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .settings-modal-card > .modal-footer .btn {
+  flex: 1 1 0;
+  height: 34px;
+}
