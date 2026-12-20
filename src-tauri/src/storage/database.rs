@@ -317,6 +317,8 @@ impl Writer<'_> {
     self.put_eq("state", "", "cloud_account", 2, &store.cloud_account, prev.map(|p| &p.cloud_account))?;
     self.put_eq("state", "", "deleted_groups", 3, &store.deleted_group_chats,
       prev.map(|p| &p.deleted_group_chats))?;
+    self.put_eq("state", "", "deleted_accounts", 4, &store.deleted_accounts,
+      prev.map(|p| &p.deleted_accounts))?;
     self.collection_eq("accounts", "", &store.accounts,
       prev.map(|p| p.accounts.as_slice()).unwrap_or(&[]),
       |account| account_id(&account.provider_id, &account.uuid))?;
@@ -473,9 +475,14 @@ impl Reader<'_> {
     reader.index.starts = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
       .collect::<rusqlite::Result<_>>()?;
     let mut state: Vec<Value> = reader.collection("state", "")?;
-    if state.len() < 2 || state.len() > 4 {
+    if state.len() < 2 || state.len() > 5 {
       return Err("数据库缺少应用配置".into());
     }
+    let deleted_accounts: Vec<DeletedAccountTombstone> = if state.len() == 5 {
+      serde_json::from_value(state.remove(4))?
+    } else {
+      Vec::new()
+    };
     let deleted_group_chats: Vec<GroupChatTombstone> = if state.len() == 4 {
       serde_json::from_value(state.remove(3))?
     } else {
@@ -495,6 +502,7 @@ impl Reader<'_> {
       accounts: reader.collection("accounts", "")?,
       group_chats: reader.collection("groups", "")?,
       deleted_group_chats,
+      deleted_accounts,
       cue_direct_chats: reader.collection("conversations", "")?,
       external_agents: reader.collection("external_agents", "")?,
       proxy_pools: reader.collection("proxy_pools", "")?,
@@ -735,6 +743,9 @@ impl Database {
     }
     if saved.deleted_group_chats != store.deleted_group_chats {
       saved.deleted_group_chats = store.deleted_group_chats.clone();
+    }
+    if saved.deleted_accounts != store.deleted_accounts {
+      saved.deleted_accounts = store.deleted_accounts.clone();
     }
     if saved.proxy_pools != store.proxy_pools {
       saved.proxy_pools = store.proxy_pools.clone();

@@ -1676,6 +1676,19 @@ pub struct GroupChatTombstone {
   pub deleted_at_ms: u64,
 }
 
+/// Deletion tombstone for an account, propagated through sync bundles so
+/// an account deleted on one device is not resurrected by another
+/// device's older copy. An account recreated after `deleted_at_ms`
+/// (same provider + uuid, newer `created_at_ms`) wins over the tombstone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedAccountTombstone {
+  pub provider_id: ProviderId,
+  pub uuid: String,
+  #[serde(default)]
+  pub deleted_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteRecord {
@@ -1955,6 +1968,8 @@ pub struct AccountsStoreFile {
   pub group_chats: Vec<GroupChatRecord>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub deleted_group_chats: Vec<GroupChatTombstone>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub deleted_accounts: Vec<DeletedAccountTombstone>,
   #[serde(default)]
   pub external_agents: Vec<ExternalAgentRecord>,
   #[serde(default)]
@@ -1982,6 +1997,7 @@ impl Default for AccountsStoreFile {
       pending_cleanup: Vec::new(),
       group_chats: Vec::new(),
       deleted_group_chats: Vec::new(),
+      deleted_accounts: Vec::new(),
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
@@ -3754,6 +3770,12 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
     .and_then(|v| serde_json::from_value::<Vec<GroupChatTombstone>>(v.clone()).ok())
     .unwrap_or_default();
 
+  let deleted_accounts = root
+    .get("deletedAccounts")
+    .or_else(|| root.get("deleted_accounts"))
+    .and_then(|v| serde_json::from_value::<Vec<DeletedAccountTombstone>>(v.clone()).ok())
+    .unwrap_or_default();
+
   Ok((
     AccountsStoreFile {
       version: STORE_VERSION,
@@ -3762,6 +3784,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       pending_cleanup,
       group_chats,
       deleted_group_chats,
+      deleted_accounts,
       external_agents,
       cue_direct_chats,
       proxy_pools,
