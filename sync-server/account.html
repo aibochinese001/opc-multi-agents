@@ -1,5 +1,5 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>用户中心 · 智能组织引擎</title><link rel="icon" href="/favicon.svg">
+<title>用户中心</title><link rel="icon" href="/favicon.svg">
 <style>body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b1020;color:#e8ecf8;margin:0;padding:24px}main{max-width:760px;margin:0 auto}h1{font-size:24px}.card{background:#151b33;border:1px solid #26305a;border-radius:14px;padding:18px;margin:14px 0}h2{font-size:16px;margin:0 0 12px}.row{display:flex;justify-content:space-between;gap:12px;padding:6px 0;color:#c6cee8}.row b{color:#fff;font-weight:600}input{background:#0b1020;border:1px solid #33407a;color:#fff;border-radius:8px;padding:9px 11px;margin:4px 4px 4px 0}button{background:#3b6cff;color:#fff;border:0;border-radius:8px;padding:9px 16px;cursor:pointer;margin:4px 4px 4px 0}button.ghost{background:#26305a}button.danger{background:#c0392b}button.sel{outline:2px solid #7ea2ff}.msg{color:#8fd18f;min-height:20px}.err{color:#ff8f8f}.muted{color:#8b96bd;font-size:13px;line-height:1.6}.head{display:flex;justify-content:space-between;align-items:center}.price{font-size:22px;color:#fff;font-weight:700}.prov{display:flex;align-items:center;gap:12px;padding:8px 0;color:#c6cee8}.prov .logo{width:30px;height:30px;flex:none;display:inline-flex}.prov .logo svg{width:30px;height:30px}.prov .grow{flex:1;min-width:0}.prov .dim{opacity:.35;filter:grayscale(1)}button .logo{width:22px;height:22px;display:inline-flex;vertical-align:-6px;margin-right:8px}button .logo svg{width:22px;height:22px}.strike{text-decoration:line-through;color:#8b96bd;font-size:14px;margin-left:8px}</style></head>
 <body><main><div class="head"><h1>用户中心</h1><button id="logoutBtn" class="ghost" style="display:none" onclick="logout()">退出登录</button></div><div id="msg" class="msg"></div>
 <div class="card" id="infoCard" style="display:none"><h2>账号信息</h2><div id="info">加载中…</div></div>
@@ -12,7 +12,7 @@
 <div class="card" id="delCard" style="display:none"><h2>注销账号</h2><p class="muted">注销后账号与同步密文彻底删除，不可恢复。订单匿名保留金额与时间。</p><div id="delBox">加载中…</div></div>
 <p class="muted" style="text-align:center;margin:20px 0 4px">遇到问题？<a id="supportLink" href="https://chat.opcgrow.org/" target="_blank" rel="noopener" style="color:#7ea2ff">联系客服</a></p>
 </main><script>
-document.getElementById("supportLink").href="https://chat.opcgrow.org/?from="+encodeURIComponent(location.origin+location.pathname)+"&title="+encodeURIComponent("智能组织引擎用户中心");
+document.getElementById("supportLink").href="https://chat.opcgrow.org/?from="+encodeURIComponent(location.origin+location.pathname)+"&title="+encodeURIComponent("用户中心");
 let token=sessionStorage.getItem('acct_token')||'';
 let profile=null,payMethod='',payCfg=null,pollTimer=null;
 const $=id=>document.getElementById(id);

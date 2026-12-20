@@ -542,7 +542,7 @@ fn callback_page(ok: bool, title: &str, detail: &str) -> Response {
     "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
      <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
      <link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\
-     <title>{} · 智能组织引擎</title></head>\
+     <title>{}</title></head>\
      <body style=\"margin:0;font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;background:#0b0e14;color:#e6e9f0;display:flex;min-height:100vh;align-items:center;justify-content:center\">\
      <div style=\"text-align:center;padding:32px 24px;max-width:420px\">\
      <div style=\"font-size:44px;color:{color}\">{}</div>\
@@ -1139,13 +1139,13 @@ pub async fn callback_handler(
         callback_page(
           true,
           "绑定成功",
-          "已绑定到当前账号，请返回智能组织引擎客户端查看。",
+          "已绑定到当前账号，请返回客户端查看。",
         )
       } else {
         callback_page(
           true,
           "授权成功",
-          "已完成授权登录，请返回智能组织引擎客户端，正在自动登录…",
+          "已完成授权登录，请返回客户端，正在自动登录…",
         )
       }
     }

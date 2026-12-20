@@ -4722,8 +4722,8 @@ async fn pay_return_handler(
      <title>支付完成</title></head>\
      <body style=\"font-family:system-ui;background:#0b0e14;color:#e6e9f0;display:grid;place-items:center;min-height:100vh;margin:0\">\
      <div style=\"text-align:center;padding:24px\"><h1 style=\"font-size:20px\">支付流程已完成</h1>\
-     <p style=\"color:#9aa3b2\">请返回智能组织引擎查看服务状态，如未生效请稍等片刻后刷新。</p>\
-     <p style=\"color:#9aa3b2\">Payment complete. Return to Smart Organization Engine to check your lifetime status; if it has not taken effect yet, wait a moment and refresh.</p></div>\
+     <p style=\"color:#9aa3b2\">请返回客户端查看服务状态，如未生效请稍等片刻后刷新。</p>\
+     <p style=\"color:#9aa3b2\">Payment complete. Return to the app to check your service status; if it has not taken effect yet, wait a moment and refresh.</p></div>\
      </body></html>",
   )
     .into_response()
@@ -6597,7 +6597,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="apple-touch-icon" href="/favicon.svg">
-<title>智能组织引擎 · 管理后台</title>
+<title>管理后台</title>
 <style>
   :root{color-scheme:dark}
   *{box-sizing:border-box}
@@ -6656,7 +6656,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
 </style>
 </head>
 <body>
-<header><h1 id="adminTitle">智能组织引擎 · 管理后台</h1><span class="instance-badge hidden" id="instanceBadge">个人版</span><div class="sp"></div>
+<header><h1 id="adminTitle">管理后台</h1><span class="instance-badge hidden" id="instanceBadge">个人版</span><div class="sp"></div>
 <button class="ghost hidden" id="logoutBtn" onclick="logout()">退出</button></header>
 <main>
   <div id="loginCard" class="card">
@@ -6877,7 +6877,7 @@ function isPersonal(){return instanceMode==="first_only"}
 function applyInstanceMode(mode){
   if(mode)instanceMode=mode;
   const personal=isPersonal();
-  const title=personal?"智能组织引擎 · 个人版管理后台":"智能组织引擎 · 管理后台";
+  const title=personal?"个人版管理后台":"管理后台";
   document.title=title;$("adminTitle").textContent=title;
   $("instanceBadge").classList.toggle("hidden",!personal);
   document.querySelectorAll('.tab[data-commercial="1"]').forEach(b=>b.classList.toggle("hidden",personal));
