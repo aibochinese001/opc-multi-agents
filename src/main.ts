@@ -8785,7 +8785,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               ${shRegClosed ? `<div class="modal-hint">${tHtml("该服务器已关闭新账号注册，请使用已有账号登录。")}</div>` : ""}
               ${
                 modal.selfHostedAuthMode === "login"
-                  ? `<div class="self-hosted-mode-tabs">
+                  ? `<div class="self-hosted-mode-tabs self-hosted-login-method-tabs">
                 <button class="cloud-provider-tab ${modal.selfHostedLoginMethod !== "emailCode" ? "active" : ""}" data-sh-login-method="password" type="button" ${busyAny ? "disabled" : ""}>${tHtml("密码登录")}</button>
                 ${shEmailAvail ? `<button class="cloud-provider-tab ${modal.selfHostedLoginMethod === "emailCode" ? "active" : ""}" data-sh-login-method="emailCode" type="button" ${busyAny ? "disabled" : ""}>${tHtml("邮箱验证码登录")}</button>` : ""}
               </div>`

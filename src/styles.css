@@ -17091,3 +17091,103 @@ body.wx-split-dragging {
 .account-banner-notice {
   overflow-wrap: anywhere;
 }
+
+/* Login hierarchy: secondary method tabs smaller underline accent, primary segmented stays */
+.account-login-method-tabs,.self-hosted-login-method-tabs{display:flex;justify-content:flex-start;gap:2px;padding:0 2px;background:transparent;border-bottom:1px solid color-mix(in srgb,var(--wx-text-sub,#64748b) 18%,transparent);border-radius:0;margin-top:-4px}
+.account-login-method-tabs .account-auth-tab,.self-hosted-login-method-tabs .cloud-provider-tab{flex:0 0 auto;border:none;background:transparent;color:var(--wx-text-sub,var(--text-sub));font-size:11.5px;font-weight:500;padding:5px 10px 6px;border-radius:0;box-shadow:none;border-bottom:2px solid transparent;margin-bottom:-1px}
+.account-login-method-tabs .account-auth-tab.active,.self-hosted-login-method-tabs .cloud-provider-tab.active{background:transparent;color:var(--accent);font-weight:600;border-bottom-color:var(--accent);box-shadow:none}
+.account-login-method-tabs .account-auth-tab:hover:not(:disabled),.self-hosted-login-method-tabs .cloud-provider-tab:hover:not(:disabled){color:var(--accent)}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-login-method-tabs .account-auth-tab,.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .self-hosted-login-method-tabs .cloud-provider-tab{font-size:11.5px;padding:5px 10px 6px}
+
+/* Tab hierarchy: level-1 = full-width segmented pill (account login/register,
+   sync tabs, settings tabs). Level-2 and below must read as subordinate:
+   narrower, centered, smaller type, no pill container, accent underline
+   instead of a filled pill - so stacked tab rows never look like four
+   equal entrances. */
+
+/* Account modal level-2: password / email-code login method. */
+.account-auth-tabs.account-login-method-tabs {
+  width: min(300px, 82%);
+  margin-inline: auto;
+  gap: 18px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  border-bottom: 1px solid var(--wx-border, var(--border));
+}
+.account-login-method-tabs .account-auth-tab,
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .account-login-method-tabs .account-auth-tab {
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 2px 6px;
+  border-radius: 0;
+}
+.account-login-method-tabs .account-auth-tab.active {
+  background: transparent;
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+/* Sync modal: assert level-1, demote provider choice (level-2) from a
+   solid accent fill that out-shouted the level-1 tabs above it. */
+.sync-tab-btn {
+  font-size: 12.5px;
+  font-weight: 650;
+}
+.cloud-provider-tabs .cloud-provider-tab {
+  font-size: 11.5px;
+  padding: 5px 8px;
+}
+.cloud-provider-tabs .cloud-provider-tab.active {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* Sync self-hosted auth: login/register (level-3) and password/email-code
+   (level-4) previously reused the exact provider-button style stacked
+   twice. Same subordinate underline language, shrinking per level. */
+.self-hosted-mode-tabs {
+  width: min(320px, 88%);
+  margin-inline: auto;
+  gap: 18px;
+  border-bottom: 1px solid var(--wx-border, var(--border));
+}
+.self-hosted-mode-tabs .cloud-provider-tab {
+  border: none;
+  background: transparent;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 2px 6px;
+  border-radius: 0;
+}
+.self-hosted-mode-tabs .cloud-provider-tab:hover:not(:disabled) {
+  border-color: transparent;
+  color: var(--wx-text, var(--text));
+}
+.self-hosted-mode-tabs .cloud-provider-tab.active {
+  background: transparent;
+  border-color: transparent;
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+.self-hosted-auth-card > .self-hosted-mode-tabs ~ .self-hosted-mode-tabs {
+  width: min(260px, 72%);
+}
+.self-hosted-auth-card > .self-hosted-mode-tabs ~ .self-hosted-mode-tabs .cloud-provider-tab {
+  font-size: 11px;
+  padding: 3px 2px 5px;
+}
+
+/* Settings: appearance segmented controls sit under the level-1 settings
+   tabs inside labelled rows - keep them a step smaller, accent-tinted. */
+.appearance-seg-btn {
+  font-size: 11.5px;
+  padding: 4px 9px;
+}
+.appearance-seg-btn.active {
+  color: var(--accent);
+}
