@@ -32,6 +32,7 @@
       last_auth_event: String::new(),
       keepalive_pinned: false,
       last_egress_ip: String::new(),
+      synced_cookie_hash: String::new(),
     }
   }
 
@@ -1467,28 +1468,72 @@
 
   #[test]
   fn auth_updated_timestamp_prevents_stale_overwrite() {
-    let mut local_newer = make_test_account(ProviderId::muse(), "11111111-1111-4111-8111-111111111111", "a@b.com");
-    local_newer.auth_state = AuthState::Authenticated;
-    local_newer.auth_updated_at_ms = 2_000_000;
+    // Old cookie must not overwrite a newer local login.
+    assert!(!SessionManager::should_accept_synced_cookie(
+      &AuthState::Authenticated,
+      2_000_000,
+      1_500_000
+    ));
+    // Newer incoming replaces older local.
+    assert!(SessionManager::should_accept_synced_cookie(
+      &AuthState::Authenticated,
+      2_000_000,
+      2_500_000
+    ));
+    // Equal timestamps are not newer: keep local (anti ping-pong).
+    assert!(!SessionManager::should_accept_synced_cookie(
+      &AuthState::Authenticated,
+      2_000_000,
+      2_000_000
+    ));
+    // Incoming ts=0 (old client) never overwrites a live local login,
+    // even when local ts is also 0.
+    assert!(!SessionManager::should_accept_synced_cookie(
+      &AuthState::Authenticated,
+      2_000_000,
+      0
+    ));
+    assert!(!SessionManager::should_accept_synced_cookie(
+      &AuthState::Authenticated,
+      0,
+      0
+    ));
+    // Recovery: local not authenticated accepts anything, incl. ts=0.
+    assert!(SessionManager::should_accept_synced_cookie(
+      &AuthState::LoggedOut,
+      2_000_000,
+      1_500_000
+    ));
+    assert!(SessionManager::should_accept_synced_cookie(
+      &AuthState::Unknown,
+      0,
+      0
+    ));
+  }
 
-    let incoming_older_ts = 1_500_000u64;
-    let accept_older = local_newer.auth_state != AuthState::Authenticated
-      || incoming_older_ts > local_newer.auth_updated_at_ms
-      || (incoming_older_ts == 0 && local_newer.auth_updated_at_ms == 0);
-    assert!(!accept_older);
-
-    let incoming_newer_ts = 2_500_000u64;
-    let accept_newer = local_newer.auth_state != AuthState::Authenticated
-      || incoming_newer_ts > local_newer.auth_updated_at_ms
-      || (incoming_newer_ts == 0 && local_newer.auth_updated_at_ms == 0);
-    assert!(accept_newer);
-
-    let mut local_logged_out = make_test_account(ProviderId::hark(), "22222222-2222-4222-8222-222222222222", "c@d.com");
-    local_logged_out.auth_state = AuthState::LoggedOut;
-    local_logged_out.auth_updated_at_ms = 2_000_000;
-    let accept_recovery = local_logged_out.auth_state != AuthState::Authenticated
-      || incoming_older_ts > local_logged_out.auth_updated_at_ms;
-    assert!(accept_recovery);
+  #[test]
+  fn synced_cookie_hash_dedupes_identical_content() {
+    let spec = |name: &str, value: &str| platform::ImportedCookieSpec {
+      name: name.to_string(),
+      value: value.to_string(),
+      domain: ".muse.ai".to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: Some(7_776_000),
+    };
+    let a = vec![spec("session", "v1"), spec("other", "v2")];
+    let reordered = vec![spec("other", "v2"), spec("session", "v1")];
+    let changed = vec![spec("session", "v9"), spec("other", "v2")];
+    assert_eq!(
+      SessionManager::synced_cookie_content_hash(&a),
+      SessionManager::synced_cookie_content_hash(&reordered)
+    );
+    assert_ne!(
+      SessionManager::synced_cookie_content_hash(&a),
+      SessionManager::synced_cookie_content_hash(&changed)
+    );
   }
 
   #[tokio::test]

@@ -4694,7 +4694,9 @@ impl SessionManager {
       )
       .await;
       if let crate::protocol_gemini::GeminiRotateOutcome::AuthFailed(_) = outcome {
-        self.apply_logged_out_state(app, key, 0).await;
+        self
+          .apply_logged_out_state_with_context(app, key, 0, "keepalive_probe", None)
+          .await;
       }
     }
   }

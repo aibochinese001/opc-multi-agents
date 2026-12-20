@@ -1467,7 +1467,7 @@ impl SessionManager {
           .await;
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => {
-        self.apply_logged_out_state(app, key, 0).await;
+        self.apply_logged_out_state_with_context(app, key, 0, "protocol_status", None).await;
       }
       _ => {}
     }
@@ -1616,7 +1616,7 @@ impl SessionManager {
         match outcome {
           crate::protocol_cue::CueListenerOutcome::Stopped => break,
           crate::protocol_cue::CueListenerOutcome::NeedsAuth(_) => {
-            mgr.apply_logged_out_state(&app_h, key, 0).await;
+            mgr.apply_logged_out_state_with_context(&app_h, key, 0, "protocol_status", None).await;
             break;
           }
           crate::protocol_cue::CueListenerOutcome::Disconnected(_) => {
@@ -1679,7 +1679,7 @@ impl SessionManager {
     };
     let cue_token = crate::protocol_cue::extract_cue_token(&cookie_header);
     if cookie_header.trim().is_empty() || cue_token.is_none() {
-      self.apply_logged_out_state(app, key, 0).await;
+      self.apply_logged_out_state_with_context(app, key, 0, "protocol_status", None).await;
       return Ok(self.get_snapshot().await);
     }
     // If the Cue session token is a JWT, surface its exp as the cookie
@@ -1738,7 +1738,7 @@ impl SessionManager {
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => {
         self.stop_cue_realtime_listener(&uuid);
-        self.apply_logged_out_state(app, key, 0).await;
+        self.apply_logged_out_state_with_context(app, key, 0, "protocol_status", None).await;
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
         // Transient (network/429): never mark logout; notice only when
@@ -1897,7 +1897,7 @@ impl SessionManager {
         Ok(snap)
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
-        self.apply_logged_out_state(app, key, 0).await;
+        self.apply_logged_out_state_with_context(app, key, 0, "protocol_status", None).await;
         Err(m)
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => Err(m),

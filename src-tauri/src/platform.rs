@@ -2341,7 +2341,7 @@ pub async fn write_macos_cookies_to_store(
         let ttl = spec
           .max_age_secs
           .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
-          .clamp(60, 365 * 86_400);
+          .clamp(-86_400, 365 * 86_400); // <=0 = deletion, keep expired
         let expires_date = NSDate::dateWithTimeIntervalSinceNow(ttl as f64);
         unsafe {
           props.insert(NSHTTPCookieExpires, &*expires_date);
@@ -2573,7 +2573,14 @@ pub async fn write_cookie_clipboard(app: &tauri::AppHandle, header: String) -> R
   receiver.await.map_err(|_| "写入系统剪贴板中断".to_string())?
 }
 
-const SESSION_COOKIE_FALLBACK_MAX_AGE_SECS: i64 = 7 * 86_400;
+/// Local retention fallback when a cookie's real expiry is unknown
+/// (e.g. Android CookieManager only exposes name=value, or a session
+/// cookie). 90 days: long enough that synced login state does not die
+/// locally within a week, short enough to eventually garbage-collect
+/// abandoned profiles. This only controls local storage lifetime; a
+/// session revoked/expired server-side is still detected by auth
+/// probes and marked logged out.
+const SESSION_COOKIE_FALLBACK_MAX_AGE_SECS: i64 = 90 * 86_400;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2657,7 +2664,7 @@ fn parse_hms_utc(raw: &str) -> Option<(i64, i64, i64)> {
   Some((hh, mm, ss))
 }
 
-fn parse_http_cookie_expires_utc_secs(raw: &str) -> Option<i64> {
+pub(crate) fn parse_http_cookie_expires_utc_secs(raw: &str) -> Option<i64> {
   if let Some(ts) = parse_iso8601_utc_secs(raw) {
     return Some(ts);
   }
@@ -3506,7 +3513,7 @@ pub fn imported_cookie_to_tauri(
   let max_age = spec
     .max_age_secs
     .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
-    .clamp(60, 365 * 86_400);
+    .clamp(-86_400, 365 * 86_400); // <=0 = deletion, keep expired
   let mut template = format!("k=v; Domain={}; Path={}; Max-Age={max_age}", spec.domain, spec.path);
   if spec.secure {
     template.push_str("; Secure");
@@ -3587,7 +3594,7 @@ pub async fn write_windows_cookie_specs(
             let max_age = spec
               .max_age_secs
               .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
-              .clamp(60, 365 * 86_400);
+              .clamp(-86_400, 365 * 86_400); // <=0 = deletion, keep expired
             cookie.SetExpires((now + max_age) as f64)?;
             cookie.SetIsSecure(spec.secure)?;
             cookie.SetIsHttpOnly(spec.http_only)?;
@@ -3794,10 +3801,12 @@ pub async fn read_windows_cookie_specs(
 
 #[cfg_attr(not(mobile), allow(dead_code))]
 pub fn imported_cookie_to_set_cookie_header(spec: &ImportedCookieSpec) -> String {
+  // Max-Age<=0 is a deletion directive from the server; emit it
+  // verbatim instead of clamping it back to a live cookie.
   let max_age = spec
     .max_age_secs
     .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
-    .clamp(60, 365 * 86_400);
+    .clamp(0, 365 * 86_400);
   let mut header = format!("{}={}", spec.name, spec.value);
   if !spec.name.starts_with("__Host-") && spec.domain.starts_with('.') {
     header.push_str(&format!("; Domain={}", spec.domain));

@@ -1,6 +1,53 @@
 use super::*;
 
 impl SessionManager {
+  /// Whether an incoming synced cookie set may replace the local one.
+  /// A locally authenticated session is only replaced by a strictly
+  /// newer auth timestamp; an incoming timestamp of 0 (old client /
+  /// never stamped) must never overwrite a live local login. When the
+  /// local account is not authenticated, any incoming set is accepted
+  /// as recovery. auth_updated_at_ms is refreshed on login, on
+  /// successful verification and on protocol Set-Cookie writeback, so
+  /// "newer" tracks the freshest known-good session, not just the
+  /// last interactive login.
+  pub(super) fn should_accept_synced_cookie(
+    existing_auth: &AuthState,
+    existing_ts: u64,
+    incoming_ts: u64,
+  ) -> bool {
+    *existing_auth != AuthState::Authenticated || incoming_ts > existing_ts
+  }
+
+  /// Content hash of a synced cookie set (order-insensitive).
+  /// FNV-1a over name/domain/path/value; used only to detect
+  /// "identical to what this device already imported" so sync does
+  /// not rewrite cookies and reset auth_state on every round.
+  /// The hash is stored, cookie values never are.
+  pub(super) fn synced_cookie_content_hash(specs: &[platform::ImportedCookieSpec]) -> String {
+    let mut items: Vec<String> = specs
+      .iter()
+      .filter(|c| !c.name.trim().is_empty())
+      .map(|c| {
+        format!(
+          "{}\0{}\0{}\0{}",
+          c.name.trim(),
+          c.domain.trim().to_ascii_lowercase(),
+          c.path.trim(),
+          c.value
+        )
+      })
+      .collect();
+    items.sort();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for item in &items {
+      for byte in item.bytes().chain(std::iter::once(0xff)) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+      }
+    }
+    format!("{hash:016x}")
+  }
+
   #[allow(dead_code)]
   pub(super) fn collect_provider_cookie_urls(spec: &ProviderSpec) -> Vec<Url> {
     let mut urls = Vec::new();
@@ -602,6 +649,8 @@ impl SessionManager {
     // Local accounts removed because an incoming tombstone covers them;
     // their local profiles are cleaned up after the store is persisted.
     let mut tombstoned_removed_keys: Vec<AccountKey> = Vec::new();
+    let mut accepted_cookie_hash: HashMap<(ProviderId, String), String> = HashMap::new();
+    let mut unchanged_cookie_keys: Vec<AccountKey> = Vec::new();
 
     {
       let mut locked = self.inner.lock().await;
@@ -974,9 +1023,11 @@ impl SessionManager {
         if let Some(existing) = locked.store.accounts.iter_mut().find(|a| {
           a.provider_id == incoming.provider_id && a.uuid == incoming.uuid
         }) {
-          let accept_cookie = existing.auth_state != AuthState::Authenticated
-            || incoming.auth_updated_at_ms > existing.auth_updated_at_ms
-            || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0);
+          let accept_cookie = Self::should_accept_synced_cookie(
+            &existing.auth_state,
+            existing.auth_updated_at_ms,
+            incoming.auth_updated_at_ms,
+          );
           if accept_cookie {
             accepted_cookie_ts.insert(
               (incoming.provider_id.clone(), incoming.uuid.clone()),
@@ -1108,6 +1159,9 @@ impl SessionManager {
           };
           rec.cookie_expires_at_ms = None;
           rec.cookie_session_only = false;
+          // Device-local bookkeeping from the sender must not make this
+          // device think it already imported these cookies.
+          rec.synced_cookie_hash = String::new();
           if rec.alias.trim().is_empty() {
             rec.alias = format!("账号 {}", locked.store.accounts.len() + 1);
             rec.auto_alias = true;
@@ -1716,6 +1770,22 @@ impl SessionManager {
             }
           }
         }
+        let content_hash = Self::synced_cookie_content_hash(&merged_specs);
+        if !acc.synced_cookie_hash.is_empty() && acc.synced_cookie_hash == content_hash {
+          // Identical to what this device already imported: rewriting
+          // would reset auth_state to Unknown and ping-pong between
+          // devices. Keep local session untouched; only the auth
+          // timestamp is advanced below.
+          unchanged_cookie_keys.push(AccountKey {
+            provider_id: acc.provider_id.clone(),
+            uuid: acc.uuid.clone(),
+          });
+          continue;
+        }
+        accepted_cookie_hash.insert(
+          (acc.provider_id.clone(), acc.uuid.clone()),
+          content_hash,
+        );
         let key = AccountKey {
           provider_id: acc.provider_id.clone(),
           uuid: acc.uuid.clone(),
@@ -1733,6 +1803,28 @@ impl SessionManager {
           app_data_dir.join("profiles").join(&acc.uuid),
           merged_specs,
         ));
+      }
+
+      for key in &unchanged_cookie_keys {
+        if let Some(&ts) = accepted_cookie_ts.get(&(key.provider_id.clone(), key.uuid.clone())) {
+          if let Some(target) = locked
+            .store
+            .accounts
+            .iter_mut()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          {
+            if ts > target.auth_updated_at_ms {
+              target.auth_updated_at_ms = ts;
+            }
+          }
+        }
+        super::keepalive::append_auth_event_log(
+          &app_data_dir,
+          key.provider_id.as_str(),
+          &key.uuid,
+          "sync_cookie_unchanged",
+          "identical_content_skip_rewrite",
+        );
       }
 
       for key in &proxy_changed_keys {
@@ -1896,9 +1988,29 @@ impl SessionManager {
               target.auth_updated_at_ms = ts;
             }
           }
+          if let Some(hash) =
+            accepted_cookie_hash.get(&(key.provider_id.clone(), key.uuid.clone()))
+          {
+            target.synced_cookie_hash = hash.clone();
+          }
           target.cookie_expires_at_ms = None;
           target.cookie_session_only = false;
         }
+        // Ledger entry so a later logged_out can be correlated with a
+        // sync import (auth-events.log). No cookie values, ever.
+        super::keepalive::append_auth_event_log(
+          &locked.app_data_dir,
+          key.provider_id.as_str(),
+          &key.uuid,
+          "sync_cookie_imported",
+          &format!(
+            "incoming_auth_updated_at_ms={}",
+            accepted_cookie_ts
+              .get(&(key.provider_id.clone(), key.uuid.clone()))
+              .copied()
+              .unwrap_or(0)
+          ),
+        );
       }
       if restored_app_config {
         // Slim build: synced config cannot re-enable auto-approve on desktop.

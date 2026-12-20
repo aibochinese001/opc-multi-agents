@@ -1106,6 +1106,13 @@ pub struct AccountRecord {
   pub keepalive_pinned: bool,
   #[serde(default)]
   pub last_egress_ip: String,
+  /// Hash of the cookie set last imported via sync on THIS device
+  /// (device-local bookkeeping; never copied from an incoming record).
+  /// Lets sync skip rewriting identical cookies, which otherwise
+  /// resets auth_state to Unknown and ping-pongs between devices.
+  /// Hash only — cookie values are never stored or logged here.
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub synced_cookie_hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2456,6 +2463,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         last_auth_event,
         keepalive_pinned,
         last_egress_ip,
+        synced_cookie_hash: String::new(),
       });
     }
   }

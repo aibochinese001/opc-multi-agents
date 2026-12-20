@@ -2136,7 +2136,7 @@ impl SessionManager {
           .to_string();
         let final_status = if status_str == "logged_out" || status_str == "needs_auth" {
           self
-            .apply_logged_out_state(app, member_key.clone(), view_instance_id)
+            .apply_logged_out_state_with_context(app, member_key.clone(), view_instance_id, "group_execution", None)
             .await;
           GroupReplyStatus::NeedsAuth
         } else if status_str == "page_error" {

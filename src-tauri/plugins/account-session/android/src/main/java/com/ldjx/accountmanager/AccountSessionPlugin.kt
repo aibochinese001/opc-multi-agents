@@ -473,7 +473,11 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                             args.url
                         }
                         val path = spec.path.ifBlank { "/" }
-                        val maxAge = (spec.maxAgeSecs ?: 604800L).coerceIn(60L, 365L * 86400L)
+                        // Unknown expiry (Android export cannot read real attributes):
+                        // retain locally for 90 days instead of 7 so synced login
+                        // state does not die within a week. Max-Age<=0 is a server
+                        // deletion directive and must pass through as expired.
+                        val maxAge = (spec.maxAgeSecs ?: 7776000L).coerceIn(0L, 365L * 86400L)
                         val sb = StringBuilder()
                         sb.append(name).append('=').append(spec.value)
                         if (!name.startsWith("__Host-") && rawDom.startsWith(".")) {
@@ -619,7 +623,10 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                                 put("path", "/")
                                 put("secure", u.startsWith("https://", ignoreCase = true))
                                 put("httpOnly", false)
-                                put("maxAgeSecs", 604800L)
+                                // CookieManager.getCookie exposes no expiry; report the 90-day
+                                // local-retention fallback (see import side). Server-side
+                                // revocation is still caught by auth probes.
+                                put("maxAgeSecs", 7776000L)
                             }
                             arr.put(item)
                         }
