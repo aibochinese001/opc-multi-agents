@@ -2567,6 +2567,9 @@ type AppUpdateState = {
   checked: boolean;
   checking: boolean;
   error: boolean;
+  // Commerce server answered but published no latest_version: not the
+  // same as "already up to date".
+  unpublished: boolean;
   currentVersion: string;
   latestVersion: string;
   downloadUrl: string;
@@ -2578,6 +2581,7 @@ let appUpdateState: AppUpdateState = {
   checked: false,
   checking: false,
   error: false,
+  unpublished: false,
   currentVersion: "",
   latestVersion: "",
   downloadUrl: "",
@@ -2598,7 +2602,9 @@ function renderUpdateStatusHtml(prefix: string): string {
     ? tHtml("正在检查更新…")
     : st.error
       ? tHtml("检查更新失败，请稍后重试。")
-      : st.checked
+      : st.unpublished
+        ? tHtml("服务器未发布版本信息，无法确认是否有更新。")
+        : st.checked
         ? tHtml("最新版本 v{0}", escapeHtml(st.latestVersion || current || "-"))
         : tHtml("尚未检查");
   return `
@@ -2607,7 +2613,7 @@ function renderUpdateStatusHtml(prefix: string): string {
         <span>${current ? tHtml("当前版本 v{0}", escapeHtml(current)) : tHtml("当前版本 -")}</span>
         <span class="app-update-status-sep">·</span>
         <span>${latestText}</span>
-        ${st.checked && !st.hasUpdate && !st.error ? `<span class="app-update-status-sep">·</span><span>${tHtml("当前已是最新版本。")}</span>` : ""}
+        ${st.checked && st.latestVersion && !st.hasUpdate && !st.error && !st.unpublished ? `<span class="app-update-status-sep">·</span><span>${tHtml("当前已是最新版本。")}</span>` : ""}
       </div>
       ${st.hasUpdate && st.changelog ? `<div class="app-update-changelog">${escapeHtml(st.changelog)}</div>` : ""}
       ${st.hasUpdate && st.downloadUrl ? `<div class="app-update-status-actions"><button id="${prefix}-update-download-btn" class="btn primary" type="button">${tHtml("立即下载")}</button></div>` : ""}
@@ -2622,13 +2628,14 @@ function openFeedbackModal(): void {
 }
 
 // ----- App update check (server-published latest_version) -----
-// The admin fills latest_version/download_url/changelog on the commerce
-// server; clients poll GET /v1/app/version through the backend command
-// (frontend CSP forbids direct external fetch). Logged-in clients ask
-// their login server, everyone else the commerce domain. The reminder
-// is deliberately non-intrusive: no modal and no forced update (the
-// server force_update field is ignored); a new version is announced
-// once per version and downloading is entirely the user's choice.
+// Release info is published only to the commerce server (the release
+// workflow syncs installers + latest_version to ai.opcgrow.org), so
+// update checks always query that fixed address through the backend
+// command (frontend CSP forbids direct external fetch), regardless of
+// which server the account is logged into. The reminder is deliberately
+// non-intrusive: no modal and no forced update (the server
+// force_update field is ignored); a new version is announced once per
+// version and downloading is entirely the user's choice.
 type AppVersionInfo = {
   latestVersion?: string;
   downloadUrl?: string;
@@ -2678,19 +2685,11 @@ function markAppUpdateAnnounced(version: string): void {
 async function checkAppUpdate(manual: boolean): Promise<void> {
   if (appUpdateCheckInFlight) return;
   appUpdateCheckInFlight = true;
-  appUpdateState = { ...appUpdateState, checking: true, error: false };
+  appUpdateState = { ...appUpdateState, checking: true, error: false, unpublished: false };
   if (manual) rerenderPreservingScroll();
   try {
-    const acct = snapshot?.cloudAccount;
-    const webdav = snapshot?.settings.webdav;
-    const serverUrl =
-      (acct?.loggedIn && acct.serverUrl?.trim() ? acct.serverUrl.trim() : "") ||
-      (webdav?.provider === "self_hosted" && webdav.url?.trim() && webdav.authToken?.trim()
-        ? webdav.url.trim()
-        : "") ||
-      DEFAULT_COMMERCE_SERVER_URL;
     const [info, currentVersionRaw] = await Promise.all([
-      invoke<AppVersionInfo>("check_app_update", { serverUrl }),
+      invoke<AppVersionInfo>("check_app_update"),
       getVersion(),
     ]);
     const currentVersion = currentVersionRaw.trim();
@@ -2702,12 +2701,25 @@ async function checkAppUpdate(manual: boolean): Promise<void> {
       checked: true,
       checking: false,
       error: false,
+      unpublished: latestVersion.length === 0,
       currentVersion,
       latestVersion,
       downloadUrl: /^https?:\/\//i.test(downloadUrl) ? downloadUrl : "",
       changelog: (info.changelog ?? "").trim(),
       hasUpdate,
     };
+    if (manual) {
+      // A manual click must always produce visible feedback.
+      if (hasUpdate) {
+        showInlineNotice(
+          t("发现新版本 v{0}（当前 v{1}），可在设置中自愿下载更新。", latestVersion, currentVersion)
+        );
+      } else if (latestVersion.length > 0) {
+        showInlineNotice(t("当前已是最新版本 v{0}。", currentVersion));
+      } else {
+        showInlineNotice(t("服务器未发布版本信息，无法确认是否有更新。"));
+      }
+    }
     if (hasUpdate && !manual && !appUpdateAlreadyAnnounced(latestVersion)) {
       // Announce each new version exactly once; after that the dot on
       // the settings entry and the status block are the only trace.
@@ -2719,7 +2731,8 @@ async function checkAppUpdate(manual: boolean): Promise<void> {
   } catch {
     // Startup checks fail silently; manual checks show the error in
     // the settings status block instead of a popup.
-    appUpdateState = { ...appUpdateState, checking: false, error: manual };
+    appUpdateState = { ...appUpdateState, checking: false, error: manual, unpublished: false };
+    if (manual) showInlineNotice(t("检查更新失败，请检查网络后重试。"));
   } finally {
     appUpdateCheckInFlight = false;
     rerenderPreservingScroll();
