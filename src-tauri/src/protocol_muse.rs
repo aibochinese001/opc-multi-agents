@@ -1604,10 +1604,126 @@ struct MuseNoiseConn {
   recv_nonce: u64,
   assemblies: HashMap<u64, HashMap<usize, Vec<u8>>>,
   next_stream_id: u64,
-  sub_line_buf: String,
+  sub_byte_buf: Vec<u8>,
   queued_sub_lines: VecDeque<String>,
   ended_stream_ids: HashSet<u64>,
   stream_errors: HashMap<u64, String>,
+}
+
+/// Append raw subscription bytes and queue complete event lines.
+///
+/// Bytes are buffered as bytes (never lossy-decoded per chunk) so a
+/// multi-byte UTF-8 character split across chunks survives intact:
+/// 0x0A never occurs inside a multi-byte UTF-8 sequence, so splitting
+/// on the newline byte first and decoding whole lines is safe.
+/// A remainder without a newline is additionally scanned with a
+/// streaming JSON deserializer so concatenated objects (`{...}{...}`)
+/// or a single complete object are queued immediately instead of
+/// stalling until a newline arrives; a partial object stays buffered.
+
+/// Queue one newline-terminated chunk, splitting concatenated JSON
+/// objects (`{...}{...}` on one line) into separate event lines.
+/// Non-JSON or partially-invalid content is queued verbatim so the
+/// event parser can count/log it as malformed.
+fn queue_muse_event_bytes(bytes: &[u8], queued: &mut VecDeque<String>) {
+  let text = String::from_utf8_lossy(bytes);
+  let trimmed = text.trim();
+  if trimmed.is_empty() {
+    return;
+  }
+  if trimmed.starts_with('{') {
+    let raw = trimmed.as_bytes();
+    let mut stream = serde_json::Deserializer::from_slice(raw).into_iter::<Value>();
+    let mut parts: Vec<String> = Vec::new();
+    let mut offset = 0usize;
+    let mut all_valid = true;
+    loop {
+      match stream.next() {
+        Some(Ok(_)) => {
+          let end = stream.byte_offset();
+          parts.push(trimmed[offset..end].trim().to_string());
+          offset = end;
+          while offset < raw.len() && raw[offset].is_ascii_whitespace() {
+            offset += 1;
+          }
+          if offset >= raw.len() {
+            break;
+          }
+        }
+        Some(Err(_)) => {
+          all_valid = false;
+          break;
+        }
+        None => break,
+      }
+    }
+    if all_valid && offset >= raw.len() && !parts.is_empty() {
+      queued.extend(parts);
+      return;
+    }
+  }
+  queued.push_back(trimmed.to_string());
+}
+
+fn push_sub_bytes_into(buf: &mut Vec<u8>, queued: &mut VecDeque<String>, bytes: &[u8]) {
+  if bytes.is_empty() {
+    return;
+  }
+  buf.extend_from_slice(bytes);
+  while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+    let line: Vec<u8> = buf.drain(..=pos).collect();
+    queue_muse_event_bytes(&line, queued);
+  }
+  loop {
+    let start = buf.iter().position(|b| !b.is_ascii_whitespace());
+    let Some(start) = start else {
+      buf.clear();
+      break;
+    };
+    if buf[start] != b'{' {
+      break;
+    }
+    // Only attempt extraction when a complete object may be present
+    // (remainder ends in '}', or holds a `}{` boundary); this avoids
+    // re-scanning a large partial object on every chunk.
+    let may_be_complete = buf.iter().rev().find(|b| !b.is_ascii_whitespace()) == Some(&b'}')
+      || buf.windows(2).any(|w| w == b"}{");
+    if !may_be_complete {
+      break;
+    }
+    let mut stream =
+      serde_json::Deserializer::from_slice(&buf[start..]).into_iter::<Value>();
+    match stream.next() {
+      Some(Ok(_)) => {
+        let end = start + stream.byte_offset();
+        let obj: Vec<u8> = buf.drain(..end).collect();
+        let text = String::from_utf8_lossy(&obj);
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+          queued.push_back(trimmed.to_string());
+        }
+      }
+      // Incomplete or invalid JSON: keep buffering; a later chunk (or
+      // the newline split above) decides. Never drop bytes here.
+      _ => break,
+    }
+  }
+  // Safety valve: an unterminated, non-JSON remainder must not grow
+  // without bound. Flush it as one line; the event parser counts and
+  // logs malformed lines.
+  const MAX_SUB_BYTE_BUF: usize = 32 * 1024 * 1024;
+  if buf.len() > MAX_SUB_BYTE_BUF {
+    eprintln!(
+      "[muse-stream] sub byte buffer exceeded {} bytes without a complete event; flushing",
+      buf.len()
+    );
+    let whole = std::mem::take(buf);
+    let text = String::from_utf8_lossy(&whole);
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+      queued.push_back(trimmed.to_string());
+    }
+  }
 }
 
 impl MuseNoiseConn {
@@ -1747,22 +1863,7 @@ impl MuseNoiseConn {
   }
 
   fn push_sub_bytes(&mut self, bytes: &[u8]) {
-    if bytes.is_empty() {
-      return;
-    }
-    self.sub_line_buf.push_str(&String::from_utf8_lossy(bytes));
-    while let Some(pos) = self.sub_line_buf.find('\n') {
-      let line: String = self.sub_line_buf.drain(..=pos).collect();
-      let trimmed = line.trim();
-      if !trimmed.is_empty() {
-        self.queued_sub_lines.push_back(trimmed.to_string());
-      }
-    }
-    let trimmed = self.sub_line_buf.trim();
-    if !trimmed.is_empty() && trimmed.ends_with('}') && serde_json::from_str::<Value>(trimmed).is_ok() {
-      let whole = std::mem::take(&mut self.sub_line_buf);
-      self.queued_sub_lines.push_back(whole.trim().to_string());
-    }
+    push_sub_bytes_into(&mut self.sub_byte_buf, &mut self.queued_sub_lines, bytes);
   }
 
   async fn await_subscribe_ack(&mut self, timeout: Duration) {
@@ -2123,6 +2224,19 @@ impl MuseNoiseConn {
   }
 
   async fn fetch_all_pending_approvals(&mut self) -> Vec<DirectApprovalRequest> {
+    self
+      .fetch_all_pending_approvals_with_created()
+      .await
+      .into_iter()
+      .map(|(req, _)| req)
+      .collect()
+  }
+
+  /// Pending approvals paired with their creation time (unix ms) when
+  /// the payload carries a recognizable timestamp field.
+  async fn fetch_all_pending_approvals_with_created(
+    &mut self,
+  ) -> Vec<(DirectApprovalRequest, Option<i64>)> {
     let val = match self
       .unary_json(SERVICE_SENTINEL, "GET", "/approvals", &[], Duration::from_secs(8))
       .await
@@ -2179,32 +2293,73 @@ impl MuseNoiseConn {
       if aid.is_empty() {
         continue;
       }
-      out.push(build_muse_approval_request(item, aid));
+      let created_ms = muse_approval_created_unix_ms(item);
+      out.push((build_muse_approval_request(item, aid), created_ms));
     }
     out
   }
 
-  async fn fetch_pending_approval(
+  /// Turn-bound pending-approval probe: an approval is only accepted
+  /// for this turn when it is not provably from another conversation
+  /// or from before the turn started. Fully bound matches (matching
+  /// conversation, or created at/after turn start) win over unbound
+  /// ones; accepting an unbound approval (payload carries neither a
+  /// conversation id nor a creation time we can check) is logged,
+  /// because rejecting those outright would break approval flows
+  /// whose payloads omit both fields.
+  async fn fetch_bound_pending_approval(
     &mut self,
     ignored_ids: &HashSet<String>,
+    session_id: Option<&str>,
+    turn_started_unix_ms: Option<i64>,
   ) -> Option<DirectApprovalRequest> {
-    self
-      .fetch_all_pending_approvals()
-      .await
-      .into_iter()
-      .find(|req| !ignored_ids.contains(&req.approval_id))
+    let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut unbound: Option<DirectApprovalRequest> = None;
+    for (req, created_ms) in self.fetch_all_pending_approvals_with_created().await {
+      if ignored_ids.contains(&req.approval_id) {
+        continue;
+      }
+      match muse_approval_turn_binding(
+        req.conversation_id.as_deref(),
+        created_ms,
+        clean_sid,
+        turn_started_unix_ms,
+      ) {
+        MuseApprovalBinding::Bound => return Some(req),
+        MuseApprovalBinding::Unbound => {
+          if unbound.is_none() {
+            unbound = Some(req);
+          }
+        }
+        MuseApprovalBinding::Rejected => {}
+      }
+    }
+    if let Some(req) = &unbound {
+      eprintln!(
+        "[muse-approval] accepting unbound pending approval id={} (no verifiable conversation/creation binding for this turn)",
+        req.approval_id
+      );
+    }
+    unbound
   }
 
-  async fn fetch_pending_approval_with_retry(
+  async fn fetch_bound_pending_approval_with_retry(
     &mut self,
     ignored_ids: &HashSet<String>,
     retry_delay: Duration,
+    session_id: Option<&str>,
+    turn_started_unix_ms: Option<i64>,
   ) -> Option<DirectApprovalRequest> {
-    if let Some(ap) = self.fetch_pending_approval(ignored_ids).await {
+    if let Some(ap) = self
+      .fetch_bound_pending_approval(ignored_ids, session_id, turn_started_unix_ms)
+      .await
+    {
       return Some(ap);
     }
     tokio::time::sleep(retry_delay).await;
-    self.fetch_pending_approval(ignored_ids).await
+    self
+      .fetch_bound_pending_approval(ignored_ids, session_id, turn_started_unix_ms)
+      .await
   }
 
   async fn decide_approval(
@@ -2277,6 +2432,157 @@ fn map_muse_decision_option(raw: &str) -> DirectApprovalOption {
     decision: wire_decision,
     destructive,
   }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MuseApprovalBinding {
+  /// Provably belongs to this turn (conversation match and/or created
+  /// at/after turn start, with no contradicting signal).
+  Bound,
+  /// No signal contradicts this turn, but none proves it either.
+  Unbound,
+  /// Provably another conversation, or created before this turn.
+  Rejected,
+}
+
+fn muse_approval_turn_binding(
+  req_conversation_id: Option<&str>,
+  created_unix_ms: Option<i64>,
+  session_id: Option<&str>,
+  turn_started_unix_ms: Option<i64>,
+) -> MuseApprovalBinding {
+  let req_conv = req_conversation_id.map(str::trim).filter(|s| !s.is_empty());
+  let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+  let conv_match = match (req_conv, sid) {
+    (Some(conv), Some(sid)) => {
+      if conv != sid {
+        return MuseApprovalBinding::Rejected;
+      }
+      true
+    }
+    _ => false,
+  };
+  let created_after_turn = match (created_unix_ms, turn_started_unix_ms) {
+    (Some(created), Some(started)) => {
+      if created < started {
+        return MuseApprovalBinding::Rejected;
+      }
+      true
+    }
+    _ => false,
+  };
+  if conv_match || created_after_turn {
+    MuseApprovalBinding::Bound
+  } else {
+    MuseApprovalBinding::Unbound
+  }
+}
+
+/// Best-effort creation time (unix ms) from an approval payload item.
+/// Accepts epoch seconds / milliseconds / microseconds (number or
+/// numeric string) and RFC 3339 strings. `None` when absent or
+/// unrecognized — callers must treat that as "unknown", not "old".
+fn muse_approval_created_unix_ms(item: &Value) -> Option<i64> {
+  const KEYS: &[&str] = &[
+    "created_at",
+    "createdAt",
+    "created",
+    "requested_at",
+    "requestedAt",
+    "timestamp",
+    "ts",
+    "inserted_at",
+  ];
+  for key in KEYS {
+    let Some(v) = item.get(key) else { continue };
+    if let Some(n) = v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)) {
+      if let Some(ms) = muse_epoch_to_unix_ms(n) {
+        return Some(ms);
+      }
+    }
+    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+      if let Ok(n) = s.parse::<i64>() {
+        if let Some(ms) = muse_epoch_to_unix_ms(n) {
+          return Some(ms);
+        }
+      }
+      if let Some(ms) = parse_rfc3339_unix_ms(s) {
+        return Some(ms);
+      }
+    }
+  }
+  None
+}
+
+fn muse_epoch_to_unix_ms(n: i64) -> Option<i64> {
+  // Plausible ranges: seconds ~1e9, ms ~1e12, us ~1e15 (years 2001-2100).
+  if (946_684_800..4_102_444_800).contains(&n) {
+    Some(n * 1000)
+  } else if (946_684_800_000..4_102_444_800_000).contains(&n) {
+    Some(n)
+  } else if (946_684_800_000_000..4_102_444_800_000_000).contains(&n) {
+    Some(n / 1000)
+  } else {
+    None
+  }
+}
+
+/// Minimal RFC 3339 parser (`YYYY-MM-DDTHH:MM:SS[.fff][Z|±HH:MM]`)
+/// returning unix milliseconds. No new dependency for one field.
+fn parse_rfc3339_unix_ms(s: &str) -> Option<i64> {
+  let b = s.as_bytes();
+  if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') {
+    return None;
+  }
+  let num = |from: usize, len: usize| -> Option<i64> {
+    s.get(from..from + len)?.parse::<i64>().ok()
+  };
+  let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+  let (hour, min, sec) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+  if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+    return None;
+  }
+  let mut idx = 19;
+  let mut ms: i64 = 0;
+  if b.get(idx) == Some(&b'.') {
+    idx += 1;
+    let start = idx;
+    while b.get(idx).is_some_and(|c| c.is_ascii_digit()) {
+      idx += 1;
+    }
+    let frac = &s[start..idx];
+    if frac.is_empty() {
+      return None;
+    }
+    let mut digits = frac.chars().take(3).collect::<String>();
+    while digits.len() < 3 {
+      digits.push('0');
+    }
+    ms = digits.parse::<i64>().ok()?;
+  }
+  let offset_secs: i64 = match b.get(idx) {
+    Some(b'Z') | Some(b'z') | None => 0,
+    Some(sign @ (b'+' | b'-')) => {
+      let oh = num(idx + 1, 2)?;
+      let om = if b.get(idx + 3) == Some(&b':') {
+        num(idx + 4, 2)?
+      } else {
+        num(idx + 3, 2)?
+      };
+      let total = oh * 3600 + om * 60;
+      if *sign == b'-' { -total } else { total }
+    }
+    _ => return None,
+  };
+  // Days from civil date (Howard Hinnant's algorithm).
+  let y = if month <= 2 { year - 1 } else { year };
+  let era = if y >= 0 { y } else { y - 399 } / 400;
+  let yoe = y - era * 400;
+  let mp = (month + 9) % 12;
+  let doy = (153 * mp + 2) / 5 + day - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  let days = era * 146_097 + doe - 719_468;
+  Some(((days * 86_400 + hour * 3600 + min * 60 + sec - offset_secs) * 1000) + ms)
 }
 
 fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectApprovalRequest {
@@ -3009,7 +3315,7 @@ async fn connect_muse_noise(
     recv_nonce: 0,
     assemblies: HashMap::new(),
     next_stream_id: 2,
-    sub_line_buf: String::new(),
+    sub_byte_buf: Vec::new(),
     queued_sub_lines: VecDeque::new(),
     ended_stream_ids: HashSet::new(),
     stream_errors: HashMap::new(),
@@ -4907,6 +5213,8 @@ struct MuseStreamState {
   root_completed_bubbles: u32,
   last_status_sig: Option<(Option<String>, String, u64)>,
   had_progress_event: bool,
+  malformed_event_lines: u64,
+  turn_started_unix_ms: Option<i64>,
 }
 
 fn muse_state_has_output(state: &MuseStreamState) -> bool {
@@ -4914,6 +5222,21 @@ fn muse_state_has_output(state: &MuseStreamState) -> bool {
     || !state.media.is_empty()
     || !state.captured_candidates.is_empty()
 }
+
+/// Whether an Ok reply actually carries something the caller can show.
+/// Captured candidates alone do not count for ordinary chat: they may
+/// all fail media resolution, which previously produced an Ok empty
+/// reply. Studio generation (`expected_media_kind` set) is the one
+/// exception — its caller resolves media from the returned candidates.
+fn muse_reply_is_deliverable(state: &MuseStreamState) -> bool {
+  !state.reply_text.trim().is_empty()
+    || !state.media.is_empty()
+    || (state.expected_media_kind.is_some() && !state.captured_candidates.is_empty())
+}
+
+const MUSE_EMPTY_REPLY_MSG: &str =
+  "Muse 原生协议未收到可显示的回复内容（文本与媒体均为空），请点击「同步回复」或稍后重试";
+const MUSE_INCOMPLETE_NOTE: &str = "（回复可能不完整，可重试或同步）";
 
 fn is_muse_candidate_uploaded(cand: &MuseMediaCandidate) -> bool {
   matches!(&cand.source, MuseMediaSource::DaemonPath(p) if is_muse_user_uploaded_path(p))
@@ -5235,6 +5558,55 @@ async fn try_handle_muse_approval(
   })
 }
 
+/// Terminal turn-level error events. Tool-level failures
+/// (`tool.*.failed` etc.) are deliberately excluded: the agent can
+/// recover from those inside the same turn.
+fn is_muse_terminal_error_event(ev_low: &str) -> bool {
+  if ev_low.starts_with("tool.") || ev_low.starts_with("subagent.") {
+    return false;
+  }
+  matches!(
+    ev_low,
+    "error"
+      | "delta.error"
+      | "turn.error"
+      | "turn.failed"
+      | "message.error"
+      | "message.failed"
+      | "chat.error"
+      | "chat.failed"
+      | "stream.error"
+      | "session.error"
+      | "agent.error"
+      | "agent.failed"
+  )
+}
+
+fn muse_error_event_reason(ev: &Value, payload: &Value, ev_name: &str) -> String {
+  fn text_of(v: Option<&Value>) -> Option<String> {
+    match v {
+      Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+      Some(Value::Object(obj)) => ["message", "detail", "error", "reason", "code"]
+        .into_iter()
+        .find_map(|k| text_of(obj.get(k))),
+      _ => None,
+    }
+  }
+  let reason = text_of(payload.get("error"))
+    .or_else(|| text_of(ev.get("error")))
+    .or_else(|| text_of(payload.get("message")))
+    .or_else(|| text_of(payload.get("detail")))
+    .or_else(|| text_of(payload.get("reason")))
+    .or_else(|| text_of(ev.get("message")));
+  match reason {
+    Some(r) => {
+      let r: String = r.chars().take(300).collect();
+      format!("Muse 服务端返回错误（{ev_name}）：{r}")
+    }
+    None => format!("Muse 服务端返回错误（{ev_name}），本轮回复已终止"),
+  }
+}
+
 async fn process_muse_event_line(
   conn: &mut MuseNoiseConn,
   proxy_url: Option<&url::Url>,
@@ -5248,8 +5620,18 @@ async fn process_muse_event_line(
   idle_deadline: &mut tokio::time::Instant,
   hard_deadline: tokio::time::Instant,
 ) -> Option<ProtocolOutcome<ProtocolReply>> {
-  let Ok(ev) = serde_json::from_str::<Value>(line) else {
-    return None;
+  let ev = match serde_json::from_str::<Value>(line) {
+    Ok(ev) => ev,
+    Err(err) => {
+      state.malformed_event_lines = state.malformed_event_lines.saturating_add(1);
+      if state.malformed_event_lines == 1 {
+        let example: String = line.chars().take(200).collect();
+        eprintln!(
+          "[muse-stream] malformed event line (counting further ones silently): {err}: {example}"
+        );
+      }
+      return None;
+    }
   };
   let ev_name = muse_event_name(&ev);
   let ev_low = ev_name.to_ascii_lowercase();
@@ -5266,6 +5648,30 @@ async fn process_muse_event_line(
         state.execution_id = Some(id.to_owned());
       }
     }
+  }
+  if !is_subagent && is_muse_terminal_error_event(&ev_low) {
+    let reason = muse_error_event_reason(&ev, payload, &ev_name);
+    eprintln!("[muse-stream] terminal error event {ev_name}: {reason}");
+    if muse_reply_is_deliverable(state) {
+      if !state.reply_text.trim().is_empty() {
+        if !state.reply_text.ends_with('\n') {
+          state.reply_text.push_str("\n\n");
+        }
+        state
+          .reply_text
+          .push_str(&format!("（回复中断：{reason}）"));
+      }
+      return Some(ProtocolOutcome::Ok(ProtocolReply {
+        text: std::mem::take(&mut state.reply_text),
+        media: std::mem::take(&mut state.media),
+        thread_url: None,
+      }));
+    }
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("401") || lower.contains("unauthorized") || lower.contains("登录") {
+      return Some(ProtocolOutcome::NeedsAuth(reason));
+    }
+    return Some(ProtocolOutcome::FallbackWebView(reason));
   }
   let ev_agent_id_opt = payload
     .get("agent_id")
@@ -5398,7 +5804,12 @@ async fn process_muse_event_line(
         if is_muse_approval_activity(&sub_code) {
           state.settle_deadline = None;
           if let Some(approval) = conn
-            .fetch_pending_approval_with_retry(ignored_approval_ids, Duration::from_millis(350))
+            .fetch_bound_pending_approval_with_retry(
+              ignored_approval_ids,
+              Duration::from_millis(350),
+              state.session_id.as_deref(),
+              state.turn_started_unix_ms,
+            )
             .await
           {
             if let Some(res) = try_handle_muse_approval(
@@ -5430,7 +5841,12 @@ async fn process_muse_event_line(
       }
       if is_muse_approval_activity(&code) {
         if let Some(approval) = conn
-          .fetch_pending_approval_with_retry(ignored_approval_ids, Duration::from_millis(350))
+          .fetch_bound_pending_approval_with_retry(
+            ignored_approval_ids,
+            Duration::from_millis(350),
+            state.session_id.as_deref(),
+            state.turn_started_unix_ms,
+          )
           .await
         {
           if let Some(res) = try_handle_muse_approval(
@@ -5458,7 +5874,14 @@ async fn process_muse_event_line(
         && state.saw_message_done
         && (!state.reply_text.trim().is_empty() || !state.media.is_empty())
       {
-        if let Some(approval) = conn.fetch_pending_approval(ignored_approval_ids).await {
+        if let Some(approval) = conn
+          .fetch_bound_pending_approval(
+            ignored_approval_ids,
+            state.session_id.as_deref(),
+            state.turn_started_unix_ms,
+          )
+          .await
+        {
           if let Some(res) = try_handle_muse_approval(
             conn,
             state,
@@ -5643,7 +6066,14 @@ async fn process_muse_event_line(
       state.cur_msg_has_text = false;
       state.need_paragraph_sep = !state.reply_text.trim().is_empty();
 
-      if let Some(approval) = conn.fetch_pending_approval(ignored_approval_ids).await {
+      if let Some(approval) = conn
+        .fetch_bound_pending_approval(
+          ignored_approval_ids,
+          state.session_id.as_deref(),
+          state.turn_started_unix_ms,
+        )
+        .await
+      {
         if let Some(res) = try_handle_muse_approval(
           conn,
           state,
@@ -5837,7 +6267,12 @@ async fn process_muse_event_line(
           || payload_hint.is_some())
       {
         if let Some(approval) = conn
-          .fetch_pending_approval_with_retry(ignored_approval_ids, Duration::from_millis(350))
+          .fetch_bound_pending_approval_with_retry(
+            ignored_approval_ids,
+            Duration::from_millis(350),
+            state.session_id.as_deref(),
+            state.turn_started_unix_ms,
+          )
           .await
         {
           if let Some(res) = try_handle_muse_approval(
@@ -5930,6 +6365,86 @@ async fn drain_muse_queued_sub_lines(
     }
   }
   None
+}
+
+/// Drain subscription lines that arrived while
+/// `finalize_muse_reply_media` was doing its unary history/media
+/// round-trips. Those events used to sit in `queued_sub_lines` and be
+/// swallowed when the caller returned right after finalize, losing
+/// second-segment replies. Returns `(outcome, changed)`: `outcome`
+/// when draining produced a terminal result, `changed` when new
+/// text/media/bubbles arrived and the caller should return to the
+/// stream loop instead of exiting.
+#[allow(clippy::too_many_arguments)]
+async fn drain_muse_queued_after_finalize(
+  conn: &mut MuseNoiseConn,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  state: &mut MuseStreamState,
+  progress_tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  ignored_approval_ids: &mut HashSet<String>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  auto_rounds: &mut usize,
+  idle_deadline: &mut tokio::time::Instant,
+  hard_deadline: tokio::time::Instant,
+  chat_stream_id: Option<u64>,
+) -> (Option<ProtocolOutcome<ProtocolReply>>, bool) {
+  if conn.queued_sub_lines.is_empty() {
+    return (None, false);
+  }
+  let before = (
+    state.reply_text.len(),
+    state.media.len(),
+    state.root_completed_bubbles,
+    state.captured_candidates.len(),
+  );
+  let outcome = drain_muse_queued_sub_lines(
+    conn,
+    proxy_url,
+    cookie_header,
+    state,
+    progress_tx,
+    ignored_approval_ids,
+    auto_approve,
+    auto_rounds,
+    idle_deadline,
+    hard_deadline,
+    chat_stream_id,
+  )
+  .await;
+  if outcome.is_some() {
+    return (outcome, true);
+  }
+  let changed = state.reply_text.len() > before.0
+    || state.media.len() > before.1
+    || state.root_completed_bubbles > before.2
+    || state.captured_candidates.len() > before.3;
+  if changed {
+    eprintln!(
+      "[muse-stream] events arrived during finalize (text {}->{}, media {}->{}, bubbles {}->{}); resuming stream loop",
+      before.0,
+      state.reply_text.len(),
+      before.1,
+      state.media.len(),
+      before.2,
+      state.root_completed_bubbles
+    );
+    let settle_expired = state
+      .settle_deadline
+      .is_some_and(|sd| tokio::time::Instant::now() >= sd);
+    if state.settle_deadline.is_none() || settle_expired {
+      if muse_can_arm_settle(state)
+        && state.active_subagent_count == 0
+        && !is_muse_waiting_activity(&state.last_activity_code)
+      {
+        state.settle_deadline =
+          Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+      } else {
+        state.settle_deadline = None;
+      }
+    }
+  }
+  (None, changed)
 }
 
 #[allow(dead_code)]
@@ -6038,6 +6553,13 @@ async fn stream_muse_reply_core(
     root_completed_bubbles: 0,
     last_status_sig: None,
     had_progress_event: false,
+    malformed_event_lines: 0,
+    // Small backdating: an approval created between /chat/stream
+    // submission and this loop starting still belongs to this turn.
+    turn_started_unix_ms: SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .ok()
+      .map(|d| (d.as_millis() as i64).saturating_sub(30_000)),
   };
   let mut chat_stream_err_status: Option<u64> = None;
   let mut chat_stream_err_body: Vec<u8> = Vec::new();
@@ -6069,7 +6591,7 @@ async fn stream_muse_reply_core(
     let now = tokio::time::Instant::now();
     if let Some(sd) = state.settle_deadline {
       if now >= sd {
-        if let Some(approval) = fetch_matching_pending_approval(conn, &ignored_approval_ids, state.session_id.as_deref()).await {
+        if let Some(approval) = fetch_matching_pending_approval(conn, &ignored_approval_ids, state.session_id.as_deref(), state.turn_started_unix_ms).await {
           if let Some(res) = try_handle_muse_approval(
             conn,
             &mut state,
@@ -6105,6 +6627,34 @@ async fn stream_muse_reply_core(
         }
         if muse_can_arm_settle(&state) {
           finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
+          match drain_muse_queued_after_finalize(
+            conn,
+            proxy_url,
+            cookie_header,
+            &mut state,
+            &progress_tx,
+            &mut ignored_approval_ids,
+            auto_approve,
+            &mut auto_rounds,
+            &mut idle_deadline,
+            hard_deadline,
+            chat_stream_id,
+          )
+          .await {
+            (Some(res), _) => return (res, state.captured_candidates),
+            (None, true) if tokio::time::Instant::now() < hard_deadline => {
+              idle_deadline = idle_deadline
+                .max((tokio::time::Instant::now() + Duration::from_secs(30)).min(hard_deadline));
+              continue;
+            }
+            _ => {}
+          }
+          if !muse_reply_is_deliverable(&state) {
+            return (
+              ProtocolOutcome::FallbackWebView(MUSE_EMPTY_REPLY_MSG.to_string()),
+              state.captured_candidates,
+            );
+          }
           eprintln!(
             "[muse-stream] exit reason=settle elapsed={}s text_len={} media={}",
             started_at.elapsed().as_secs(),
@@ -6149,7 +6699,7 @@ async fn stream_muse_reply_core(
       && last_probe_at.elapsed() >= Duration::from_millis(2000)
     {
       last_probe_at = Instant::now();
-      if let Some(approval) = fetch_matching_pending_approval(conn, &ignored_approval_ids, state.session_id.as_deref()).await {
+      if let Some(approval) = fetch_matching_pending_approval(conn, &ignored_approval_ids, state.session_id.as_deref(), state.turn_started_unix_ms).await {
         if let Some(res) = try_handle_muse_approval(
           conn,
           &mut state,
@@ -6233,7 +6783,7 @@ async fn stream_muse_reply_core(
               || quiet_elapsed >= Duration::from_secs(60))
         };
         if quiet_ready {
-          if let Some(approval) = fetch_matching_pending_approval(conn, &ignored_approval_ids, state.session_id.as_deref()).await {
+          if let Some(approval) = fetch_matching_pending_approval(conn, &ignored_approval_ids, state.session_id.as_deref(), state.turn_started_unix_ms).await {
             if let Some(res) = try_handle_muse_approval(
               conn,
               &mut state,
@@ -6251,6 +6801,34 @@ async fn stream_muse_reply_core(
             continue;
           }
           finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
+          match drain_muse_queued_after_finalize(
+            conn,
+            proxy_url,
+            cookie_header,
+            &mut state,
+            &progress_tx,
+            &mut ignored_approval_ids,
+            auto_approve,
+            &mut auto_rounds,
+            &mut idle_deadline,
+            hard_deadline,
+            chat_stream_id,
+          )
+          .await {
+            (Some(res), _) => return (res, state.captured_candidates),
+            (None, true) if tokio::time::Instant::now() < hard_deadline => {
+              idle_deadline = idle_deadline
+                .max((tokio::time::Instant::now() + Duration::from_secs(30)).min(hard_deadline));
+              continue;
+            }
+            _ => {}
+          }
+          if !muse_reply_is_deliverable(&state) {
+            return (
+              ProtocolOutcome::FallbackWebView(MUSE_EMPTY_REPLY_MSG.to_string()),
+              state.captured_candidates,
+            );
+          }
           eprintln!(
             "[muse-stream] exit reason=quiet_timeout elapsed={}s bubbles={} text_len={} media={}",
             started_at.elapsed().as_secs(),
@@ -6269,7 +6847,7 @@ async fn stream_muse_reply_core(
         }
         if let Some(sd) = state.settle_deadline {
           if tokio::time::Instant::now() >= sd {
-            if let Some(approval) = fetch_matching_pending_approval(conn, &ignored_approval_ids, state.session_id.as_deref()).await {
+            if let Some(approval) = fetch_matching_pending_approval(conn, &ignored_approval_ids, state.session_id.as_deref(), state.turn_started_unix_ms).await {
               if let Some(res) = try_handle_muse_approval(
                 conn,
                 &mut state,
@@ -6288,6 +6866,35 @@ async fn stream_muse_reply_core(
             }
             if muse_can_arm_settle(&state) {
               finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
+              match drain_muse_queued_after_finalize(
+              conn,
+              proxy_url,
+              cookie_header,
+              &mut state,
+              &progress_tx,
+              &mut ignored_approval_ids,
+              auto_approve,
+              &mut auto_rounds,
+              &mut idle_deadline,
+              hard_deadline,
+              chat_stream_id,
+            )
+            .await {
+                (Some(res), _) => return (res, state.captured_candidates),
+                (None, true) if tokio::time::Instant::now() < hard_deadline => {
+                  idle_deadline = idle_deadline.max(
+                    (tokio::time::Instant::now() + Duration::from_secs(30)).min(hard_deadline),
+                  );
+                  continue;
+                }
+                _ => {}
+              }
+              if !muse_reply_is_deliverable(&state) {
+                return (
+                  ProtocolOutcome::FallbackWebView(MUSE_EMPTY_REPLY_MSG.to_string()),
+                  state.captured_candidates,
+                );
+              }
               eprintln!(
                 "[muse-stream] exit reason=settle_after_timeout elapsed={}s text_len={} media={}",
                 started_at.elapsed().as_secs(),
@@ -6310,7 +6917,7 @@ async fn stream_muse_reply_core(
           && last_probe_at.elapsed() >= Duration::from_millis(2000)
         {
           last_probe_at = Instant::now();
-          if let Some(approval) = fetch_matching_pending_approval(conn, &ignored_approval_ids, state.session_id.as_deref()).await {
+          if let Some(approval) = fetch_matching_pending_approval(conn, &ignored_approval_ids, state.session_id.as_deref(), state.turn_started_unix_ms).await {
             if let Some(res) = try_handle_muse_approval(
               conn,
               &mut state,
@@ -6520,7 +7127,7 @@ async fn stream_muse_reply_core(
   }
 
   if tokio::time::Instant::now() < hard_deadline {
-    if let Some(approval) = fetch_matching_pending_approval(conn, &ignored_approval_ids, state.session_id.as_deref()).await {
+    if let Some(approval) = fetch_matching_pending_approval(conn, &ignored_approval_ids, state.session_id.as_deref(), state.turn_started_unix_ms).await {
       if let Some(res) = try_handle_muse_approval(
         conn,
         &mut state,
@@ -6567,12 +7174,56 @@ async fn stream_muse_reply_core(
 
   if muse_state_has_output(&state) {
     finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
+    // Events queued during finalize still belong to this reply even
+    // though the stream loop has ended; fold them in before exiting.
+    if let (Some(res), _) = drain_muse_queued_after_finalize(
+      conn,
+      proxy_url,
+      cookie_header,
+      &mut state,
+      &progress_tx,
+      &mut ignored_approval_ids,
+      auto_approve,
+      &mut auto_rounds,
+      &mut idle_deadline,
+      hard_deadline,
+      chat_stream_id,
+    )
+    .await
+    {
+      return (res, state.captured_candidates);
+    }
+    if !muse_reply_is_deliverable(&state) {
+      eprintln!(
+        "[muse-stream] exit reason=fallback_empty_after_finalize elapsed={}s candidates={}",
+        started_at.elapsed().as_secs(),
+        state.captured_candidates.len()
+      );
+      return (
+        ProtocolOutcome::FallbackWebView(MUSE_EMPTY_REPLY_MSG.to_string()),
+        state.captured_candidates,
+      );
+    }
+    // Idle/hard timeout or disconnect with partial output: never
+    // present it as a cleanly finished reply.
+    if !state.saw_message_done && state.expected_media_kind.is_none() {
+      if state.reply_text.trim().is_empty() {
+        state.reply_text = MUSE_INCOMPLETE_NOTE.to_string();
+      } else if !state.reply_text.contains(MUSE_INCOMPLETE_NOTE) {
+        if !state.reply_text.ends_with('\n') {
+          state.reply_text.push_str("\n\n");
+        }
+        state.reply_text.push_str(MUSE_INCOMPLETE_NOTE);
+      }
+    }
     eprintln!(
-      "[muse-stream] exit reason=loop_end elapsed={}s bubbles={} text_len={} media={}",
+      "[muse-stream] exit reason=loop_end elapsed={}s bubbles={} text_len={} media={} saw_done={} malformed={}",
       started_at.elapsed().as_secs(),
       state.root_completed_bubbles,
       state.reply_text.len(),
-      state.media.len()
+      state.media.len(),
+      state.saw_message_done,
+      state.malformed_event_lines
     );
     (
       ProtocolOutcome::Ok(ProtocolReply {
@@ -6601,23 +7252,11 @@ async fn fetch_matching_pending_approval(
   conn: &mut MuseNoiseConn,
   ignored_ids: &HashSet<String>,
   session_id: Option<&str>,
+  turn_started_unix_ms: Option<i64>,
 ) -> Option<DirectApprovalRequest> {
-  let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
   conn
-    .fetch_all_pending_approvals()
+    .fetch_bound_pending_approval(ignored_ids, session_id, turn_started_unix_ms)
     .await
-    .into_iter()
-    .find(|req| {
-      !ignored_ids.contains(&req.approval_id)
-        && clean_sid.is_none_or(|sid| {
-          req
-            .conversation_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .is_none_or(|c| c == sid)
-        })
-    })
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -7469,6 +8108,10 @@ async fn send_on_connected_muse(
   {
     return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {e}"));
   }
+  // Wait for the subscribe ack before sending /chat/stream, matching
+  // every other subscribe site; otherwise early delta events for this
+  // turn can be missed because the subscription is not yet active.
+  conn.await_subscribe_ack(Duration::from_secs(2)).await;
 
   let mut items = if attachments.is_empty() {
     Vec::new()
@@ -8514,7 +9157,7 @@ pub(crate) async fn sync_studio_muse_request_result(
   };
 
   if let Some(approval) =
-    fetch_matching_pending_approval(&mut conn, &HashSet::new(), Some(clean_sid)).await
+    fetch_matching_pending_approval(&mut conn, &HashSet::new(), Some(clean_sid), None).await
   {
     return MuseStudioOutcome::NeedsApproval {
       session_id: clean_sid.to_string(),
@@ -8992,6 +9635,8 @@ mod tests {
       root_completed_bubbles: 0,
       last_status_sig: None,
       had_progress_event: false,
+      malformed_event_lines: 0,
+      turn_started_unix_ms: None,
     };
 
     assert!(append_muse_bubble_text(&mut state, Some("m1"), "做好了发给你。", &None));
@@ -9082,6 +9727,8 @@ mod tests {
       root_completed_bubbles: 1,
       last_status_sig: Some((Some("root".to_string()), "waiting_for_subagents".to_string(), 1)),
       had_progress_event: false,
+      malformed_event_lines: 0,
+      turn_started_unix_ms: None,
     };
 
     // Simulate new root bubble start clearing stale subagent wait state
@@ -9414,5 +10061,126 @@ mod tests {
     // Foreign domains are rejected.
     assert!(parse_muse_set_cookie("x=1; Domain=.evil.com; Path=/", now).is_none());
     assert!(parse_muse_set_cookie("x=1; Domain=muse.ai.evil.com; Path=/", now).is_none());
+  }
+
+  #[test]
+  fn push_sub_bytes_split_multibyte_and_concatenated_json() {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut queued: VecDeque<String> = VecDeque::new();
+    // Multi-byte chars split across chunks must not corrupt.
+    let line = "{\"event\":\"delta.text_append\",\"payload\":{\"text\":\"你好世界\"}}\n";
+    let bytes = line.as_bytes();
+    let split = bytes.len() - 5; // inside the last multi-byte char / brace area
+    push_sub_bytes_into(&mut buf, &mut queued, &bytes[..split]);
+    assert!(queued.is_empty());
+    push_sub_bytes_into(&mut buf, &mut queued, &bytes[split..]);
+    assert_eq!(queued.len(), 1);
+    let v: Value = serde_json::from_str(&queued[0]).unwrap();
+    assert_eq!(v["payload"]["text"], "你好世界");
+
+    // Concatenated JSON objects without newlines are both queued.
+    queued.clear();
+    push_sub_bytes_into(
+      &mut buf,
+      &mut queued,
+      b"{\"event\":\"a\"}{\"event\":\"b\"}",
+    );
+    assert_eq!(queued.len(), 2);
+    assert!(buf.is_empty());
+
+    // A partial object stays buffered until completed.
+    queued.clear();
+    push_sub_bytes_into(&mut buf, &mut queued, b"{\"event\":\"c\",\"payl");
+    assert!(queued.is_empty());
+    push_sub_bytes_into(&mut buf, &mut queued, b"oad\":{}}");
+    assert_eq!(queued.len(), 1);
+    assert!(buf.is_empty());
+
+    // Complete object followed by a partial one: only the first queues.
+    queued.clear();
+    push_sub_bytes_into(&mut buf, &mut queued, b"{\"event\":\"d\"}{\"eve");
+    assert_eq!(queued.len(), 1);
+    push_sub_bytes_into(&mut buf, &mut queued, b"nt\":\"e\"}\n");
+    assert_eq!(queued.len(), 2);
+
+    // Concatenated objects on a single newline-terminated line split.
+    queued.clear();
+    push_sub_bytes_into(&mut buf, &mut queued, b"{\"event\":\"f\"}{\"event\":\"g\"}\n");
+    assert_eq!(queued.len(), 2);
+  }
+
+  #[test]
+  fn terminal_error_event_classification_and_reason() {
+    assert!(is_muse_terminal_error_event("delta.error"));
+    assert!(is_muse_terminal_error_event("turn.failed"));
+    assert!(is_muse_terminal_error_event("error"));
+    assert!(!is_muse_terminal_error_event("tool.failed"));
+    assert!(!is_muse_terminal_error_event("subagent.error"));
+    assert!(!is_muse_terminal_error_event("delta.text_append"));
+    let ev = serde_json::json!({"event": "turn.failed"});
+    let payload = serde_json::json!({"error": {"message": "model overloaded"}});
+    let reason = muse_error_event_reason(&ev, &payload, "turn.failed");
+    assert!(reason.contains("model overloaded"));
+    assert!(reason.contains("turn.failed"));
+  }
+
+  #[test]
+  fn approval_turn_binding_rules() {
+    let start = 1_700_000_000_000i64;
+    // Conversation mismatch is rejected even if freshly created.
+    assert_eq!(
+      muse_approval_turn_binding(Some("other"), Some(start + 1000), Some("sess"), Some(start)),
+      MuseApprovalBinding::Rejected
+    );
+    // Created before the turn is rejected even in the same conversation.
+    assert_eq!(
+      muse_approval_turn_binding(Some("sess"), Some(start - 60_000), Some("sess"), Some(start)),
+      MuseApprovalBinding::Rejected
+    );
+    // Matching conversation binds; fresh creation binds.
+    assert_eq!(
+      muse_approval_turn_binding(Some("sess"), None, Some("sess"), Some(start)),
+      MuseApprovalBinding::Bound
+    );
+    assert_eq!(
+      muse_approval_turn_binding(None, Some(start + 1000), None, Some(start)),
+      MuseApprovalBinding::Bound
+    );
+    // No verifiable signal either way: unbound, not rejected.
+    assert_eq!(
+      muse_approval_turn_binding(None, None, Some("sess"), Some(start)),
+      MuseApprovalBinding::Unbound
+    );
+    assert_eq!(
+      muse_approval_turn_binding(None, None, None, Some(start)),
+      MuseApprovalBinding::Unbound
+    );
+  }
+
+  #[test]
+  fn approval_created_time_parsing() {
+    assert_eq!(
+      muse_approval_created_unix_ms(&serde_json::json!({"created_at": 1_700_000_000})),
+      Some(1_700_000_000_000)
+    );
+    assert_eq!(
+      muse_approval_created_unix_ms(&serde_json::json!({"createdAt": 1_700_000_000_123i64})),
+      Some(1_700_000_000_123)
+    );
+    assert_eq!(
+      muse_approval_created_unix_ms(&serde_json::json!({"created_at": "2023-11-14T22:13:20Z"})),
+      Some(1_700_000_000_000)
+    );
+    assert_eq!(
+      muse_approval_created_unix_ms(
+        &serde_json::json!({"created_at": "2023-11-15T06:13:20.500+08:00"})
+      ),
+      Some(1_700_000_000_500)
+    );
+    assert_eq!(
+      muse_approval_created_unix_ms(&serde_json::json!({"created_at": "not-a-time"})),
+      None
+    );
+    assert_eq!(muse_approval_created_unix_ms(&serde_json::json!({})), None);
   }
 }
