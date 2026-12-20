@@ -16501,7 +16501,7 @@ body.wx-split-dragging {
 .app-update-changelog {
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 24vh;
+  max-height: 12vh;
   overflow-y: auto;
   font-size: 12.5px;
   line-height: 1.6;
