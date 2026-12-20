@@ -414,6 +414,64 @@ pub fn parse_bindings_value(val: &Value) -> Vec<OAuthBinding> {
   out
 }
 
+/// Parse the server user-center `oauthIdentities` field: always one entry
+/// per provider (`{provider,label,bound,configured,email,nickname,
+/// avatarUrl,boundAtMs,lastLoginAtMs}`), unbound providers included.
+/// Only an explicit `bound: true` counts as bound. `label` in this shape
+/// is the provider display name (GitHub/谷歌/微软), not the account
+/// identity, so email/nickname win and `label` is only a fallback.
+pub fn parse_oauth_identities_value(val: &Value) -> Vec<OAuthBinding> {
+  let mut out: Vec<OAuthBinding> = Vec::new();
+  let Value::Array(items) = val else {
+    return out;
+  };
+  for item in items {
+    if item.get("bound").and_then(|v| v.as_bool()) != Some(true) {
+      continue;
+    }
+    let raw = item.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(provider) = normalize_binding_provider(raw) else {
+      continue;
+    };
+    let label = [
+      "email",
+      "nickname",
+      "label",
+      "displayName",
+      "name",
+      "login",
+      "username",
+      "account",
+    ]
+    .iter()
+    .find_map(|k| {
+      item
+        .get(*k)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    })
+    .unwrap_or("")
+    .to_string();
+    let binding = OAuthBinding {
+      provider,
+      label,
+      bound_at_ms: binding_bound_at_ms(item),
+    };
+    if let Some(existing) = out.iter_mut().find(|b| b.provider == binding.provider) {
+      if existing.label.is_empty() {
+        existing.label = binding.label;
+      }
+      if existing.bound_at_ms == 0 {
+        existing.bound_at_ms = binding.bound_at_ms;
+      }
+    } else {
+      out.push(binding);
+    }
+  }
+  out
+}
+
 /// `bindings` present (even as null / []) means the server reports the
 /// binding state: Some(list). Absent means an older server: None, and
 /// the client keeps whatever it already knows.
@@ -424,6 +482,23 @@ where
   let v = Option::<Value>::deserialize(deserializer)?;
   Ok(Some(match v {
     Some(value) => parse_bindings_value(&value),
+    None => Vec::new(),
+  }))
+}
+
+/// Same presence semantics as `de_bindings_present` for
+/// `oauthIdentities`: present (even all-unbound) means the server reports
+/// the binding state, so an all-unbound list yields Some([]) and clears
+/// any stale local bindings; absent yields None (older server).
+fn de_oauth_identities_present<'de, D>(
+  deserializer: D,
+) -> Result<Option<Vec<OAuthBinding>>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  let v = Option::<Value>::deserialize(deserializer)?;
+  Ok(Some(match v {
+    Some(value) => parse_oauth_identities_value(&value),
     None => Vec::new(),
   }))
 }
@@ -490,6 +565,13 @@ pub struct SelfHostedAuthResult {
     skip_serializing
   )]
   pub oauth_bindings: Option<Vec<OAuthBinding>>,
+  #[serde(
+    default,
+    rename = "oauthIdentities",
+    deserialize_with = "de_oauth_identities_present",
+    skip_serializing
+  )]
+  pub oauth_identities: Option<Vec<OAuthBinding>>,
   #[serde(default, deserialize_with = "de_opt_bool_present", skip_serializing)]
   pub has_password: Option<bool>,
   #[serde(
@@ -552,6 +634,13 @@ pub struct SelfHostedDevicesResponse {
     skip_serializing
   )]
   pub oauth_bindings: Option<Vec<OAuthBinding>>,
+  #[serde(
+    default,
+    rename = "oauthIdentities",
+    deserialize_with = "de_oauth_identities_present",
+    skip_serializing
+  )]
+  pub oauth_identities: Option<Vec<OAuthBinding>>,
   #[serde(default, deserialize_with = "de_opt_bool_present", skip_serializing)]
   pub has_password: Option<bool>,
   #[serde(
@@ -614,6 +703,13 @@ pub struct SelfHostedProfileResponse {
     skip_serializing
   )]
   pub oauth_bindings: Option<Vec<OAuthBinding>>,
+  #[serde(
+    default,
+    rename = "oauthIdentities",
+    deserialize_with = "de_oauth_identities_present",
+    skip_serializing
+  )]
+  pub oauth_identities: Option<Vec<OAuthBinding>>,
   #[serde(default, deserialize_with = "de_opt_bool_present", skip_serializing)]
   pub has_password: Option<bool>,
   #[serde(
@@ -636,8 +732,10 @@ macro_rules! normalize_legacy_times {
         if self.paid_at_ms == 0 {
           self.paid_at_ms = self.paid_at_legacy_ms;
         }
+        let oauth_bindings = self.oauth_bindings.take();
+        let oauth_identities = self.oauth_identities.take();
         if self.bindings.is_none() {
-          self.bindings = self.oauth_bindings.take();
+          self.bindings = oauth_bindings.or(oauth_identities);
         }
         if self.has_password.is_none() {
           self.has_password = self.password_set;
@@ -1108,8 +1206,15 @@ fn extract_restricted_auth(
     bindings: scopes
       .iter()
       .find_map(|s| s.get("bindings").or_else(|| s.get("oauthBindings")))
-      .map(parse_bindings_value),
+      .map(parse_bindings_value)
+      .or_else(|| {
+        scopes
+          .iter()
+          .find_map(|s| s.get("oauthIdentities"))
+          .map(parse_oauth_identities_value)
+      }),
     oauth_bindings: None,
+    oauth_identities: None,
     has_password: scopes
       .iter()
       .find_map(|s| s.get("hasPassword").or_else(|| s.get("passwordSet")))
@@ -1542,7 +1647,7 @@ pub async fn oauth_poll(
   Err("授权等待超时，请确认已在浏览器完成授权后重试".to_string())
 }
 
-/// Extract a profile (incl. `bindings`) from a response body that may
+/// Extract a profile (incl. `bindings` / `oauthIdentities`) from a body that may
 /// wrap it under user/profile/account/data, or carry `bindings` alone.
 /// Returns None when the body carries no profile information at all.
 pub fn profile_from_body(body: &str) -> Option<SelfHostedProfileResponse> {
@@ -1647,7 +1752,7 @@ pub async fn oauth_bind_start(
 /// Poll a binding authorization until it completes. Tries the bind
 /// poll endpoint first and falls back to the shared login poll; the
 /// done payload may carry a profile, an auth-shaped object, or just
-/// the updated `bindings` list.
+/// the updated `bindings` / `oauthIdentities` list.
 pub async fn oauth_bind_poll(
   app: &AppHandle,
   clean_base: &str,
@@ -1698,7 +1803,14 @@ pub async fn oauth_bind_poll(
       _ => {
         // Some servers answer a bare profile once binding completes,
         // with no status field at all.
-        if parsed.get("bindings").is_some() || parsed.get("oauthBindings").is_some() {
+        if parsed.get("bindings").is_some()
+          || parsed.get("oauthBindings").is_some()
+          || parsed.get("oauthIdentities").is_some()
+          || parsed
+            .get("auth")
+            .and_then(|a| a.get("oauthIdentities"))
+            .is_some()
+        {
           if let Some(profile) = profile_from_value(&parsed) {
             return Ok(profile);
           }
@@ -3380,6 +3492,117 @@ mod tests {
     assert_eq!(profile.has_password, None);
     // Unknown providers never surface.
     assert!(parse_bindings_value(&json!(["gitlab", {"provider": "apple"}])).is_empty());
+  }
+
+  #[test]
+  fn profile_oauth_identities_parsing() {
+    // Server user-center profile shape: always 3 entries, unbound ones
+    // included; only bound=true counts. `label` is the provider display
+    // name, so email (then nickname) is the account identity shown.
+    let profile = profile_from_body(
+      r#"{"username":"u1","passwordSet":false,"hasPassword":false,"oauthIdentities":[
+        {"provider":"github","label":"GitHub","bound":true,"configured":true,"email":"octo@example.com","nickname":"octo","avatarUrl":null,"boundAtMs":1700000000000,"lastLoginAtMs":1700000001000},
+        {"provider":"google","label":"谷歌","bound":false,"configured":true,"email":null,"nickname":null,"avatarUrl":null,"boundAtMs":null,"lastLoginAtMs":null},
+        {"provider":"microsoft","label":"微软","bound":true,"configured":false,"email":null,"nickname":"ms-user","avatarUrl":null,"boundAtMs":1700000002000,"lastLoginAtMs":null}
+      ]}"#,
+    )
+    .unwrap();
+    let bindings = profile.bindings.clone().unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert_eq!(bindings[0].provider, "github");
+    assert_eq!(bindings[0].label, "octo@example.com");
+    assert_eq!(bindings[0].bound_at_ms, 1700000000000);
+    assert_eq!(bindings[1].provider, "microsoft");
+    assert_eq!(bindings[1].label, "ms-user");
+    assert_eq!(profile.has_password, Some(false));
+
+    // All unbound = reported state with none bound (clears stale local
+    // bindings), distinct from the field being absent (older server).
+    let profile = profile_from_body(
+      r#"{"username":"u1","oauthIdentities":[
+        {"provider":"github","label":"GitHub","bound":false,"email":null,"nickname":null,"boundAtMs":null},
+        {"provider":"google","label":"谷歌","bound":false,"email":null,"nickname":null,"boundAtMs":null},
+        {"provider":"microsoft","label":"微软","bound":false,"email":null,"nickname":null,"boundAtMs":null}
+      ]}"#,
+    )
+    .unwrap();
+    assert_eq!(profile.bindings, Some(Vec::new()));
+
+    // Strict bound check: missing / non-boolean `bound` never counts,
+    // unknown providers never surface, label is the identity fallback.
+    let parsed = parse_oauth_identities_value(&json!([
+      {"provider": "github", "label": "GitHub", "email": "a@example.com"},
+      {"provider": "google", "label": "谷歌", "bound": "true", "email": "g@example.com"},
+      {"provider": "gitlab", "label": "GitLab", "bound": true, "email": "l@example.com"},
+      {"provider": "microsoft", "label": "微软", "bound": true, "email": null, "nickname": null, "boundAtMs": null}
+    ]));
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].provider, "microsoft");
+    assert_eq!(parsed[0].label, "微软");
+    assert_eq!(parsed[0].bound_at_ms, 0);
+
+    // Legacy `bindings` still wins when a server sends both shapes.
+    let profile = profile_from_body(
+      r#"{"bindings":[{"provider":"google","email":"g@example.com"}],
+          "oauthIdentities":[{"provider":"github","label":"GitHub","bound":true,"email":"o@example.com","boundAtMs":1}]}"#,
+    )
+    .unwrap();
+    let bindings = profile.bindings.unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].provider, "google");
+  }
+
+  #[test]
+  fn oauth_bind_poll_and_unbind_oauth_identities() {
+    // Bind poll done payload: {status:"done", auth:{...,oauthIdentities}}.
+    let profile = profile_from_body(
+      r#"{"status":"done","auth":{"ok":true,"mode":"bind","provider":"github","alreadyBound":false,
+        "identity":{"provider":"github","label":"GitHub","bound":true,"email":"octo@example.com","nickname":"octo"},
+        "oauthIdentities":[
+          {"provider":"github","label":"GitHub","bound":true,"configured":true,"email":"octo@example.com","nickname":"octo","boundAtMs":1700000000000},
+          {"provider":"google","label":"谷歌","bound":false,"configured":true,"email":null,"nickname":null,"boundAtMs":null},
+          {"provider":"microsoft","label":"微软","bound":false,"configured":true,"email":null,"nickname":null,"boundAtMs":null}
+        ]}}"#,
+    )
+    .unwrap();
+    let bindings = profile.bindings.unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].provider, "github");
+    assert_eq!(bindings[0].label, "octo@example.com");
+
+    // Unbind response: {ok, provider, oauthIdentities} with the removed
+    // provider now bound=false; the remaining binding survives.
+    let profile = profile_from_body(
+      r#"{"ok":true,"provider":"github","oauthIdentities":[
+        {"provider":"github","label":"GitHub","bound":false,"configured":true,"email":null,"nickname":null,"boundAtMs":null},
+        {"provider":"google","label":"谷歌","bound":true,"configured":true,"email":"g@example.com","nickname":null,"boundAtMs":1700000003000},
+        {"provider":"microsoft","label":"微软","bound":false,"configured":true,"email":null,"nickname":null,"boundAtMs":null}
+      ]}"#,
+    )
+    .unwrap();
+    let bindings = profile.bindings.unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].provider, "google");
+    assert_eq!(bindings[0].bound_at_ms, 1700000003000);
+
+    // Auth-shaped payload (login/bind poll `auth` object) parses the same.
+    let mut auth: SelfHostedAuthResult = serde_json::from_value(json!({
+      "userId": "u1",
+      "username": "u1",
+      "deviceId": "d1",
+      "accessToken": "tok",
+      "passwordSet": true,
+      "oauthIdentities": [
+        {"provider": "google", "label": "谷歌", "bound": true, "email": "g@example.com", "nickname": null, "boundAtMs": 1700000004000},
+        {"provider": "github", "label": "GitHub", "bound": false, "email": null, "nickname": null, "boundAtMs": null}
+      ]
+    }))
+    .unwrap();
+    auth.normalize_times();
+    let bindings = auth.bindings.unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].provider, "google");
+    assert_eq!(auth.has_password, Some(true));
   }
 
   #[test]
