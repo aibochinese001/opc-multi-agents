@@ -1456,7 +1456,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route("/v1/pay/config", get(pay_config_handler))
     .route("/v1/app/version", get(app_version_handler))
     .route("/v1/app/announcement", get(announcement_handler))
-    .route("/v1/pay/orders", post(create_order_handler))
+    .route(
+      "/v1/pay/orders",
+      post(create_order_handler).get(list_my_orders_handler),
+    )
     .route("/v1/pay/orders/:id", get(get_order_handler))
     .route("/v1/pay/notify", get(pay_notify_handler).post(pay_notify_handler))
     .route("/v1/pay/return", get(pay_return_handler))
@@ -1613,11 +1616,11 @@ fn normalize_username(raw: &str) -> Result<String, Response> {
 }
 
 fn validate_password(raw: &str) -> Result<&str, Response> {
-  if raw.chars().count() < 6 || raw.len() > 256 {
+  if raw.chars().count() < 8 || raw.len() > 256 {
     return Err(json_error(
       StatusCode::BAD_REQUEST,
       "invalid_password",
-      "密码长度需在 6~256 个字符之间",
+      "密码长度需在 8~256 个字符之间",
     ));
   }
   Ok(raw)
@@ -1965,15 +1968,24 @@ async fn register_handler(
     );
   }
   if let Some(email) = &reg_email {
-    let email_taken: i64 = tx
+    let owner_password_set: Option<i64> = tx
       .query_row(
-        "SELECT COUNT(*) FROM users WHERE email = ?1",
+        "SELECT password_set FROM users WHERE email = ?1",
         params![email],
         |r| r.get(0),
       )
-      .unwrap_or(0);
-    if email_taken > 0 {
-      return json_error(StatusCode::CONFLICT, "email_taken", "该邮箱已注册，请直接登录");
+      .optional()
+      .ok()
+      .flatten();
+    if let Some(owner_password_set) = owner_password_set {
+      // A passwordless (OAuth-created) account cannot "just log in" with
+      // this email + a password; guide it to provider login / binding.
+      let message = if owner_password_set == 0 {
+        "该邮箱已通过授权登录注册，请使用授权登录，或登录后在用户中心绑定邮箱"
+      } else {
+        "该邮箱已注册，请直接登录"
+      };
+      return json_error(StatusCode::CONFLICT, "email_taken", message);
     }
     let Some(code) = req.email_code.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
       return json_error(
@@ -2014,8 +2026,8 @@ async fn register_handler(
   let consent_at = consent_version.as_ref().map(|_| ts);
   if tx
     .execute(
-      "INSERT INTO users (id, username, password_hash, created_at_ms, plan, trial_expires_at_ms, paid_at_ms, disabled, privacy_consent_at, privacy_consent_version, email, nickname) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11)",
-      params![user_id, username, pwd_hash, ts, plan, trial_expires_at_ms, paid_at_ms, consent_at, consent_version, reg_email, reg_nickname],
+      "INSERT INTO users (id, username, password_hash, created_at_ms, plan, trial_expires_at_ms, paid_at_ms, disabled, privacy_consent_at, privacy_consent_version, email, nickname, email_verified) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12)",
+      params![user_id, username, pwd_hash, ts, plan, trial_expires_at_ms, paid_at_ms, consent_at, consent_version, reg_email, reg_nickname, reg_email.is_some() as i64],
     )
     .is_err()
   {
@@ -2052,6 +2064,15 @@ async fn register_handler(
     "avatarUrl": Value::Null,
   });
   add_email_fields(&mut body, &reg_email, &reg_nickname);
+  if let Some(obj) = body.as_object_mut() {
+    obj.insert("passwordSet".to_string(), json!(true));
+    obj.insert("hasPassword".to_string(), json!(true));
+    obj.insert("emailVerified".to_string(), json!(reg_email.is_some()));
+    obj.insert(
+      "oauthIdentities".to_string(),
+      oauth::identities_json(&conn, &user_id),
+    );
+  }
   add_entitlement_fields(&mut body, &entitlement);
   Json(body).into_response()
 }
@@ -2240,6 +2261,19 @@ async fn login_handler(
     "totpEnabled": totp_active,
   });
   add_email_fields(&mut body, &login_email, &login_nickname);
+  if let Some(obj) = body.as_object_mut() {
+    let pwd_set = oauth::password_set(&conn, &user_id);
+    obj.insert("passwordSet".to_string(), json!(pwd_set));
+    obj.insert("hasPassword".to_string(), json!(pwd_set));
+    obj.insert(
+      "emailVerified".to_string(),
+      json!(login_email.is_some()),
+    );
+    obj.insert(
+      "oauthIdentities".to_string(),
+      oauth::identities_json(&conn, &user_id),
+    );
+  }
   add_entitlement_fields(&mut body, &entitlement);
   if entitlement.trial_expired() {
     // Restricted state: token is still issued (in this body) so the client
@@ -2353,7 +2387,12 @@ async fn logout_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DeleteAccountReq {
-  password: String,
+  #[serde(default)]
+  password: Option<String>,
+  /// Email verification code (purpose=delete_account) sent to the bound
+  /// email; the verification path for passwordless OAuth accounts.
+  #[serde(default, alias = "code")]
+  email_code: Option<String>,
 }
 
 /// Irreversible account deletion (注销). Bearer auth + password re-check.
@@ -2370,27 +2409,64 @@ async fn delete_account_handler(
     Ok(a) => a,
     Err(resp) => return resp,
   };
-  if req.password.is_empty() {
-    return json_error(StatusCode::BAD_REQUEST, "invalid_password", "请输入密码确认注销");
-  }
-  let pwd_hash: Option<String> = match state.db.lock() {
+  let row: Option<(String, i64, Option<String>)> = match state.db.lock() {
     Ok(conn) => conn
       .query_row(
-        "SELECT password_hash FROM users WHERE id = ?1",
+        "SELECT password_hash, password_set, CASE WHEN email_verified != 0 THEN email END FROM users WHERE id = ?1",
         params![authed.user_id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
       )
       .optional()
       .ok()
       .flatten(),
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   };
-  let Some(pwd_hash) = pwd_hash else {
+  let Some((pwd_hash, password_set, bound_email)) = row else {
     return json_error(StatusCode::UNAUTHORIZED, "invalid_token", "账号不存在或已注销");
   };
-  if !verify_password(&req.password, &pwd_hash) {
-    // 403 (not 401) so clients do not treat a typo as session expiry.
-    return json_error(StatusCode::FORBIDDEN, "password_incorrect", "密码不正确，注销未执行");
+  if password_set != 0 {
+    let password = req.password.as_deref().unwrap_or("");
+    if password.is_empty() {
+      return json_error(StatusCode::BAD_REQUEST, "invalid_password", "请输入密码确认注销");
+    }
+    if !verify_password(password, &pwd_hash) {
+      // 403 (not 401) so clients do not treat a typo as session expiry.
+      return json_error(StatusCode::FORBIDDEN, "password_incorrect", "密码不正确，注销未执行");
+    }
+  } else {
+    // Passwordless (OAuth-created) account: verify with a code sent to
+    // the bound email instead of a password that does not exist.
+    let Some(email) = bound_email
+      .as_deref()
+      .map(str::trim)
+      .filter(|e| !e.is_empty())
+      .map(|e| e.to_ascii_lowercase())
+    else {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "email_not_bound",
+        "当前账号未设置密码也未绑定邮箱，请先绑定邮箱或设置密码后再注销",
+      );
+    };
+    let Some(code) = req
+      .email_code
+      .as_deref()
+      .map(str::trim)
+      .filter(|v| !v.is_empty())
+    else {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "email_code_required",
+        "请输入邮箱验证码确认注销",
+      );
+    };
+    let conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    if let Err(resp) = verify_email_code(&conn, &email, "delete_account", code) {
+      return resp;
+    }
   }
   {
     let mut conn = match state.db.lock() {
@@ -2520,7 +2596,7 @@ async fn profile_handler(State(state): State<Arc<AppState>>, headers: HeaderMap)
     };
     let (email, nickname, totp_enabled, pwd_set) = conn
       .query_row(
-        "SELECT email, nickname, totp_enabled, password_set FROM users WHERE id = ?1",
+        "SELECT email, nickname, totp_enabled, password_set, email_verified FROM users WHERE id = ?1",
         params![authed.user_id],
         |r| {
           Ok((
@@ -2528,12 +2604,23 @@ async fn profile_handler(State(state): State<Arc<AppState>>, headers: HeaderMap)
             r.get::<_, Option<String>>(1)?,
             r.get::<_, i64>(2)?,
             r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
           ))
         },
       )
       .optional()
       .ok()
       .flatten()
+      .map(|(email, nickname, totp, pwd, verified)| {
+        // users.email only counts as the bound account email once the
+        // user confirmed it with a verification code.
+        (
+          if verified != 0 { email } else { None },
+          nickname,
+          totp,
+          pwd,
+        )
+      })
       .unwrap_or((None, None, 0, 1));
     (
       user_avatar_url(&conn, &authed.user_id),
@@ -2554,6 +2641,7 @@ async fn profile_handler(State(state): State<Arc<AppState>>, headers: HeaderMap)
     "oauthIdentities": identities,
     "passwordSet": pwd_set,
     "hasPassword": pwd_set,
+    "emailVerified": email.is_some(),
   });
   add_email_fields(&mut body, &email, &nickname);
   add_entitlement_fields(&mut body, &authed.entitlement);
@@ -2671,7 +2759,7 @@ async fn change_password_handler(
     };
     let row: Option<(String, Option<String>)> = conn
       .query_row(
-        "SELECT password_hash, email FROM users WHERE id = ?1",
+        "SELECT password_hash, CASE WHEN email_verified != 0 THEN email END FROM users WHERE id = ?1",
         params![authed.user_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
       )
@@ -2781,7 +2869,7 @@ async fn reset_password_handler(
     };
     let row: Option<(String, String, i64)> = conn
       .query_row(
-        "SELECT id, password_hash, disabled FROM users WHERE email = ?1",
+        "SELECT id, password_hash, disabled FROM users WHERE email = ?1 AND email_verified != 0",
         params![email],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
       )
@@ -4420,6 +4508,42 @@ async fn create_order_handler(
   });
   add_entitlement_fields(&mut body, &authed.entitlement);
   Json(body).into_response()
+}
+
+/// Read-only list of the caller's own orders (web user center).
+async fn list_my_orders_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let orders: Vec<Value> = conn
+    .prepare(&format!(
+      "{ORDER_SELECT} WHERE o.user_id = ?1 ORDER BY o.created_at_ms DESC LIMIT 50"
+    ))
+    .and_then(|mut stmt| {
+      let rows = stmt.query_map(params![authed.user_id], order_from_row)?;
+      Ok(rows
+        .flatten()
+        .map(|order| {
+          let mut body = order_json(&order);
+          if let Some(obj) = body.as_object_mut() {
+            obj.remove("userId");
+            obj.remove("username");
+            obj.remove("tradeNo");
+          }
+          body
+        })
+        .collect::<Vec<Value>>())
+    })
+    .unwrap_or_default();
+  Json(json!({ "orders": orders })).into_response()
 }
 
 async fn get_order_handler(
@@ -7081,10 +7205,11 @@ fn normalize_email_purpose(raw: &str) -> Result<&'static str, Response> {
     "login" => Ok("login"),
     "bind" => Ok("bind"),
     "reset_password" | "reset-password" | "password_reset" => Ok("reset_password"),
+    "delete_account" | "delete-account" => Ok("delete_account"),
     _ => Err(json_error(
       StatusCode::BAD_REQUEST,
       "invalid_purpose",
-      "验证码用途需为 register / login / bind / reset_password",
+      "验证码用途需为 register / login / bind / reset_password / delete_account",
     )),
   }
 }
@@ -7234,21 +7359,26 @@ ORDER BY created_at_ms DESC, id DESC LIMIT 1
 fn user_email_nickname(conn: &Connection, user_id: &str) -> (Option<String>, Option<String>) {
   conn
     .query_row(
-      "SELECT email, nickname FROM users WHERE id =?1",
+      "SELECT email, nickname, email_verified FROM users WHERE id =?1",
       params![user_id],
       |r| {
         Ok((
           r.get::<_, Option<String>>(0)?,
           r.get::<_, Option<String>>(1)?,
+          r.get::<_, i64>(2)?,
         ))
       },
     )
     .optional()
     .ok()
     .flatten()
-    .map(|(email, nickname)| {
+    .map(|(email, nickname, verified)| {
       (
-        email.filter(|v| !v.trim().is_empty()),
+        if verified != 0 {
+          email.filter(|v| !v.trim().is_empty())
+        } else {
+          None
+        },
         nickname.filter(|v| !v.trim().is_empty()),
       )
     })
@@ -7292,7 +7422,7 @@ async fn send_email_code_handler(
   };
   // Binding a code to an account only makes sense logged in; requiring the
   // session also stops anonymous bind-code spam to arbitrary addresses.
-  let bind_user_id = if purpose == "bind" {
+  let bind_user_id = if purpose == "bind" || purpose == "delete_account" {
     match authenticate_request(&state, &headers, None) {
       Ok(authed) => Some(authed.user_id),
       Err(resp) => return resp,
@@ -7325,24 +7455,33 @@ async fn send_email_code_handler(
     };
     // Purpose-specific account checks (explicit errors over silent drops:
     // this product's clients need to tell the user what to fix).
-    let owner: Option<String> = conn
+    let owner: Option<(String, i64, i64)> = conn
       .query_row(
-        "SELECT id FROM users WHERE email =?1",
+        "SELECT id, password_set, email_verified FROM users WHERE email =?1",
         params![email],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
       )
       .optional()
       .ok()
       .flatten();
+    // Only a code-confirmed (verified) email counts as bound; provider
+    // emails live in oauth_identities and never reach users.email.
+    let verified_owner = owner
+      .as_ref()
+      .filter(|(_, _, verified)| *verified != 0)
+      .map(|(id, _, _)| id.clone());
     match purpose {
-      "register" if owner.is_some() => {
-        return json_error(
-          StatusCode::CONFLICT,
-          "email_taken",
-          "该邮箱已注册，请直接登录",
-        );
+      "register" => {
+        if let Some((_, owner_password_set, _)) = &owner {
+          let message = if *owner_password_set == 0 {
+            "该邮箱已通过授权登录注册，请使用授权登录，或登录后在用户中心绑定邮箱"
+          } else {
+            "该邮箱已注册，请直接登录"
+          };
+          return json_error(StatusCode::CONFLICT, "email_taken", message);
+        }
       }
-      "login" if owner.is_none() => {
+      "login" if verified_owner.is_none() => {
         return json_error(
           StatusCode::NOT_FOUND,
           "email_not_registered",
@@ -7350,7 +7489,7 @@ async fn send_email_code_handler(
         );
       }
       "bind" => {
-        if let Some(owner_id) = &owner {
+        if let Some((owner_id, _, owner_verified)) = &owner {
           if Some(owner_id.as_str()) != bind_user_id.as_deref() {
             return json_error(
               StatusCode::CONFLICT,
@@ -7358,14 +7497,25 @@ async fn send_email_code_handler(
               "该邮箱已被其他账号绑定",
             );
           }
+          if *owner_verified != 0 {
+            return json_error(
+              StatusCode::CONFLICT,
+              "email_already_bound",
+              "该邮箱已绑定当前账号",
+            );
+          }
+        }
+      }
+      "delete_account" => {
+        if verified_owner.as_deref() != bind_user_id.as_deref() {
           return json_error(
-            StatusCode::CONFLICT,
-            "email_already_bound",
-            "该邮箱已绑定当前账号",
+            StatusCode::BAD_REQUEST,
+            "email_not_bound",
+            "该邮箱未绑定当前账号",
           );
         }
       }
-      "reset_password" => match (&owner, &reset_user_id) {
+      "reset_password" => match (&verified_owner, &reset_user_id) {
         (Some(owner_id), Some(uid)) if owner_id == uid => {}
         (Some(_), None) => {}
         (None, None) => {
@@ -7569,7 +7719,7 @@ async fn email_login_handler(
       r#"
 SELECT id, username, nickname, plan, trial_expires_at_ms, paid_at_ms, paid_until_ms, disabled,
 (id = (SELECT id FROM users ORDER BY created_at_ms ASC, id ASC LIMIT 1))
-FROM users WHERE email =?1
+FROM users WHERE email =?1 AND email_verified != 0
 "#,
       params![email],
       |r| {
@@ -7645,6 +7795,16 @@ FROM users WHERE email =?1
   "avatarUrl": avatar_url,
   });
   add_email_fields(&mut body, &Some(email), &nickname);
+  if let Some(obj) = body.as_object_mut() {
+    let pwd_set = oauth::password_set(&conn, &user_id);
+    obj.insert("passwordSet".to_string(), json!(pwd_set));
+    obj.insert("hasPassword".to_string(), json!(pwd_set));
+    obj.insert("emailVerified".to_string(), json!(true));
+    obj.insert(
+      "oauthIdentities".to_string(),
+      oauth::identities_json(&conn, &user_id),
+    );
+  }
   add_entitlement_fields(&mut body, &entitlement);
   if entitlement.trial_expired() {
     if let Some(obj) = body.as_object_mut() {
@@ -7689,16 +7849,16 @@ async fn bind_email_handler(
     Ok(c) => c,
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   };
-  let owner: Option<String> = conn
+  let owner: Option<(String, i64)> = conn
     .query_row(
-      "SELECT id FROM users WHERE email =?1",
+      "SELECT id, email_verified FROM users WHERE email =?1",
       params![email],
-      |r| r.get(0),
+      |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .optional()
     .ok()
     .flatten();
-  if let Some(owner_id) = &owner {
+  if let Some((owner_id, owner_verified)) = &owner {
     if owner_id != &authed.user_id {
       return json_error(
         StatusCode::CONFLICT,
@@ -7706,22 +7866,25 @@ async fn bind_email_handler(
         "该邮箱已被其他账号绑定",
       );
     }
-    return json_error(
-      StatusCode::CONFLICT,
-      "email_already_bound",
-      "该邮箱已绑定当前账号",
-    );
+    if *owner_verified != 0 {
+      return json_error(
+        StatusCode::CONFLICT,
+        "email_already_bound",
+        "该邮箱已绑定当前账号",
+      );
+    }
+    // Own unverified placeholder: fall through so the code confirms it.
   }
   if let Err(resp) = verify_email_code(&conn, &email, "bind", &req.code) {
     return resp;
   }
   let updated = match &nickname {
     Some(nick) => conn.execute(
-      "UPDATE users SET email =?1, nickname =?2 WHERE id =?3",
+      "UPDATE users SET email =?1, nickname =?2, email_verified = 1 WHERE id =?3",
       params![email, nick, authed.user_id],
     ),
     None => conn.execute(
-      "UPDATE users SET email =?1 WHERE id =?2",
+      "UPDATE users SET email =?1, email_verified = 1 WHERE id =?2",
       params![email, authed.user_id],
     ),
   };

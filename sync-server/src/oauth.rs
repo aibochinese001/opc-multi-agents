@@ -948,7 +948,7 @@ pub async fn callback_handler(
       if let Some(email) = &profile.email {
         user_id = tx
           .query_row(
-            "SELECT id FROM users WHERE email = ?1",
+            "SELECT id FROM users WHERE email = ?1 AND email_verified != 0",
             params![email],
             |r| r.get::<_, String>(0),
           )
@@ -997,9 +997,12 @@ pub async fn callback_handler(
             paid_at_ms,
             consent_at,
             session.consent,
-            profile.email,
+            // Provider email is NOT the bound account email: it stays in
+            // oauth_identities for display until the user binds it with
+            // a verification code.
+            None::<String>,
             profile.nickname,
-            profile.email_verified as i64
+            0i64
           ],
         )
         .map_err(|_| "创建账号失败".to_string())?;
@@ -1036,19 +1039,13 @@ pub async fn callback_handler(
           params![avatar, user_id],
         );
       }
-      if profile.email_verified {
-        if let Some(email) = &profile.email {
-          let _ = tx.execute(
-            "UPDATE users SET email = ?1, email_verified = 1 WHERE id = ?2 AND (email IS NULL OR email = '' OR email = ?1)",
-            params![email, user_id],
-          );
-        }
-      }
+      // Provider email never becomes the bound account email here;
+      // binding requires the user's own verification code.
     }
 
-    let row: Option<(String, String, Option<i64>, Option<i64>, Option<i64>, i64, i64, Option<String>, Option<String>, Option<String>)> = tx
+    let row: Option<(String, String, Option<i64>, Option<i64>, Option<i64>, i64, i64, Option<String>, Option<String>, Option<String>, i64)> = tx
       .query_row(
-        "SELECT username, plan, trial_expires_at_ms, paid_at_ms, paid_until_ms, disabled, (id = (SELECT id FROM users ORDER BY created_at_ms ASC, id ASC LIMIT 1)), avatar_url, email, nickname FROM users WHERE id = ?1",
+        "SELECT username, plan, trial_expires_at_ms, paid_at_ms, paid_until_ms, disabled, (id = (SELECT id FROM users ORDER BY created_at_ms ASC, id ASC LIMIT 1)), avatar_url, CASE WHEN email_verified != 0 THEN email END, nickname, password_set FROM users WHERE id = ?1",
         params![user_id],
         |r| {
           Ok((
@@ -1062,13 +1059,14 @@ pub async fn callback_handler(
             r.get(7)?,
             r.get(8)?,
             r.get(9)?,
+            r.get(10)?,
           ))
         },
       )
       .optional()
       .ok()
       .flatten();
-    let Some((username, plan, trial_expires_at_ms, paid_at_ms, paid_until_ms, disabled, is_first, avatar_url, email, nickname)) =
+    let Some((username, plan, trial_expires_at_ms, paid_at_ms, paid_until_ms, disabled, is_first, avatar_url, email, nickname, password_set)) =
       row
     else {
       return Err("账号不存在".to_string());
@@ -1099,6 +1097,11 @@ pub async fn callback_handler(
       "username": username,
       "nickname": nickname,
       "email": email,
+      "emailBound": email.is_some(),
+      "emailVerified": email.is_some(),
+      "passwordSet": password_set != 0,
+      "hasPassword": password_set != 0,
+      "oauthIdentities": identities_json(&tx, &user_id),
       "deviceId": device_id,
       "accessToken": token,
       "avatarUrl": avatar_url,
@@ -1269,14 +1272,8 @@ fn bind_identity_outcome(
       params![avatar, bind_user_id],
     );
   }
-  if profile.email_verified {
-    if let Some(email) = &profile.email {
-      let _ = tx.execute(
-        "UPDATE users SET email = ?1, email_verified = 1 WHERE id = ?2 AND (email IS NULL OR email = '' OR email = ?1)",
-        params![email, bind_user_id],
-      );
-    }
-  }
+  // Provider email never becomes the bound account email here;
+  // binding requires the user's own verification code.
 
   let body = json!({
     "ok": true,
