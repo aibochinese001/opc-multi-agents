@@ -4775,6 +4775,17 @@ fn muse_awaiting_expected_media(state: &MuseStreamState) -> bool {
   state.expected_media_kind.is_some() && !muse_state_has_expected_media(state)
 }
 
+/// Settle window once the turn is confirmed over (agent reported idle, or
+/// the chat stream physically ended): only drains already-queued tail
+/// events, so 600ms is enough. Any late text/tool/status event clears or
+/// re-arms the deadline, and expiry drains queued lines and re-checks for
+/// a pending approval before returning, so arriving chunks extend the wait.
+const MUSE_SETTLE_CONFIRMED_MS: u64 = 600;
+/// Settle window after message_done while activity is neither idle nor
+/// stream-ended: a follow-up bubble may still start, so keep a longer
+/// guard (was 4500ms; late events clear/re-arm as above).
+const MUSE_SETTLE_UNCONFIRMED_MS: u64 = 1500;
+
 fn muse_can_arm_settle(state: &MuseStreamState) -> bool {
   muse_state_has_output(state) && !muse_awaiting_expected_media(state)
 }
@@ -5279,7 +5290,8 @@ async fn process_muse_event_line(
           return None;
         }
         if muse_can_arm_settle(state) {
-          state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+          state.settle_deadline =
+            Some(tokio::time::Instant::now() + Duration::from_millis(MUSE_SETTLE_CONFIRMED_MS));
         } else {
           state.settle_deadline = None;
         }
@@ -5467,9 +5479,9 @@ async fn process_muse_event_line(
           state.settle_deadline = None;
         } else {
           let wait_ms = if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
-            2500
+            MUSE_SETTLE_CONFIRMED_MS
           } else {
-            4500
+            MUSE_SETTLE_UNCONFIRMED_MS
           };
           state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(wait_ms));
         }
@@ -5531,9 +5543,9 @@ async fn process_muse_event_line(
           state.settle_deadline = None;
         } else {
           let wait_ms = if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
-            2500
+            MUSE_SETTLE_CONFIRMED_MS
           } else {
-            4500
+            MUSE_SETTLE_UNCONFIRMED_MS
           };
           state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(wait_ms));
         }
@@ -5727,7 +5739,8 @@ async fn drain_muse_queued_sub_lines(
       && state.settle_deadline.is_none()
       && muse_can_arm_settle(state)
     {
-      state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+      state.settle_deadline =
+        Some(tokio::time::Instant::now() + Duration::from_millis(MUSE_SETTLE_CONFIRMED_MS));
     }
   }
   None
@@ -5941,7 +5954,8 @@ async fn stream_muse_reply_core(
         && state.active_subagent_count == 0
         && !is_muse_waiting_activity(&state.last_activity_code)
       {
-        state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+        state.settle_deadline =
+          Some(tokio::time::Instant::now() + Duration::from_millis(MUSE_SETTLE_CONFIRMED_MS));
       }
     }
 
@@ -6157,7 +6171,7 @@ async fn stream_muse_reply_core(
               (tokio::time::Instant::now() + Duration::from_secs(45)).min(hard_deadline);
             if !muse_awaiting_expected_media(&state) {
               state.settle_deadline =
-                Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+                Some(tokio::time::Instant::now() + Duration::from_millis(MUSE_SETTLE_CONFIRMED_MS));
             }
             continue;
           }
@@ -6210,7 +6224,8 @@ async fn stream_muse_reply_core(
             && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+            state.settle_deadline =
+          Some(tokio::time::Instant::now() + Duration::from_millis(MUSE_SETTLE_CONFIRMED_MS));
           }
         }
         conn.push_sub_bytes(&body);
@@ -6258,7 +6273,8 @@ async fn stream_muse_reply_core(
             && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+            state.settle_deadline =
+          Some(tokio::time::Instant::now() + Duration::from_millis(MUSE_SETTLE_CONFIRMED_MS));
           }
         }
         conn.push_sub_bytes(&data);
@@ -6287,7 +6303,8 @@ async fn stream_muse_reply_core(
             && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+            state.settle_deadline =
+          Some(tokio::time::Instant::now() + Duration::from_millis(MUSE_SETTLE_CONFIRMED_MS));
           }
         }
       }
@@ -6850,6 +6867,295 @@ pub async fn send_group_session_stream_reply(
     }
   }
   ProtocolOutcome::FallbackWebView("Muse 群聊专属会话重建失败".to_string())
+}
+
+/// Sessions the server has already told us are gone (404/410 on the
+/// history probe or on chat.stream). Process-lifetime only: the durable
+/// binding lives in the direct chat's thread_url, and a successful
+/// rebind overwrites it. This set just avoids paying one doomed bound
+/// attempt per message when rebinding keeps failing (e.g. /session/start
+/// errors while the no-session path still works).
+static MUSE_INVALID_DIRECT_SESSIONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn muse_direct_session_known_invalid(session_id: &str) -> bool {
+  MUSE_INVALID_DIRECT_SESSIONS
+    .get()
+    .and_then(|set| set.lock().ok())
+    .is_some_and(|guard| guard.contains(session_id.trim()))
+}
+
+fn mark_muse_direct_session_invalid(session_id: &str) {
+  let clean = session_id.trim();
+  if clean.is_empty() {
+    return;
+  }
+  let set = MUSE_INVALID_DIRECT_SESSIONS.get_or_init(|| Mutex::new(HashSet::new()));
+  if let Ok(mut guard) = set.lock() {
+    if guard.len() > 512 {
+      guard.clear();
+    }
+    guard.insert(clean.to_string());
+  }
+}
+
+/// True when an error message from a bound-session send indicates the
+/// session itself is gone, as opposed to a transport/auth/generation
+/// failure where resending could duplicate the user message. Deliberately
+/// narrower than the group path's any-404 heuristic: chat.stream errors
+/// are formatted as "Muse chat.stream 返回 HTTP <status>: <detail>", so
+/// an HTTP 404/410 there, or an explicit session-gone detail, is the
+/// signal. Attachment/fs 404s must not trigger a rebind-and-resend.
+fn is_muse_session_invalid_message(msg: &str) -> bool {
+  let low = msg.to_ascii_lowercase();
+  if low.contains("http 404") || low.contains("http 410") {
+    return true;
+  }
+  low.contains("session")
+    && (low.contains("not found")
+      || low.contains("invalid")
+      || low.contains("expired")
+      || low.contains("unknown")
+      || low.contains("no such"))
+}
+
+/// Cheap liveness probe for a bound direct-chat session, mirroring the
+/// side-chat baseline check: GET history (limit=1) for the session.
+/// Only a definitive 404/410 (or an ok=false session-gone detail) counts
+/// as dead; transport errors and other statuses are inconclusive and
+/// the bound send is attempted anyway, guarded by the post-send
+/// session-invalid classification. Probing before submitting means a
+/// dead binding is detected without risking a duplicate user message.
+async fn muse_direct_session_alive(conn: &mut MuseNoiseConn, session_id: &str) -> bool {
+  let path = muse_history_path_with_limit(Some(session_id), 1);
+  match conn
+    .unary_json(SERVICE_DAEMON, "GET", &path, &[], Duration::from_secs(10))
+    .await
+  {
+    Ok((st, val)) => {
+      if matches!(st, 404 | 410) {
+        return false;
+      }
+      if (200..300).contains(&st) {
+        match unwrap_muse_api_result(&val) {
+          Ok(_) => true,
+          Err(detail) => {
+            let low = detail.to_ascii_lowercase();
+            !(low.contains("404")
+              || low.contains("410")
+              || low.contains("not found")
+              || is_muse_session_invalid_message(&detail))
+          }
+        }
+      } else {
+        true
+      }
+    }
+    Err(_) => true,
+  }
+}
+
+/// Create a fresh persistent session for a direct chat. Same
+/// /session/start payload as ensure_side_chat_session, but without the
+/// title cache/rename: the binding is stored by the caller in the
+/// chat's thread_url (muse://session/<id>), and an untitled session
+/// cannot be mistaken for a named side/group session by the
+/// title-based lookup in ensure_side_chat_session.
+async fn start_muse_direct_session(conn: &mut MuseNoiseConn) -> Result<String, String> {
+  let start_body = serde_json::json!({
+    "method": "/api/session/start",
+    "params": {
+      "origin": "fresh",
+      "lifecycle": "persistent"
+    }
+  })
+  .to_string();
+  let (st, start_val) = conn
+    .unary_json(
+      SERVICE_DAEMON,
+      "POST",
+      "/session/start",
+      start_body.as_bytes(),
+      Duration::from_secs(15),
+    )
+    .await?;
+  if !(200..300).contains(&st) {
+    let detail = format_muse_fs_error_detail(&start_val);
+    return Err(if detail.is_empty() {
+      format!("创建 Muse 单聊会话失败 (HTTP {st})")
+    } else {
+      format!("创建 Muse 单聊会话失败 (HTTP {st}): {detail}")
+    });
+  }
+  let _ = unwrap_muse_api_result(&start_val)
+    .map_err(|detail| format!("创建 Muse 单聊会话失败: {detail}"))?;
+  extract_muse_session_id(&start_val).ok_or_else(|| {
+    let snippet: String = start_val.to_string().chars().take(200).collect();
+    format!("Muse /session/start 未返回 session_id: {snippet}")
+  })
+}
+
+/// Direct (single) chat send with server-session reuse.
+///
+/// The caller stores the binding in the chat record's thread_url as
+/// muse://session/<id> (the same storage group chats use; topics
+/// archive/restore it, a new topic clears it) and passes it back as
+/// `bound_thread_url`, together with two prompt variants:
+/// `prompt_fresh` (only the new message, plus whatever context
+/// injections the caller applied) for a live bound session, and
+/// `prompt_with_history` (the legacy history-spliced prompt) for a
+/// first message or a rebind.
+///
+/// Behaviour:
+/// - Bound session alive: send `prompt_fresh` in that session; the
+///   server keeps the conversation context, no history splice.
+/// - Bound session dead (history probe 404/410, or chat.stream
+///   session-invalid with no progress emitted): mark it invalid,
+///   create a new session, send `prompt_with_history` once, and
+///   return the new binding in reply.thread_url for the caller to
+///   persist over the stale one.
+/// - No binding: create a session, send `prompt_with_history`, return
+///   the binding.
+/// - Session creation fails: degrade to the exact legacy behaviour
+///   (no session_id, history-spliced prompt, no binding returned).
+/// - Any other bound-send failure (auth, transport, generation) is
+///   returned as-is without resending, so a user message is never
+///   submitted twice.
+///
+/// A bound thread_url that is not our muse://session/ format (e.g. a
+/// web-mode https://muse.ai/c/<id> captured when lightweight mode
+/// was enabled) is still probed/reused if it parses to a session id,
+/// but with `prompt_with_history`: local lightweight turns from before
+/// this binding existed are not in that server session, so splicing
+/// once is the safe conversion; the returned muse:// binding then
+/// enables fresh-only sends from the next message.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_direct_session_stream_reply(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  bound_thread_url: Option<&str>,
+  prompt_fresh: &str,
+  prompt_with_history: &str,
+  attachments: &[DirectUploadAttachment],
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  if cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 30) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+
+  let bound_sid = bound_thread_url.and_then(parse_muse_session_id_from_thread_url);
+  if let Some(sid) = bound_sid.as_deref() {
+    if muse_direct_session_known_invalid(sid) {
+      eprintln!("[muse-direct-session] bound session known invalid, rebinding");
+    } else if !muse_direct_session_alive(&mut conn, sid).await {
+      eprintln!("[muse-direct-session] bound session probe 404/410, rebinding");
+      mark_muse_direct_session_invalid(sid);
+    } else {
+      let own_binding = bound_thread_url
+        .map(str::trim)
+        .is_some_and(|u| u.starts_with("muse://session/"));
+      let bound_prompt = if own_binding {
+        prompt_fresh
+      } else {
+        prompt_with_history
+      };
+      // Relay progress so a session-invalid failure that already
+      // streamed partial text is never resent into a new session.
+      let progress_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+      let (relay_tx, relay_handle) = match progress_tx.clone() {
+        Some(outer) => {
+          let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+          let counter = Arc::clone(&progress_count);
+          let handle = tokio::spawn(async move {
+            while let Some(partial) = rx.recv().await {
+              counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+              let _ = outer.send(partial);
+            }
+          });
+          (Some(tx), Some(handle))
+        }
+        None => (None, None),
+      };
+      let res = send_on_connected_muse(
+        &mut conn,
+        proxy_url,
+        cookie_header,
+        Some(sid),
+        bound_prompt,
+        attachments,
+        relay_tx,
+        auto_approve,
+        checkpoint,
+      )
+      .await;
+      if let Some(handle) = relay_handle {
+        let _ = handle.await;
+      }
+      match res {
+        ProtocolOutcome::FallbackWebView(ref msg)
+          if is_muse_session_invalid_message(msg)
+            && progress_count.load(std::sync::atomic::Ordering::SeqCst) == 0 =>
+        {
+          eprintln!(
+            "[muse-direct-session] bound session invalid on send ({msg}), rebinding with history splice"
+          );
+          mark_muse_direct_session_invalid(sid);
+        }
+        other => return attach_muse_thread_url(other, sid),
+      }
+    }
+  }
+
+  // First message, or rebind after a dead binding: new session +
+  // history-spliced prompt, then hand the new binding back via
+  // reply.thread_url. If session creation itself fails, fall back to
+  // the legacy no-session send so the message still goes out exactly
+  // as it did before session reuse existed.
+  match start_muse_direct_session(&mut conn).await {
+    Ok(new_sid) => {
+      let res = send_on_connected_muse(
+        &mut conn,
+        proxy_url,
+        cookie_header,
+        Some(&new_sid),
+        prompt_with_history,
+        attachments,
+        progress_tx,
+        auto_approve,
+        checkpoint,
+      )
+      .await;
+      attach_muse_thread_url(res, &new_sid)
+    }
+    Err(err) => {
+      eprintln!(
+        "[muse-direct-session] session start failed ({err}), falling back to legacy no-session send"
+      );
+      send_on_connected_muse(
+        &mut conn,
+        proxy_url,
+        cookie_header,
+        None,
+        prompt_with_history,
+        attachments,
+        progress_tx,
+        auto_approve,
+        checkpoint,
+      )
+      .await
+    }
+  }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8851,5 +9157,48 @@ mod tests {
     assert_eq!(latest_text, "最新版本已送达。");
     assert_eq!(latest_cands.len(), 1);
     assert_eq!(latest_cands[0].kind, "video");
+  }
+  #[test]
+  fn muse_session_invalid_message_classification() {
+    // chat.stream HTTP errors are the definitive dead-session signal.
+    assert!(is_muse_session_invalid_message(
+      "Muse chat.stream 返回 HTTP 404: session not found"
+    ));
+    assert!(is_muse_session_invalid_message(
+      "Muse chat.stream 返回 HTTP 410"
+    ));
+    assert!(is_muse_session_invalid_message("invalid session id"));
+    assert!(is_muse_session_invalid_message("Session expired"));
+    // Failures that must NOT trigger rebind-and-resend (duplicate risk
+    // or unrelated): auth, transport, generation timeout, fs errors.
+    assert!(!is_muse_session_invalid_message(
+      "Muse chat.stream 返回 HTTP 401: unauthorized"
+    ));
+    assert!(!is_muse_session_invalid_message(
+      "Muse chat.stream 返回 HTTP 500: internal error"
+    ));
+    assert!(!is_muse_session_invalid_message(
+      "Muse 原生协议暂未收到完整回复（可能服务端处理超时或长连接中断），请点击「同步回复」或稍后重试"
+    ));
+    assert!(!is_muse_session_invalid_message(
+      "上传附件失败: file not found (404)"
+    ));
+    assert!(!is_muse_session_invalid_message("Muse Noise WS 连接超时"));
+  }
+
+  #[test]
+  fn muse_direct_session_binding_roundtrip_and_invalid_marking() {
+    let url = format_muse_session_thread_url("sess-direct-1");
+    assert_eq!(url, "muse://session/sess-direct-1");
+    assert_eq!(
+      parse_muse_session_id_from_thread_url(&url).as_deref(),
+      Some("sess-direct-1")
+    );
+    assert!(!muse_direct_session_known_invalid("sess-direct-1"));
+    mark_muse_direct_session_invalid("sess-direct-1");
+    assert!(muse_direct_session_known_invalid("sess-direct-1"));
+    assert!(!muse_direct_session_known_invalid("sess-direct-2"));
+    mark_muse_direct_session_invalid("  ");
+    assert!(!muse_direct_session_known_invalid(""));
   }
 }

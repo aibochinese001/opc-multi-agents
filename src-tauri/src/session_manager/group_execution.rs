@@ -323,14 +323,13 @@ impl SessionManager {
     let gid_prog = group_id.to_string();
     let mid_prog = msg_id.to_string();
     let fwd_handle = tauri::async_runtime::spawn(async move {
-      // Perf (desktop only; mobile forwards every partial immediately,
-      // exactly as before): coalesce streaming partials to one state
-      // update per 120ms (same throttle direct chat already had). Each
-      // member runs its own forwarder, so members throttle independently.
+      // Perf: coalesce streaming partials to one state update per 120ms
+      // on every platform (mobile included; same throttle direct chat
+      // already had). Each member runs its own forwarder, so members throttle independently.
       // The latest text is always flushed on the timer and once more when
       // the channel closes, before the caller writes the final state, so
       // nothing is lost or reordered.
-      const THROTTLE_STREAMING: bool = cfg!(desktop);
+      const THROTTLE_STREAMING: bool = true;
       let mut last_emit = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(1))
         .unwrap_or_else(std::time::Instant::now);
@@ -988,7 +987,8 @@ impl SessionManager {
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
   ) -> Option<String> {
-    // Desktop total-concurrency gate (3): wraps exactly one member turn
+    // Desktop total-concurrency gate (GROUP_DESKTOP_MAX_CONCURRENT_TURNS):
+    // wraps exactly one member turn
     // (protocol, WebView and external alike; follow-up turns recurse via
     // the inner fn and stay inside this permit). Callers never hold the
     // gate while waiting for another member: parallel dispatch spawns per
@@ -1444,14 +1444,13 @@ impl SessionManager {
     let gid_prog = group_id.to_string();
     let mid_prog = msg_id.to_string();
     let fwd_handle = tauri::async_runtime::spawn(async move {
-      // Perf (desktop only; mobile forwards every partial immediately,
-      // exactly as before): coalesce streaming partials to one state
-      // update per 120ms (same throttle direct chat already had). Each
-      // member runs its own forwarder, so members throttle independently.
+      // Perf: coalesce streaming partials to one state update per 120ms
+      // on every platform (mobile included; same throttle direct chat
+      // already had). Each member runs its own forwarder, so members throttle independently.
       // The latest text is always flushed on the timer and once more when
       // the channel closes, before the caller writes the final state, so
       // nothing is lost or reordered.
-      const THROTTLE_STREAMING: bool = cfg!(desktop);
+      const THROTTLE_STREAMING: bool = true;
       let mut last_emit = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(1))
         .unwrap_or_else(std::time::Instant::now);

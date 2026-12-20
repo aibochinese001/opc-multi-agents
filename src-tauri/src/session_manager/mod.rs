@@ -64,8 +64,29 @@ const GROUP_MAX_CONCURRENT_WORKERS: usize = 3;
 /// Desktop group-chat total turn gate: protocol + WebView + external member
 /// turns share this budget so a large group cannot saturate the PC with
 /// parallel streaming/polling/state updates. Mobile is ungated.
+///
+/// 6 (was 3): protocol/external turns are plain HTTP streaming / API calls
+/// with no WebView process group, and mobile already runs them ungated, so
+/// capping them at the WebView budget only serialized cheap members behind
+/// slow ones. The expensive resource stays capped separately by
+/// GROUP_MAX_CONCURRENT_WORKERS (3 WebViews, unchanged), so at most 3 of
+/// these 6 turns can drive a WebView at once. Per-provider burst risk is
+/// bounded elsewhere (e.g. the Muse VM-lease gate of 3, per-account member
+/// locks); distinct members are distinct accounts/providers.
 #[cfg(desktop)]
-const GROUP_DESKTOP_MAX_CONCURRENT_TURNS: usize = 3;
+const GROUP_DESKTOP_MAX_CONCURRENT_TURNS: usize = 6;
+/// Per-member dispatch stagger. Desktop was 800ms x order index, so the
+/// 10th member of a group started 7.2s late even when a turn slot was
+/// free. 150ms still spreads the simultaneous send/layout burst (and the
+/// turn gate queues anything beyond the concurrency cap anyway); capping
+/// the steps keeps late members from accumulating pure delay after early
+/// members finish fast. Mobile keeps its existing 40ms.
+const GROUP_DISPATCH_STAGGER_MS: u64 = if cfg!(desktop) { 150 } else { 40 };
+const GROUP_DISPATCH_STAGGER_MAX_STEPS: usize = 5;
+
+fn group_dispatch_stagger_ms(order_idx: usize) -> u64 {
+  (order_idx.min(GROUP_DISPATCH_STAGGER_MAX_STEPS) as u64) * GROUP_DISPATCH_STAGGER_MS
+}
 
 mod webview_scripts;
 use webview_scripts::*;
@@ -1407,6 +1428,15 @@ fn slim_proxy_pools_for_snapshot(pools: &[ProxyPool]) -> Vec<ProxyPool> {
   }
 }
 
+/// Outcome of `SessionManager::try_lock_muse_turn`.
+pub(crate) enum MuseTurnAcquire {
+  /// Turn lock held (or not needed for this provider): start immediately.
+  Ready(Option<tokio::sync::OwnedMutexGuard<()>>),
+  /// Another turn for the same Muse account is running; await this lock
+  /// after marking the waiting message as queued.
+  Queued(Arc<tokio::sync::Mutex<()>>),
+}
+
 impl SessionManager {
   pub fn new(app_data_dir: PathBuf) -> Self {
     let mut loaded = load_or_migrate_store(&app_data_dir.join("accounts.json"));
@@ -1698,6 +1728,25 @@ impl SessionManager {
     Some(lock.lock_owned().await)
   }
 
+  /// Like `lock_muse_turn`, but reports contention instead of silently
+  /// waiting: `Queued(lock)` means another turn for this account is still
+  /// running, so the caller can mark its message as queued (排队中) before
+  /// awaiting `lock.lock_owned()`, then clear the mark once acquired.
+  /// Non-Muse accounts never queue here and return `Ready(None)`.
+  pub(crate) async fn try_lock_muse_turn(&self, key: &AccountKey) -> MuseTurnAcquire {
+    if !key.provider_id.is_muse() {
+      return MuseTurnAcquire::Ready(None);
+    }
+    let lock = {
+      let mut locked = self.inner.lock().await;
+      Arc::clone(locked.group_member_locks.entry(base_account_key(key)).or_default())
+    };
+    match Arc::clone(&lock).try_lock_owned() {
+      Ok(guard) => MuseTurnAcquire::Ready(Some(guard)),
+      Err(_) => MuseTurnAcquire::Queued(lock),
+    }
+  }
+
   async fn send_muse_protocol_with_tracking(
     &self,
     key: &AccountKey,
@@ -1726,6 +1775,64 @@ impl SessionManager {
       proxy_url,
       cookie_header,
       prompt,
+      attachments,
+      progress_tx,
+      Some(&muse_auto),
+      checkpoint,
+    )
+    .await;
+    let mut locked = self.inner.lock().await;
+    if let Some(cnt) = locked.in_flight_protocol_muse.get_mut(&base_key) {
+      *cnt = cnt.saturating_sub(1);
+      if *cnt == 0 {
+        locked.in_flight_protocol_muse.remove(&base_key);
+      }
+    }
+    let now = now_ms();
+    locked.recent_muse_activity_ms.insert(base_key, now);
+    locked
+      .recent_muse_activity_ms
+      .retain(|_, ts| now.saturating_sub(*ts) <= 300_000);
+    res
+  }
+
+  /// Direct-chat send with server-session reuse (see
+  /// protocol_muse::send_direct_session_stream_reply). Separate from
+  /// send_muse_protocol_with_tracking, which IM-bridge and other
+  /// no-binding callers keep using unchanged.
+  #[allow(clippy::too_many_arguments)]
+  async fn send_muse_direct_session_with_tracking(
+    &self,
+    key: &AccountKey,
+    bound_thread_url: Option<&str>,
+    proxy_url: Option<&Url>,
+    cookie_header: &str,
+    prompt_fresh: &str,
+    prompt_with_history: &str,
+    attachments: &[crate::protocol_client::DirectUploadAttachment],
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
+  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+    let base_key = base_account_key(key);
+    {
+      let mut locked = self.inner.lock().await;
+      *locked
+        .in_flight_protocol_muse
+        .entry(base_key.clone())
+        .or_insert(0) += 1;
+      locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
+    }
+    let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
+      enabled: &self.auto_approve,
+      max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
+      pick_decision: &pick_muse_auto_approve_decision,
+    };
+    let res = crate::protocol_muse::send_direct_session_stream_reply(
+      proxy_url,
+      cookie_header,
+      bound_thread_url,
+      prompt_fresh,
+      prompt_with_history,
       attachments,
       progress_tx,
       Some(&muse_auto),

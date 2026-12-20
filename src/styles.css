@@ -17667,3 +17667,56 @@ body.wx-split-dragging {
 .group-pin-icon-btn[data-tooltip]::after {
   background: #0f172a;
 }
+
+/* Contacts rows: 轻量/保活 badges had no base style at all (only colors),
+   so on mobile they inherited the name font size with no nowrap/shrink
+   guard and wrapped one character per line when the wide-spaced action
+   buttons squeezed the meta area (Lb screenshot 2026-12-20). Give the
+   badges a proper small pill base, and on mobile tighten row-ops spacing
+   (gap 8->2, danger offset 8->2, reorder/drag columns 36->28) while
+   keeping 36px touch targets on the icon buttons themselves. */
+.proxy-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.group-count-pill {
+  white-space: nowrap;
+}
+.mobile-shell .account-header {
+  gap: 6px;
+}
+.mobile-shell .account-alias-row,
+.mobile-shell .group-row-top {
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+.mobile-shell .account-alias {
+  min-width: 0;
+}
+.mobile-shell .proxy-badge {
+  font-size: 9.5px;
+  padding: 1px 4px;
+}
+.mobile-shell .row-ops {
+  gap: 2px;
+}
+.mobile-shell .row-ops .action-icon-btn.danger {
+  margin-left: 2px;
+}
+.mobile-shell .reorder-stack {
+  width: 28px;
+}
+.mobile-shell .reorder-btn {
+  width: 28px;
+}
+.mobile-shell .mob-drag-handle {
+  width: 28px;
+}

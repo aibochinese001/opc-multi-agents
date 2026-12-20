@@ -4679,6 +4679,20 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
       domGenerating = true;
     }
     const isGenerating = domGenerating || netGenerating;
+    // Remember whether a generating signal (stop button / busy status /
+    // active chat stream) was ever observed for this job. Its later
+    // disappearance is positive evidence the reply finished, which earns a
+    // shorter stability window below. Providers whose pages expose no such
+    // signal never set this and keep the original conservative windows, so
+    // an unreliable/absent indicator can never cause early completion.
+    // Only count generating observed while reply text exists, on at least
+    // two polls: a send-phase status blip ("发送中") before any text, or a
+    // single flicker, must not earn the fast path.
+    if (isGenerating && (candidateText || job.lastText)) {
+      job.sawGeneratingCount = (job.sawGeneratingCount || 0) + 1;
+      job.lastGeneratingAt = now;
+    }
+    const confirmedIdle = (job.sawGeneratingCount || 0) >= 2 && !isGenerating;
 
     if (candidateText && candidateText !== job.lastText) {
       job.lastText = candidateText;
@@ -4687,7 +4701,14 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
 
     const stableMs = now - (job.lastChangedAt || job.startedAt);
     const elapsedMs = now - job.startedAt;
-    const recentDomMut = Boolean(job.lastDomMutAt && (now - job.lastDomMutAt) < (isAsyncAgent ? 2500 : 1200));
+    // The mutation observer watches the whole chat column, so unrelated
+    // chrome (clocks, sidebars, final action buttons) also counts. Once
+    // generating was seen and is gone, a shorter quiet window suffices;
+    // otherwise keep the original windows.
+    const domQuietMs = confirmedIdle
+      ? (isAsyncAgent ? 1500 : 800)
+      : (isAsyncAgent ? 2500 : 1200);
+    const recentDomMut = Boolean(job.lastDomMutAt && (now - job.lastDomMutAt) < domQuietMs);
     const effectiveGenerating = isGenerating || recentDomMut;
 
     if (job.lastText) {
@@ -4696,10 +4717,25 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
       const looksIncomplete =
         (job.lastText.length < 24 && !/[。！？.!?]$/.test(job.lastText))
         || /(?:[:：\-—*•]|^(?:#{1,6}\s+|\d+[.、]\s*)[^\n。！？.!?]{1,28})$/.test(lastLine);
-      const neededStableMs = isAsyncAgent
-        ? (looksIncomplete ? 9000 : (job.lastText.length < 40 ? 6000 : 4500))
-        : (looksIncomplete ? 3600 : (job.lastText.length < 24 ? 1800 : 1400));
-      const quietFallbackMs = Math.max(neededStableMs + 1500, isAsyncAgent ? 7500 : 4200);
+      // Confirmed-idle (generating seen, now gone, DOM quiet) shortens the
+      // stability wait; looksIncomplete tails and never-observed-generating
+      // providers keep the original windows. Async agents can pause between
+      // tool steps, so their confirmed window stays well above the plain
+      // chat one. Minimum elapsed guards against completing on the first
+      // polls before a stream could even be observed.
+      const neededStableMs = looksIncomplete
+        ? (isAsyncAgent ? 9000 : 3600)
+        : confirmedIdle && elapsedMs >= 1000
+          ? (isAsyncAgent
+            ? (job.lastText.length < 40 ? 4000 : 3000)
+            : (job.lastText.length < 24 ? 1200 : 900))
+          : isAsyncAgent
+            ? (job.lastText.length < 40 ? 6000 : 4500)
+            : (job.lastText.length < 24 ? 1800 : 1400);
+      const quietFallbackMs = Math.max(
+        neededStableMs + 1500,
+        confirmedIdle ? (isAsyncAgent ? 5000 : 2800) : (isAsyncAgent ? 7500 : 4200),
+      );
       const noDomFallbackMs = Math.max(neededStableMs + 2000, isAsyncAgent ? 9000 : 4800);
       const hardStableCapMs = isAsyncAgent ? 30000 : 22000;
       if (
