@@ -104,3 +104,16 @@ other device sessions are revoked. Forgot password:
 registered emails only; with a session: own bound email only), then
 `POST /v1/auth/password/reset` `{email,code,newPassword}`, which revokes
 all device sessions.
+
+
+## Landing page deploy (ai.opcgrow.org)
+
+The landing page in `landing/` is served by nginx as static files from
+`/www/wwwroot/ai.opcgrow.org` (the sync-server container only handles
+`/v1/*`, `/health`, `/account`, `/admin`). Deploy it with
+`sync-server/deploy-landing.sh` — do not `cp -a` by hand: assets created on
+the server may carry mode 640, which nginx (user `www`) cannot read, breaking
+images such as the pricing payment icons (`pay-wxpay.png`, `pay-ecny.png`
+returned 403). The script normalizes deployed files to world-readable and
+verifies the payment icons return 200. Use `--logos-only` to refresh icons
+without touching the live `index.html`.
