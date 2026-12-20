@@ -172,7 +172,9 @@ impl AppState {
           plan TEXT NOT NULL DEFAULT 'trial',
           trial_expires_at_ms INTEGER,
           paid_at_ms INTEGER,
-          disabled INTEGER NOT NULL DEFAULT 0
+          disabled INTEGER NOT NULL DEFAULT 0,
+          privacy_consent_at INTEGER,
+          privacy_consent_version TEXT
         );
 
         CREATE TABLE IF NOT EXISTS devices (
@@ -229,7 +231,7 @@ impl AppState {
         CREATE TABLE IF NOT EXISTS orders (
           id TEXT PRIMARY KEY,
           out_trade_no TEXT UNIQUE NOT NULL,
-          user_id TEXT NOT NULL,
+          user_id TEXT,
           amount_cents INTEGER NOT NULL,
           method TEXT NOT NULL,
           epay_type TEXT NOT NULL,
@@ -238,7 +240,7 @@ impl AppState {
           notify_raw TEXT,
           created_at_ms INTEGER NOT NULL,
           paid_at_ms INTEGER,
-          FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+          FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL
         );
 
         CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, created_at_ms);
@@ -284,6 +286,14 @@ impl AppState {
         "disabled",
         "ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0",
       ),
+      (
+        "privacy_consent_at",
+        "ALTER TABLE users ADD COLUMN privacy_consent_at INTEGER",
+      ),
+      (
+        "privacy_consent_version",
+        "ALTER TABLE users ADD COLUMN privacy_consent_version TEXT",
+      ),
     ] {
       if !existing_cols.contains(col) {
         conn
@@ -304,6 +314,52 @@ impl AppState {
           [],
         )
         .map_err(|e| format!("failed to grandfather existing users: {e}"))?;
+    }
+    // Migration: orders.user_id must be nullable so account deletion can
+    // anonymize orders (keep amount/time for accounting, drop the user
+    // link) instead of cascade-deleting financial records. SQLite cannot
+    // alter a column, so rebuild the table once when NOT NULL is present.
+    let orders_user_notnull: i64 = conn
+      .query_row(
+        "SELECT [notnull] FROM pragma_table_info('orders') WHERE name = 'user_id'",
+        [],
+        |r| r.get(0),
+      )
+      .unwrap_or(0);
+    if orders_user_notnull != 0 {
+      conn
+        .execute_batch(
+          r#"
+          PRAGMA foreign_keys = OFF;
+          BEGIN;
+          CREATE TABLE orders_new (
+            id TEXT PRIMARY KEY,
+            out_trade_no TEXT UNIQUE NOT NULL,
+            user_id TEXT,
+            amount_cents INTEGER NOT NULL,
+            method TEXT NOT NULL,
+            epay_type TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            trade_no TEXT,
+            notify_raw TEXT,
+            created_at_ms INTEGER NOT NULL,
+            paid_at_ms INTEGER,
+            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL
+          );
+          INSERT INTO orders_new (id, out_trade_no, user_id, amount_cents, method,
+            epay_type, status, trade_no, notify_raw, created_at_ms, paid_at_ms)
+            SELECT id, out_trade_no, user_id, amount_cents, method,
+              epay_type, status, trade_no, notify_raw, created_at_ms, paid_at_ms
+            FROM orders;
+          DROP TABLE orders;
+          ALTER TABLE orders_new RENAME TO orders;
+          CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, created_at_ms);
+          CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at_ms);
+          COMMIT;
+          PRAGMA foreign_keys = ON;
+          "#,
+        )
+        .map_err(|e| format!("failed to migrate orders.user_id nullable: {e}"))?;
     }
     seed_default_settings(&conn)
       .map_err(|e| format!("failed to seed default settings: {e}"))?;
@@ -399,6 +455,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route("/v1/auth/devices", get(list_devices_handler))
     .route("/v1/auth/devices/:device_id", delete(revoke_device_handler))
     .route("/v1/auth/logout", post(logout_handler))
+    .route("/v1/auth/delete-account", post(delete_account_handler))
     .route("/v1/auth/profile", get(profile_handler))
     .route(
       "/v1/auth/avatar",
@@ -812,6 +869,9 @@ struct RegisterReq {
   device_name: Option<String>,
   platform: Option<String>,
   invite_code: Option<String>,
+  /// Privacy-policy version the user consented to at registration.
+  /// Optional so old clients that do not send it still register.
+  privacy_consent_version: Option<String>,
 }
 
 async fn register_handler(
@@ -886,10 +946,17 @@ async fn register_handler(
         false,
       )
     };
+  let consent_version = req
+    .privacy_consent_version
+    .as_deref()
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
+    .map(|v| v.chars().take(64).collect::<String>());
+  let consent_at = consent_version.as_ref().map(|_| ts);
   if tx
     .execute(
-      "INSERT INTO users (id, username, password_hash, created_at_ms, plan, trial_expires_at_ms, paid_at_ms, disabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
-      params![user_id, username, pwd_hash, ts, plan, trial_expires_at_ms, paid_at_ms],
+      "INSERT INTO users (id, username, password_hash, created_at_ms, plan, trial_expires_at_ms, paid_at_ms, disabled, privacy_consent_at, privacy_consent_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
+      params![user_id, username, pwd_hash, ts, plan, trial_expires_at_ms, paid_at_ms, consent_at, consent_version],
     )
     .is_err()
   {
@@ -1120,6 +1187,88 @@ async fn logout_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) 
   }
   state.disconnect_device(&authed.user_id, &authed.device_id);
   Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteAccountReq {
+  password: String,
+}
+
+/// Irreversible account deletion (注销). Bearer auth + password re-check.
+/// No entitlement gate: trial-expired users must still be able to delete.
+/// Cascade-deletes devices/snapshot/events/blobs rows + blob files and
+/// feedback; orders are anonymized (amount/time/status kept for
+/// accounting, user link and raw gateway callback dropped).
+async fn delete_account_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<DeleteAccountReq>,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  if req.password.is_empty() {
+    return json_error(StatusCode::BAD_REQUEST, "invalid_password", "请输入密码确认注销");
+  }
+  let pwd_hash: Option<String> = match state.db.lock() {
+    Ok(conn) => conn
+      .query_row(
+        "SELECT password_hash FROM users WHERE id = ?1",
+        params![authed.user_id],
+        |r| r.get(0),
+      )
+      .optional()
+      .ok()
+      .flatten(),
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let Some(pwd_hash) = pwd_hash else {
+    return json_error(StatusCode::UNAUTHORIZED, "invalid_token", "账号不存在或已注销");
+  };
+  if !verify_password(&req.password, &pwd_hash) {
+    // 403 (not 401) so clients do not treat a typo as session expiry.
+    return json_error(StatusCode::FORBIDDEN, "password_incorrect", "密码不正确，注销未执行");
+  }
+  {
+    let mut conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    let tx = match conn.transaction() {
+      Ok(t) => t,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_tx", "事务开启失败"),
+    };
+    let steps: Result<(), rusqlite::Error> = (|| {
+      tx.execute(
+        "UPDATE orders SET user_id = NULL, notify_raw = NULL WHERE user_id = ?1",
+        params![authed.user_id],
+      )?;
+      tx.execute("DELETE FROM feedback WHERE user_id = ?1", params![authed.user_id])?;
+      tx.execute("DELETE FROM blobs WHERE user_id = ?1", params![authed.user_id])?;
+      tx.execute("DELETE FROM events WHERE user_id = ?1", params![authed.user_id])?;
+      tx.execute("DELETE FROM snapshots WHERE user_id = ?1", params![authed.user_id])?;
+      tx.execute("DELETE FROM devices WHERE user_id = ?1", params![authed.user_id])?;
+      tx.execute("DELETE FROM users WHERE id = ?1", params![authed.user_id])?;
+      Ok(())
+    })();
+    if steps.is_err() || tx.commit().is_err() {
+      return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_delete", "注销失败，请稍后重试");
+    }
+  }
+  // Cut live sockets, then remove the user's blob files (best-effort;
+  // DB rows are already gone so leftovers are unreachable).
+  state.disconnect_user(&authed.user_id);
+  let safe_user = authed
+    .user_id
+    .chars()
+    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    .collect::<String>();
+  if !safe_user.is_empty() {
+    let _ = tokio::fs::remove_dir_all(state.blobs_dir.join(safe_user)).await;
+  }
+  Json(json!({ "ok": true, "deleted": true })).into_response()
 }
 
 
@@ -2450,7 +2599,8 @@ fn public_base_url(state: &AppState, headers: &HeaderMap) -> String {
 struct OrderRow {
   id: String,
   out_trade_no: String,
-  user_id: String,
+  /// None after the account was deleted (order anonymized).
+  user_id: Option<String>,
   username: Option<String>,
   amount_cents: i64,
   method: String,
@@ -2511,7 +2661,7 @@ fn activate_order(
   notify_raw: Option<&str>,
 ) -> Result<bool, String> {
   let tx = conn.transaction().map_err(|e| e.to_string())?;
-  let row: Option<(String, String)> = tx
+  let row: Option<(Option<String>, String)> = tx
     .query_row(
       "SELECT user_id, status FROM orders WHERE id = ?1",
       params![order_id],
@@ -2531,18 +2681,22 @@ fn activate_order(
     params![ts, trade_no, notify_raw, order_id],
   )
   .map_err(|e| e.to_string())?;
-  tx.execute(
-    "UPDATE users SET plan = 'buyout', paid_at_ms = COALESCE(paid_at_ms, ?1) WHERE id = ?2",
-    params![ts, user_id],
-  )
-  .map_err(|e| e.to_string())?;
-  // Other still-pending orders are superseded by this activation. A late
-  // gateway notify for one of them can still flip it to paid (the user did
-  // pay); refunds for double payment stay a manual admin matter.
-  let _ = tx.execute(
-    "UPDATE orders SET status = 'closed' WHERE user_id = ?1 AND status = 'pending' AND id <> ?2",
-    params![user_id, order_id],
-  );
+  // user_id is None for anonymized orders (account deleted): record the
+  // payment on the order only, there is no account left to activate.
+  if let Some(user_id) = &user_id {
+    tx.execute(
+      "UPDATE users SET plan = 'buyout', paid_at_ms = COALESCE(paid_at_ms, ?1) WHERE id = ?2",
+      params![ts, user_id],
+    )
+    .map_err(|e| e.to_string())?;
+    // Other still-pending orders are superseded by this activation. A late
+    // gateway notify for one of them can still flip it to paid (the user did
+    // pay); refunds for double payment stay a manual admin matter.
+    let _ = tx.execute(
+      "UPDATE orders SET status = 'closed' WHERE user_id = ?1 AND status = 'pending' AND id <> ?2",
+      params![user_id, order_id],
+    );
+  }
   tx.commit().map_err(|e| e.to_string())?;
   Ok(true)
 }
@@ -3777,7 +3931,11 @@ async fn admin_mark_paid_handler(
       if let Some(refreshed) = refreshed {
         body["order"] = order_json(&refreshed);
       }
-      if let Some(user) = load_admin_user(&state, &conn, &order.user_id) {
+      if let Some(user) = order
+        .user_id
+        .as_deref()
+        .and_then(|uid| load_admin_user(&state, &conn, uid))
+      {
         body["user"] = user;
       }
       Json(body).into_response()
