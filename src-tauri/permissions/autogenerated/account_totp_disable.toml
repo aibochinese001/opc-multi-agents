@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-account-totp-disable"
+description = "Enables the account_totp_disable command without any pre-configured scope."
+commands.allow = ["account_totp_disable"]
+
+[[permission]]
+identifier = "deny-account-totp-disable"
+description = "Denies the account_totp_disable command without any pre-configured scope."
+commands.deny = ["account_totp_disable"]

@@ -525,6 +525,8 @@ type ModalMode =
       selfHostedRevokingId?: string | null;
       selfHostedLogoutBusy?: boolean;
       selfHostedPrivacyConsent?: boolean;
+      selfHostedTotpRequired?: boolean;
+      selfHostedTotpCode?: string;
       webdavTestBusy?: boolean;
       webdavPushBusy?: boolean;
       webdavPullBusy?: boolean;
@@ -606,6 +608,19 @@ type ModalMode =
       deletePassword?: string;
       deleteAck?: boolean;
       deleteBusy?: boolean;
+      // TOTP two-factor. totpAvailable stays null until the status probe
+      // answers; false (commercial instances) hides the entry entirely.
+      totpLoginRequired?: boolean;
+      totpLoginCode?: string;
+      totpAvailable?: boolean | null;
+      totpEnabled?: boolean;
+      totpView?: boolean;
+      totpBusy?: boolean;
+      totpSetup?: TotpSetupInfo | null;
+      totpCode?: string;
+      totpRecoveryAck?: boolean;
+      totpDisablePassword?: string;
+      totpDisableCode?: string;
     };
 
 const groupApprovalInputDrafts: Record<string, string> = {};
@@ -2082,6 +2097,50 @@ let snapshot: ManagerSnapshot | null = null;
 let proLicenseStatus: ProLicenseStatusSnapshot | null = null;
 let proPluginAvailable = false;
 let accountAuthOpSeq = 0;
+
+// TOTP two-factor: only personal (first_only) instances offer it. The
+// status probe decides whether any binding entry is shown at all;
+// commercial instances answer unavailable and the UI stays clean. The
+// login-time totpRequired prompt is generic and works on any instance.
+interface TotpStatusInfo {
+  available: boolean;
+  enabled: boolean;
+}
+interface TotpSetupInfo {
+  secret: string;
+  otpauthUrl: string;
+  recoveryCodes: string[];
+}
+let totpStatusCache: { key: string; available: boolean; enabled: boolean } | null = null;
+
+function totpCacheKeyOf(state: ManagerSnapshot | null | undefined): string {
+  const acct = state?.cloudAccount;
+  if (acct?.loggedIn) return `${acct.serverUrl || ""}|${acct.username || ""}`;
+  const w = state?.settings.webdav;
+  if (w?.provider === "self_hosted" && w.authToken?.trim()) {
+    return `${w.url || ""}|${w.username || ""}`;
+  }
+  return "";
+}
+
+function isTotpRequiredError(err: unknown): boolean {
+  return String(err).includes("TOTP_REQUIRED");
+}
+
+async function probeTotpStatus(): Promise<TotpStatusInfo | null> {
+  const key = totpCacheKeyOf(snapshot);
+  if (!key) return null;
+  try {
+    const st = await invoke<TotpStatusInfo>("account_totp_status");
+    totpStatusCache = { key, available: Boolean(st.available), enabled: Boolean(st.enabled) };
+    return st;
+  } catch {
+    // Probe failure (no such endpoint / feature off / offline): hide
+    // the entry rather than surfacing an error for an optional feature.
+    totpStatusCache = { key, available: false, enabled: false };
+    return null;
+  }
+}
 
 function sameSyncOrigin(a: string | undefined, b: string | undefined): boolean {
   const cleanA = (a || "").trim().replace(/\/+$/, "").toLowerCase();
@@ -8316,6 +8375,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   ? `<input id="sync-sh-invite" class="modal-input" maxlength="128" placeholder="${tHtml("注册邀请码（若服务端未设置 INVITE_CODE 可留空）")}" value="${escapeHtml(modal.selfHostedInviteDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />`
                   : ""
               }
+              ${
+                modal.selfHostedAuthMode === "login" && modal.selfHostedTotpRequired
+                  ? `<input id="sync-sh-totp-code" class="modal-input" inputmode="numeric" autocomplete="one-time-code" maxlength="24" placeholder="${tHtml("输入验证器中的 6 位动态码（或恢复码）")}" value="${escapeHtml(modal.selfHostedTotpCode ?? "")}" ${busyAny ? "disabled" : ""} />
+              <div class="modal-hint">${tHtml("该账号已开启二次验证：输入动态码后再次点击登录。")}</div>`
+                  : ""
+              }
               ${modal.selfHostedAuthMode === "register" ? renderPrivacyConsentHtml("sync-sh-privacy-consent-checkbox", Boolean(modal.selfHostedPrivacyConsent), busyAny) : ""}
               <input id="sync-sh-e2ee-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("端到端加密口令（至少 4 位，本机加密不传服务端）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
               <div class="sync-ops-row">
@@ -8598,6 +8663,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       (state.settings.webdav?.provider === "self_hosted" &&
         Boolean(state.settings.webdav.url?.trim()) &&
         Boolean(state.settings.webdav.authToken?.trim()));
+    const totpCache = totpStatusCache;
+    const settingsTotpRowHtml =
+      accountLoggedIn && totpCache?.available && totpCache.key === totpCacheKeyOf(state)
+        ? `
+        <div class="settings-account-row">
+          <span class="settings-account-label">${tHtml("二次验证（TOTP）")}：<span class="modal-hint">${tHtml(totpCache.enabled ? "已开启，登录时需输入动态码" : "未开启")}</span></span>
+          <button id="settings-totp-btn" class="btn account-buy-btn" type="button" ${saving ? "disabled" : ""}>${tHtml(totpCache.enabled ? "管理" : "去绑定")}</button>
+        </div>
+      `
+        : "";
     const settingsDeleteAccountRowHtml = accountLoggedIn
       ? `
         <div class="settings-account-row">
@@ -8637,6 +8712,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <div class="settings-content-col">
                 <div class="settings-content-head">${escapeHtml(activeTabObj.label)}</div>
                 ${settingsAccountRowHtml}
+                ${settingsTotpRowHtml}
                 ${settingsDeleteAccountRowHtml}
                 <div class="settings-tab-body" role="tabpanel">
                   ${tabBodyHtml}
@@ -8671,6 +8747,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               .join("")}
           </div>
           ${settingsAccountRowHtml}
+          ${settingsTotpRowHtml}
           ${settingsDeleteAccountRowHtml}
           <div class="settings-tab-body" role="tabpanel">
             ${tabBodyHtml}
@@ -9516,7 +9593,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const aModal = modal;
     const acct = state.cloudAccount;
     const loggedIn = Boolean(acct?.loggedIn);
-    const anyBusy = aModal.busy || aModal.proBusy || aModal.devicesBusy || Boolean(aModal.revokingDeviceId) || Boolean(aModal.deleteBusy);
+    const anyBusy = aModal.busy || aModal.proBusy || aModal.devicesBusy || Boolean(aModal.revokingDeviceId) || Boolean(aModal.deleteBusy) || Boolean(aModal.totpBusy);
     const webdavAcct = state.settings.webdav;
     const canDeleteAccount =
       loggedIn ||
@@ -9547,6 +9624,94 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="modal-footer">
               <button id="account-delete-back-btn" class="btn" type="button" ${deleteBusy ? "disabled" : ""}>${tHtml("返回")}</button>
               <button id="account-delete-submit-btn" class="btn danger" type="button" ${canSubmitDelete ? "" : "disabled"}>${deleteBusy ? tHtml("注销中...") : tHtml("确认注销")}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    if (aModal.totpView && canDeleteAccount && aModal.totpAvailable) {
+      const totpBusy = Boolean(aModal.totpBusy);
+      const setup = aModal.totpSetup ?? null;
+      const enableCode = (aModal.totpCode ?? "").replace(/\s+/g, "");
+      const canEnable = !totpBusy && /^\d{6}$/.test(enableCode) && (!setup || setup.recoveryCodes.length === 0 || Boolean(aModal.totpRecoveryAck));
+      const disableCode = (aModal.totpDisableCode ?? "").replace(/\s+/g, "");
+      const canDisable = !totpBusy && Boolean(aModal.totpDisablePassword) && disableCode.length >= 6;
+      const bodyHtml = setup
+        ? `
+            <div class="modal-hint">${tHtml("用谷歌验证器（Google Authenticator）或微软验证器（Microsoft Authenticator）扫码添加，或在验证器中手动输入下面的密钥。")}</div>
+            <label class="modal-field">
+              <span>${tHtml("密钥（手动输入）")}</span>
+              <div class="account-pro-redeem-row">
+                <input class="modal-input" readonly value="${escapeHtml(setup.secret)}" />
+                <button id="account-totp-copy-secret-btn" class="btn" type="button">${tHtml("复制密钥")}</button>
+              </div>
+            </label>
+            ${
+              setup.otpauthUrl
+                ? `<label class="modal-field">
+              <span>${tHtml("otpauth 链接（可生成二维码后扫码）")}</span>
+              <div class="account-pro-redeem-row">
+                <input class="modal-input" readonly value="${escapeHtml(setup.otpauthUrl)}" />
+                <button id="account-totp-copy-otpauth-btn" class="btn" type="button">${tHtml("复制链接")}</button>
+              </div>
+            </label>`
+                : ""
+            }
+            ${
+              setup.recoveryCodes.length > 0
+                ? `<div class="update-error-box" role="alert">${tHtml("恢复码仅显示这一次：请立即保存到安全的地方。验证器丢失时，可用恢复码登录；每个恢复码只能用一次。")}</div>
+            <div class="account-device-list">
+              ${setup.recoveryCodes.map((c) => `<div class="account-device-row"><span class="account-device-name">${escapeHtml(c)}</span></div>`).join("")}
+            </div>
+            <div class="sync-ops-row">
+              <button id="account-totp-copy-recovery-btn" class="btn" type="button">${tHtml("复制全部恢复码")}</button>
+            </div>
+            <label class="modal-check-row">
+              <input id="account-totp-recovery-ack-checkbox" class="setting-checkbox" type="checkbox" ${aModal.totpRecoveryAck ? "checked" : ""} ${totpBusy ? "disabled" : ""} />
+              <span>${tHtml("我已保存恢复码")}</span>
+            </label>`
+                : ""
+            }
+            <label class="modal-field">
+              <span>${tHtml("验证器中的 6 位动态码")}</span>
+              <input id="account-totp-enable-code-input" class="modal-input" inputmode="numeric" autocomplete="one-time-code" maxlength="12" placeholder="${tHtml("输入 6 位动态码确认绑定")}" value="${escapeHtml(aModal.totpCode ?? "")}" ${totpBusy ? "disabled" : ""} />
+            </label>
+          `
+        : aModal.totpEnabled
+          ? `
+            <div class="update-hint-box">${tHtml("二次验证已开启：登录时除密码外，还需输入验证器中的动态码。")}</div>
+            <div class="modal-hint">${tHtml("关闭二次验证需同时验证账号密码与当前动态码（或恢复码）。")}</div>
+            <div class="account-form-grid">
+              <label class="modal-field">
+                <span>${tHtml("账号登录密码")}</span>
+                <input id="account-totp-disable-password-input" class="modal-input" type="password" maxlength="256" autocomplete="current-password" placeholder="${tHtml("输入账号登录密码")}" value="${escapeHtml(aModal.totpDisablePassword ?? "")}" ${totpBusy ? "disabled" : ""} />
+              </label>
+              <label class="modal-field">
+                <span>${tHtml("动态码 / 恢复码")}</span>
+                <input id="account-totp-disable-code-input" class="modal-input" inputmode="numeric" autocomplete="one-time-code" maxlength="24" placeholder="${tHtml("输入 6 位动态码或恢复码")}" value="${escapeHtml(aModal.totpDisableCode ?? "")}" ${totpBusy ? "disabled" : ""} />
+              </label>
+            </div>
+          `
+          : `
+            <div class="modal-hint">${tHtml("开启后，登录时除密码外还需输入验证器 App（谷歌验证器 / 微软验证器）中的 6 位动态码，可显著降低账号被盗风险。")}</div>
+          `;
+      return `
+        <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+          <div class="modal-card account-modal-card">
+            <div class="modal-title">${tHtml("二次验证（TOTP）")}</div>
+            ${bodyHtml}
+            ${aModal.hint ? `<div class="update-hint-box">${escapeHtml(tBackend(aModal.hint))}</div>` : ""}
+            ${aModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.error))}</div>` : ""}
+            <div class="modal-footer">
+              <button id="account-totp-back-btn" class="btn" type="button" ${totpBusy ? "disabled" : ""}>${tHtml("返回")}</button>
+              ${
+                setup
+                  ? `<button id="account-totp-enable-btn" class="btn primary" type="button" ${canEnable ? "" : "disabled"}>${totpBusy ? tHtml("确认中...") : tHtml("确认开启")}</button>`
+                  : aModal.totpEnabled
+                    ? `<button id="account-totp-disable-btn" class="btn danger" type="button" ${canDisable ? "" : "disabled"}>${totpBusy ? tHtml("关闭中...") : tHtml("关闭二次验证")}</button>`
+                    : `<button id="account-totp-setup-btn" class="btn primary" type="button" ${totpBusy ? "disabled" : ""}>${totpBusy ? tHtml("生成中...") : tHtml("开始绑定")}</button>`
+              }
             </div>
           </div>
         </div>
@@ -9691,6 +9856,17 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   : ""
               }
             </div>
+            ${
+              !isReg && aModal.totpLoginRequired
+                ? `<div class="account-form-grid">
+              <label class="modal-field">
+                <span>${tHtml("动态验证码")}</span>
+                <input id="account-totp-login-input" class="modal-input" inputmode="numeric" autocomplete="one-time-code" maxlength="24" placeholder="${tHtml("输入验证器中的 6 位动态码（或恢复码）")}" value="${escapeHtml(aModal.totpLoginCode ?? "")}" ${anyBusy ? "disabled" : ""} />
+              </label>
+            </div>
+            <div class="modal-hint">${tHtml("该账号已开启二次验证：输入动态码后再次点击登录。")}</div>`
+                : ""
+            }
             ${isReg ? renderPrivacyConsentHtml("account-privacy-consent-checkbox", Boolean(aModal.privacyConsent), anyBusy) : ""}
             ${aModal.hint ? `<div class="update-hint-box">${escapeHtml(tBackend(aModal.hint))}</div>` : ""}
             ${aModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.error))}</div>` : ""}
@@ -9699,7 +9875,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <button id="account-auth-submit-btn" class="btn primary" type="button" ${anyBusy || (isReg && !aModal.privacyConsent) ? "disabled" : ""}>${
                 aModal.busy
                   ? tHtml(isReg ? "注册中..." : "登录中...")
-                  : tHtml(isReg ? "立即注册并登录" : "立即登录")
+                  : tHtml(isReg ? "立即注册并登录" : aModal.totpLoginRequired ? "验证并登录" : "立即登录")
               }</button>
             </div>
           </div>
@@ -9828,6 +10004,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               }
             </div>
           </div>
+
+          ${
+            aModal.totpAvailable
+              ? `<div class="account-panel-section">
+            <div class="account-section-head">
+              <span class="account-section-title">${tHtml("二次验证（TOTP）")}</span>
+              <button id="account-totp-open-btn" class="mini-btn" type="button" ${anyBusy ? "disabled" : ""}>${tHtml(aModal.totpEnabled ? "管理" : "去绑定")}</button>
+            </div>
+            <div class="account-section-sub">${tHtml(aModal.totpEnabled ? "已开启，登录时需输入验证器动态码。" : "未开启。开启后登录需输入验证器动态码，更安全。")}</div>
+          </div>`
+              : ""
+          }
 
           <div class="account-panel-section">
             <div class="account-section-head">
@@ -14813,6 +15001,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const openAccountModal = async (opts?: {
     payView?: boolean;
     deleteView?: boolean;
+    totpView?: boolean;
     serverUrl?: string;
     username?: string;
   }) => {
@@ -14851,6 +15040,29 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       deletePassword: "",
       deleteAck: false,
       deleteBusy: false,
+      totpLoginRequired: false,
+      totpLoginCode: "",
+      totpAvailable:
+        totpStatusCache && totpStatusCache.key === totpCacheKeyOf(snapshot)
+          ? totpStatusCache.available
+          : null,
+      totpEnabled: Boolean(
+        totpStatusCache &&
+          totpStatusCache.key === totpCacheKeyOf(snapshot) &&
+          totpStatusCache.enabled
+      ),
+      totpView:
+        Boolean(opts?.totpView) &&
+        (loggedIn ||
+          (snapshot?.settings.webdav?.provider === "self_hosted" &&
+            Boolean(snapshot.settings.webdav.url?.trim()) &&
+            Boolean(snapshot.settings.webdav.authToken?.trim()))),
+      totpBusy: false,
+      totpSetup: null,
+      totpCode: "",
+      totpRecoveryAck: false,
+      totpDisablePassword: "",
+      totpDisableCode: "",
       payConfig: null,
       payMethod: "",
       payStatus: "",
@@ -14866,6 +15078,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     await setModal(nextModal);
     if (nextModal.payView) {
       void loadPayConfig(nextModal);
+    }
+    if (totpCacheKeyOf(snapshot)) {
+      // Silent probe: commercial instances report unavailable and the
+      // TOTP entry simply never appears.
+      void probeTotpStatus().then((st) => {
+        if ((modal as ModalMode) !== nextModal) return;
+        nextModal.totpAvailable = Boolean(st?.available);
+        nextModal.totpEnabled = Boolean(st?.enabled);
+        if (!nextModal.totpAvailable) nextModal.totpView = false;
+        render();
+      });
     }
     if (loggedIn) {
       const opSeq = accountAuthOpSeq;
@@ -17541,6 +17764,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       translationMuseUuids: [...(state.settings.translationMuseUuids ?? [])],
     };
     await setModal(openingModal);
+    if (totpCacheKeyOf(snapshot)) {
+      void probeTotpStatus().then(() => {
+        if (modal === openingModal) render();
+      });
+    }
   };
 
 document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev) => {
@@ -17752,6 +17980,12 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     await openSyncModal("file");
   });
 
+  document.querySelector("#settings-totp-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings" || modal.saving) return;
+    await setModal({ kind: "none" });
+    await openAccountModal({ totpView: true });
+  });
+
   document.querySelector("#settings-delete-account-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "settings" || modal.saving) return;
     await setModal({ kind: "none" });
@@ -17897,6 +18131,8 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           inviteCode: isReg && cur.inviteCode.trim() ? cur.inviteCode.trim() : null,
           isRegister: isReg,
           privacyConsentVersion: isReg ? PRIVACY_CONSENT_VERSION : null,
+          totpCode:
+            !isReg && cur.totpLoginCode?.trim() ? cur.totpLoginCode.trim() : null,
         });
         if (opSeq !== accountAuthOpSeq) return;
         syncViewModeFromSnapshot(snapshot);
@@ -17906,7 +18142,15 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           cur.password = "";
           cur.confirmPassword = "";
           cur.inviteCode = "";
+          cur.totpLoginRequired = false;
+          cur.totpLoginCode = "";
           cur.busy = false;
+          void probeTotpStatus().then((st) => {
+            if (modal !== cur) return;
+            cur.totpAvailable = Boolean(st?.available);
+            cur.totpEnabled = Boolean(st?.enabled);
+            render();
+          });
           if (snapshot && isTrialExpiredAccount(snapshot)) {
             cur.hint = undefined;
             cur.error = t("试用或服务已到期，开通或续费 3 年服务后即可继续使用");
@@ -17919,6 +18163,19 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       } catch (err) {
         if (modal === cur) {
           cur.busy = false;
+          if (!isReg && isTotpRequiredError(err)) {
+            const hadCode = Boolean(cur.totpLoginCode?.trim());
+            cur.totpLoginRequired = true;
+            cur.totpLoginCode = "";
+            cur.error = hadCode
+              ? t("动态码不正确或已过期，请重新输入")
+              : t("该账号已开启二次验证，请输入动态码后再次登录");
+            render();
+            document
+              .querySelector<HTMLInputElement>("#account-totp-login-input")
+              ?.focus();
+            return;
+          }
           const commerce = parseCommerceError(err);
           cur.error = commerceErrorText(err);
           if (commerce?.code === "trial_expired") {
@@ -17937,6 +18194,8 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         if (modal.kind !== "account" || modal.busy) return;
         const tab = btn.dataset.accountAuthTab === "register" ? "register" : "login";
         modal.authTab = tab;
+        modal.totpLoginRequired = false;
+        modal.totpLoginCode = "";
         modal.error = undefined;
         modal.hint = undefined;
         render();
@@ -17982,7 +18241,14 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       }
     });
 
-    ["#account-username-input", "#account-password-input", "#account-password-confirm-input", "#account-invite-input", "#account-server-url-input"].forEach(
+    document.querySelector<HTMLInputElement>("#account-totp-login-input")?.addEventListener("input", (ev) => {
+      if (modal.kind === "account") {
+        modal.totpLoginCode = (ev.currentTarget as HTMLInputElement).value;
+        modal.error = undefined;
+      }
+    });
+
+    ["#account-username-input", "#account-password-input", "#account-password-confirm-input", "#account-invite-input", "#account-server-url-input", "#account-totp-login-input"].forEach(
       (sel) => {
         document.querySelector<HTMLInputElement>(sel)?.addEventListener("keydown", (ev) => {
           if (ev.key === "Enter" && !isImeComposingKeyEvent(ev)) {
@@ -18072,6 +18338,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           password: cur.deletePassword,
         });
         syncViewModeFromSnapshot(snapshot);
+        totpStatusCache = null;
         await syncProLicenseStatus(false);
         if (modal === cur) {
           cur.deleteView = false;
@@ -18106,6 +18373,238 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           void submitDeleteAccount();
         }
       });
+
+    document.querySelector("#account-totp-open-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "account" || cur.totpBusy || !cur.totpAvailable) return;
+      cur.totpView = true;
+      cur.totpSetup = null;
+      cur.totpCode = "";
+      cur.totpRecoveryAck = false;
+      cur.totpDisablePassword = "";
+      cur.totpDisableCode = "";
+      cur.error = undefined;
+      cur.hint = undefined;
+      render();
+    });
+
+    document.querySelector("#account-totp-back-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "account" || cur.totpBusy) return;
+      cur.totpView = false;
+      cur.totpSetup = null;
+      cur.totpCode = "";
+      cur.totpRecoveryAck = false;
+      cur.totpDisablePassword = "";
+      cur.totpDisableCode = "";
+      cur.error = undefined;
+      render();
+    });
+
+    document.querySelector("#account-totp-setup-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "account" || cur.totpBusy) return;
+      cur.totpBusy = true;
+      cur.error = undefined;
+      cur.hint = undefined;
+      render();
+      try {
+        cur.totpSetup = await invoke<TotpSetupInfo>("account_totp_setup");
+        cur.totpCode = "";
+        cur.totpRecoveryAck = false;
+      } catch (err) {
+        if (modal === cur) cur.error = commerceErrorText(err);
+      } finally {
+        if (modal === cur) {
+          cur.totpBusy = false;
+          render();
+        }
+      }
+    });
+
+    document.querySelector("#account-totp-copy-secret-btn")?.addEventListener("click", (ev) => {
+      const cur = modal;
+      if (cur.kind !== "account" || !cur.totpSetup?.secret) return;
+      void copyTextWithFlash(cur.totpSetup.secret, ev.currentTarget as HTMLElement);
+    });
+
+    document.querySelector("#account-totp-copy-otpauth-btn")?.addEventListener("click", (ev) => {
+      const cur = modal;
+      if (cur.kind !== "account" || !cur.totpSetup?.otpauthUrl) return;
+      void copyTextWithFlash(cur.totpSetup.otpauthUrl, ev.currentTarget as HTMLElement);
+    });
+
+    document.querySelector("#account-totp-copy-recovery-btn")?.addEventListener("click", (ev) => {
+      const cur = modal;
+      if (cur.kind !== "account" || !cur.totpSetup?.recoveryCodes?.length) return;
+      void copyTextWithFlash(
+        cur.totpSetup.recoveryCodes.join("\n"),
+        ev.currentTarget as HTMLElement
+      );
+    });
+
+    document
+      .querySelector<HTMLInputElement>("#account-totp-recovery-ack-checkbox")
+      ?.addEventListener("change", (ev) => {
+        if (modal.kind !== "account" || modal.totpBusy) return;
+        modal.totpRecoveryAck = (ev.currentTarget as HTMLInputElement).checked;
+        modal.error = undefined;
+        render();
+      });
+
+    document
+      .querySelector<HTMLInputElement>("#account-totp-enable-code-input")
+      ?.addEventListener("input", (ev) => {
+        if (modal.kind !== "account") return;
+        modal.totpCode = (ev.currentTarget as HTMLInputElement).value;
+        modal.error = undefined;
+        const btn = document.querySelector<HTMLButtonElement>("#account-totp-enable-btn");
+        if (btn) {
+          btn.disabled =
+            !/^\d{6}$/.test((modal.totpCode ?? "").replace(/\s+/g, "")) ||
+            ((modal.totpSetup?.recoveryCodes.length ?? 0) > 0 && !modal.totpRecoveryAck) ||
+            Boolean(modal.totpBusy);
+        }
+      });
+
+    const submitTotpEnable = async () => {
+      const cur = modal;
+      if (cur.kind !== "account" || cur.totpBusy || !cur.totpSetup) return;
+      const code = (cur.totpCode ?? "").replace(/\s+/g, "");
+      if (!/^\d{6}$/.test(code)) {
+        cur.error = t("请输入验证器中的 6 位动态码");
+        render();
+        return;
+      }
+      if (cur.totpSetup.recoveryCodes.length > 0 && !cur.totpRecoveryAck) {
+        cur.error = t("请先保存恢复码并勾选确认");
+        render();
+        return;
+      }
+      cur.totpBusy = true;
+      cur.error = undefined;
+      cur.hint = undefined;
+      render();
+      try {
+        const st = await invoke<TotpStatusInfo>("account_totp_enable", { code });
+        if (modal === cur) {
+          cur.totpAvailable = true;
+          cur.totpEnabled = Boolean(st.enabled);
+          cur.totpSetup = null;
+          cur.totpCode = "";
+          cur.totpRecoveryAck = false;
+          cur.hint = t("二次验证已开启，下次登录需输入动态码");
+          const key = totpCacheKeyOf(snapshot);
+          if (key) totpStatusCache = { key, available: true, enabled: cur.totpEnabled };
+        }
+      } catch (err) {
+        if (modal === cur) cur.error = commerceErrorText(err);
+      } finally {
+        if (modal === cur) {
+          cur.totpBusy = false;
+          render();
+        }
+      }
+    };
+
+    document.querySelector("#account-totp-enable-btn")?.addEventListener("click", () => {
+      void submitTotpEnable();
+    });
+
+    document
+      .querySelector<HTMLInputElement>("#account-totp-enable-code-input")
+      ?.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" && !isImeComposingKeyEvent(ev)) {
+          ev.preventDefault();
+          void submitTotpEnable();
+        }
+      });
+
+    const syncTotpDisableBtn = () => {
+      if (modal.kind !== "account") return;
+      const btn = document.querySelector<HTMLButtonElement>("#account-totp-disable-btn");
+      if (btn) {
+        btn.disabled =
+          !modal.totpDisablePassword ||
+          (modal.totpDisableCode ?? "").replace(/\s+/g, "").length < 6 ||
+          Boolean(modal.totpBusy);
+      }
+    };
+
+    document
+      .querySelector<HTMLInputElement>("#account-totp-disable-password-input")
+      ?.addEventListener("input", (ev) => {
+        if (modal.kind !== "account") return;
+        modal.totpDisablePassword = (ev.currentTarget as HTMLInputElement).value;
+        modal.error = undefined;
+        syncTotpDisableBtn();
+      });
+
+    document
+      .querySelector<HTMLInputElement>("#account-totp-disable-code-input")
+      ?.addEventListener("input", (ev) => {
+        if (modal.kind !== "account") return;
+        modal.totpDisableCode = (ev.currentTarget as HTMLInputElement).value;
+        modal.error = undefined;
+        syncTotpDisableBtn();
+      });
+
+    const submitTotpDisable = async () => {
+      const cur = modal;
+      if (cur.kind !== "account" || cur.totpBusy) return;
+      if (!cur.totpDisablePassword) {
+        cur.error = t("请输入账号登录密码");
+        render();
+        return;
+      }
+      const code = (cur.totpDisableCode ?? "").replace(/\s+/g, "");
+      if (code.length < 6) {
+        cur.error = t("请输入验证器中的 6 位动态码");
+        render();
+        return;
+      }
+      cur.totpBusy = true;
+      cur.error = undefined;
+      cur.hint = undefined;
+      render();
+      try {
+        const st = await invoke<TotpStatusInfo>("account_totp_disable", {
+          password: cur.totpDisablePassword,
+          code,
+        });
+        if (modal === cur) {
+          cur.totpAvailable = true;
+          cur.totpEnabled = Boolean(st.enabled);
+          cur.totpDisablePassword = "";
+          cur.totpDisableCode = "";
+          cur.hint = t("二次验证已关闭");
+          const key = totpCacheKeyOf(snapshot);
+          if (key) totpStatusCache = { key, available: true, enabled: cur.totpEnabled };
+        }
+      } catch (err) {
+        if (modal === cur) cur.error = commerceErrorText(err);
+      } finally {
+        if (modal === cur) {
+          cur.totpBusy = false;
+          render();
+        }
+      }
+    };
+
+    document.querySelector("#account-totp-disable-btn")?.addEventListener("click", () => {
+      void submitTotpDisable();
+    });
+
+    ["#account-totp-disable-password-input", "#account-totp-disable-code-input"].forEach(
+      (sel) => {
+        document.querySelector<HTMLInputElement>(sel)?.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" && !isImeComposingKeyEvent(ev)) {
+            ev.preventDefault();
+            void submitTotpDisable();
+          }
+        });
+      }
+    );
 
     document.querySelector("#account-buy-btn")?.addEventListener("click", () => {
       const cur = modal;
@@ -18375,8 +18874,13 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       try {
         snapshot = await invoke<ManagerSnapshot>("account_logout");
         syncViewModeFromSnapshot(snapshot);
+        totpStatusCache = null;
         await syncProLicenseStatus(false);
         if (modal === cur) {
+          cur.totpAvailable = null;
+          cur.totpEnabled = false;
+          cur.totpView = false;
+          cur.totpSetup = null;
           cur.devices = null;
           cur.password = "";
           cur.confirmPassword = "";
@@ -18732,6 +19236,8 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       const mode = btn.dataset.shAuthMode === "register" ? "register" : "login";
       if (modal.selfHostedAuthMode === mode) return;
       modal.selfHostedAuthMode = mode;
+      modal.selfHostedTotpRequired = false;
+      modal.selfHostedTotpCode = "";
       modal.error = undefined;
       render();
     });
@@ -18740,6 +19246,12 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   document.querySelector<HTMLInputElement>("#sync-sh-pass")?.addEventListener("input", (ev) => {
     if (modal.kind !== "sync") return;
     modal.selfHostedPassDraft = (ev.currentTarget as HTMLInputElement).value;
+    modal.error = undefined;
+  });
+
+  document.querySelector<HTMLInputElement>("#sync-sh-totp-code")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "sync") return;
+    modal.selfHostedTotpCode = (ev.currentTarget as HTMLInputElement).value;
     modal.error = undefined;
   });
 
@@ -18799,18 +19311,42 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         syncRealtimeEnabled: cur.selfHostedRealtimeEnabled,
         privacyConsentVersion:
           cur.selfHostedAuthMode === "register" ? PRIVACY_CONSENT_VERSION : null,
+        totpCode:
+          cur.selfHostedAuthMode === "login" && cur.selfHostedTotpCode?.trim()
+            ? cur.selfHostedTotpCode.trim()
+            : null,
       });
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         syncCloudModalDrafts(cur, snapshot);
         cur.selfHostedPassDraft = "";
         cur.selfHostedInviteDraft = "";
+        cur.selfHostedTotpRequired = false;
+        cur.selfHostedTotpCode = "";
         cur.webdavHint =
           cur.selfHostedAuthMode === "register"
             ? t("自建同步账号注册并连接成功")
             : t("自建同步账号登录成功");
       }
     } catch (err) {
+      if (
+        cur.selfHostedAuthMode === "login" &&
+        isTotpRequiredError(err) &&
+        modal === cur
+      ) {
+        const hadCode = Boolean(cur.selfHostedTotpCode?.trim());
+        cur.selfHostedTotpRequired = true;
+        cur.selfHostedTotpCode = "";
+        cur.error = hadCode
+          ? t("动态码不正确或已过期，请重新输入")
+          : t("该账号已开启二次验证，请输入动态码后再次登录");
+        cur.selfHostedAuthBusy = false;
+        render();
+        document
+          .querySelector<HTMLInputElement>("#sync-sh-totp-code")
+          ?.focus();
+        return;
+      }
       const commerce = parseCommerceError(err);
       if (commerce?.code === "trial_expired" && modal === cur) {
         const serverUrl = cur.webdavUrlDraft.trim();

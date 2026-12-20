@@ -69,6 +69,102 @@ fn is_commerce_code(code: &str) -> bool {
   matches!(code, "trial_expired" | "account_disabled")
 }
 
+/// Login needs a TOTP code: returned as this sentinel error so the UI can
+/// prompt for the 6-digit code and resubmit the login with `totpCode`.
+/// Generic across instances (personal first_only servers may require it;
+/// commercial instances simply never send it).
+pub const TOTP_REQUIRED_ERROR: &str = "TOTP_REQUIRED";
+
+/// True when a login response body says a TOTP code is required, in any
+/// of the shapes the server may use (`totpRequired: true` at the top
+/// level or nested, or a machine code such as `totp_required`).
+pub fn body_requires_totp(body: &str) -> bool {
+  let Ok(val) = serde_json::from_str::<Value>(body) else {
+    return false;
+  };
+  let mut scopes: Vec<&Value> = vec![&val];
+  for key in ["user", "account", "data", "profile", "error"] {
+    if let Some(v) = val.get(key).filter(|v| v.is_object()) {
+      scopes.push(v);
+    }
+  }
+  for scope in &scopes {
+    for key in ["totpRequired", "totp_required", "requiresTotp", "twoFactorRequired"] {
+      if scope.get(key).and_then(|v| v.as_bool()) == Some(true) {
+        return true;
+      }
+    }
+  }
+  matches!(
+    error_code_of(body).as_deref(),
+    Some("totp_required" | "totpRequired" | "2fa_required" | "two_factor_required")
+  )
+}
+
+/// TOTP state for the signed-in account. `available` is false when the
+/// server instance does not offer TOTP at all (commercial instances):
+/// the client must not show any binding entry then. `enabled` is the
+/// per-account binding state.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TotpStatus {
+  pub available: bool,
+  pub enabled: bool,
+}
+
+/// Parse a status body tolerantly: the server may report the feature
+/// gate as `available` / `featureEnabled` and the binding as `enabled`
+/// or `bound`. A bare `{enabled}` means the endpoint exists (feature
+/// on) and `enabled` is the binding state.
+pub fn parse_totp_status(body: &str) -> Option<TotpStatus> {
+  let val: Value = serde_json::from_str(body).ok()?;
+  let mut scopes: Vec<&Value> = vec![&val];
+  for key in ["data", "totp", "status"] {
+    if let Some(v) = val.get(key).filter(|v| v.is_object()) {
+      scopes.push(v);
+    }
+  }
+  let pick = |keys: &[&str]| -> Option<bool> {
+    for scope in &scopes {
+      for key in keys {
+        if let Some(b) = scope.get(*key).and_then(|v| v.as_bool()) {
+          return Some(b);
+        }
+      }
+    }
+    None
+  };
+  let available = pick(&["available", "featureEnabled", "totpAvailable", "supported"]);
+  let bound = pick(&["bound", "configured", "enrolled"]);
+  let enabled = pick(&["enabled"]);
+  let status = match (available, bound, enabled) {
+    (Some(avail), bound, enabled) => TotpStatus {
+      available: avail,
+      enabled: bound.or(enabled).unwrap_or(false),
+    },
+    (None, Some(bound), enabled) => TotpStatus {
+      available: enabled.unwrap_or(true),
+      enabled: bound,
+    },
+    (None, None, enabled) => TotpStatus {
+      available: true,
+      enabled: enabled.unwrap_or(false),
+    },
+  };
+  Some(status)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TotpSetup {
+  #[serde(default)]
+  pub secret: String,
+  #[serde(default)]
+  pub otpauth_url: String,
+  #[serde(default)]
+  pub recovery_codes: Vec<String>,
+}
+
 /// Parse a server time value into epoch milliseconds. Accepts epoch
 /// seconds/milliseconds (number or numeric string) and ISO-8601 /
 /// "YYYY-MM-DD HH:MM:SS" strings (treated as UTC when no offset given).
@@ -999,6 +1095,7 @@ pub async fn auth_register_or_login(
   device_id: Option<&str>,
   is_register: bool,
   privacy_consent_version: Option<&str>,
+  totp_code: Option<&str>,
 ) -> Result<(String, SelfHostedAuthResult), String> {
   let clean_base = normalize_self_hosted_url(base_url)?;
   let clean_user = username.trim();
@@ -1040,6 +1137,8 @@ pub async fn auth_register_or_login(
     {
       body["privacyConsentVersion"] = Value::String(version.to_string());
     }
+  } else if let Some(code) = totp_code.map(str::trim).filter(|s| !s.is_empty()) {
+    body["totpCode"] = Value::String(code.to_string());
   }
   let mut headers = HashMap::new();
   headers.insert(
@@ -1049,6 +1148,9 @@ pub async fn auth_register_or_login(
   let (status, resp_body) =
     cloud_http_request(app, "POST", &endpoint, headers, Some(body.to_string()), false).await?;
   if !(200..300).contains(&status) {
+    if !is_register && body_requires_totp(&resp_body) {
+      return Err(TOTP_REQUIRED_ERROR.to_string());
+    }
     if let Some(code) = error_code_of(&resp_body) {
       if code == "trial_expired" {
         if let Some(auth) = extract_restricted_auth(&resp_body, clean_user, effective_did) {
@@ -1067,6 +1169,11 @@ pub async fn auth_register_or_login(
         if is_register { "注册" } else { "登录" }
       ),
     ));
+  }
+  if !is_register && body_requires_totp(&resp_body) {
+    // Password accepted but a TOTP code is still required; never save
+    // a session from this response, the UI resubmits with the code.
+    return Err(TOTP_REQUIRED_ERROR.to_string());
   }
   let mut parsed: SelfHostedAuthResult = serde_json::from_str(&resp_body)
     .map_err(|_| "解析自建同步登录响应失败".to_string())?;
@@ -1365,6 +1472,164 @@ pub async fn submit_feedback(
     ));
   }
   Ok(())
+}
+
+fn totp_unavailable(status: u16, body: &str) -> bool {
+  if status == 404 {
+    return true;
+  }
+  matches!(
+    error_code_of(body).as_deref(),
+    Some(
+      "totp_not_available"
+        | "totp_disabled"
+        | "feature_disabled"
+        | "not_available"
+        | "not_found"
+    )
+  )
+}
+
+/// GET /v1/auth/totp/status. Instances without TOTP (commercial) answer
+/// 404 / a feature-disabled code, reported as `available: false` so the
+/// client hides the binding entry entirely instead of erroring.
+pub async fn totp_status(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+) -> Result<TotpStatus, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let headers = bearer_headers(token, false)?;
+  let url = format!("{clean_base}/v1/auth/totp/status");
+  let (status, body) = cloud_http_request(app, "GET", &url, headers, None, false).await?;
+  if totp_unavailable(status, &body) {
+    return Ok(TotpStatus {
+      available: false,
+      enabled: false,
+    });
+  }
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &body,
+      format!("获取二次验证状态失败（HTTP {status}）"),
+    ));
+  }
+  parse_totp_status(&body).ok_or_else(|| "解析二次验证状态响应失败".to_string())
+}
+
+/// POST /v1/auth/totp/setup: start binding, returns the secret, the
+/// otpauth:// URL and one-time recovery codes for the authenticator app.
+pub async fn totp_setup(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+) -> Result<TotpSetup, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let headers = bearer_headers(token, true)?;
+  let url = format!("{clean_base}/v1/auth/totp/setup");
+  let (status, body) =
+    cloud_http_request(app, "POST", &url, headers, Some("{}".to_string()), false).await?;
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &body,
+      format!("生成二次验证密钥失败（HTTP {status}）"),
+    ));
+  }
+  // Tolerate a wrapped { data: {...} } setup payload.
+  if let Ok(val) = serde_json::from_str::<Value>(&body) {
+    for key in ["data", "totp"] {
+      if let Some(inner) = val.get(key).filter(|v| v.is_object()) {
+        if let Ok(setup) = serde_json::from_value::<TotpSetup>(inner.clone()) {
+          if !setup.secret.trim().is_empty() {
+            return Ok(setup);
+          }
+        }
+      }
+    }
+  }
+  let setup: TotpSetup =
+    serde_json::from_str(&body).map_err(|_| "解析二次验证密钥响应失败".to_string())?;
+  if setup.secret.trim().is_empty() {
+    return Err("服务器未返回二次验证密钥".to_string());
+  }
+  Ok(setup)
+}
+
+fn clean_totp_code(raw: &str) -> Result<String, String> {
+  let code: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+  if code.len() < 6 || code.len() > 16 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    return Err("请输入验证器中的 6 位动态码".to_string());
+  }
+  Ok(code)
+}
+
+/// POST /v1/auth/totp/enable {code}: confirm binding with a live code.
+pub async fn totp_enable(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  code: &str,
+) -> Result<TotpStatus, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let code = clean_totp_code(code)?;
+  let headers = bearer_headers(token, true)?;
+  let url = format!("{clean_base}/v1/auth/totp/enable");
+  let payload = json!({ "code": code }).to_string();
+  let (status, body) =
+    cloud_http_request(app, "POST", &url, headers, Some(payload), false).await?;
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &body,
+      format!("开启二次验证失败（HTTP {status}）"),
+    ));
+  }
+  Ok(parse_totp_status(&body).unwrap_or(TotpStatus {
+    available: true,
+    enabled: true,
+  }))
+}
+
+/// POST /v1/auth/totp/disable {password, code}: unbind, re-checking both
+/// the account password and a current dynamic (or recovery) code.
+pub async fn totp_disable(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  password: &str,
+  code: &str,
+) -> Result<TotpStatus, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  if password.is_empty() {
+    return Err("请输入账号登录密码".to_string());
+  }
+  let code = clean_totp_code(code)?;
+  let headers = bearer_headers(token, true)?;
+  let url = format!("{clean_base}/v1/auth/totp/disable");
+  let payload = json!({ "password": password, "code": code }).to_string();
+  let (status, body) =
+    cloud_http_request(app, "POST", &url, headers, Some(payload), false).await?;
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &body,
+      format!("关闭二次验证失败（HTTP {status}）"),
+    ));
+  }
+  Ok(parse_totp_status(&body).unwrap_or(TotpStatus {
+    available: true,
+    enabled: false,
+  }))
 }
 
 /// Irreversible account deletion: POST /v1/auth/delete-account with the
@@ -2033,6 +2298,24 @@ impl SelfHostedRealtimeRuntime {
 mod tests {
   use super::*;
   use crate::storage::NoteRecord;
+
+  #[test]
+  fn totp_status_and_required_parsing() {
+    // Bare {enabled}: endpoint exists, enabled is the binding state.
+    let st = parse_totp_status(r#"{"enabled":false}"#).unwrap();
+    assert!(st.available && !st.enabled);
+    let st = parse_totp_status(r#"{"enabled":true}"#).unwrap();
+    assert!(st.available && st.enabled);
+    // Feature gate reported separately (commercial: available=false).
+    let st = parse_totp_status(r#"{"available":false,"enabled":false}"#).unwrap();
+    assert!(!st.available && !st.enabled);
+    let st = parse_totp_status(r#"{"featureEnabled":true,"bound":true}"#).unwrap();
+    assert!(st.available && st.enabled);
+    assert!(body_requires_totp(r#"{"totpRequired":true}"#));
+    assert!(body_requires_totp(r#"{"code":"totp_required"}"#));
+    assert!(!body_requires_totp(r#"{"accessToken":"x"}"#));
+    assert!(!body_requires_totp("not json"));
+  }
 
   #[test]
   fn normalize_self_hosted_url_and_ws_conversion() {

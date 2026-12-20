@@ -4233,6 +4233,7 @@ impl SessionManager {
     is_register: bool,
     sync_realtime_enabled: bool,
     privacy_consent_version: Option<String>,
+    totp_code: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let _ = crate::sync_bundle::validate_sync_passphrase(&sync_passphrase)?;
     let initial_dev_id = {
@@ -4260,6 +4261,7 @@ impl SessionManager {
       Some(&local_dev_id),
       is_register,
       privacy_consent_version.as_deref(),
+      totp_code.as_deref(),
     )
     .await?;
 
@@ -4534,6 +4536,7 @@ impl SessionManager {
     invite_code: Option<String>,
     is_register: bool,
     privacy_consent_version: Option<String>,
+    totp_code: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let (resolved_url, initial_dev_id) = {
       let mut locked = self.inner.lock().await;
@@ -4578,6 +4581,7 @@ impl SessionManager {
       Some(&local_dev_id),
       is_register,
       privacy_consent_version.as_deref(),
+      totp_code.as_deref(),
     )
     .await?;
 
@@ -5124,6 +5128,45 @@ impl SessionManager {
     };
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+
+  // ---- TOTP two-factor (personal first_only instances only; the
+  // status probe reports available=false on commercial instances and
+  // the UI then hides the binding entry entirely) ----
+
+  pub async fn account_totp_status(
+    &self,
+    app: &AppHandle,
+  ) -> Result<crate::self_hosted_sync::TotpStatus, String> {
+    let (url, token, _dev_id) = self.resolve_logged_account_credentials().await?;
+    crate::self_hosted_sync::totp_status(app, &url, &token).await
+  }
+
+  pub async fn account_totp_setup(
+    &self,
+    app: &AppHandle,
+  ) -> Result<crate::self_hosted_sync::TotpSetup, String> {
+    let (url, token, _dev_id) = self.resolve_logged_account_credentials().await?;
+    crate::self_hosted_sync::totp_setup(app, &url, &token).await
+  }
+
+  pub async fn account_totp_enable(
+    &self,
+    app: &AppHandle,
+    code: String,
+  ) -> Result<crate::self_hosted_sync::TotpStatus, String> {
+    let (url, token, _dev_id) = self.resolve_logged_account_credentials().await?;
+    crate::self_hosted_sync::totp_enable(app, &url, &token, &code).await
+  }
+
+  pub async fn account_totp_disable(
+    &self,
+    app: &AppHandle,
+    password: String,
+    code: String,
+  ) -> Result<crate::self_hosted_sync::TotpStatus, String> {
+    let (url, token, _dev_id) = self.resolve_logged_account_credentials().await?;
+    crate::self_hosted_sync::totp_disable(app, &url, &token, &password, &code).await
   }
 }
 
