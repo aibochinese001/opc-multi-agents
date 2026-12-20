@@ -2049,16 +2049,6 @@ function cycleThemeMode(): void {
 applyTheme();
 
 const APPEARANCE_STORAGE_KEY = "maam_appearance_v1";
-const ACCENT_PRESETS: Array<{ label: string; color: string }> = [
-  { label: "紫罗兰", color: "#6d28d9" },
-  { label: "科技蓝", color: "#2563eb" },
-  { label: "青碧", color: "#0891b2" },
-  { label: "翠绿", color: "#10b981" },
-  { label: "暖橙", color: "#f97316" },
-  { label: "霓虹粉", color: "#ec4899" },
-  { label: "极简灰", color: "#64748b" },
-];
-
 const DEFAULT_APPEARANCE: AppearanceConfig = {
   accent: "#2563eb",
   density: "comfortable",
@@ -5358,21 +5348,6 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
         </div>
         <div class="appearance-section">
           <div>
-            <div class="appearance-title">${tHtml("强调色")}</div>
-            <div class="appearance-sub">${tHtml("仅作用于按钮、气泡与选中状态，不改变背景画布")}</div>
-          </div>
-          <div class="appearance-swatches">
-            ${ACCENT_PRESETS.map(
-              (p) =>
-                `<button class="appearance-swatch ${appearanceConfig.accent.toLowerCase() === p.color.toLowerCase() ? "active" : ""}" style="background:${p.color};" title="${escapeHtml(t(p.label))}" data-appearance-accent="${p.color}" type="button">${appearanceConfig.accent.toLowerCase() === p.color.toLowerCase() ? "✓" : ""}</button>`
-            ).join("")}
-            <label class="appearance-custom-color-label" title="${tHtml("自定义强调色")}">
-              <input id="appearance-custom-accent" class="appearance-custom-color-input" type="color" value="${escapeHtml(appearanceConfig.accent)}" />
-            </label>
-          </div>
-        </div>
-        <div class="appearance-section">
-          <div>
             <div class="appearance-title">${tHtml("窗口与性能")}</div>
             <div class="appearance-sub">${tHtml("关闭行为与渲染选项，即时生效")}</div>
           </div>
@@ -5406,7 +5381,7 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
               : ""
           }
         </div>
-        <div class="modal-hint">${tHtml("主题与强调色即时生效并自动保存在本地。")}</div>
+        <div class="modal-hint">${tHtml("主题即时生效并自动保存在本地。")}</div>
       `
       : `
         <div class="setting-field">
@@ -9071,21 +9046,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               )
               .join("")}
           </div>
-        </div>
-      </div>
-      <div class="appearance-section">
-        <div>
-          <div class="appearance-title">${tHtml("强调色")}</div>
-          <div class="appearance-sub">${tHtml("仅作用于按钮、气泡与选中状态，不改变背景画布")}</div>
-        </div>
-        <div class="appearance-swatches">
-          ${ACCENT_PRESETS.map(
-            (p) =>
-              `<button class="appearance-swatch ${appearanceConfig.accent.toLowerCase() === p.color.toLowerCase() ? "active" : ""}" style="background:${p.color};" title="${escapeHtml(t(p.label))}" data-appearance-accent="${p.color}" type="button">${appearanceConfig.accent.toLowerCase() === p.color.toLowerCase() ? "✓" : ""}</button>`
-          ).join("")}
-          <label class="appearance-custom-color-label" title="${tHtml("自定义强调色")}">
-            <input id="appearance-custom-accent" class="appearance-custom-color-input" type="color" value="${escapeHtml(appearanceConfig.accent)}" />
-          </label>
         </div>
       </div>
       <div class="modal-hint">${tHtml("主题即时生效并自动保存在本地；消息提醒请点击右下角「保存」。")}</div>
@@ -24863,22 +24823,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       applyTheme();
       rerenderPreservingScroll();
     });
-  });
-  document.querySelectorAll<HTMLButtonElement>("[data-appearance-accent]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const accent = btn.dataset.appearanceAccent;
-      if (accent) updateAppearanceConfig({ accent });
-    });
-  });
-  document.querySelector<HTMLInputElement>("#appearance-custom-accent")?.addEventListener("input", (ev) => {
-    const val = (ev.currentTarget as HTMLInputElement).value;
-    if (/^#[0-9a-fA-F]{6}$/.test(val)) {
-      updateAppearanceConfig({ accent: val }, false);
-      document.querySelectorAll<HTMLElement>("[data-appearance-accent]").forEach((el) => {
-        el.classList.remove("active");
-        el.textContent = "";
-      });
-    }
   });
   
   
