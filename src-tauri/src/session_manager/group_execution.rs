@@ -529,7 +529,7 @@ impl SessionManager {
         },
       }
     } else {
-      let muse_group_title = format!("智能组织引擎群聊 · {group_name}");
+      let muse_group_title = format!("智能组织引擎群聊 · {group_name} · {group_id}");
       self
         .send_muse_group_protocol_with_tracking(
           &base_key,
@@ -619,8 +619,26 @@ impl SessionManager {
           .await;
         if !cached_media.is_empty() {
           self
-            .update_group_message_media(app, group_id, msg_id, cached_media)
+            .update_group_message_media(app, group_id, msg_id, cached_media.clone())
             .await;
+        }
+        let cue_followup_pending = member_key.provider_id.is_cue()
+          && cue_followup_meta
+            .as_ref()
+            .is_some_and(|(_, remote_id)| remote_id.is_some());
+        if clean_text.trim().is_empty() && cached_media.is_empty() && !cue_followup_pending {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              Some(clean_text),
+              Some(Some("成员返回了空回复，请点击重试".to_string())),
+              true,
+            )
+            .await;
+          return Some(None);
         }
         let updated_done = self
           .update_group_message_state(
@@ -1689,8 +1707,22 @@ impl SessionManager {
           .await;
         if !ext_media.is_empty() {
           self
-            .update_group_message_media(app, group_id, msg_id, ext_media)
+            .update_group_message_media(app, group_id, msg_id, ext_media.clone())
             .await;
+        }
+        if clean_text.trim().is_empty() && ext_media.is_empty() {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              Some(clean_text),
+              Some(Some("成员返回了空回复，请点击重试".to_string())),
+              true,
+            )
+            .await;
+          return None;
         }
         let updated_done = self
           .update_group_message_state(
@@ -3712,7 +3744,9 @@ impl SessionManager {
       else {
         return;
       };
-      let max_rounds = locked.store.group_chats[group_index].max_relay_hops.clamp(1, 3);
+      let max_rounds = locked.store.group_chats[group_index]
+        .max_relay_hops
+        .clamp(1, MAX_GROUP_RELAY_HOPS);
       let commander_alias = Self::resolve_member_alias_locked(&locked, &commander_key)
         .unwrap_or_else(|| "指挥官".to_string());
       let workers = Self::commander_workers(&locked, group_index, &commander_key);
@@ -3722,7 +3756,9 @@ impl SessionManager {
       else {
         return;
       };
-      let max_rounds = *task.commander_round_limit.get_or_insert(max_rounds);
+      let max_rounds = (*task.commander_round_limit.get_or_insert(max_rounds))
+        .clamp(1, MAX_GROUP_RELAY_HOPS);
+      task.commander_round_limit = Some(max_rounds);
       if task.kind == GroupTaskKind::CommanderPlan && task.instruction.is_none() {
         task.await_dispatch = commander_key.provider_id.is_dot() && !workers.is_empty();
       }
@@ -3770,15 +3806,51 @@ impl SessionManager {
 
     let mut pending_plan =
       crate::group_orchestrator::parse_commander_plan(&first_reply, &workers, &actual_cmd_key);
+    // Bubble that produced pending_plan; dropped-task notes are appended
+    // there so the user sees them, and forwarded into the synthesis
+    // instruction so the commander can re-dispatch next round.
+    let mut plan_source_msg_id = initial_cmd_msg_id.clone();
 
     for round in start_round..=max_rounds {
       if self.group_stop_version(&group_id) != stop_ver {
         break;
       }
-      let tasks = match pending_plan {
-        crate::group_orchestrator::CommanderPlan::Dispatch { tasks, .. } => tasks,
-        crate::group_orchestrator::CommanderPlan::FinalAnswer(_) => Vec::new(),
+      let (tasks, dropped_note) = match pending_plan {
+        crate::group_orchestrator::CommanderPlan::Dispatch {
+          tasks,
+          dropped_note,
+          ..
+        } => (tasks, dropped_note),
+        crate::group_orchestrator::CommanderPlan::FinalAnswer(_) => (Vec::new(), None),
       };
+      if let Some(ref note) = dropped_note {
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          let mut changed = false;
+          if let Some(group) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+            if let Some(message) =
+              group.messages.iter_mut().find(|m| m.id == plan_source_msg_id)
+            {
+              if !message.content.contains(note.as_str()) {
+                if !message.content.trim().is_empty() {
+                  message.content.push_str("\n\n");
+                }
+                message.content.push_str(note);
+                changed = true;
+              }
+            }
+          }
+          if changed {
+            locked.persist_or_notify(MessageWrites::All);
+            Some(Self::snapshot_from_locked(&locked))
+          } else {
+            None
+          }
+        };
+        if let Some(snap) = snap {
+          self.emit_snapshot(&app, &snap);
+        }
+      }
 
       let worker_jobs = {
         let mut locked = self.inner.lock().await;
@@ -3902,9 +3974,14 @@ impl SessionManager {
         else {
           return;
         };
-        let synth_inst = crate::group_orchestrator::build_commander_synthesis_instruction(
+        let mut synth_inst = crate::group_orchestrator::build_commander_synthesis_instruction(
           round, max_rounds, &raw_user_content, &worker_outcomes, actual_cmd_key.provider_id.is_hark(),
         );
+        if let Some(ref note) = dropped_note {
+          synth_inst.push_str(&format!(
+            "\n\n[派单提示] {note} 若这些任务仍需执行，请在本轮验收时重新派单。"
+          ));
+        }
         let sid = Uuid::new_v4().hyphenated().to_string();
         let stage_label = format!("指挥汇总 · R{round}");
         let mut task = GroupReplyTask::new(&user_msg_id, &raw_user_content, GroupTaskKind::CommanderSummary);
@@ -3981,6 +4058,7 @@ impl SessionManager {
       }
       pending_plan =
         crate::group_orchestrator::parse_commander_plan(&synth_reply, &workers, &actual_cmd_key);
+      plan_source_msg_id = synth_msg_id.clone();
     }
   }
 }

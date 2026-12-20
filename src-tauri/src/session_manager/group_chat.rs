@@ -1514,6 +1514,51 @@ impl SessionManager {
     eligible_members
   }
 
+  /// Members a broadcast would silently skip, with the reason. Mirror of
+  /// collect_group_eligible_members_locked: every group member is either
+  /// eligible or appears here exactly once.
+  pub(super) fn collect_group_excluded_members_locked(
+    locked: &InnerState,
+    g_idx: usize,
+  ) -> Vec<(AccountKey, String, String)> {
+    let mut excluded = Vec::new();
+    let mut seen: Vec<AccountKey> = Vec::new();
+    for member in &locked.store.group_chats[g_idx].members {
+      if seen.contains(member) {
+        continue;
+      }
+      seen.push(member.clone());
+      let reason = if member.provider_id.is_external() {
+        if locked
+          .store
+          .external_agents
+          .iter()
+          .any(|e| &e.account_key() == member)
+        {
+          continue;
+        }
+        "API/CLI 成员不存在或已被移除".to_string()
+      } else if let Some(acc) = Self::find_group_member_account_locked(locked, member) {
+        if acc.auth_state == AuthState::LoggedOut {
+          "账号未登录（已登出）".to_string()
+        } else if !resolve_provider(&acc.provider_id).is_some_and(|s| s.info.enabled) {
+          "该渠道当前未启用".to_string()
+        } else if let Some(page_error) = locked.account_page_errors.get(&base_account_key(member))
+        {
+          format!("账号页面异常：{page_error}")
+        } else {
+          continue;
+        }
+      } else {
+        "成员账号不存在或已被移除".to_string()
+      };
+      let label = Self::resolve_member_alias_locked(locked, member)
+        .unwrap_or_else(|| member.uuid.chars().take(6).collect());
+      excluded.push((member.clone(), label, reason));
+    }
+    excluded
+  }
+
   #[cfg_attr(not(desktop), allow(dead_code))]
   pub(super) fn channel_display_label_locked(_locked: &InnerState, channel_pid: &ProviderId) -> String {
     if channel_pid.is_api() {
@@ -1969,8 +2014,26 @@ impl SessionManager {
           }
         }
         let user_id = Uuid::new_v4().hyphenated().to_string();
-        let target_keys: Vec<AccountKey> =
+        // Broadcast dispatch (@所有人, or no explicit targets in a
+        // parallel/review group) must not silently skip offline/errored
+        // members: they get a visible 未派发 placeholder below.
+        let is_broadcast = mention_all
+          || (!has_explicit_targets
+            && matches!(
+              workflow_mode,
+              GroupWorkflowMode::Parallel | GroupWorkflowMode::Review
+            ));
+        let excluded_members: Vec<(AccountKey, String, String)> = if is_broadcast {
+          Self::collect_group_excluded_members_locked(&locked, g_idx)
+            .into_iter()
+            .filter(|(k, _, _)| !target_accounts.iter().any(|(tk, _, _)| tk == k))
+            .collect()
+        } else {
+          Vec::new()
+        };
+        let mut target_keys: Vec<AccountKey> =
           target_accounts.iter().map(|(k, _, _)| k.clone()).collect();
+        target_keys.extend(excluded_members.iter().map(|(k, _, _)| k.clone()));
         let user_msg = GroupChatMessage {
           id: user_id.clone(),
           role: "user".to_string(),
@@ -2064,6 +2127,33 @@ impl SessionManager {
           });
           jobs.push((offset, member_key, reply_msg_id, stage_label, auto_ch));
         }
+        let excluded_count = excluded_members.len();
+        for (offset, (member_key, alias, reason)) in excluded_members.into_iter().enumerate() {
+          locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
+            id: Uuid::new_v4().hyphenated().to_string(),
+            role: "assistant".to_string(),
+            sender: Some(member_key),
+            sender_name: alias,
+            content: format!("未派发：{reason}"),
+            created_at_ms: ts + (total_targets as u64) + (offset as u64) + 1,
+            status: GroupReplyStatus::Error,
+            targets: Vec::new(),
+            error: Some(reason),
+            stage_label: None,
+            hop_depth: 0,
+            auto_routed_channel: None,
+            media: Vec::new(),
+            pending_approval: None,
+            remote_id: None,
+            note_actions: Vec::new(),
+            reply_to_id: None,
+            task: Some(Box::new(GroupReplyTask::new(
+              &user_id,
+              &effective_raw_content,
+              GroupTaskKind::Reply,
+            ))),
+          });
+        }
 
         let created_auto_card = group_automation_allowed
           && workflow_mode == GroupWorkflowMode::A2aRelay
@@ -2102,7 +2192,7 @@ impl SessionManager {
 
         if let Err(error) = locked.persist_metadata() {
           let messages = &mut locked.store.group_chats[g_idx].messages;
-          messages.truncate(messages.len() - jobs.len() - 1);
+          messages.truncate(messages.len() - jobs.len() - excluded_count - 1);
           if created_auto_card {
             locked.store.group_chats[g_idx].task_cards.pop();
           }
@@ -3559,12 +3649,23 @@ impl SessionManager {
     };
     let snap_opt = {
       let mut locked = self.inner.lock().await;
-      let valid_url = resolve_provider(&member_key.provider_id).is_some_and(|spec| {
-        matches!(
-          classify_top_level_url(&spec, &parsed_url, false),
-          NavigationDecision::AllowHttps
-        )
-      });
+      // Muse protocol sessions are identified by muse://session/<id>,
+      // which is not an https navigation target. Whitelist that exact
+      // scheme for binding storage only; it is never navigated to
+      // (prepare_group_member_thread still requires AllowHttps).
+      let is_muse_session_binding = member_key.provider_id.is_muse()
+        && parsed_url.scheme() == "muse"
+        && parsed_url.host_str() == Some("session")
+        && parsed_url
+          .path_segments()
+          .is_some_and(|mut segs| segs.next().is_some_and(|id| !id.trim().is_empty()));
+      let valid_url = is_muse_session_binding
+        || resolve_provider(&member_key.provider_id).is_some_and(|spec| {
+          matches!(
+            classify_top_level_url(&spec, &parsed_url, false),
+            NavigationDecision::AllowHttps
+          )
+        });
       if !valid_url {
         return;
       }
@@ -3593,6 +3694,13 @@ impl SessionManager {
           updated_at_ms: now_ms(),
         });
       }
+      // The bound thread/session changed (or was first recorded): the
+      // context-sync ledger describes the previous session, so drop it
+      // and force a full context sync on the next turn instead of
+      // assuming the new session already received shared context.
+      let sync_key = (group_id.to_string(), member_key.clone());
+      locked.group_context_synced.remove(&sync_key);
+      locked.group_member_context_ids.remove(&sync_key);
       locked.persist_or_notify(MessageWrites::Unchanged);
       Some(Self::snapshot_from_locked(&locked))
     };
@@ -3735,7 +3843,7 @@ impl SessionManager {
         return None;
       }
     }
-    Some(s.chars().take(max_chars).collect())
+    Some(crate::group_orchestrator::clip_with_marker(s, max_chars))
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -3768,7 +3876,7 @@ impl SessionManager {
       }
       out_lines.push(line.to_string());
     }
-    out_lines.join("\n").chars().take(3000).collect()
+    crate::group_orchestrator::clip_with_marker(&out_lines.join("\n"), 3000)
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -3898,7 +4006,7 @@ impl SessionManager {
       }
       out_lines.push(line.to_string());
     }
-    out_lines.join("\n").chars().take(3000).collect()
+    crate::group_orchestrator::clip_with_marker(&out_lines.join("\n"), 3000)
   }
 
   pub(super) async fn record_group_context_delivery(
@@ -3962,7 +4070,25 @@ impl SessionManager {
     let locked = self.inner.lock().await;
     let group = locked.store.group_chats.iter().find(|g| g.id == group_id)?;
 
-    let fingerprint = Self::compute_group_knowledge_fingerprint(group, member_key);
+    // Fold the bound thread/session identity into the fingerprint: if
+    // the actual session changed since the last recorded delivery
+    // (e.g. a rebuilt Muse session), the fingerprint mismatch forces a
+    // full context sync even when shared knowledge is unchanged. This
+    // also covers delivery being recorded after the binding was saved.
+    let fingerprint = {
+      use std::hash::{Hash, Hasher};
+      let mut hasher = std::collections::hash_map::DefaultHasher::new();
+      Self::compute_group_knowledge_fingerprint(group, member_key).hash(&mut hasher);
+      match group
+        .thread_bindings
+        .iter()
+        .find(|tb| &tb.member == member_key)
+      {
+        Some(binding) => binding.thread_url.hash(&mut hasher),
+        None => "no-thread-binding".hash(&mut hasher),
+      }
+      hasher.finish()
+    };
     let synced_key = (group_id.to_string(), member_key.clone());
     let context_sync = locked.group_context_synced.get(&synced_key)
       .filter(|(synced_view_id, _)| *synced_view_id == view_instance_id);
@@ -4154,7 +4280,7 @@ impl SessionManager {
         if trimmed.is_empty() {
           None
         } else {
-          Some(trimmed.chars().take(2000).collect::<String>())
+          Some(crate::group_orchestrator::clip_with_marker(trimmed, 2000))
         }
       } else {
         Self::sanitize_history_assistant_text_with_limit(&qm.content, 2000)
@@ -4312,16 +4438,23 @@ impl SessionManager {
       let mut user_sections: Vec<String> = Vec::new();
       if let Some(ref qb) = quoted_block {
         user_sections.push(qb.clone());
-      } else if group.cross_member_context {
-        for mb in &mentioned_blocks {
-          user_sections.push(mb.clone());
+      }
+      // A quote-directed turn still carries the bounded incremental
+      // history (6 x 400 chars) in addition to the quote block; the
+      // quoted message itself is excluded to avoid duplication.
+      if group.cross_member_context {
+        if quoted_block.is_none() {
+          for mb in &mentioned_blocks {
+            user_sections.push(mb.clone());
+          }
         }
-        let delta_lines = group.messages[..cutoff]
+        let mut delta_rev = group.messages[..cutoff]
           .iter()
           .rev()
           .filter(|m| {
             m.id != user_msg_id
               && m.id != msg_id
+              && quoted_msg_opt.is_none_or(|qm| qm.id != m.id)
               && !mentioned_msg_ids.contains(&m.id)
               && !was_delivered(m)
               && m.role == "assistant"
@@ -4339,8 +4472,11 @@ impl SessionManager {
             let label = Self::format_safe_speaker_label(&raw_speaker, m.sender.as_ref());
             Some((&m.id, format!("- {label}: {snip}")))
           })
-          .take(6)
-          .collect::<Vec<_>>()
+          .take(7)
+          .collect::<Vec<_>>();
+        let delta_has_more = delta_rev.len() > 6;
+        delta_rev.truncate(6);
+        let mut delta_lines = delta_rev
           .into_iter()
           .rev()
           .map(|(id, line)| {
@@ -4348,6 +4484,12 @@ impl SessionManager {
             line
           })
           .collect::<Vec<_>>();
+        if delta_has_more {
+          delta_lines.insert(
+            0,
+            "（更早的群内回复已省略，仅显示最近 6 条）".to_string(),
+          );
+        }
         if !delta_lines.is_empty() {
           let header = if is_hark {
             "群内其他成员最近回复："
@@ -4379,14 +4521,16 @@ impl SessionManager {
       return Some((system_section, user_section, full_prompt, fingerprint, context_ids));
     }
 
-    let include_general_history = quoted_block.is_none() && (group.cross_member_context || stage_clean.is_some());
-    let history_lines = if include_general_history {
+    let include_general_history = group.cross_member_context || stage_clean.is_some();
+    let (history_lines, history_has_more) = if include_general_history {
+      let mut history_rev =
       group.messages[..cutoff]
         .iter()
         .rev()
         .filter(|m| {
           m.id != user_msg_id
             && m.id != msg_id
+            && quoted_msg_opt.is_none_or(|qm| qm.id != m.id)
             && !mentioned_msg_ids.contains(&m.id)
             // Stage turns (commander hop0 / review) used to bypass the
             // delivered-history filter, resending the same 6 history lines
@@ -4402,7 +4546,7 @@ impl SessionManager {
         .filter_map(|m| {
           if m.role == "user" {
             let q = Self::strip_routing_mentions(&m.content, &member_pairs);
-            let snip: String = q.trim().chars().take(200).collect();
+            let snip = crate::group_orchestrator::clip_with_marker(&q, 200);
             if snip.is_empty() {
               None
             } else {
@@ -4419,13 +4563,14 @@ impl SessionManager {
             Some((&m.id, format!("- {label}: {snip}")))
           }
         })
-        .take(6)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
+        .take(7)
+        .collect::<Vec<_>>();
+      let has_more = history_rev.len() > 6;
+      history_rev.truncate(6);
+      history_rev.reverse();
+      (history_rev, has_more)
     } else {
-      Vec::new()
+      (Vec::new(), false)
     };
 
     let current_msg_task = group
@@ -4513,19 +4658,28 @@ impl SessionManager {
     let mut user_sections: Vec<String> = Vec::new();
     if let Some(ref qb) = quoted_block {
       user_sections.push(qb.clone());
-    } else {
-      for mb in &mentioned_blocks {
-        user_sections.push(mb.clone());
+    }
+    {
+      if quoted_block.is_none() {
+        for mb in &mentioned_blocks {
+          user_sections.push(mb.clone());
+        }
       }
       if !history_lines.is_empty() && (!is_commander_stage || hop_depth == 0) {
-        let history = history_lines
+        let mut history_vec = history_lines
           .into_iter()
           .map(|(id, line)| {
             context_ids.push(id.clone());
             line
           })
-          .collect::<Vec<_>>()
-          .join("\n");
+          .collect::<Vec<_>>();
+        if history_has_more {
+          history_vec.insert(
+            0,
+            "（更早的群内消息已省略，仅显示最近 6 条）".to_string(),
+          );
+        }
+        let history = history_vec.join("\n");
         if is_commander_stage && is_hark {
           user_sections.push(format!("此前讨论背景：\n{history}"));
         } else if is_hark {
