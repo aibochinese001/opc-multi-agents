@@ -7,6 +7,7 @@ description = "Self-hosted zero-knowledge sync server for Diehao (Multi-Agent Ac
 
 [dependencies]
 axum = { version = "0.7", features = ["ws"] }
+aes-gcm = "0.10"
 base64 = "0.22"
 futures-util = "0.3"
 hmac = "0.12"
