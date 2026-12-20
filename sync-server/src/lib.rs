@@ -664,26 +664,16 @@ fn decrypt_setting_value(stored: &str) -> String {
   }
 }
 
-// ----- TOTP two-factor authentication (RFC 6238) -----
-// Personal (first_only) instance only by default: the commercial
-// instance must not offer or enforce TOTP. TOTP_ENABLED=true/false in
-// the environment overrides the mode-derived default either way.
-// Secrets are stored through the settings AES-256-GCM mechanism
-// (encrypt_setting_value): with SETTINGS_ENCRYPTION_KEY set they are
-// ciphertext at rest; without it they degrade to plaintext base32 in
-// the DB, exactly like the legacy epay_key behaviour, and legacy
-// plaintext is migrated to ciphertext on first read once a key exists.
+// ----- TOTP two-factor authentication (RFC 6238, retired) -----
+// Authenticator-app TOTP is intentionally disabled on every instance,
+// including the personal first_only deployment. The legacy code and DB
+// columns remain only for compatibility; TOTP_ENABLED and any previously
+// stored binding must never re-enable an entry point or login challenge.
+// Account security is provided by email verification codes and
+// GitHub/Google/Microsoft OAuth instead.
 
-fn totp_instance_enabled(state: &AppState) -> bool {
-  let default = state.config.allow_register == RegisterMode::FirstOnly;
-  match std::env::var("TOTP_ENABLED") {
-    Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-      "true" | "1" | "yes" | "on" => true,
-      "false" | "0" | "no" | "off" => false,
-      _ => default,
-    },
-    Err(_) => default,
-  }
+fn totp_instance_enabled(_state: &AppState) -> bool {
+  false
 }
 
 fn totp_disabled_error() -> Response {
@@ -4843,8 +4833,10 @@ async fn admin_get_settings_handler(
         obj.extend(auth);
       }
       value["totpInstanceEnabled"] = json!(totp_instance_enabled(&state));
-      value["adminTotpEnabled"] =
-        json!(load_admin_totp(&conn).map(|t| t.enabled).unwrap_or(false));
+      value["adminTotpEnabled"] = json!(
+        totp_instance_enabled(&state)
+          && load_admin_totp(&conn).map(|t| t.enabled).unwrap_or(false)
+      );
       if let (Some(obj), Some(smtp)) = (
         value.as_object_mut(),
         smtp_settings_json(&conn, &state.config).as_object().cloned(),
