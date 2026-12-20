@@ -11,12 +11,13 @@
 不用再在十几个网页和 App 之间来回切换。
 
 [![版本](https://img.shields.io/badge/%E7%89%88%E6%9C%AC-v0.9.17-2563eb?style=flat-square)](https://ai.opcgrow.org)
-[![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Android%20%7C%20Windows-16a34a?style=flat-square)](https://ai.opcgrow.org)
+[![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Android%20%7C%20Windows%20%7C%20macOS-16a34a?style=flat-square)](https://ai.opcgrow.org)
 [![智能体](https://img.shields.io/badge/%E5%B7%B2%E6%8E%A5%E5%85%A5-17%20%E4%B8%AA%E6%99%BA%E8%83%BD%E4%BD%93-f59e0b?style=flat-square)](#-已接入的智能体)
 [![许可证](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-Apache--2.0-7c3aed?style=flat-square)](LICENSE)
 
 [![安卓版下载](https://img.shields.io/badge/%F0%9F%A4%96%20%E5%AE%89%E5%8D%93%E7%89%88%E4%B8%8B%E8%BD%BD-ai.opcgrow.org-16a34a?style=for-the-badge)](https://ai.opcgrow.org)
 [![电脑版下载](https://img.shields.io/badge/%F0%9F%92%BB%20%E7%94%B5%E8%84%91%E7%89%88%E4%B8%8B%E8%BD%BD-ai.opcgrow.org-2563eb?style=for-the-badge)](https://ai.opcgrow.org)
+[![Mac 版下载](https://img.shields.io/badge/%F0%9F%8D%8E%20Mac%20%E7%89%88%E4%B8%8B%E8%BD%BD-ai.opcgrow.org-111827?style=for-the-badge)](https://ai.opcgrow.org)
 
 [官网](https://ai.opcgrow.org) · [English](README.en.md)
 
@@ -46,7 +47,7 @@
 | 👥 | **群聊协作与引用定向** | 把多个智能体拉进同一个群分工协作；引用某条回复再发送，只有被引用的智能体收到并作答，相当于精准点名，消息仍留在群历史里 |
 | 🔄 | **跨设备同步** | 账号、分组与设置经服务器在设备间同步，手机上配好的工作台，电脑上登录即恢复 |
 | 💓 | **登录保活** | 后台定期探活并刷新登录状态，到期前给出预警，尽量避免账号悄悄掉线 |
-| 📱 | **安卓 + Windows** | 手机与电脑都有原生客户端，同一账号登录即可同步；移动端做了前台保活，息屏也不容易掉线 |
+| 📱 | **安卓 + Windows + Mac** | 手机与电脑都有原生客户端，同一账号登录即可同步；移动端做了前台保活，息屏也不容易掉线 |
 | 💾 | **备份与快照** | 工作台状态可备份、生成快照并在设备间拉取恢复，换机或重装后一键回到原来的样子 |
 
 ---
@@ -55,7 +56,7 @@
 
 | 步骤 | 操作 |
 | :---: | :--- |
-| **1️⃣ 下载客户端** | 在 [官网](https://ai.opcgrow.org) 下载最新版，安卓与 Windows 均可 |
+| **1️⃣ 下载客户端** | 在 [官网](https://ai.opcgrow.org) 下载最新版，安卓、Windows 与 Mac 均可 |
 | **2️⃣ 注册账号，开始试用** | 打开客户端直接注册，服务器地址已默认填好。注册完成即自动获得 **1 天免费试用**，添加你的第一个智能体即可开始协作 |
 
 ---

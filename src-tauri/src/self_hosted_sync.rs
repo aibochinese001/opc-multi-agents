@@ -367,6 +367,8 @@ pub struct AppVersionInfo {
   #[serde(default)]
   pub download_url_windows: String,
   #[serde(default)]
+  pub download_url_macos: String,
+  #[serde(default)]
   pub changelog: String,
   #[serde(default, alias = "force_update")]
   pub force_update: bool,

@@ -4955,6 +4955,8 @@ impl SessionManager {
       info.download_url_android.trim()
     } else if cfg!(target_os = "windows") {
       info.download_url_windows.trim()
+    } else if cfg!(target_os = "macos") {
+      info.download_url_macos.trim()
     } else {
       ""
     };

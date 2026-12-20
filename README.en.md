@@ -12,12 +12,13 @@ everything syncs across devices, and login sessions are kept alive.<br/>
 No more switching between a dozen web pages and apps.
 
 [![Version](https://img.shields.io/badge/Version-v0.9.17-2563eb?style=flat-square)](https://ai.opcgrow.org)
-[![Platform](https://img.shields.io/badge/Platform-Android%20%7C%20Windows-16a34a?style=flat-square)](https://ai.opcgrow.org)
+[![Platform](https://img.shields.io/badge/Platform-Android%20%7C%20Windows%20%7C%20macOS-16a34a?style=flat-square)](https://ai.opcgrow.org)
 [![Agents](https://img.shields.io/badge/Agents-17%20integrated-f59e0b?style=flat-square)](#-supported-agents)
 [![License](https://img.shields.io/badge/License-Apache--2.0-7c3aed?style=flat-square)](LICENSE)
 
 [![Download for Android](https://img.shields.io/badge/%F0%9F%A4%96%20Download%20for%20Android-ai.opcgrow.org-16a34a?style=for-the-badge)](https://ai.opcgrow.org)
 [![Download for PC](https://img.shields.io/badge/%F0%9F%92%BB%20Download%20for%20PC-ai.opcgrow.org-2563eb?style=for-the-badge)](https://ai.opcgrow.org)
+[![Download for Mac](https://img.shields.io/badge/%F0%9F%8D%8E%20Download%20for%20Mac-ai.opcgrow.org-111827?style=for-the-badge)](https://ai.opcgrow.org)
 
 [Website](https://ai.opcgrow.org) · [中文](README.md)
 
@@ -47,7 +48,7 @@ No more switching between a dozen web pages and apps.
 | 👥 | **Group collaboration & quote-directed replies** | Put multiple agents in one group to divide the work; quote a reply and only that agent receives and answers it |
 | 🔄 | **Cross-device sync** | Accounts, groups and settings sync through the server — set up on your phone, sign in on your PC and it's all there |
 | 💓 | **Login keepalive** | Sessions are probed and refreshed in the background, with warnings before they expire |
-| 📱 | **Android + Windows** | Native clients on both, synced under one account, with foreground keepalive on mobile |
+| 📱 | **Android + Windows + Mac** | Native clients on both, synced under one account, with foreground keepalive on mobile |
 | 💾 | **Backup & snapshots** | Back up your workspace and restore it on another device in one tap |
 
 ---
@@ -56,7 +57,7 @@ No more switching between a dozen web pages and apps.
 
 | Step | Action |
 | :---: | :--- |
-| **1️⃣ Download the client** | Get the latest version from the [website](https://ai.opcgrow.org), for Android or Windows |
+| **1️⃣ Download the client** | Get the latest version from the [website](https://ai.opcgrow.org), for Android, Windows or Mac |
 | **2️⃣ Register and start your trial** | The server address is prefilled. Registration includes a **1-day free trial** — add your first agent and start collaborating |
 
 ---

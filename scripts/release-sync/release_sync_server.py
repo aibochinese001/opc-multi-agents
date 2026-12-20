@@ -206,10 +206,6 @@ def update_settings(version: str, changelog: str, db_path: Path = DB_PATH,
                 ("download_url_windows", urls["download_url_windows"]),
                 ("download_url_macos", urls["download_url_macos"]),
             ]
-            if names.get("macos"):
-                urls["download_url_macos"] = (
-                    f"{public_base}/downloads/v{version}/{names['macos']}")
-                rows.append(("download_url_macos", urls["download_url_macos"]))
             if changelog.strip():
                 rows.append(("update_changelog", changelog.strip()[:4000]))
             for key, value in rows:

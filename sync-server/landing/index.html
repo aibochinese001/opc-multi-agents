@@ -344,6 +344,7 @@
     <div class="hero-cta dl-row" id="download">
       <a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="android" data-label-key="downloadAndroid"><span class="dl-logo"><img src="logos/android.svg" alt="Android"></span><span class="dl-label">安卓版下载</span></a>
       <a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="windows" data-label-key="downloadWindows"><span class="dl-logo"><img src="logos/windows.svg" alt="Windows"></span><span class="dl-label">电脑版下载</span></a>
+      <a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="macos" data-label-key="downloadMacos"><span class="dl-logo"><img src="logos/apple.svg" alt="Apple"></span><span class="dl-label">Mac 版下载</span></a>
       <a class="btn btn-ghost" href="#start" data-i18n="heroCta">两步开始使用</a>
     </div>
     <p class="hero-note" data-i18n="heroNote">支持安卓与 Windows · 服务器地址已默认填好</p>
@@ -454,7 +455,7 @@
           <div class="step-num">1</div>
           <h3 data-i18n="s1t">下载客户端</h3>
           <p data-i18n="s1">下载最新版客户端，安卓与 Windows 均可。</p>
-          <div class="dl-row"><a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="android" data-label-key="downloadAndroid"><span class="dl-logo"><img src="logos/android.svg" alt="Android"></span><span class="dl-label">安卓版下载</span></a><a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="windows" data-label-key="downloadWindows"><span class="dl-logo"><img src="logos/windows.svg" alt="Windows"></span><span class="dl-label">电脑版下载</span></a></div>
+          <div class="dl-row"><a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="android" data-label-key="downloadAndroid"><span class="dl-logo"><img src="logos/android.svg" alt="Android"></span><span class="dl-label">安卓版下载</span></a><a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="windows" data-label-key="downloadWindows"><span class="dl-logo"><img src="logos/windows.svg" alt="Windows"></span><span class="dl-label">电脑版下载</span></a><a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="macos" data-label-key="downloadMacos"><span class="dl-logo"><img src="logos/apple.svg" alt="Apple"></span><span class="dl-label">Mac 版下载</span></a></div>
         </article>
         <article class="step reveal">
           <div class="step-num">2</div>
@@ -530,12 +531,12 @@
       meta: "智能组织引擎：Muse、Hark、Cue、豆包、Gemini 等多智能体账号隔离，群聊协作与引用定向，跨设备同步与登录保活。{price} 元一次性买断，永久使用，注册免费试用 {trial} 天，设备不限量。",
       brand: "智能组织引擎", brandAria: "智能组织引擎 OPCGROW", navAria: "页面导航", footerNavAria: "页脚导航",
       navFeatures: "功能", navPricing: "价格", navStart: "怎么登录", navFaq: "常见问题",
-      downloadClient: "下载客户端", goDownload: "前往下载", downloadSoon: "下载即将开放", downloadAndroid: "安卓版下载", downloadWindows: "电脑版下载",
+      downloadClient: "下载客户端", goDownload: "前往下载", downloadSoon: "下载即将开放", downloadAndroid: "安卓版下载", downloadWindows: "电脑版下载", downloadMacos: "Mac 版下载",
       heroBadge: '<span class="dot"></span>注册免费试用 <span class="js-trial">{trial}</span> 天 · <span class="js-price">{price}</span> 元一次性买断 · 设备不限量',
       heroTitle: '多个智能体，<span class="grad">一个工作台</span>',
       heroSub: "智能组织引擎把 Muse、豆包、Gemini 等多个智能体账号收进同一个客户端：账号彼此隔离，群聊里协作分工，跨设备同步，登录状态长期保活。不用再在十几个网页和 App 之间来回切换。",
       heroCta: "两步开始使用",
-      heroNote: "支持安卓与 Windows · 服务器地址已默认填好",
+      heroNote: "支持安卓、Windows 与 Mac · 服务器地址已默认填好",
       providersTitle: "已接入的智能体", doubao: "豆包", more: "更多支持中",
       featTitle: "为多智能体协作而设计",
       featSub: "每个智能体一个独立账号空间，群里一起干活，换设备接着用。",
@@ -547,7 +548,7 @@
       f3: "账号、分组与设置经自建服务器在设备间同步，手机上配好的工作台，电脑上登录即恢复，不用逐台重新登录每个智能体。",
       f4t: "登录保活",
       f4: "后台定期探活并刷新登录状态，到期前给出预警，尽量避免智能体账号悄悄掉线、要用时才发现要重新登录。",
-      f5t: "安卓 + Windows",
+      f5t: "安卓 + Windows + Mac",
       f5: "手机与电脑都有原生客户端，同一账号登录即可同步。移动端做了前台保活，息屏也不容易掉线。",
       f6t: "备份与快照",
       f6: "工作台状态可备份、生成快照并在设备间拉取恢复，换机或重装后一键回到原来的样子。",
@@ -564,7 +565,7 @@
       trialCta: '免费试用 <span class="js-trial">{trial}</span> 天',
       startTitle: "怎么登录，两步搞定",
       startSub: "下载客户端，注册账号即可开始试用，服务器地址已默认填好。",
-      s1t: "下载客户端", s1: "下载最新版客户端，安卓与 Windows 均可。",
+      s1t: "下载客户端", s1: "下载最新版客户端，安卓、Windows 与 Mac 均可。",
       s2t: "注册账号，开始试用",
       s2: '打开客户端直接注册账号，服务器地址已默认填好，无需填写。注册完成即自动获得 <span class="js-trial">{trial}</span> 天免费试用。添加你的第一个智能体，开始协作。',
       s2b: '试用满意后，在客户端内付费 <span class="js-price">{price}</span> 元即可买断，永久使用。',
@@ -572,7 +573,7 @@
       q1: "免费试用到期了怎么办？",
       a1: '试用期为注册后 <span class="js-trial">{trial}</span> 天。到期后账号暂时无法登录，在客户端内完成 <span class="js-price">{price}</span> 元一次性买断付费即可恢复使用，原有的账号、分组与同步数据都会保留，不需要重新配置。',
       q2: "可以装在几台设备上？",
-      a2: "设备不限量。安卓手机、Windows 电脑可以同时登录同一账号，数据经服务器自动同步。",
+      a2: "设备不限量。安卓手机、Windows 与 Mac 电脑可以同时登录同一账号，数据经服务器自动同步。",
       q3: "我的数据存在哪里？",
       a3: "同步数据以加密形式存放在 OPCGROW 自建服务器（ai.opcgrow.org）上，包括账号登录态、工作台配置，以及群聊 / 单聊消息与笔记，用于在你的设备之间同步；各智能体平台自身的对话记录仍由各平台自己的服务保存。",
       q4: "付费后可以退款吗？",
@@ -588,12 +589,12 @@
       meta: "Smart Organization Engine: isolated accounts for Muse, Hark, Cue, Doubao, Gemini and more, group collaboration with quote-directed replies, cross-device sync and login keepalive. One-time buyout ¥{price}, yours forever. {trial}-day free trial, unlimited devices.",
       brand: "Smart Organization Engine", brandAria: "Smart Organization Engine OPCGROW", navAria: "Page navigation", footerNavAria: "Footer navigation",
       navFeatures: "Features", navPricing: "Pricing", navStart: "How to Sign In", navFaq: "FAQ",
-      downloadClient: "Download the App", goDownload: "Go to Download", downloadSoon: "Download Coming Soon", downloadAndroid: "Download for Android", downloadWindows: "Download for PC",
+      downloadClient: "Download the App", goDownload: "Go to Download", downloadSoon: "Download Coming Soon", downloadAndroid: "Download for Android", downloadWindows: "Download for PC", downloadMacos: "Download for Mac",
       heroBadge: '<span class="dot"></span>{trial}-day free trial · ¥<span class="js-price">{price}</span> one-time buyout · Unlimited devices',
       heroTitle: 'Many agents, <span class="grad">one workspace</span>',
       heroSub: "Smart Organization Engine brings your Muse, Doubao, Gemini and other agent accounts into a single client: accounts stay isolated, agents collaborate in group chats, everything syncs across devices, and login sessions are kept alive. No more switching between a dozen websites and apps.",
       heroCta: "Get Started in 2 Steps",
-      heroNote: "Android & Windows · Server address pre-filled",
+      heroNote: "Android, Windows & Mac · Server address pre-filled",
       providersTitle: "Connected Agents", doubao: "Doubao", more: "More coming",
       featTitle: "Built for Multi-Agent Collaboration",
       featSub: "Each agent gets its own isolated account space. Work together in groups, pick up on any device.",
@@ -605,7 +606,7 @@
       f3: "Accounts, groups and settings sync through our server. Set up your workspace on your phone, sign in on your computer and it is restored — no re-logging into every agent on each device.",
       f4t: "Login Keepalive",
       f4: "Background probes refresh login sessions and warn you before they expire, so agent accounts do not silently sign out right when you need them.",
-      f5t: "Android + Windows",
+      f5t: "Android + Windows + Mac",
       f5: "Native clients for phone and computer, synced under one account. A foreground keepalive service on mobile keeps sessions alive even with the screen off.",
       f6t: "Backup & Snapshots",
       f6: "Back up your workspace, snapshot it, and restore it across devices. Switch phones or reinstall and get everything back in one tap.",
@@ -622,7 +623,7 @@
       trialCta: 'Free {trial}-day trial',
       startTitle: "How to Sign In, in 2 Steps",
       startSub: "Download the client and register to start your trial — the server address is already filled in.",
-      s1t: "Download the Client", s1: "Get the latest client for Android or Windows.",
+      s1t: "Download the Client", s1: "Get the latest client for Android, Windows or Mac.",
       s2t: "Register and Start Your Trial",
       s2: 'Open the client and register your account — the server address is already filled in, nothing to enter. Your {trial}-day free trial starts automatically. Add your first agent and start collaborating.',
       s2b: 'Happy with the trial? Pay ¥<span class="js-price">{price}</span> in the client for a lifetime buyout.',
@@ -630,7 +631,7 @@
       q1: "What happens when my free trial ends?",
       a1: 'The trial lasts {trial} day(s) from registration. After it ends the account is paused; complete the ¥<span class="js-price">{price}</span> one-time buyout in the client to restore access. Your accounts, groups and synced data are all kept — no re-setup needed.',
       q2: "How many devices can I use?",
-      a2: "Unlimited. Sign in with the same account on Android phones and Windows computers at the same time; data syncs automatically through the server.",
+      a2: "Unlimited. Sign in with the same account on Android phones, Windows and Mac computers at the same time; data syncs automatically through the server.",
       q3: "Where is my data stored?",
       a3: "Sync data is stored encrypted on OPCGROW's own server (ai.opcgrow.org), including account login sessions, workspace settings, and group/direct chat messages and notes, so it can sync between your devices. Each agent platform's own conversation history remains on that platform's servers.",
       q4: "Can I get a refund after paying?",
@@ -644,7 +645,7 @@
   };
   var lang = "zh";
   try { if (localStorage.getItem("landing-lang") === "en") lang = "en"; } catch (e) {}
-  var payState = { price: "99", trial: "1", downloadUrl: "", downloadUrlAndroid: "", downloadUrlWindows: "", labels: null };
+  var payState = { price: "99", trial: "1", downloadUrl: "", downloadUrlAndroid: "", downloadUrlWindows: "", downloadUrlMacos: "", labels: null };
   function t(key) { return (I18N[lang] && I18N[lang][key]) || I18N.zh[key] || key; }
   function fill(str) {
     return String(str).split("{price}").join(payState.price).split("{trial}").join(payState.trial);
@@ -674,6 +675,7 @@
       var platform = el.getAttribute("data-platform");
       var url = platform === "android" ? (payState.downloadUrlAndroid || payState.downloadUrl)
         : platform === "windows" ? (payState.downloadUrlWindows || payState.downloadUrl)
+        : platform === "macos" ? payState.downloadUrlMacos
         : payState.downloadUrl;
       var label = el.querySelector(".dl-label") || el;
       if (url) {
@@ -808,6 +810,7 @@
     payState.downloadUrl = (typeof data.downloadUrl === "string") ? data.downloadUrl.trim() : "";
     payState.downloadUrlAndroid = (typeof data.downloadUrlAndroid === "string") ? data.downloadUrlAndroid.trim() : "";
     payState.downloadUrlWindows = (typeof data.downloadUrlWindows === "string") ? data.downloadUrlWindows.trim() : "";
+    payState.downloadUrlMacos = (typeof data.downloadUrlMacos === "string") ? data.downloadUrlMacos.trim() : "";
     applyLang();
   }
 

@@ -2033,6 +2033,7 @@ fn seed_default_settings(conn: &Connection) -> Result<(), rusqlite::Error> {
     ("download_url", String::new()),
     ("download_url_android", String::new()),
     ("download_url_windows", String::new()),
+    ("download_url_macos", String::new()),
     ("admin_password_hash", String::new()),
     ("latest_version", String::new()),
     ("update_changelog", String::new()),
@@ -2079,6 +2080,7 @@ struct CommerceSettings {
   download_url: String,
   download_url_android: String,
   download_url_windows: String,
+  download_url_macos: String,
   latest_version: String,
   update_changelog: String,
   force_update: bool,
@@ -2095,6 +2097,12 @@ impl CommerceSettings {
   fn download_url_windows(&self) -> &str {
     let v = self.download_url_windows.trim();
     if v.is_empty() { self.download_url.trim() } else { v }
+  }
+
+  /// No legacy fallback: until a Mac build is published the link stays
+  /// empty so the landing page shows "下载即将开放" for Mac.
+  fn download_url_macos(&self) -> &str {
+    self.download_url_macos.trim()
   }
 
   fn epay_configured(&self) -> bool {
@@ -2163,6 +2171,7 @@ fn load_settings(conn: &Connection) -> CommerceSettings {
     download_url: get_setting(conn, "download_url").unwrap_or_default(),
     download_url_android: get_setting(conn, "download_url_android").unwrap_or_default(),
     download_url_windows: get_setting(conn, "download_url_windows").unwrap_or_default(),
+    download_url_macos: get_setting(conn, "download_url_macos").unwrap_or_default(),
     latest_version: get_setting(conn, "latest_version").unwrap_or_default(),
     update_changelog: get_setting(conn, "update_changelog").unwrap_or_default(),
     force_update: matches!(
@@ -2561,6 +2570,7 @@ async fn pay_config_handler(State(state): State<Arc<AppState>>) -> Response {
     } else { settings.download_url.trim() },
     "downloadUrlAndroid": settings.download_url_android(),
     "downloadUrlWindows": settings.download_url_windows(),
+    "downloadUrlMacos": settings.download_url_macos(),
     "methods": methods,
     "enabledMethods": enabled_methods,
     "displayMethods": settings.display_methods(),
@@ -2591,6 +2601,8 @@ async fn app_version_handler(
     settings.download_url_android()
   } else if ua.contains("windows") {
     settings.download_url_windows()
+  } else if ua.contains("macintosh") && !settings.download_url_macos().is_empty() {
+    settings.download_url_macos()
   } else if !settings.download_url.trim().is_empty() {
     settings.download_url.trim()
   } else if !settings.download_url_android().is_empty() {
@@ -2603,6 +2615,7 @@ async fn app_version_handler(
     "downloadUrl": download_url,
     "downloadUrlAndroid": settings.download_url_android(),
     "downloadUrlWindows": settings.download_url_windows(),
+    "downloadUrlMacos": settings.download_url_macos(),
     "changelog": settings.update_changelog.trim(),
     "forceUpdate": settings.force_update,
   }))
@@ -3116,6 +3129,7 @@ fn admin_settings_json(settings: &CommerceSettings) -> Value {
     } else { settings.download_url.trim() },
     "downloadUrlAndroid": settings.download_url_android(),
     "downloadUrlWindows": settings.download_url_windows(),
+    "downloadUrlMacos": settings.download_url_macos(),
     "latestVersion": settings.latest_version,
     "changelog": settings.update_changelog,
     "forceUpdate": settings.force_update,
@@ -3324,6 +3338,25 @@ async fn admin_put_settings_handler(
     }
     download_url_windows = Some(clean);
   }
+  let mut download_url_macos: Option<String> = None;
+  if body.get("downloadUrlMacos").is_some() || body.get("download_url_macos").is_some() {
+    let Some(url) = body_string(&body, &["downloadUrlMacos", "download_url_macos"]) else {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_download_url_macos",
+        "Mac 下载链接需为 http(s):// 开头的完整网址，留空表示暂未开放",
+      );
+    };
+    let clean = url.trim().to_string();
+    if !valid_download_url(&clean) {
+      return json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_download_url_macos",
+        "Mac 下载链接需为 http(s):// 开头的完整网址，留空表示暂未开放",
+      );
+    }
+    download_url_macos = Some(clean);
+  }
   let mut latest_version: Option<String> = None;
   if body.get("latestVersion").is_some() || body.get("latest_version").is_some() {
     let Some(raw) = body_string(&body, &["latestVersion", "latest_version"]) else {
@@ -3414,6 +3447,9 @@ async fn admin_put_settings_handler(
   }
   if let Some(url) = download_url_windows {
     let _ = set_setting(&conn, "download_url_windows", &url);
+  }
+  if let Some(url) = download_url_macos {
+    let _ = set_setting(&conn, "download_url_macos", &url);
   }
   if let Some(version) = latest_version {
     let _ = set_setting(&conn, "latest_version", &version);
@@ -4090,6 +4126,8 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       <input type="url" id="downloadUrlAndroid" placeholder="https://.../smart-organization-engine-android.apk">
       <label>Windows 版下载链接（download_url_windows，安装包公开下载地址；留空时落地页 Windows 按钮显示「下载即将开放」）</label>
       <input type="url" id="downloadUrlWindows" placeholder="https://.../smart-organization-engine-windows.exe">
+      <label>Mac 版下载链接（download_url_macos，dmg 公开下载地址；留空时落地页 Mac 按钮显示「下载即将开放」）</label>
+      <input type="url" id="downloadUrlMacos" placeholder="https://.../smart-organization-engine-macos.dmg">
       <div class="row">
         <div><label>最新版本号（latest_version，如 0.9.15；留空不提示更新，客户端仅轻提示一次、不弹窗不强制）</label><input type="text" id="latestVersion" placeholder="0.9.15"></div>
       </div>
@@ -4179,6 +4217,7 @@ async function loadSettings(){
   $("epayApiUrl").value=s.epayApiUrl||"";$("epayPid").value=s.epayPid||"";
   $("downloadUrlAndroid").value=s.downloadUrlAndroid||s.downloadUrl||"";
   $("downloadUrlWindows").value=s.downloadUrlWindows||s.downloadUrl||"";
+  $("downloadUrlMacos").value=s.downloadUrlMacos||"";
   $("latestVersion").value=s.latestVersion||"";
   $("changelog").value=s.changelog||"";
   $("epayKey").value="";$("epayKey").placeholder=s.epayKeySet?"已设置（********），留空不修改":"尚未设置";
@@ -4197,6 +4236,7 @@ async function saveSettings(){
     epayApiUrl:$("epayApiUrl").value.trim(),epayPid:$("epayPid").value.trim(),
     downloadUrlAndroid:$("downloadUrlAndroid").value.trim(),
     downloadUrlWindows:$("downloadUrlWindows").value.trim(),
+    downloadUrlMacos:$("downloadUrlMacos").value.trim(),
     downloadUrl:$("downloadUrlAndroid").value.trim()||$("downloadUrlWindows").value.trim(),
     latestVersion:$("latestVersion").value.trim(),
     changelog:$("changelog").value.trim(),
