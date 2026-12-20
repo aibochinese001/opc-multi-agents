@@ -186,7 +186,9 @@ impl SessionManager {
         let candidate = Uuid::new_v4().hyphenated().to_string();
         let used_in_accounts = locked.store.accounts.iter().any(|a| a.uuid == candidate);
         let used_in_cleanup = locked.store.pending_cleanup.iter().any(|k| k.uuid == candidate);
-        if !used_in_accounts && !used_in_cleanup {
+        let used_in_tombstones =
+          locked.store.deleted_accounts.iter().any(|t| t.uuid == candidate);
+        if !used_in_accounts && !used_in_cleanup && !used_in_tombstones {
           break candidate;
         }
       };
@@ -243,9 +245,17 @@ impl SessionManager {
           proxy_raw = eff.to_string();
         }
       }
+      // A locally (re)created account wins over any deletion tombstone
+      // for its key.
+      let previous_tombstones = locked.store.deleted_accounts.clone();
+      locked
+        .store
+        .deleted_accounts
+        .retain(|t| !(t.provider_id == provider_id && t.uuid == uuid));
       locked.store.accounts.push(new_record);
       if let Err(err) = locked.persist_metadata() {
         locked.store.accounts.pop();
+        locked.store.deleted_accounts = previous_tombstones;
         return Err(err);
       }
       self.mark_store_dirty();
@@ -2388,6 +2398,14 @@ impl SessionManager {
       if !locked.store.pending_cleanup.contains(&key) {
         locked.store.pending_cleanup.push(key.clone());
       }
+      // Tombstone so sync cannot resurrect this account from another
+      // device's older copy; mark_store_dirty below pushes it.
+      Self::record_account_tombstone(
+        &mut locked.store.deleted_accounts,
+        &provider_id,
+        &uuid,
+        now_ms(),
+      );
       if let Err(error) = locked.persist_metadata() {
         locked.store = previous;
         return Err(error);

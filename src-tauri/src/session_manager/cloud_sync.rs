@@ -48,6 +48,7 @@ impl SessionManager {
       accounts,
       group_chats,
       deleted_group_chats,
+      deleted_accounts,
       external_agents,
       cue_direct_chats,
       custom_providers,
@@ -223,6 +224,7 @@ impl SessionManager {
         accounts,
         group_chats,
         locked.store.deleted_group_chats.clone(),
+        locked.store.deleted_accounts.clone(),
         locked.store.external_agents.clone(),
         cue_direct_chats,
         locked.store.custom_providers.clone(),
@@ -347,6 +349,7 @@ impl SessionManager {
       dot_oauth_credentials,
       group_chats,
       deleted_group_chats,
+      deleted_accounts,
       external_agents,
       cue_direct_chats,
       custom_providers,
@@ -479,6 +482,74 @@ impl SessionManager {
     }
   }
 
+  const MAX_ACCOUNT_TOMBSTONES: usize = 500;
+
+  pub(super) fn record_account_tombstone(
+    tombstones: &mut Vec<crate::storage::DeletedAccountTombstone>,
+    provider_id: &ProviderId,
+    uuid: &str,
+    deleted_at_ms: u64,
+  ) {
+    if let Some(existing) = tombstones
+      .iter_mut()
+      .find(|t| &t.provider_id == provider_id && t.uuid == uuid)
+    {
+      existing.deleted_at_ms = existing.deleted_at_ms.max(deleted_at_ms);
+    } else {
+      tombstones.push(crate::storage::DeletedAccountTombstone {
+        provider_id: provider_id.clone(),
+        uuid: uuid.to_string(),
+        deleted_at_ms,
+      });
+    }
+    if tombstones.len() > Self::MAX_ACCOUNT_TOMBSTONES {
+      tombstones.sort_by_key(|t| t.deleted_at_ms);
+      let excess = tombstones.len() - Self::MAX_ACCOUNT_TOMBSTONES;
+      tombstones.drain(..excess);
+    }
+  }
+
+  fn merge_account_tombstones(
+    local: &mut Vec<crate::storage::DeletedAccountTombstone>,
+    incoming: Vec<crate::storage::DeletedAccountTombstone>,
+  ) {
+    for tombstone in incoming {
+      let Some(uuid) = normalize_uuid(&tombstone.uuid) else {
+        continue;
+      };
+      Self::record_account_tombstone(
+        local,
+        &tombstone.provider_id,
+        &uuid,
+        tombstone.deleted_at_ms,
+      );
+    }
+  }
+
+  /// Returns true when a tombstone blocks this account copy (deleted at
+  /// or after the copy was created). A copy created after the deletion
+  /// is a recreation: the tombstone is cleared and the account is
+  /// accepted.
+  fn account_blocked_by_tombstone(
+    tombstones: &mut Vec<crate::storage::DeletedAccountTombstone>,
+    provider_id: &ProviderId,
+    uuid: &str,
+    account_created_at_ms: u64,
+  ) -> bool {
+    let Some(pos) = tombstones
+      .iter()
+      .position(|t| &t.provider_id == provider_id && t.uuid == uuid)
+    else {
+      return false;
+    };
+    if tombstones[pos].deleted_at_ms >= account_created_at_ms {
+      true
+    } else {
+      tombstones.remove(pos);
+      false
+    }
+  }
+
   /// True only for the explicit "remote has no backup yet" errors from the
   /// download paths. Anything else (network, auth, corrupt/empty body,
   /// missing Gist) must be treated as a failed download, never as empty.
@@ -528,6 +599,9 @@ impl SessionManager {
       crate::protocol_dot::DotOAuthCredentials,
     )> = Vec::new();
     let mut accepted_cookie_ts: HashMap<(ProviderId, String), u64> = HashMap::new();
+    // Local accounts removed because an incoming tombstone covers them;
+    // their local profiles are cleaned up after the store is persisted.
+    let mut tombstoned_removed_keys: Vec<AccountKey> = Vec::new();
 
     {
       let mut locked = self.inner.lock().await;
@@ -535,6 +609,122 @@ impl SessionManager {
         return Err("存在 UUID 归属冲突，请先处理冲突后再导入".to_string());
       }
       let previous = locked.store.clone();
+
+      // Account deletion tombstones first: they remove local copies
+      // deleted on another device and block older incoming copies
+      // below. A local account created after its tombstone is a
+      // recreation and clears it.
+      Self::merge_account_tombstones(
+        &mut locked.store.deleted_accounts,
+        payload.deleted_accounts,
+      );
+      {
+        let tombstones_snapshot = locked.store.deleted_accounts.clone();
+        let mut recreated_keys: Vec<AccountKey> = Vec::new();
+        locked.store.accounts.retain(|a| {
+          match tombstones_snapshot
+            .iter()
+            .find(|t| t.provider_id == a.provider_id && t.uuid == a.uuid)
+          {
+            Some(t) if t.deleted_at_ms >= a.created_at_ms => {
+              tombstoned_removed_keys.push(AccountKey {
+                provider_id: a.provider_id.clone(),
+                uuid: a.uuid.clone(),
+              });
+              false
+            }
+            Some(_) => {
+              recreated_keys.push(AccountKey {
+                provider_id: a.provider_id.clone(),
+                uuid: a.uuid.clone(),
+              });
+              true
+            }
+            None => true,
+          }
+        });
+        for key in recreated_keys {
+          locked
+            .store
+            .deleted_accounts
+            .retain(|t| !(t.provider_id == key.provider_id && t.uuid == key.uuid));
+        }
+        // Purge references to tombstoned accounts, mirroring
+        // remove_account, and queue their local profiles for cleanup.
+        for key in &tombstoned_removed_keys {
+          locked.store.cue_direct_chats.retain(|chat| {
+            chat.account_uuid != key.uuid
+              || chat.provider_id.as_ref().unwrap_or(&ProviderId::cue()) != &key.provider_id
+          });
+          for group in &mut locked.store.group_chats {
+            group.members.retain(|m| base_account_key(m) != *key);
+            group
+              .member_roles
+              .retain(|mr| base_account_key(&mr.member) != *key);
+            group
+              .thread_bindings
+              .retain(|tb| base_account_key(&tb.member) != *key);
+            if group
+              .commander
+              .as_ref()
+              .is_some_and(|c| base_account_key(c) == *key)
+            {
+              group.commander = group.members.first().cloned();
+            }
+          }
+          if locked.store.last_committed.as_ref() == Some(key) {
+            locked.store.last_committed = None;
+          }
+          if !locked.store.pending_cleanup.contains(key) {
+            locked.store.pending_cleanup.push(key.clone());
+          }
+          #[cfg(desktop)]
+          locked
+            .group_context_synced
+            .retain(|(_, k), _| base_account_key(k) != *key);
+          locked
+            .group_member_context_ids
+            .retain(|(_, k), _| base_account_key(k) != *key);
+          if locked.last_active_per_provider.get(&key.provider_id) == Some(key) {
+            locked.last_active_per_provider.remove(&key.provider_id);
+          }
+          locked.account_page_errors.remove(key);
+          locked.cookie_identity_hints.remove(key);
+          if locked.cue_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
+            locked.cue_browser_waiting_uuid = None;
+          }
+          if locked.hark_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
+            locked.hark_browser_waiting_uuid = None;
+          }
+          if locked.dot_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
+            locked.dot_browser_waiting_uuid = None;
+            locked.dot_oauth_authorize_url = None;
+          }
+          if locked.gemini_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
+            locked.gemini_browser_waiting_uuid = None;
+          }
+          if locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|s| &s.account_key == key)
+          {
+            let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            self.hide_foreground_slot(app, next_seq, &mut locked).await;
+          }
+          #[cfg(desktop)]
+          {
+            locked.prewarm_failed.remove(key);
+            locked.cookie_checked_at.remove(key);
+            if let Some(warm_entry) = locked.warm_pool.remove(key) {
+              Self::close_warm_entry(app, warm_entry);
+            }
+          }
+        }
+        #[cfg(desktop)]
+        if !tombstoned_removed_keys.is_empty() {
+          Self::apply_desktop_layout_locked(app, &locked);
+        }
+      }
 
       if !payload.custom_providers.is_empty() {
         for cp in payload.custom_providers {
@@ -736,6 +926,25 @@ impl SessionManager {
         if locked.store.accounts.iter().any(|existing| {
           existing.uuid == norm_uuid && existing.provider_id != incoming.provider_id
         }) {
+          continue;
+        }
+        // Never resurrect an account whose local profile cleanup is
+        // still pending, or one covered by a deletion tombstone. A
+        // copy created after the deletion is a recreation and clears
+        // the tombstone inside the check.
+        let incoming_key = AccountKey {
+          provider_id: incoming.provider_id.clone(),
+          uuid: incoming.uuid.clone(),
+        };
+        if locked.store.pending_cleanup.contains(&incoming_key) {
+          continue;
+        }
+        if Self::account_blocked_by_tombstone(
+          &mut locked.store.deleted_accounts,
+          &incoming.provider_id,
+          &incoming.uuid,
+          incoming.created_at_ms,
+        ) {
           continue;
         }
         let proxy_valid = if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
@@ -1551,6 +1760,39 @@ impl SessionManager {
         locked.store = previous;
         crate::providers::sync_custom_providers(&locked.store.custom_providers);
         return Err(error);
+      }
+    }
+
+    if !tombstoned_removed_keys.is_empty() {
+      // Push the post-deletion snapshot so the server copy drops the
+      // account too; only bumped when something was actually removed,
+      // so this cannot loop.
+      self.mark_store_dirty();
+      for key in &tombstoned_removed_keys {
+        if key.provider_id.is_cue() {
+          self.stop_cue_realtime_listener(&key.uuid);
+          self.clear_pending_cue_login(&key.uuid);
+        }
+        if key.provider_id.is_hark() {
+          self.clear_pending_hark_login(&key.uuid);
+        }
+        if key.provider_id.is_dot() {
+          self.cancel_pending_dot_oauth_for_uuid(&key.uuid);
+          self.cancel_dot_watchers_for_account(&key.uuid);
+        }
+        if key.provider_id.is_gemini() {
+          self.cancel_pending_gemini_browser_login_for_uuid(&key.uuid);
+        }
+        self.invalidate_windows_protocol_cookie_cache(key);
+        Self::clear_translate_thread_cache_for_account(&key.provider_id, &key.uuid);
+        if key.provider_id.is_muse() {
+          crate::protocol_muse::invalidate_account_caches(&key.uuid);
+        }
+        if self.delete_profile_for_key(app, &key.uuid).await.is_ok() {
+          let mut locked = self.inner.lock().await;
+          locked.store.pending_cleanup.retain(|k| k != key);
+          locked.persist_or_notify(MessageWrites::Unchanged);
+        }
       }
     }
 
@@ -5806,6 +6048,63 @@ mod sync_safety_tests {
         crate::storage::GroupChatTombstone {
           id: "g2".to_string(),
           deleted_at_ms: 500,
+        },
+      ],
+    );
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].deleted_at_ms, 500);
+  }
+
+  #[test]
+  fn account_tombstone_blocks_old_copy_but_not_recreation() {
+    let muse = ProviderId::muse();
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let mut tombstones = Vec::new();
+    SessionManager::record_account_tombstone(&mut tombstones, &muse, uuid, 2000);
+    // Older copy (created before the deletion) is blocked, tombstone kept.
+    assert!(SessionManager::account_blocked_by_tombstone(
+      &mut tombstones,
+      &muse,
+      uuid,
+      1000
+    ));
+    assert_eq!(tombstones.len(), 1);
+    // A different provider with the same uuid is not affected.
+    assert!(!SessionManager::account_blocked_by_tombstone(
+      &mut tombstones,
+      &ProviderId::hark(),
+      uuid,
+      1000
+    ));
+    assert_eq!(tombstones.len(), 1);
+    // Recreation after the deletion wins and clears the tombstone.
+    assert!(!SessionManager::account_blocked_by_tombstone(
+      &mut tombstones,
+      &muse,
+      uuid,
+      3000
+    ));
+    assert!(tombstones.is_empty());
+
+    // Merging keeps the newest deletion time per account.
+    let mut local = Vec::new();
+    SessionManager::merge_account_tombstones(
+      &mut local,
+      vec![
+        crate::storage::DeletedAccountTombstone {
+          provider_id: muse.clone(),
+          uuid: uuid.to_string(),
+          deleted_at_ms: 100,
+        },
+        crate::storage::DeletedAccountTombstone {
+          provider_id: muse.clone(),
+          uuid: uuid.to_string(),
+          deleted_at_ms: 500,
+        },
+        crate::storage::DeletedAccountTombstone {
+          provider_id: muse.clone(),
+          uuid: "not-a-uuid".to_string(),
+          deleted_at_ms: 900,
         },
       ],
     );

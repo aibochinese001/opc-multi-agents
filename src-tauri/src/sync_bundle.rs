@@ -121,6 +121,11 @@ pub struct SyncBundlePayload {
   /// (written before tombstones existed) importable.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub deleted_group_chats: Vec<crate::storage::GroupChatTombstone>,
+  /// Account deletion tombstones. `serde(default)` keeps old bundles
+  /// importable; old clients ignore the unknown field (no
+  /// `deny_unknown_fields` on this struct).
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub deleted_accounts: Vec<crate::storage::DeletedAccountTombstone>,
   #[serde(default)]
   pub external_agents: Vec<ExternalAgentRecord>,
   #[serde(default)]
@@ -2509,6 +2514,7 @@ mod tests {
       dot_oauth_credentials: BTreeMap::new(),
       group_chats: Vec::new(),
       deleted_group_chats: Vec::new(),
+      deleted_accounts: Vec::new(),
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       custom_providers: Vec::new(),

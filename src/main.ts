@@ -5626,6 +5626,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
   }
 
   for (const acc of state.accounts) {
+    if (isPendingCleanupAccount(state, acc)) continue;
     if (effectiveFilter !== "all" && effectiveFilter !== acc.providerId) continue;
     const prov = providerMap.get(acc.providerId);
     if (!prov || !prov.enabled) continue;
@@ -5838,7 +5839,9 @@ function renderDesktopContactsTab(
 
   const sectionsHtml = enabledProviders
     .map((p, pIdx) => {
-      const pAccounts = state.accounts.filter((a) => a.providerId === p.id);
+      const pAccounts = state.accounts.filter(
+        (a) => a.providerId === p.id && !isPendingCleanupAccount(state, a)
+      );
       const filtered = q
         ? pAccounts.filter(
             (a) =>
@@ -6574,6 +6577,19 @@ function renderDesktopStageArea(
 
 function isSameKey(a: AccountKey | null, b: AccountRecord): boolean {
   return Boolean(a && a.providerId === b.providerId && a.uuid === b.uuid);
+}
+
+// Accounts whose local profile cleanup is still pending were already
+// deleted; never render them as normal clickable cards (tapping one
+// only produced a "cleaning up" notice). The backend tombstone sync
+// removes the record itself; this is the display-side guard.
+function isPendingCleanupAccount(
+  state: ManagerSnapshot,
+  acc: AccountRecord
+): boolean {
+  return (state.pendingCleanup ?? []).some(
+    (k) => k.providerId === acc.providerId && k.uuid === acc.uuid
+  );
 }
 
 function sameAccountKey(a: AccountKey, b: AccountKey): boolean {
@@ -11126,7 +11142,9 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
   for (const prov of state.providers) {
     if (!prov.enabled) continue;
     if (effectiveFilter !== "all" && effectiveFilter !== prov.id) continue;
-    const provAccs = state.accounts.filter((a) => a.providerId === prov.id);
+    const provAccs = state.accounts.filter(
+      (a) => a.providerId === prov.id && !isPendingCleanupAccount(state, a)
+    );
     for (const acc of provAccs) {
     if (
       q &&
@@ -11437,7 +11455,9 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
   const providerSectionsHtml = enabledProviders
     .map((p, pIdx) => {
       const groupKey = `provider:${p.id}`;
-      const allProviderAccs = state.accounts.filter((a) => a.providerId === p.id);
+      const allProviderAccs = state.accounts.filter(
+        (a) => a.providerId === p.id && !isPendingCleanupAccount(state, a)
+      );
       const filteredAccs = query
         ? allProviderAccs.filter(
             (a) =>

@@ -3324,6 +3324,21 @@ impl SessionManager {
     self.ensure_auto_approve_watcher_started(app.clone());
     crate::extensions::start_pro_background_services(app.clone(), Arc::clone(self)).await;
     self.retry_pending_cleanups(app).await;
+    // Profile cleanup can fail while a WebView still holds the profile
+    // (e.g. Android); retry at a low frequency instead of only at the
+    // next launch, so pending_cleanup cannot wedge an account forever.
+    {
+      let mgr_cleanup = Arc::clone(self);
+      let app_cleanup = app.clone();
+      tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+          interval.tick().await;
+          mgr_cleanup.retry_pending_cleanups(&app_cleanup).await;
+        }
+      });
+    }
     {
       let webdav_cfg = {
         let locked = self.inner.lock().await;
@@ -3530,13 +3545,21 @@ impl SessionManager {
       return;
     }
 
+    let mut cleared_any = false;
     for key in keys {
       let deleted = self.delete_profile_for_key(app, &key.uuid).await;
       if deleted.is_ok() {
         let mut locked = self.inner.lock().await;
+        let before = locked.store.pending_cleanup.len();
         locked.store.pending_cleanup.retain(|k| k != &key);
+        cleared_any = cleared_any || locked.store.pending_cleanup.len() != before;
         locked.persist_or_notify(MessageWrites::Unchanged);
       }
+    }
+    if cleared_any {
+      // Let the frontend un-hide anything gated on pendingCleanup.
+      let snap = self.get_snapshot().await;
+      self.emit_snapshot(app, &snap);
     }
   }
 
