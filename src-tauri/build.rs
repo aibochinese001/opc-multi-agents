@@ -148,6 +148,7 @@ const APP_COMMANDS: &[&str] = &[
   "account_logout",
   "account_upload_avatar",
   "account_submit_feedback",
+  "account_web_center_token",
   "account_delete_account",
   "account_totp_status",
   "account_totp_setup",
