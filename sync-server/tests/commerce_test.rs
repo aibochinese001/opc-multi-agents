@@ -441,7 +441,7 @@ async fn epay_order_notify_activates_service_idempotently_and_renews() {
       ("trade_no", "EPAY20261220001"),
       ("out_trade_no", out_trade_no.as_str()),
       ("type", "wxpay"),
-      ("name", "智能组织引擎 3 年服务"),
+      ("name", "账号与数据管理服务 3 年"),
       ("money", money),
       ("trade_status", "TRADE_SUCCESS"),
     ]
@@ -546,7 +546,7 @@ async fn epay_order_notify_activates_service_idempotently_and_renews() {
     ("trade_no", "EPAY20261220002"),
     ("out_trade_no", renew_no.as_str()),
     ("type", "wxpay"),
-    ("name", "智能组织引擎 3 年服务"),
+    ("name", "账号与数据管理服务 3 年"),
     ("money", "99.00"),
     ("trade_status", "TRADE_SUCCESS"),
   ]

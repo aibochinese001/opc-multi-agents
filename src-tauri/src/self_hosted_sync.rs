@@ -2430,7 +2430,7 @@ pub async fn pay_create_order(
     return Err("支付方式无效".to_string());
   }
   if token.trim().is_empty() {
-    return Err("请先登录账号后再购买".to_string());
+    return Err("请先登录账号后再开通服务".to_string());
   }
   let clean_base = normalize_self_hosted_url(base_url)?;
   let url = format!("{clean_base}/v1/pay/orders");
@@ -2471,7 +2471,7 @@ pub async fn pay_order_status(
     return Err("订单号无效".to_string());
   }
   if token.trim().is_empty() {
-    return Err("请先登录账号后再购买".to_string());
+    return Err("请先登录账号后再开通服务".to_string());
   }
   let clean_base = normalize_self_hosted_url(base_url)?;
   let url = format!("{clean_base}/v1/pay/orders/{clean_id}");
@@ -3334,7 +3334,7 @@ impl SelfHostedRealtimeRuntime {
                   .unwrap_or_default();
                 parse_error_message(
                   &body_str,
-                  "当前同步服务未授权该账号或需要 Pro 会员".to_string(),
+                  "当前同步服务未授权该账号或需要服务权益".to_string(),
                 )
               }
               _ => format!("连接实时同步通道失败: {err}"),

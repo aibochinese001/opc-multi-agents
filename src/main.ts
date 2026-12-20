@@ -9971,7 +9971,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
           <div class="modal-card account-modal-card">
             <div class="modal-title">${tHtml("注销账号")}</div>
-            <div class="update-error-box" role="alert">${tHtml("注销后，服务器上的账号、云端同步数据（快照、事件与附件）与意见反馈将被删除且不可恢复；已支付订单将匿名化保留（仅保留金额、时间与状态，不再关联你的账号）。已购服务权益随账号注销失效。本机已添加的智能体账号与本地数据不会被删除。")}</div>
+            <div class="update-error-box" role="alert">${tHtml("注销后，服务器上的账号、云端同步数据（快照、事件与附件）与意见反馈将被删除且不可恢复；已支付订单将匿名化保留（仅保留金额、时间与状态，不再关联你的账号）。已开通的服务权益随账号注销失效。本机已添加的智能体账号与本地数据不会被删除。")}</div>
             <div class="modal-hint">${tHtml("注销前建议先导出数据：「同步」→「加密备份文件」可导出加密备份（.maam），或在同步设置中上传全量快照。")}</div>
             <div class="account-form-grid">
               <label class="modal-field">
@@ -10198,7 +10198,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               ${renderAppLogoSvg("account-modal-logo")}
               <div class="account-modal-head-meta">
                 <div class="modal-title">${tHtml(isReg ? "注册账号" : "登录账号")}</div>
-                <div class="modal-desc">${tHtml(shouldShowProAccountUi(state) ? "四端通用账号，用于多端云同步、远程控制与 Pro 会员权益漫游" : "四端通用账号，用于多端云同步、远程控制与登录设备管理")}</div>
+                <div class="modal-desc">${tHtml(shouldShowProAccountUi(state) ? "四端通用账号，用于多端云同步、远程控制与 服务权益漫游" : "四端通用账号，用于多端云同步、远程控制与登录设备管理")}</div>
               </div>
             </div>
             <div class="account-auth-tabs" role="tablist">
@@ -10342,8 +10342,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ? t("官方服务")
           : t("自建服务")
         : isPro
-          ? t("Pro 会员")
-          : t("免费版");
+          ? t("服务权益")
+          : t("基础账号");
     const bindingOf = (provider: string) =>
       (acct?.bindings ?? []).find((b) => b.provider === provider);
     const oauthProviderRows: Array<{ id: string; label: string }> = [
@@ -10368,7 +10368,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   <span class="account-banner-name">${escapeHtml(displayName)}</span>
                   ${
                     showProUi
-                      ? `<span class="account-pro-badge ${isPro ? "is-pro" : "is-free"}">${isPro ? tHtml("Pro 会员") : tHtml("免费版")}</span>`
+                      ? `<span class="account-pro-badge ${isPro ? "is-pro" : "is-free"}">${isPro ? tHtml("服务权益") : tHtml("基础账号")}</span>`
                       : ""
                   }
                   ${(() => {
@@ -10444,7 +10444,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               ? `
             <div class="account-panel-section">
               <div class="account-section-head">
-                <span class="account-section-title">${tHtml("Pro 会员授权")}</span>
+                <span class="account-section-title">${tHtml("服务权益授权（Pro）")}</span>
                 <span class="account-section-meta">${
                   licMode === "licensed"
                     ? tHtml("本机已激活（{0}）", proLicenseStatus?.plan || "Pro")
@@ -11598,7 +11598,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
                 ${renderAppLogoSvg("me-profile-logo")}
                 <div class="me-profile-meta">
                   <div class="me-profile-name">${tHtml("登录 / 注册账号")}</div>
-                  <div class="me-profile-sub">${tHtml(showProUi ? "{0} 个账号 · {1} 个群聊 · 多端同步与会员权益" : "{0} 个账号 · {1} 个群聊 · 多端云同步与设备管理", state.accounts.length, state.groupChats.length)}</div>
+                  <div class="me-profile-sub">${tHtml(showProUi ? "{0} 个账号 · {1} 个群聊 · 多端同步与服务权益" : "{0} 个账号 · {1} 个群聊 · 多端云同步与设备管理", state.accounts.length, state.groupChats.length)}</div>
                 </div>
                 <span class="me-login-cta">${tHtml("登录")}</span>
               </button>
@@ -11612,7 +11612,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
                   <span class="me-profile-name">${escapeHtml(acctName)}</span>
                   ${
                     showProUi
-                      ? `<span class="account-pro-badge ${isPro ? "is-pro" : "is-free"}">${isPro ? "PRO" : tHtml("免费版")}</span>`
+                      ? `<span class="account-pro-badge ${isPro ? "is-pro" : "is-free"}">${isPro ? "PRO" : tHtml("基础账号")}</span>`
                       : ""
                   }
                 </div>
@@ -20110,7 +20110,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         snapshot = await invoke<ManagerSnapshot>("account_refresh_profile");
         if (modal === cur) {
           cur.proCode = "";
-          cur.hint = t("Pro 会员授权激活成功");
+          cur.hint = t("服务权益授权激活成功");
           await refreshAccountDevicesInModal(cur);
         }
       } catch (err) {

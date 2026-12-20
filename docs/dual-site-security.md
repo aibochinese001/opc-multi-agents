@@ -1,4 +1,4 @@
-# 双站安全基线（商用 ai.opcgrow.org / 个人 diehao.opcgrow.org）
+# 双站安全基线（运营服务 ai.opcgrow.org / 个人 diehao.opcgrow.org）
 
 - 身份验证器（TOTP）：双站禁用。`totp_instance_enabled()` 恒为 false，
   `/v1/auth/totp/*` 返回 403 `totp_disabled`，登录与管理员校验不触发
@@ -11,4 +11,4 @@
   上限 15 分钟，成功清零（管理员同机制）。
 - 存量账号：未绑定邮箱不锁死，密码登录照常；客户端引导绑定邮箱
   （可稍后，入口常驻），绑定后可用邮箱验证码登录。注册强制邮箱验证
-  仅在商用站且 SMTP 配置可用时生效，个人 first_only 不强制。
+  仅在运营服务站且 SMTP 配置可用时生效，个人 first_only 不强制。

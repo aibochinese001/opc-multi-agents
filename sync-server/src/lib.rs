@@ -4643,7 +4643,7 @@ async fn create_order_handler(
     ("return_url".to_string(), format!("{base}/v1/pay/return")),
     (
       "name".to_string(),
-      format!("智能组织引擎 {} 年服务", settings.service_years),
+      format!("账号与数据管理服务 {} 年", settings.service_years),
     ),
     ("money".to_string(), money.clone()),
   ];
@@ -5755,14 +5755,14 @@ async fn admin_put_settings_handler(
   if body.get("priceCents").is_some() || body.get("price_cents").is_some() {
     match body_i64(&body, &["priceCents", "price_cents"]) {
       Some(cents) if (1..=100_000_000).contains(&cents) => price_cents = Some(cents),
-      _ => return json_error(StatusCode::BAD_REQUEST, "invalid_price", "特惠价格无效"),
+      _ => return json_error(StatusCode::BAD_REQUEST, "invalid_price", "服务费特惠价无效"),
     }
   }
   let mut original_price_cents: Option<i64> = None;
   if body.get("originalPriceCents").is_some() || body.get("original_price_cents").is_some() {
     match body_i64(&body, &["originalPriceCents", "original_price_cents"]) {
       Some(cents) if (1..=100_000_000).contains(&cents) => original_price_cents = Some(cents),
-      _ => return json_error(StatusCode::BAD_REQUEST, "invalid_original_price", "原价无效"),
+      _ => return json_error(StatusCode::BAD_REQUEST, "invalid_original_price", "服务费原价无效"),
     }
   }
   let mut service_years: Option<i64> = None;
@@ -6423,7 +6423,7 @@ async fn admin_grant_buyout_handler(
       return Err(json_error(
         StatusCode::CONFLICT,
         "already_permanent",
-        "该用户为永久权益（买断/豁免），无需开通/续期，已阻止把永久权益降级为限期服务",
+        "该用户为长期权益（历史权益/豁免），无需开通/续期，已阻止把长期权益降级为限期服务",
       ));
     }
     if let Some(expected_until) = expected {
@@ -7227,7 +7227,7 @@ const ADMIN_HTML: &str = r##"<!doctype html>
     <div id="msg"></div>
     <nav class="tabs">
       <button class="tab active" data-tab="overview" onclick="switchTab('overview')">概览</button>
-      <button class="tab" data-tab="settings" data-commercial="1" onclick="switchTab('settings')">商用设置</button>
+      <button class="tab" data-tab="settings" data-commercial="1" onclick="switchTab('settings')">运营服务设置</button>
       <button class="tab" data-tab="payment" data-commercial="1" onclick="switchTab('payment')">支付配置</button>
       <button class="tab" data-tab="auth" onclick="switchTab('auth')">授权登录</button>
       <button class="tab" data-tab="users" onclick="switchTab('users')">用户管理</button>
@@ -7256,11 +7256,12 @@ const ADMIN_HTML: &str = r##"<!doctype html>
       <div style="margin-top:14px"><button class="ghost" onclick="loadOverview()">刷新概览</button></div>
     </section>
     <section class="card tab-panel hidden" data-panel="settings" data-commercial="1">
-      <h2>商用设置</h2>
+      <h2>运营服务设置</h2>
+      <p class="muted">软件本身开源免费；此处价格为自建账号与数据管理运营服务的服务费（服务器、存储、加密同步、数据安全管理与日常运营维护），不是软件售价。</p>
       <div class="row">
         <div><label>试用天数（新注册）</label><input type="number" id="trialDays" min="0" max="3650" step="1"></div>
-        <div><label>特惠价格（元）</label><input type="number" id="priceYuan" min="0.01" step="0.01"></div>
-        <div><label>原价（元）</label><input type="number" id="originalPriceYuan" min="0.01" step="0.01"></div>
+        <div><label>服务费特惠价（元）</label><input type="number" id="priceYuan" min="0.01" step="0.01"></div>
+        <div><label>服务费原价（元）</label><input type="number" id="originalPriceYuan" min="0.01" step="0.01"></div>
         <div><label>服务年限（年）</label><input type="number" id="serviceYears" min="1" max="50" step="1"></div>
       </div>
       <label>安卓版下载链接（download_url_android，APK 公开下载地址；留空时落地页安卓按钮显示「下载即将开放」）</label>
@@ -7503,7 +7504,7 @@ async function loadOverview(){
   const d=await api("/v1/admin/overview");
   applyInstanceMode(d.instanceMode);
   const sync=d.sync||{},db=d.database||{};
-  $("overviewMeta").textContent=(isPersonal()?"个人版（first_only）":"商用版（open）")+(d.version?" · v"+d.version:"");
+  $("overviewMeta").textContent=(isPersonal()?"个人版（first_only）":"运营服务版（open）")+(d.version?" · v"+d.version:"");
   $("ovUserCount").textContent=d.userCount==null?"—":d.userCount;
   $("ovUserSub").textContent=d.disabledUserCount?("其中禁用 "+d.disabledUserCount):"";
   $("ovDeviceCount").textContent=d.deviceCount==null?"—":d.deviceCount;
@@ -7609,7 +7610,7 @@ async function changeAdminPassword(){
     msg("管理员密码已修改，旧令牌/旧密码已失效");loadSettings();
   }catch(e){msg("修改失败："+e.message)}
 }
-const STATUS_LABEL={buyout:"永久权益",paid:"服务有效",service_expired:"服务到期",trial:"试用中",trial_expired:"试用到期",disabled:"已禁用"};
+const STATUS_LABEL={buyout:"长期权益",paid:"服务有效",service_expired:"服务到期",trial:"试用中",trial_expired:"试用到期",disabled:"已禁用"};
 const USERS_PAGE_SIZE=50;
 let usersPage=0,usersQuery="",usersTotal=0,serviceYears=3;
 let usersById={};
@@ -7658,7 +7659,7 @@ async function loadUsers(){
     });
     if(!boundIds.length)stateLines.push("未绑定第三方授权");
     const entLines=['<span class="tag '+esc(st)+'">'+esc(STATUS_LABEL[st]||st)+"</span>"];
-    if(isPermanent(u))entLines.push("永久有效，无需续期");
+    if(isPermanent(u))entLines.push("长期有效，无需续期");
     else{
       if(u.paidUntilMs)entLines.push("服务到期："+fmt(u.paidUntilMs));
       if(u.trialExpiresAtMs)entLines.push("试用到期："+fmt(u.trialExpiresAtMs));
@@ -7689,7 +7690,7 @@ async function withUserBusy(id,fn){
 }
 async function grantService(id){
   const u=usersById[id];if(!u)return;
-  if(isPermanent(u)){msg("该用户为永久权益，无需开通/续期");return}
+  if(isPermanent(u)){msg("该用户为长期权益，无需开通/续期");return}
   const result=grantResultMs(u);
   let text="为用户 "+u.username+" 开通/续期 "+serviceYears+" 年服务？\n"+
     "当前服务到期："+(u.paidUntilMs?fmt(u.paidUntilMs):"无")+"\n"+
@@ -9320,7 +9321,7 @@ mod commerce_unit_tests {
       ("out_trade_no", "SO123"),
       ("notify_url", "https://ai.opcgrow.org/v1/pay/notify"),
       ("return_url", "https://ai.opcgrow.org/v1/pay/return"),
-      ("name", "智能组织引擎买断版"),
+      ("name", "账号与数据管理服务 3 年"),
       ("money", "99.00"),
       ("sign_type", "MD5"),
       ("empty", ""),

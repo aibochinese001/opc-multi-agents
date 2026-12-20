@@ -1,6 +1,6 @@
 # 安全自查清单（每季度一次，留记录）
 
-对象：云服务器（certain-goose-1）、商用同步服务 ai.opcgrow.org、
+对象：云服务器（certain-goose-1）、运营同步服务 ai.opcgrow.org、
 个人实例 diehao.opcgrow.org、GitHub 仓库与 Actions。
 
 ## 依赖与代码
