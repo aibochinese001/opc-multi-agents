@@ -2983,11 +2983,37 @@ pub async fn push_snapshot(
   Ok(clean_base)
 }
 
+/// Parse a GET /v1/snapshot body into (payload, revision). The
+/// revision feeds the optimistic-lock `expectedRevision` on the
+/// next PUT; absent on old servers, hence Option.
+pub fn parse_snapshot_response(body: &str) -> Result<(String, Option<u64>), String> {
+  #[derive(Deserialize)]
+  #[serde(rename_all = "camelCase")]
+  struct SnapResp {
+    #[serde(default)]
+    exists: bool,
+    #[serde(default)]
+    payload: String,
+    #[serde(default)]
+    revision: Option<u64>,
+  }
+  let parsed: SnapResp =
+    serde_json::from_str(body).map_err(|_| "解析自建服务快照失败".to_string())?;
+  let trimmed = parsed.payload.trim().to_string();
+  if !parsed.exists || trimmed.is_empty() {
+    return Err("自建同步服务尚无云端快照".to_string());
+  }
+  if trimmed.len() > MAX_SYNC_BODY_BYTES {
+    return Err("自建同步快照体积超出限制".to_string());
+  }
+  Ok((trimmed, parsed.revision))
+}
+
 pub async fn pull_snapshot(
   app: &AppHandle,
   base_url: &str,
   token: &str,
-) -> Result<String, String> {
+) -> Result<(String, Option<u64>), String> {
   let clean_base = normalize_self_hosted_url(base_url)?;
   let headers = bearer_headers(token, false)?;
   let url = format!("{clean_base}/v1/snapshot");
@@ -3001,24 +3027,7 @@ pub async fn pull_snapshot(
   if !(200..300).contains(&status) {
     return Err(parse_error_message(&body, format!("从自建服务拉取快照失败（HTTP {status}）")));
   }
-  #[derive(Deserialize)]
-  #[serde(rename_all = "camelCase")]
-  struct SnapResp {
-    #[serde(default)]
-    exists: bool,
-    #[serde(default)]
-    payload: String,
-  }
-  let parsed: SnapResp =
-    serde_json::from_str(&body).map_err(|_| "解析自建服务快照失败".to_string())?;
-  let trimmed = parsed.payload.trim().to_string();
-  if !parsed.exists || trimmed.is_empty() {
-    return Err("自建同步服务尚无云端快照".to_string());
-  }
-  if trimmed.len() > MAX_SYNC_BODY_BYTES {
-    return Err("自建同步快照体积超出限制".to_string());
-  }
-  Ok(trimmed)
+  parse_snapshot_response(&body)
 }
 
 pub async fn push_single_event(
@@ -3510,6 +3519,19 @@ mod tests {
     assert!(body_requires_totp(r#"{"code":"totp_required"}"#));
     assert!(!body_requires_totp(r#"{"accessToken":"x"}"#));
     assert!(!body_requires_totp("not json"));
+  }
+
+  #[test]
+  fn parse_snapshot_response_returns_payload_and_revision() {
+    let (payload, revision) =
+      parse_snapshot_response(r#"{"exists":true,"revision":7,"payload":"enc"}"#).unwrap();
+    assert_eq!(payload, "enc");
+    assert_eq!(revision, Some(7));
+    // Old server without revision: payload still usable, no lock.
+    let (_, revision) = parse_snapshot_response(r#"{"exists":true,"payload":"enc"}"#).unwrap();
+    assert_eq!(revision, None);
+    // Absent snapshot is an error the caller treats as first upload.
+    assert!(parse_snapshot_response(r#"{"exists":false,"revision":0,"payload":""}"#).is_err());
   }
 
   #[test]

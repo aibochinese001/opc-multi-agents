@@ -36,6 +36,27 @@
       bound_identity_email: None,
       bound_auth_user: None,
       identity_mismatch: false,
+      profile_updated_at_ms: 0,
+    }
+  }
+
+  fn make_test_store(accounts: Vec<AccountRecord>) -> AccountsStoreFile {
+    AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts,
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: Vec::new(),
+      deleted_group_chats: Vec::new(),
+      deleted_accounts: Vec::new(),
+      external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      proxy_pools: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
+      settings: AppSettings::default(),
     }
   }
 
@@ -3054,4 +3075,286 @@
     assert!(SessionManager::gemini_logged_out_downgrade_allowed(
       "protocol_status", false, 0, now, 1
     ));
+  }
+
+  #[test]
+  fn merge_account_profile_last_writer_wins_and_clearing_propagates() {
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    let uuid = "00000000-0000-4000-8000-000000000951";
+    let mut local = make_test_account(ProviderId::muse(), uuid, "New Name");
+    local.timezone = Some("Asia/Tokyo".to_string());
+    local.custom_avatar_url = Some(PNG.to_string());
+    local.keepalive_pinned = true;
+    local.profile_updated_at_ms = 200;
+
+    // Older incoming snapshot must not restore the old name or
+    // clear timezone/avatar/pin.
+    let mut stale = make_test_account(ProviderId::muse(), uuid, "Old Name");
+    stale.profile_updated_at_ms = 100;
+    let mut merged = local.clone();
+    SessionManager::merge_account_profile(&mut merged, &stale);
+    assert_eq!(merged, local);
+
+    // Zero-stamp incoming (old client) vs stamped local: retained.
+    stale.profile_updated_at_ms = 0;
+    let mut merged = local.clone();
+    SessionManager::merge_account_profile(&mut merged, &stale);
+    assert_eq!(merged, local);
+
+    // Equal stamp: local retained.
+    stale.profile_updated_at_ms = 200;
+    let mut merged = local.clone();
+    SessionManager::merge_account_profile(&mut merged, &stale);
+    assert_eq!(merged, local);
+
+    // Newer incoming wins as a group, including clearing
+    // timezone/avatar and unpinning.
+    let mut newer = make_test_account(ProviderId::muse(), uuid, "Even Newer");
+    newer.profile_updated_at_ms = 300;
+    let mut merged = local.clone();
+    SessionManager::merge_account_profile(&mut merged, &newer);
+    assert_eq!(merged.alias, "Even Newer");
+    assert_eq!(merged.timezone, None);
+    assert_eq!(merged.custom_avatar_url, None);
+    assert!(!merged.keepalive_pinned);
+    assert_eq!(merged.profile_updated_at_ms, 300);
+
+    // Newer but invalid timezone/avatar values never clear valid
+    // local ones; the rest of the group still applies.
+    let mut invalid = make_test_account(ProviderId::muse(), uuid, "Renamed Again");
+    invalid.timezone = Some("not a timezone!".to_string());
+    invalid.custom_avatar_url = Some("https://example.com/a.png".to_string());
+    invalid.keepalive_pinned = true;
+    invalid.profile_updated_at_ms = 400;
+    let mut merged = local.clone();
+    SessionManager::merge_account_profile(&mut merged, &invalid);
+    assert_eq!(merged.alias, "Renamed Again");
+    assert_eq!(merged.timezone.as_deref(), Some("Asia/Tokyo"));
+    assert_eq!(merged.custom_avatar_url.as_deref(), Some(PNG));
+    assert_eq!(merged.profile_updated_at_ms, 400);
+
+    // Both zero: legacy behaviour (non-empty incoming wins, clears
+    // do not propagate, pin OR-merges).
+    let mut legacy_local = local.clone();
+    legacy_local.profile_updated_at_ms = 0;
+    let mut legacy_incoming = make_test_account(ProviderId::muse(), uuid, "Remote Name");
+    legacy_incoming.profile_updated_at_ms = 0;
+    let mut merged = legacy_local.clone();
+    SessionManager::merge_account_profile(&mut merged, &legacy_incoming);
+    assert_eq!(merged.alias, "Remote Name");
+    assert_eq!(merged.timezone.as_deref(), Some("Asia/Tokyo"));
+    assert_eq!(merged.custom_avatar_url.as_deref(), Some(PNG));
+    assert!(merged.keepalive_pinned);
+    assert_eq!(merged.profile_updated_at_ms, 0);
+  }
+
+  #[tokio::test]
+  async fn rename_save_persists_stamps_marks_dirty_and_keeps_proxy() {
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    let temp_dir = std::env::temp_dir().join(format!("maam-rename-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let store_path = temp_dir.join("accounts.json");
+    let uuid = "00000000-0000-4000-8000-000000000952";
+    let mut acc = make_test_account(ProviderId::muse(), uuid, "Old Name");
+    acc.auto_alias = true;
+    acc.proxy_url = Some("http://127.0.0.1:7890".to_string());
+    acc.proxy_via_relay = true;
+    acc.timezone = Some("Asia/Tokyo".to_string());
+    acc.custom_avatar_url = Some(PNG.to_string());
+    acc.keepalive_pinned = true;
+    acc.profile_updated_at_ms = 100;
+    save_store_atomic(&store_path, &make_test_store(vec![acc])).unwrap();
+
+    let mgr = SessionManager::new(temp_dir.clone());
+    let ver0 = mgr.store_mutation_version.load(Ordering::SeqCst);
+    let stamp1 = {
+      let mut locked = mgr.inner.lock().await;
+      // Frontend rename save: alias + timezone resent, proxy fields
+      // undefined (None here) must leave the binding untouched.
+      let outcome = mgr
+        .apply_account_settings_locked(
+          &mut locked,
+          &ProviderId::muse(),
+          uuid,
+          "New Name",
+          None,
+          Some(Some("Asia/Tokyo".to_string())),
+          None,
+          None,
+          None,
+          None,
+        )
+        .unwrap();
+      assert_eq!(outcome, Some((0, false, false)));
+      let saved = &locked.store.accounts[0];
+      assert_eq!(saved.alias, "New Name");
+      assert!(!saved.auto_alias);
+      assert_eq!(saved.proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
+      assert!(saved.proxy_via_relay);
+      assert!(saved.profile_updated_at_ms > 100);
+      saved.profile_updated_at_ms
+    };
+    assert_eq!(mgr.store_mutation_version.load(Ordering::SeqCst), ver0 + 1);
+
+    // Restart re-read: new name and stamp survive.
+    let reloaded = SessionManager::new(temp_dir.clone()).get_snapshot().await;
+    assert_eq!(reloaded.accounts[0].alias, "New Name");
+    assert_eq!(reloaded.accounts[0].profile_updated_at_ms, stamp1);
+
+    // No-op resave: no stamp bump, no dirty mark.
+    {
+      let mut locked = mgr.inner.lock().await;
+      let outcome = mgr
+        .apply_account_settings_locked(
+          &mut locked,
+          &ProviderId::muse(),
+          uuid,
+          "New Name",
+          None,
+          Some(Some("Asia/Tokyo".to_string())),
+          None,
+          None,
+          None,
+          None,
+        )
+        .unwrap();
+      assert_eq!(outcome, None);
+      assert_eq!(locked.store.accounts[0].profile_updated_at_ms, stamp1);
+    }
+    assert_eq!(mgr.store_mutation_version.load(Ordering::SeqCst), ver0 + 1);
+
+    // Clearing timezone is a profile change: stamp + dirty again.
+    let stamp2 = {
+      let mut locked = mgr.inner.lock().await;
+      let outcome = mgr
+        .apply_account_settings_locked(
+          &mut locked,
+          &ProviderId::muse(),
+          uuid,
+          "",
+          None,
+          Some(None),
+          None,
+          None,
+          None,
+          Some(None),
+        )
+        .unwrap();
+      assert!(outcome.is_some());
+      assert_eq!(locked.store.accounts[0].timezone, None);
+      assert_eq!(locked.store.accounts[0].custom_avatar_url, None);
+      assert_eq!(locked.store.accounts[0].alias, "New Name");
+      locked.store.accounts[0].profile_updated_at_ms
+    };
+    assert!(stamp2 > stamp1);
+    assert_eq!(mgr.store_mutation_version.load(Ordering::SeqCst), ver0 + 2);
+
+    // Unpinning keepalive stamps + marks dirty; repeating is a no-op.
+    {
+      let mut locked = mgr.inner.lock().await;
+      assert!(mgr
+        .apply_keepalive_pinned_locked(&mut locked, &ProviderId::muse(), uuid, false)
+        .unwrap());
+      assert!(!locked.store.accounts[0].keepalive_pinned);
+      assert!(locked.store.accounts[0].profile_updated_at_ms > stamp2);
+      assert!(!mgr
+        .apply_keepalive_pinned_locked(&mut locked, &ProviderId::muse(), uuid, false)
+        .unwrap());
+    }
+    assert_eq!(mgr.store_mutation_version.load(Ordering::SeqCst), ver0 + 3);
+    let reloaded = SessionManager::new(temp_dir.clone()).get_snapshot().await;
+    assert_eq!(reloaded.accounts[0].alias, "New Name");
+    assert!(!reloaded.accounts[0].keepalive_pinned);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn probe_identity_never_overwrites_manual_name_or_stamps_profile() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-probe-name-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let store_path = temp_dir.join("accounts.json");
+    let uuid = "00000000-0000-4000-8000-000000000953";
+    let mut acc = make_test_account(ProviderId::muse(), uuid, "Manual Name");
+    acc.auto_alias = false;
+    acc.auth_state = AuthState::Authenticated;
+    acc.profile_updated_at_ms = 12_345;
+    let key = AccountKey {
+      provider_id: acc.provider_id.clone(),
+      uuid: acc.uuid.clone(),
+    };
+    save_store_atomic(&store_path, &make_test_store(vec![acc])).unwrap();
+
+    let mgr = SessionManager::new(temp_dir.clone());
+    let vid = 91u64;
+    let mut locked = mgr.inner.lock().await;
+    #[cfg(desktop)]
+    locked.warm_pool.insert(
+      key.clone(),
+      WarmDesktopEntry {
+        account_key: key.clone(),
+        view_instance_id: vid,
+        webview_label: "wv-probe-name-test".to_string(),
+        popup_label: None,
+        paint_ready: true,
+        readiness: tokio::sync::watch::channel(Ok(true)).0,
+        staged_painted: true,
+        navigation_reached: true,
+        load_gen: Arc::new(AtomicU64::new(1)),
+        last_url: None,
+        captured_identity_hint: None,
+        watcher_running: false,
+        probe_notify: Arc::new(tokio::sync::Notify::new()),
+        last_used_ms: 1,
+        alive_flag: Arc::new(AtomicBool::new(true)),
+        suspended: Arc::new(AtomicBool::new(false)),
+      },
+    );
+    #[cfg(not(desktop))]
+    {
+      locked.active_slot = Some(ActiveSessionSlot {
+        account_key: key.clone(),
+        view_instance_id: vid,
+        switch_seq: 1,
+        committed: true,
+      });
+    }
+
+    // Manual name: detected identity changes nothing, stamp intact.
+    let _ = SessionManager::apply_detected_metadata_locked(
+      &mut locked,
+      &key,
+      vid,
+      Some("probe@example.com".to_string()),
+      None,
+      None,
+      None,
+      None,
+      None,
+    );
+    assert_eq!(locked.store.accounts[0].alias, "Manual Name");
+    assert!(!locked.store.accounts[0].auto_alias);
+    assert_eq!(locked.store.accounts[0].profile_updated_at_ms, 12_345);
+
+    // Auto alias: probe may name it, but must not stamp the manual
+    // profile timestamp (would outrank a peer's manual rename).
+    locked.store.accounts[0].alias = "待登录账号".to_string();
+    locked.store.accounts[0].auto_alias = true;
+    locked.store.accounts[0].profile_updated_at_ms = 777;
+    let _ = SessionManager::apply_detected_metadata_locked(
+      &mut locked,
+      &key,
+      vid,
+      Some("probe@example.com".to_string()),
+      None,
+      None,
+      None,
+      None,
+      None,
+    );
+    assert_eq!(locked.store.accounts[0].alias, "probe@example.com");
+    assert_eq!(locked.store.accounts[0].profile_updated_at_ms, 777);
+
+    drop(locked);
+    let _ = std::fs::remove_dir_all(&temp_dir);
   }

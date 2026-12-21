@@ -272,6 +272,15 @@ impl SessionManager {
         }
       }
 
+      // A manually named / timezoned new account starts with a real
+      // profile stamp so an older snapshot cannot overwrite it; an
+      // auto-alias placeholder stays 0 until a manual edit (probe
+      // identity updates must not stamp, see storage.rs).
+      let profile_updated_at_ms = if !auto_alias || timezone.is_some() {
+        now_ms()
+      } else {
+        0
+      };
       let new_record = AccountRecord {
         provider_id: provider_id.clone(),
         uuid: uuid.clone(),
@@ -308,6 +317,7 @@ impl SessionManager {
         bound_identity_email: None,
         bound_auth_user: None,
         identity_mismatch: false,
+        profile_updated_at_ms,
       };
       if new_record.proxy_pool_id.is_some() {
         if let Ok(Some(eff)) = Self::resolve_account_effective_proxy(&locked.store, &new_record) {
@@ -673,48 +683,30 @@ impl SessionManager {
     Ok(result)
   }
 
+  /// Locked core of update_account_settings: mutate + stamp +
+  /// persist + mark dirty. Returns None for a no-op save, else
+  /// (account index, proxy_changed, timezone_changed) for the
+  /// caller's desktop/title follow-up. Split out so the rename
+  /// save path is testable without an AppHandle.
   #[allow(clippy::too_many_arguments)]
-  pub async fn update_account_settings(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    raw_provider: &str,
-    raw_uuid: &str,
-    raw_alias: &str,
-    raw_proxy_url: Option<&str>,
-    raw_timezone: Option<&str>,
+  pub(super) fn apply_account_settings_locked(
+    &self,
+    locked: &mut InnerState,
+    provider_id: &ProviderId,
+    uuid: &str,
+    alias: &str,
+    proxy_update: Option<Option<Url>>,
+    timezone_update: Option<Option<String>>,
     raw_proxy_pool_id: Option<&str>,
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
-    raw_custom_avatar_url: Option<&str>,
-  ) -> Result<ManagerSnapshot, String> {
-    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
-    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    let alias = raw_alias.trim();
-    if alias.is_empty()
-      && raw_timezone.is_none()
-      && raw_proxy_pool_id.is_none()
-      && raw_custom_avatar_url.is_none()
-      && (raw_proxy_url.is_none() || !platform::SUPPORTS_ACCOUNT_PROXY)
-    {
-      return Err("账号别名不能为空".to_string());
-    }
-    let proxy_update = raw_proxy_url.map(platform::parse_account_proxy).transpose()?;
-    let timezone_update = raw_timezone.map(platform::parse_account_timezone).transpose()?;
-    // 三态：None=不变，空字符串=清除自定义头像，data URL=设置（校验后存）。
-    let custom_avatar_update = match raw_custom_avatar_url {
-      None => None,
-      Some(raw) if raw.trim().is_empty() => Some(None),
-      Some(raw) => Some(Some(validate_custom_avatar_url(raw)?)),
-    };
-
-    let mut locked = self.inner.lock().await;
-    let spec = resolve_provider(&provider_id)
-      .ok_or_else(|| "未找到对应的服务配置".to_string())?;
+    custom_avatar_update: Option<Option<String>>,
+  ) -> Result<Option<(usize, bool, bool)>, String> {
     let index = locked
       .store
       .accounts
       .iter()
-      .position(|a| a.provider_id == provider_id && a.uuid == uuid)
+      .position(|a| &a.provider_id == provider_id && a.uuid == uuid)
       .ok_or_else(|| "未找到匹配的账号记录".to_string())?;
     let mut updated = locked.store.accounts[index].clone();
     if !alias.is_empty() {
@@ -774,6 +766,20 @@ impl SessionManager {
     if let Some(tz) = timezone_update {
       updated.timezone = tz;
     }
+    // Stamp only a real manual profile change (rename / timezone /
+    // custom avatar). The frontend always resends alias+timezone, so
+    // comparing against the stored record avoids stamping no-op
+    // saves; proxy-only edits are not part of the profile group.
+    // max(now, prev+1) keeps the stamp strictly newer than the one
+    // it replaces even for same-ms edits or a skewed peer clock.
+    let profile_changed = updated.alias != locked.store.accounts[index].alias
+      || updated.auto_alias != locked.store.accounts[index].auto_alias
+      || updated.timezone != locked.store.accounts[index].timezone
+      || updated.custom_avatar_url != locked.store.accounts[index].custom_avatar_url;
+    if profile_changed {
+      updated.profile_updated_at_ms = now_ms()
+        .max(locked.store.accounts[index].profile_updated_at_ms.saturating_add(1));
+    }
     let proxy_changed = updated.proxy_url != locked.store.accounts[index].proxy_url
       || updated.proxy_via_relay != locked.store.accounts[index].proxy_via_relay
       || updated.proxy_pool_id != locked.store.accounts[index].proxy_pool_id
@@ -783,13 +789,72 @@ impl SessionManager {
       return Err("请先处理 UUID 归属冲突后再修改代理或时区".to_string());
     }
     if updated == locked.store.accounts[index] {
-      return Ok(Self::snapshot_from_locked(&locked));
+      return Ok(None);
     }
     let previous = std::mem::replace(&mut locked.store.accounts[index], updated);
     if let Err(err) = locked.persist_metadata() {
       locked.store.accounts[index] = previous;
       return Err(err);
     }
+    // A saved rename/profile edit must schedule an auto-push;
+    // without this the change only rode along on some unrelated
+    // later push and an older snapshot could overwrite it first.
+    self.mark_store_dirty();
+    Ok(Some((index, proxy_changed, timezone_changed)))
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub async fn update_account_settings(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    raw_alias: &str,
+    raw_proxy_url: Option<&str>,
+    raw_timezone: Option<&str>,
+    raw_proxy_pool_id: Option<&str>,
+    raw_proxy_pool_node_id: Option<&str>,
+    proxy_via_relay: Option<bool>,
+    raw_custom_avatar_url: Option<&str>,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let alias = raw_alias.trim();
+    if alias.is_empty()
+      && raw_timezone.is_none()
+      && raw_proxy_pool_id.is_none()
+      && raw_custom_avatar_url.is_none()
+      && (raw_proxy_url.is_none() || !platform::SUPPORTS_ACCOUNT_PROXY)
+    {
+      return Err("账号别名不能为空".to_string());
+    }
+    let proxy_update = raw_proxy_url.map(platform::parse_account_proxy).transpose()?;
+    let timezone_update = raw_timezone.map(platform::parse_account_timezone).transpose()?;
+    // 三态：None=不变，空字符串=清除自定义头像，data URL=设置（校验后存）。
+    let custom_avatar_update = match raw_custom_avatar_url {
+      None => None,
+      Some(raw) if raw.trim().is_empty() => Some(None),
+      Some(raw) => Some(Some(validate_custom_avatar_url(raw)?)),
+    };
+
+    let mut locked = self.inner.lock().await;
+    let spec = resolve_provider(&provider_id)
+      .ok_or_else(|| "未找到对应的服务配置".to_string())?;
+    let Some((index, proxy_changed, timezone_changed)) = self.apply_account_settings_locked(
+      &mut locked,
+      &provider_id,
+      &uuid,
+      alias,
+      proxy_update,
+      timezone_update,
+      raw_proxy_pool_id,
+      raw_proxy_pool_node_id,
+      proxy_via_relay,
+      custom_avatar_update,
+    )?
+    else {
+      return Ok(Self::snapshot_from_locked(&locked));
+    };
 
     #[cfg(desktop)]
     if proxy_changed || timezone_changed {

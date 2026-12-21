@@ -452,6 +452,8 @@ export interface AccountRecord {
   lastAuthEvent?: string;
   keepalivePinned?: boolean;
   lastEgressIp?: string;
+  /** Last manual profile edit stamp for sync LWW; absent/0 on old snapshots. */
+  profileUpdatedAtMs?: number;
   cueAgents?: CueAgentProfile[];
   activeCueAgentUid?: string | null;
 }

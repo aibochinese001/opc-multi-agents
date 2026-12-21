@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // Regression guard: every rendered data-quick-action / data-desktop-quick-action
-// value must have a click binding that handles that value.
+// value must have a click binding that handles that value. Rendered
+// data-yunzhi-url external entries (IDE / Merchant / Agent Guide) must
+// likewise keep their generic binding to open_external_url, and the
+// Agent Guide entry must stay rendered on both mobile and desktop.
 //
 // Background: a slimming commit removed the two handler blocks for these
 // attributes but kept the rendered buttons, leaving dead "发起群聊" /
@@ -69,6 +72,34 @@ for (const attr of ATTRS) {
   }
 }
 
+// Yunzhi external entries: rendered data-yunzhi-url buttons are dead
+// without the generic [data-yunzhi-url] binding that opens them via
+// open_external_url (system browser, not an in-app WebView).
+const yunzhiUrls = [...source.matchAll(/data-yunzhi-url="([^"]+)"/g)].map(
+  (m) => m[1]
+);
+for (const url of yunzhiUrls) {
+  if (!url.startsWith("https://")) {
+    missing.push(`data-yunzhi-url rendered with non-https URL: ${url}`);
+  }
+}
+if (yunzhiUrls.length > 0) {
+  const binding = source.match(
+    /querySelectorAll(?:<[^>]+>)?\(\s*["'`]\[data-yunzhi-url\]["'`]\)/
+  );
+  const handlerBody = binding ? source.slice(binding.index, binding.index + 800) : "";
+  if (!binding || !handlerBody.includes("open_external_url")) {
+    missing.push('data-yunzhi-url entries without an open_external_url binding');
+  }
+  // Agent Guide ships on mobile Me tab + desktop topbar (向导).
+  const guideCount = yunzhiUrls.filter((u) => u === "https://muse.yunzhi.dev").length;
+  if (guideCount !== 2) {
+    missing.push(
+      `智能体向导 entry (https://muse.yunzhi.dev) rendered ${guideCount} time(s), expected exactly 2 (mobile Me tab + desktop topbar)`
+    );
+  }
+}
+
 if (missing.length > 0) {
   console.error(
     `check-quick-actions: FAIL - rendered action(s) without a click binding in ${target}:`
@@ -81,5 +112,5 @@ if (missing.length > 0) {
 }
 
 console.log(
-  `check-quick-actions: OK - ${renderedCount} rendered quick-action value(s) all have bindings (${target})`
+  `check-quick-actions: OK - ${renderedCount} rendered quick-action value(s) all have bindings, ${yunzhiUrls.length} yunzhi external entr(ies) bound (${target})`
 );

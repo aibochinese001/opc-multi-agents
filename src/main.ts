@@ -1897,6 +1897,7 @@ const ICON_HISTORY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none
 const ICON_BRAIN = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/></svg>`;
 const ICON_CODE = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>`;
 const ICON_STORE = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l1.7-5h14.6L21 9"/><path d="M3 9a2.7 2.7 0 0 0 5.4 0 2.7 2.7 0 0 0 5.4 0 2.7 2.7 0 0 0 5.4 0 2.7 2.7 0 0 0 1.8 2.6V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V11.6A2.7 2.7 0 0 0 3 9z"/><path d="M9 21v-6h6v6"/></svg>`;
+const ICON_COMPASS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>`;
 
 
 const CUSTOM_SITE_PRESETS: Array<{ name: string; shortName: string; entryUrl: string; allowedHosts: string }> = [
@@ -5410,6 +5411,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
       <div class="glass-topbar-right">
         <button class="yunzhi-topbar-link" data-yunzhi-url="https://it.yunzhi.dev/ide" title="${tHtml("IDE 集成开发")}" type="button">${tHtml("IDE 集成开发")}</button>
         <button class="yunzhi-topbar-link" data-yunzhi-url="https://it.yunzhi.dev/merchant" title="${tHtml("商家工作坊")}" type="button">${tHtml("商家工作坊")}</button>
+        <button class="yunzhi-topbar-link" data-yunzhi-url="https://muse.yunzhi.dev" title="${tHtml("智能体向导")}" type="button">${tHtml("向导")}</button>
         
         ${(() => {
           const acct = state.cloudAccount;
@@ -8185,7 +8187,34 @@ if (typeof document !== "undefined") {
   );
 }
 
-function modalHasUnsavedDraft(m: ModalMode): boolean {
+function modalHasUnsavedDraft(
+  m: ModalMode,
+  opts?: { excludeCookieDraft?: boolean }
+): boolean {
+  if (m.kind === "rename") {
+    // Baseline is the account as opened: an auto-alias account
+    // opens with an empty draft (placeholder = keep detected name),
+    // so typing anything is a manual rename.
+    const aliasBaseline = m.account.autoAlias ? "" : m.account.alias.trim();
+    return (
+      m.draft.trim() !== aliasBaseline ||
+      m.timezoneDraft.trim() !== (m.account.timezone ?? "").trim() ||
+      Boolean(m.keepalivePinned) !== Boolean(m.account.keepalivePinned) ||
+      Boolean(m.lightweightChat) !== Boolean(m.account.lightweightChat) ||
+      (m.customAvatarDraft !== undefined &&
+        m.customAvatarDraft !== (m.account.customAvatarUrl ?? "")) ||
+      (!opts?.excludeCookieDraft && Boolean((m.cookieDraft ?? "").trim()))
+    );
+  }
+  if (m.kind === "add") {
+    return Boolean(
+      m.draft.trim() ||
+        m.timezoneDraft.trim() ||
+        (!opts?.excludeCookieDraft && (m.cookieDraft ?? "").trim()) ||
+        (m.batchTextDraft ?? "").trim() ||
+        (m.batchFiles?.length ?? 0) > 0
+    );
+  }
   if (m.kind === "group-knowledge") {
     const rolesBaseline = (m.group.memberRoles ?? []).map((r) => ({
       member: { ...r.member },
@@ -8445,7 +8474,12 @@ async function callCommand(
       restoreScrollPosition();
     }
   }
-  if (busy) return false;
+  if (busy) {
+    // Never drop a click silently: a save tapped while another
+    // command is in flight used to vanish with no feedback.
+    showInlineNotice(t("正在处理上一项操作，请稍后再试"));
+    return false;
+  }
   busy = true;
   saveScrollPosition();
   if (optimisticTarget) {
@@ -11934,6 +11968,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("商家工作坊")}</span>
               <span class="me-cell-sub">${tHtml("把你的成果分享到全世界")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button class="me-cell" data-yunzhi-url="https://muse.yunzhi.dev" type="button">
+            <span class="me-cell-icon">${ICON_COMPASS}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("智能体向导")}</span>
+              <span class="me-cell-sub">${tHtml("从智能体创建到进阶使用")}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -23679,7 +23721,15 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       }
     }
     if (imported && modal === currentModal) {
-      await setModal({ kind: "none" });
+      if (modalHasUnsavedDraft(currentModal, { excludeCookieDraft: true })) {
+        // Importing must not silently discard an unsaved rename /
+        // timezone / avatar / keepalive draft by closing the modal.
+        currentModal.cookieDraft = "";
+        render();
+        showInlineNotice(t("Cookie 已导入；你还有未保存的修改，请点「保存」"));
+      } else {
+        await setModal({ kind: "none" });
+      }
     }
   });
 
@@ -24144,12 +24194,17 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     currentModal.error = undefined;
     render();
     try {
-      await callCommand("confirm_account_logged_in", {
+      const confirmed = await callCommand("confirm_account_logged_in", {
         providerId: currentModal.account.providerId,
         uuid: currentModal.account.uuid,
       });
-      if (modal === currentModal) {
-        await setModal({ kind: "none" });
+      if (confirmed && modal === currentModal) {
+        if (modalHasUnsavedDraft(currentModal)) {
+          render();
+          showInlineNotice(t("已确认登录；你还有未保存的修改，请点「保存」"));
+        } else {
+          await setModal({ kind: "none" });
+        }
       }
     } catch (err) {
       currentModal.error = err instanceof Error ? err.message : String(err);
@@ -24599,11 +24654,14 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
             providerId: currentModal.account.providerId,
             uuid: currentModal.account.uuid,
             alias,
-            proxyUrl: proxyUrl ?? "",
+            // The account modal no longer edits proxy settings:
+            // undefined leaves any existing proxy/pool binding
+            // untouched, while "" would clear it on every save.
+            proxyUrl: undefined,
             timezone,
-            proxyPoolId: "",
-            proxyPoolNodeId: "",
-            proxyViaRelay,
+            proxyPoolId: undefined,
+            proxyPoolNodeId: undefined,
+            proxyViaRelay: undefined,
             customAvatarUrl: currentModal.customAvatarDraft,
           });
         if (
