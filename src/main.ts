@@ -6497,12 +6497,13 @@ function renderDesktopDetailDrawer(
   const lightweight = usesNativeDirectStage(acc);
   const presence = resolveAccountPresence(state, acc);
   const canToggleLightweight =
-    !isMobilePlatform(state.platform)
+    acc.providerId === "gemini" ||
+    (!isMobilePlatform(state.platform)
       ? acc.providerId === "xiaodou" ||
         ((acc.providerId === "hark" || acc.providerId === "muse") &&
           (acc.authState === "authenticated" || Boolean(acc.lightweightChat)))
       : (acc.providerId === "hark" || acc.providerId === "muse") &&
-        (acc.authState === "authenticated" || Boolean(acc.lightweightChat));
+        (acc.authState === "authenticated" || Boolean(acc.lightweightChat)));
 
   return `
     <aside class="wx-detail-drawer">
@@ -6513,7 +6514,7 @@ function renderDesktopDetailDrawer(
             <span class="wx-drawer-name" title="${escapeHtml(accountDisplayName(state, acc))}">${escapeHtml(accountDisplayName(state, acc))}</span>
             <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
           </div>
-          <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
+          <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "dot" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
           <div class="wx-drawer-kv"><span>${tHtml("账号状态")}</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}" title="${escapeHtml(`${presence.label}${presence.resetText ? ` (${presence.resetText})` : ""}`)}">${escapeHtml(presence.label)}${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}</strong></div>
           ${cookieExp ? `<div class="wx-drawer-kv"><span>Cookie</span><strong class="${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "text-warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">${escapeHtml(cookieExp.shortText)}</strong></div>` : ""}
           <div class="wx-drawer-kv"><span>${tHtml("上次验证")}</span><strong>${escapeHtml(acc.lastSessionVerifiedAtMs && acc.lastSessionVerifiedAtMs > 0 ? formatLocalDateTime(acc.lastSessionVerifiedAtMs) : t("未验证"))}</strong></div>
@@ -6648,6 +6649,7 @@ function renderDesktopStageArea(
     const routeLabel = "";
     const supportsLightweight =
       activeAcc.providerId === "xiaodou" ||
+      activeAcc.providerId === "gemini" ||
       ((activeAcc.providerId === "hark" || activeAcc.providerId === "muse") &&
         (activeAcc.authState === "authenticated" || Boolean(activeAcc.lightweightChat)));
     const modeHtml = supportsLightweight
@@ -12895,7 +12897,7 @@ function renderNativeDirectStageCard(
               ? t("点击账号即可在应用内打开 Gemini 网页手动登录；也可以在系统浏览器登录后导入 Cookie。")
               : isWaiting
                 ? t("已在系统默认浏览器打开 Google 账号选择页。部分浏览器（新版 Chrome/Edge）无法自动回填 Cookie，登录后请用下方手动粘贴导入。")
-                : t("推荐点击「在应用内网页登录」，在打开的 Gemini 页面手动输入账号登录即可，登录态会长期保持。也可以在浏览器登录后用 Cookie Editor 导出 JSON 粘贴导入。")
+                : t("推荐点击「在应用内网页登录」，在打开的 Gemini 页面手动输入账号登录即可，登录态会长期保持。注意：Google 可能拦截应用内登录，如遇「浏览器可能不安全」请改用外部浏览器登录后粘贴 Cookie，不要反复重试。")
           }
         </div>
         ${isWaiting ? `<div class="progress-track"><div class="progress-bar"></div></div>` : ""}

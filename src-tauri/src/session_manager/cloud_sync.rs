@@ -2087,7 +2087,15 @@ impl SessionManager {
         let _ = self.refresh_cue_account_status(app, &key.uuid).await;
       } else if key.provider_id.is_xiaodou()
         || key.provider_id.is_dot()
-        || key.provider_id.is_gemini()
+        || (key.provider_id.is_gemini()
+          && self
+            .inner
+            .lock()
+            .await
+            .store
+            .accounts
+            .iter()
+            .any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid && a.lightweight_chat))
       {
         let _ = self
           .refresh_lightweight_account_status(app, key.clone(), false)
