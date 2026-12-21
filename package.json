@@ -6,9 +6,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
+    "build": "node scripts/check-quick-actions.mjs && tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "check:quick-actions": "node scripts/check-quick-actions.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.5",
