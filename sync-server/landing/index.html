@@ -6,7 +6,7 @@
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
 <title>智能组织引擎 · OPCGROW — 多智能体账号工作台</title>
-<meta name="description" content="智能组织引擎：Muse、Hark、Cue、豆包、Gemini 等多智能体账号隔离，群聊协作与引用定向，跨设备同步与登录保活。支持安卓、Windows 与 Mac。软件免费开源；3 年账号数据管理服务特惠 99 元（原价 280 元），含云端同步、服务器存储与数据安全管理，注册免费试用 1 天，设备不限量。">
+<meta name="description" content="多个智能体，一个工作台：14 个国内外智能体账号隔离、群聊协作、跨设备同步与登录保活。支持安卓、Windows 与 Mac，注册免费试用 1 天。">
 <meta name="robots" content="index,follow,max-image-preview:large,max-snippet:-1,max-video-preview:-1">
 <link rel="canonical" href="https://ai.opcgrow.org/">
 <meta name="theme-color" content="#070a12">
@@ -15,7 +15,7 @@
 <meta property="og:locale" content="zh_CN">
 <meta property="og:locale:alternate" content="en_US">
 <meta property="og:title" content="智能组织引擎 · OPCGROW — 多智能体账号工作台">
-<meta property="og:description" content="多个智能体，一个工作台：Muse、Hark、Cue、Dot、豆包、Gemini 等多智能体账号隔离，群聊协作与引用定向，跨设备同步与登录保活。支持安卓、Windows 与 Mac，软件免费开源，注册免费试用 1 天。">
+<meta property="og:description" content="多个智能体，一个工作台：14 个国内外智能体账号隔离、群聊协作、跨设备同步与登录保活。支持安卓、Windows 与 Mac，注册免费试用 1 天。">
 <meta property="og:url" content="https://ai.opcgrow.org/">
 <meta property="og:image" content="https://ai.opcgrow.org/og-cover.png">
 <meta property="og:image:width" content="1200">
@@ -23,7 +23,7 @@
 <meta property="og:image:alt" content="智能组织引擎 — 多个智能体，一个工作台">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="智能组织引擎 · OPCGROW — 多智能体账号工作台">
-<meta name="twitter:description" content="多个智能体，一个工作台：Muse、Hark、Cue、Dot、豆包、Gemini 等多智能体账号隔离，群聊协作与引用定向，跨设备同步与登录保活。支持安卓、Windows 与 Mac，软件免费开源，注册免费试用 1 天。">
+<meta name="twitter:description" content="多个智能体，一个工作台：14 个国内外智能体账号隔离、群聊协作、跨设备同步与登录保活。支持安卓、Windows 与 Mac，注册免费试用 1 天。">
 <meta name="twitter:image" content="https://ai.opcgrow.org/og-cover.png">
 <script type="application/ld+json">
 {
@@ -45,7 +45,7 @@
       "@id": "https://ai.opcgrow.org/#webpage",
       "url": "https://ai.opcgrow.org/",
       "name": "智能组织引擎 · OPCGROW — 多智能体账号工作台",
-      "description": "智能组织引擎：Muse、Hark、Cue、豆包、Gemini 等多智能体账号隔离，群聊协作与引用定向，跨设备同步与登录保活。支持安卓、Windows 与 Mac。软件免费开源；3 年账号数据管理服务特惠 99 元（原价 280 元），含云端同步、服务器存储与数据安全管理，注册免费试用 1 天，设备不限量。",
+      "description": "多个智能体，一个工作台：14 个国内外智能体账号隔离、群聊协作、跨设备同步与登录保活。支持安卓、Windows 与 Mac，注册免费试用 1 天。",
       "isPartOf": {
         "@id": "https://ai.opcgrow.org/#website"
       },
@@ -72,7 +72,7 @@
       ],
       "isAccessibleForFree": true,
       "license": "https://www.apache.org/licenses/LICENSE-2.0",
-      "description": "多个智能体，一个工作台：Muse、Hark、Cue、Dot、豆包、Gemini 等多智能体账号隔离，群聊协作与引用定向，跨设备同步与登录保活。支持安卓、Windows 与 Mac，软件免费开源，注册免费试用 1 天。",
+      "description": "多个智能体，一个工作台：14 个国内外智能体账号隔离、群聊协作、跨设备同步与登录保活。支持安卓、Windows 与 Mac，注册免费试用 1 天。",
       "featureList": [
         "多智能体账号隔离",
         "群聊协作与引用定向",
@@ -140,7 +140,7 @@
     --border-strong:rgba(255,255,255,.18);
     --text:#eef2f8;
     --muted:#9aa7bd;
-    --faint:#66738c;
+    --faint:#7d8aa5;
     --accent:#5ea8ff;
     --accent-2:#8b7bff;
     --accent-3:#34d3b8;
@@ -228,10 +228,6 @@
   /* providers */
   .providers{padding:8px 0 6px;text-align:center}
   .providers p{font-size:13px;letter-spacing:.22em;color:var(--faint);margin-bottom:18px}
-  .chips{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;max-width:860px;margin:0 auto}
-  .chip{padding:8px 16px;border-radius:999px;background:var(--surface);border:1px solid var(--border);
-    font-size:14.5px;color:#cfd9ea;transition:border-color .2s,background .2s}
-  .chip:hover{border-color:var(--border-strong);background:var(--surface-2)}
 
   /* ---------- sections ---------- */
   section{padding:84px 0 10px}
@@ -249,6 +245,7 @@
     background:rgba(94,168,255,.12);border:1px solid rgba(94,168,255,.25);margin-bottom:18px;color:var(--accent)}
   .card:nth-child(2) .icon{background:rgba(139,123,255,.12);border-color:rgba(139,123,255,.28);color:var(--accent-2)}
   .card:nth-child(3) .icon{background:rgba(52,211,184,.10);border-color:rgba(52,211,184,.26);color:var(--accent-3)}
+  .card:nth-child(4) .icon{background:rgba(94,168,255,.12);border-color:rgba(94,168,255,.25);color:var(--accent)}
   .card:nth-child(5) .icon{background:rgba(139,123,255,.12);border-color:rgba(139,123,255,.28);color:var(--accent-2)}
   .card:nth-child(6) .icon{background:rgba(52,211,184,.10);border-color:rgba(52,211,184,.26);color:var(--accent-3)}
   .card h3{font-size:17.5px;font-weight:700;margin-bottom:8px}
@@ -386,10 +383,6 @@
     filter:drop-shadow(0 6px 16px rgba(0,0,0,.45))}
   .logo-tile img.hark-logo{background:#f2f5fb;padding:4px;box-shadow:0 0 0 1px rgba(255,255,255,.35),0 6px 22px rgba(160,190,255,.35)}
   .logo-tile span{font-size:14.5px;font-weight:600;color:#d7e0ef}
-  .logo-tile.more{justify-content:center;border-style:dashed;color:var(--muted)}
-  .logo-tile.more .more-mark{width:36px;height:36px;border-radius:11px;display:flex;align-items:center;justify-content:center;
-    font-size:18px;font-weight:300;color:var(--accent);background:rgba(94,168,255,.10);
-    border:1px solid rgba(94,168,255,.25)}
   .agent-row{margin-top:26px}
   .agent-row:first-of-type{margin-top:0}
   .agent-row-label{font-size:12.5px;font-weight:700;letter-spacing:.3em;color:var(--accent);margin-bottom:12px}
@@ -406,7 +399,7 @@
   }
   @media (max-width:600px){
     .logo-tile{flex-basis:92px;padding:18px 4px 14px;border-radius:15px}
-    .logo-tile img,.logo-tile.more .more-mark{width:32px;height:32px}
+    .logo-tile img{width:32px;height:32px}
     .logo-tile span{font-size:13px}
     .aurora i{filter:blur(64px)}
   }
@@ -425,7 +418,115 @@
     section{padding:56px 0 6px}
     footer .links{gap:8px 18px}
   }
+
+  /* ---------- landing optimize 2026-12 ---------- */
+  section{scroll-margin-top:84px}
+  #download{scroll-margin-top:120px}
+  a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:6px}
+  .dl-alt{display:none;gap:6px 22px;justify-content:center;flex-wrap:wrap;margin-top:16px;font-size:14px;color:var(--muted)}
+  .dl-alt a{border-bottom:1px dashed rgba(255,255,255,.28);padding-bottom:1px;transition:color .2s,border-color .2s}
+  .dl-alt a:hover{color:var(--text);border-color:var(--accent)}
+  .dl-alt a.btn-disabled{background:none!important;color:var(--faint)!important}
+  .js-platform .dl-alt{display:flex}
+  .js-platform .hero-cta .js-download:not(.is-primary){display:none}
+  .js-platform .dl-alt a.is-primary{display:none}
+  .hero-friction{margin-top:14px;font-size:13.5px;color:var(--faint)}
+  .nav-burger{display:none;flex:none;background:var(--surface);border:1px solid var(--border-strong);color:var(--text);
+    border-radius:10px;padding:8px 11px;cursor:pointer;line-height:0}
+  /* product showcase mockup */
+  .showcase{padding:26px 0 6px}
+  .mock{position:relative;max-width:980px;margin:0 auto;border-radius:20px;padding:1px;
+    background:linear-gradient(150deg,rgba(94,168,255,.55),rgba(139,123,255,.35) 45%,rgba(52,211,184,.4));
+    box-shadow:0 30px 80px rgba(50,90,255,.20)}
+  .mock::before{content:"";position:absolute;inset:-40px -20px;z-index:-1;border-radius:50%;
+    background:radial-gradient(closest-side,rgba(94,140,255,.20),transparent);filter:blur(30px)}
+  .mock-inner{background:linear-gradient(170deg,#0e1524,#0a0f1c 75%);border-radius:19px;overflow:hidden;text-align:left}
+  .mock-bar{display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--border);font-size:13px;color:var(--muted)}
+  .mock-bar i{width:11px;height:11px;border-radius:50%;flex:none}
+  .mock-bar .t{margin-left:8px;font-weight:600;color:#cfd9ea;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mock-tag{margin-left:auto;flex:none;font-size:11.5px;color:var(--faint);border:1px solid var(--border);border-radius:999px;padding:2px 10px}
+  .mock-body{display:grid;grid-template-columns:228px 1fr;min-height:340px}
+  .mock-side{border-right:1px solid var(--border);padding:16px 14px;display:grid;gap:6px;align-content:start;background:rgba(255,255,255,.02)}
+  .mock-side h4{font-size:11.5px;letter-spacing:.22em;color:var(--faint);margin:2px 6px 8px;font-weight:700}
+  .mock-acc{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:12px;border:1px solid transparent}
+  .mock-acc.on{background:var(--surface-2);border-color:var(--border)}
+  .mock-acc img{width:28px;height:28px;border-radius:8px;object-fit:contain;flex:none}
+  .mock-acc .nm{font-size:13.5px;font-weight:600;line-height:1.3;white-space:nowrap}
+  .mock-acc .st{font-size:11px;color:var(--accent-3);line-height:1.3}
+  .mock-quota{margin-left:auto;text-align:right;flex:none}
+  .mock-quota .pct{font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .mock-bar-track{width:44px;height:4px;border-radius:99px;background:rgba(255,255,255,.12);margin-top:3px;overflow:hidden}
+  .mock-bar-fill{height:100%;border-radius:99px;background:var(--accent-3)}
+  .mock-chat{padding:20px 22px;display:flex;flex-direction:column;gap:14px}
+  .bubble{max-width:86%;padding:12px 16px;border-radius:16px;font-size:14.5px;line-height:1.65;
+    opacity:0;transform:translateY(14px)}
+  .bubble .who{display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:700;margin-bottom:5px}
+  .bubble .who img{width:20px;height:20px;border-radius:6px;object-fit:contain}
+  .bubble.me{align-self:flex-end;background:linear-gradient(130deg,rgba(94,168,255,.28),rgba(139,123,255,.28));
+    border:1px solid rgba(120,170,255,.4);border-bottom-right-radius:6px}
+  .bubble.agent{align-self:flex-start;background:var(--surface-2);border:1px solid var(--border);border-bottom-left-radius:6px;color:#dbe4f2}
+  .showcase.in .bubble{animation:bubbleIn .55s cubic-bezier(.16,1,.3,1) forwards}
+  .showcase.in .bubble:nth-child(2){animation-delay:.45s}
+  .showcase.in .bubble:nth-child(3){animation-delay:1.05s}
+  .showcase.in .bubble:nth-child(4){animation-delay:1.65s}
+  @keyframes bubbleIn{to{opacity:1;transform:none}}
+  .mock-input{margin-top:auto;display:flex;align-items:center;gap:10px;border:1px solid var(--border-strong);
+    border-radius:14px;padding:11px 16px;color:var(--faint);font-size:14px;background:rgba(255,255,255,.03)}
+  .mock-input .send{margin-left:auto;width:30px;height:30px;border-radius:9px;background:var(--grad);
+    display:flex;align-items:center;justify-content:center;color:#fff;flex:none}
+  .stats{display:flex;gap:18px;justify-content:center;flex-wrap:wrap;margin-top:34px;text-align:center}
+  .stat{min-width:130px}
+  .stat .n{font-size:34px;font-weight:800;line-height:1.1;font-variant-numeric:tabular-nums}
+  .stat .n em{font-style:normal;background:var(--grad);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent}
+  .stat .l{font-size:13px;color:var(--muted);margin-top:2px}
+  /* logo wall stagger */
+  .providers .logo-tile{opacity:0;transform:translateY(14px)}
+  .providers.in .logo-tile{opacity:1;transform:none;transition:opacity .5s ease,transform .5s cubic-bezier(.16,1,.3,1),border-color .25s ease,box-shadow .25s ease}
+  .providers.in .logo-wall .logo-tile:nth-child(2){transition-delay:.05s}
+  .providers.in .logo-wall .logo-tile:nth-child(3){transition-delay:.1s}
+  .providers.in .logo-wall .logo-tile:nth-child(4){transition-delay:.15s}
+  .providers.in .logo-wall .logo-tile:nth-child(5){transition-delay:.2s}
+  .providers.in .logo-wall .logo-tile:nth-child(6){transition-delay:.25s}
+  .providers.in .logo-wall .logo-tile:nth-child(7){transition-delay:.3s}
+  .providers.in .logo-tile:hover{transform:translateY(-6px);transition-delay:0s}
+  /* faq + steps list */
+  details .answer{overflow:hidden}
+  .step-list{list-style:none;display:grid;gap:10px;margin-bottom:18px}
+  .step-list li{display:flex;gap:10px;font-size:14.5px;color:var(--muted);align-items:flex-start}
+  .step-list svg{flex:none;margin-top:4px;color:var(--accent-3)}
+  /* sticky mobile CTA */
+  .sticky-cta{display:none}
+  @media (max-width:900px){
+    .nav-burger{display:inline-flex}
+    .nav-links{position:absolute;top:64px;left:0;right:0;flex-direction:column;gap:0;padding:8px 22px 14px;
+      background:rgba(7,10,18,.96);border-bottom:1px solid var(--border);backdrop-filter:blur(14px)}
+    .nav-links.open{display:flex}
+    .nav-links a{padding:12px 2px;border-bottom:1px solid rgba(255,255,255,.06);font-size:15.5px}
+    .nav-links a:last-child{border-bottom:none}
+    .logo-wall{-webkit-mask-image:linear-gradient(90deg,#000 90%,transparent);mask-image:linear-gradient(90deg,#000 90%,transparent)}
+    .sticky-cta{position:fixed;left:14px;right:14px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:60;
+      display:flex;align-items:center;gap:14px;padding:12px 14px 12px 18px;border-radius:16px;
+      background:rgba(13,19,34,.92);border:1px solid var(--border-strong);backdrop-filter:blur(14px);
+      box-shadow:0 18px 44px rgba(0,0,0,.45);transform:translateY(140%);transition:transform .35s cubic-bezier(.16,1,.3,1)}
+    .sticky-cta.show{transform:none}
+    .sticky-cta .sc-text{font-size:13.5px;line-height:1.45;color:var(--muted)}
+    .sticky-cta .sc-text strong{display:block;color:var(--text);font-size:15px}
+    .sticky-cta .btn{margin-left:auto;padding:12px 20px}
+    body{padding-bottom:86px}
+  }
+  @media (max-width:640px){
+    .mock-body{grid-template-columns:1fr;min-height:0}
+    .mock-side{display:none}
+    .mock-chat{padding:16px}
+    .bubble{max-width:94%;font-size:14px}
+    .stat{min-width:96px}.stat .n{font-size:28px}
+  }
+  @media (prefers-reduced-motion:reduce){
+    .bubble,.providers .logo-tile{opacity:1;transform:none;animation:none!important;transition:none!important}
+    .sticky-cta{transition:none}
+  }
 </style>
+<noscript><style>.reveal,.providers .logo-tile,.bubble{opacity:1!important;transform:none!important}.hero>*{animation:none!important}</style></noscript>
 </head>
 <body>
 <div class="ambient" aria-hidden="true"></div>
@@ -449,12 +550,13 @@
       </svg>
       <span><span data-i18n="brand">智能组织引擎</span><small>OPCGROW</small></span>
     </a>
-    <nav class="nav-links" data-i18n-aria="navAria" aria-label="页面导航">
+    <nav class="nav-links" id="nav-links" data-i18n-aria="navAria" aria-label="页面导航">
       <a href="#features" data-i18n="navFeatures">功能</a>
       <a href="#pricing" data-i18n="navPricing">价格</a>
-      <a href="#start" data-i18n="navStart">怎么登录</a>
+      <a href="#start" data-i18n="navStart">开始使用</a>
       <a href="#faq" data-i18n="navFaq">常见问题</a>
     </nav>
+    <button type="button" class="nav-burger" id="nav-burger" aria-expanded="false" aria-controls="nav-links" data-i18n-aria="menuAria" aria-label="打开菜单"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg></button>
     <button type="button" class="lang-toggle" id="lang-toggle" aria-label="Switch language">EN</button>
     <a class="btn btn-primary btn-sm" href="#download" data-i18n="downloadClient">下载客户端</a>
   </div>
@@ -487,18 +589,58 @@
         <circle cx="80" cy="80" r="26" stroke="rgba(94,168,255,.35)" stroke-width="1"/>
       </svg>
     </div>
-    <span class="badge" data-i18n="heroBadge"><span class="dot"></span>注册免费试用 <span class="js-trial">1</span> 天 · <span class="js-years">3</span> 年特惠 <span class="js-price">99</span> 元（原价 <span class="js-original-price">280</span> 元） · 设备不限量</span>
+    <span class="badge" data-i18n="heroBadge"><span class="dot"></span>注册免费试用 <span class="js-trial">1</span> 天 · 设备不限量</span>
     <h1 data-i18n="heroTitle">多个智能体，<span class="grad">一个工作台</span></h1>
-    <p class="hero-sub" data-i18n="heroSub">智能组织引擎把 Muse、豆包、Gemini 等多个智能体账号收进同一个客户端：账号彼此隔离，群聊里协作分工，跨设备同步，登录状态长期保活。不用再在十几个网页和 App 之间来回切换。</p>
+    <p class="hero-sub" data-i18n="heroSub">14 个国内外智能体，一个客户端全部管起来：账号隔离、群聊协作、跨设备同步，登录长期保活。</p>
     <div class="hero-cta dl-row" id="download">
       <a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="android" data-label-key="downloadAndroid"><span class="dl-logo"><img src="logos/android.svg" alt="Android" width="31" height="18" decoding="async"></span><span class="dl-label">安卓版下载</span></a>
       <a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="windows" data-label-key="downloadWindows"><span class="dl-logo"><img src="logos/windows.svg" alt="Windows" width="18" height="18" decoding="async"></span><span class="dl-label">Windows 版下载</span></a>
       <a class="btn btn-primary dl-btn js-download btn-disabled" href="#" aria-disabled="true" data-platform="macos" data-label-key="downloadMacos"><span class="dl-logo"><img src="logos/apple.svg" alt="Apple" width="15" height="18" decoding="async"></span><span class="dl-label">Mac 版下载</span></a>
       <a class="btn btn-ghost" href="#start" data-i18n="heroCta">两步开始使用</a>
     </div>
-    <p class="hero-note" data-i18n="heroNote">支持安卓、Windows 与 Mac · 服务器地址已默认填好</p>
+    <div class="dl-alt">
+      <a class="js-download" href="#" data-platform="android" data-label-key="downloadAndroid"><span class="dl-label">安卓版下载</span></a>
+      <a class="js-download" href="#" data-platform="windows" data-label-key="downloadWindows"><span class="dl-label">Windows 版下载</span></a>
+      <a class="js-download" href="#" data-platform="macos" data-label-key="downloadMacos"><span class="dl-label">Mac 版下载</span></a>
+    </div>
+    <p class="hero-friction" data-i18n="heroNote">免费试用 <span class="js-trial">1</span> 天 · 设备不限量 · 支持安卓 / Windows / Mac</p>
     <p class="hero-note" id="dl-meta">系统要求：Android 7.0+ · Windows 64 位 · macOS 14+</p>
     <p class="hero-note" id="dl-changelog" style="display:none"></p>
+  </div>
+
+
+  <!-- product showcase (CSS mockup, replace with real screenshot later) -->
+  <div class="wrap showcase reveal">
+    <div class="mock" role="img" data-i18n-aria="mockAria" aria-label="群聊调度界面示意：一个问题，多个智能体同时作答">
+      <div class="mock-inner">
+        <div class="mock-bar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i>
+          <span class="t" data-i18n="mockGroup">产品评审群 · 6 个智能体</span>
+          <span class="mock-tag" data-i18n="mockTag">界面示意</span></div>
+        <div class="mock-body">
+          <div class="mock-side">
+            <h4 data-i18n="mockAccounts">智能体账号</h4>
+            <div class="mock-acc on"><picture><source srcset="logos/muse.webp" type="image/webp"><img src="logos/muse.png" alt="" width="28" height="28" loading="lazy" decoding="async"></picture><div><div class="nm">Muse</div><div class="st" data-i18n="mockOnline">已登录</div></div><div class="mock-quota"><div class="pct">82%</div><div class="mock-bar-track"><div class="mock-bar-fill" style="width:82%;background:#07c160"></div></div></div></div>
+            <div class="mock-acc"><img src="logos/gemini.svg" alt="" width="28" height="28" loading="lazy" decoding="async"><div><div class="nm">Gemini</div><div class="st" data-i18n="mockOnline">已登录</div></div><div class="mock-quota"><div class="pct">64%</div><div class="mock-bar-track"><div class="mock-bar-fill" style="width:64%;background:#84cc16"></div></div></div></div>
+            <div class="mock-acc"><picture><source srcset="logos/xiaodou.webp" type="image/webp"><img src="logos/xiaodou.png" alt="" width="28" height="28" loading="lazy" decoding="async"></picture><div><div class="nm"><span data-i18n="doubao">豆包</span></div><div class="st" data-i18n="mockOnline">已登录</div></div><div class="mock-quota"><div class="pct">91%</div><div class="mock-bar-track"><div class="mock-bar-fill" style="width:91%;background:#07c160"></div></div></div></div>
+            <div class="mock-acc"><picture><source srcset="logos/qianwen.webp" type="image/webp"><img src="logos/qianwen.png" alt="" width="28" height="28" loading="lazy" decoding="async"></picture><div><div class="nm"><span data-i18n="qianwen">千问</span></div><div class="st" data-i18n="mockOnline">已登录</div></div><div class="mock-quota"><div class="pct">47%</div><div class="mock-bar-track"><div class="mock-bar-fill" style="width:47%;background:#eab308"></div></div></div></div>
+            <div class="mock-acc"><picture><source srcset="logos/grok.webp" type="image/webp"><img src="logos/grok.png" alt="" width="28" height="28" loading="lazy" decoding="async"></picture><div><div class="nm">Grok</div><div class="st" data-i18n="mockOnline">已登录</div></div><div class="mock-quota"><div class="pct">73%</div><div class="mock-bar-track"><div class="mock-bar-fill" style="width:73%;background:#84cc16"></div></div></div></div>
+          </div>
+          <div class="mock-chat">
+            <div class="bubble me" data-i18n="mockQ">新版本落地页首屏怎么改，转化会更好？各给一个最关键的建议。</div>
+            <div class="bubble agent"><span class="who"><picture><source srcset="logos/muse.webp" type="image/webp"><img src="logos/muse.png" alt="" width="20" height="20" loading="lazy" decoding="async"></picture>Muse</span><span data-i18n="mockA1">先砍文案：首屏只留一句定位和一个下载按钮，其余信息往下放。</span></div>
+            <div class="bubble agent"><span class="who"><img src="logos/gemini.svg" alt="" width="20" height="20" loading="lazy" decoding="async">Gemini</span><span data-i18n="mockA2">放一张真实产品截图在标题下方，用户五秒内就懂这是什么。</span></div>
+            <div class="bubble agent"><span class="who"><picture><source srcset="logos/xiaodou.webp" type="image/webp"><img src="logos/xiaodou.png" alt="" width="20" height="20" loading="lazy" decoding="async"></picture><span data-i18n="doubao">豆包</span></span><span data-i18n="mockA3">移动端加吸底下载按钮，滑到定价区也能一键下载。</span></div>
+            <div class="mock-input"><span data-i18n="mockInput">发消息给群里的智能体…</span>
+              <span class="send"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="stats">
+      <div class="stat"><div class="n"><em class="count" data-count="14">14</em></div><div class="l" data-i18n="statAgents">国内外智能体接入</div></div>
+      <div class="stat"><div class="n"><em class="count" data-count="3">3</em></div><div class="l" data-i18n="statPlatforms">安卓 / Windows / Mac</div></div>
+      <div class="stat"><div class="n"><em class="count" data-count="1">1</em></div><div class="l" data-i18n="statWindow">个窗口，全部管起来</div></div>
+    </div>
   </div>
 
   <!-- providers -->
@@ -507,25 +649,25 @@
     <div class="agent-row">
       <div class="agent-row-label" data-i18n="domesticAgents">国内智能体</div>
       <div class="logo-wall">
-      <div class="logo-tile"><img src="logos/xiaodou.png" alt="豆包" data-i18n-alt="doubao" loading="lazy" width="36" height="36" decoding="async"><span data-i18n="doubao">豆包</span></div>
-      <div class="logo-tile"><img src="logos/lingguang.png" alt="灵光" data-i18n-alt="lingguang" loading="lazy" width="36" height="36" decoding="async"><span data-i18n="lingguang">灵光</span></div>
-      <div class="logo-tile"><img src="logos/yuanbao.png" alt="元宝" data-i18n-alt="yuanbao" loading="lazy" width="36" height="36" decoding="async"><span data-i18n="yuanbao">元宝</span></div>
-      <div class="logo-tile"><img src="logos/qianwen.png" alt="千问" data-i18n-alt="qianwen" loading="lazy" width="36" height="36" decoding="async"><span data-i18n="qianwen">千问</span></div>
-      <div class="logo-tile"><img src="logos/lightvela.png" alt="LightVela" loading="lazy" width="36" height="36" decoding="async"><span>LightVela</span></div>
+      <div class="logo-tile"><picture><source srcset="logos/xiaodou.webp" type="image/webp"><img src="logos/xiaodou.png" alt="豆包" data-i18n-alt="doubao" loading="lazy" width="36" height="36" decoding="async"></picture><span data-i18n="doubao">豆包</span></div>
+      <div class="logo-tile"><picture><source srcset="logos/lingguang.webp" type="image/webp"><img src="logos/lingguang.png" alt="灵光" data-i18n-alt="lingguang" loading="lazy" width="36" height="36" decoding="async"></picture><span data-i18n="lingguang">灵光</span></div>
+      <div class="logo-tile"><picture><source srcset="logos/yuanbao.webp" type="image/webp"><img src="logos/yuanbao.png" alt="元宝" data-i18n-alt="yuanbao" loading="lazy" width="36" height="36" decoding="async"></picture><span data-i18n="yuanbao">元宝</span></div>
+      <div class="logo-tile"><picture><source srcset="logos/qianwen.webp" type="image/webp"><img src="logos/qianwen.png" alt="千问" data-i18n-alt="qianwen" loading="lazy" width="36" height="36" decoding="async"></picture><span data-i18n="qianwen">千问</span></div>
+      <div class="logo-tile"><picture><source srcset="logos/lightvela.webp" type="image/webp"><img src="logos/lightvela.png" alt="LightVela" loading="lazy" width="36" height="36" decoding="async"></picture><span>LightVela</span></div>
       <div class="logo-tile"><img src="logos/workbuddy.svg" alt="WorkBuddy" loading="lazy" width="36" height="36" decoding="async"><span>WorkBuddy</span></div>
-      <div class="logo-tile"><img src="logos/qoder.png" alt="Qoder" loading="lazy" width="36" height="36" decoding="async"><span>Qoder</span></div>
+      <div class="logo-tile"><picture><source srcset="logos/qoder.webp" type="image/webp"><img src="logos/qoder.png" alt="Qoder" loading="lazy" width="36" height="36" decoding="async"></picture><span>Qoder</span></div>
       </div>
     </div>
     <div class="agent-row">
       <div class="agent-row-label" data-i18n="internationalAgents">国际智能体</div>
       <div class="logo-wall">
-      <div class="logo-tile"><img src="logos/muse.png" alt="Muse" loading="lazy" width="36" height="36" decoding="async"><span>Muse</span></div>
-      <div class="logo-tile"><img src="logos/dot.png" alt="Dot" loading="lazy" width="36" height="36" decoding="async"><span>Dot</span></div>
+      <div class="logo-tile"><picture><source srcset="logos/muse.webp" type="image/webp"><img src="logos/muse.png" alt="Muse" loading="lazy" width="36" height="36" decoding="async"></picture><span>Muse</span></div>
+      <div class="logo-tile"><picture><source srcset="logos/dot.webp" type="image/webp"><img src="logos/dot.png" alt="Dot" loading="lazy" width="36" height="36" decoding="async"></picture><span>Dot</span></div>
       <div class="logo-tile"><img src="logos/gemini.svg" alt="Gemini" loading="lazy" width="36" height="36" decoding="async"><span>Gemini</span></div>
-      <div class="logo-tile"><img src="logos/grok.png" alt="Grok" loading="lazy" width="36" height="36" decoding="async"><span>Grok</span></div>
+      <div class="logo-tile"><picture><source srcset="logos/grok.webp" type="image/webp"><img src="logos/grok.png" alt="Grok" loading="lazy" width="36" height="36" decoding="async"></picture><span>Grok</span></div>
       <div class="logo-tile"><img class="hark-logo" src="logos/hark.svg" alt="Hark" loading="lazy" width="36" height="36" decoding="async"><span>Hark</span></div>
-      <div class="logo-tile"><img src="logos/cue.png" alt="Cue" loading="lazy" width="36" height="36" decoding="async"><span>Cue</span></div>
-      <div class="logo-tile"><img src="logos/duet.png" alt="Duet" loading="lazy" width="36" height="36" decoding="async"><span>Duet</span></div>
+      <div class="logo-tile"><picture><source srcset="logos/cue.webp" type="image/webp"><img src="logos/cue.png" alt="Cue" loading="lazy" width="36" height="36" decoding="async"></picture><span>Cue</span></div>
+      <div class="logo-tile"><picture><source srcset="logos/duet.webp" type="image/webp"><img src="logos/duet.png" alt="Duet" loading="lazy" width="36" height="36" decoding="async"></picture><span>Duet</span></div>
       </div>
     </div>
   </div>
@@ -534,7 +676,7 @@
   <section id="features">
     <div class="wrap">
       <div class="sec-head reveal">
-        <div class="sec-kicker">Features</div>
+        <div class="sec-kicker" data-i18n="kickerFeatures">功能</div>
         <h2 data-i18n="featTitle">为多智能体协作而设计</h2>
         <p data-i18n="featSub">每个智能体一个独立账号空间，群里一起干活，换设备接着用。</p>
       </div>
@@ -542,32 +684,32 @@
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="8" height="16" rx="2"/><rect x="13" y="4" width="8" height="16" rx="2"/></svg></div>
           <h3 data-i18n="f1t">多智能体账号隔离</h3>
-          <p data-i18n="f1">Muse、Hark、Cue、Dot、豆包、Gemini 等各用各的登录空间，更多智能体持续接入中，互不串号，一个客户端全部管起来。</p>
+          <p data-i18n="f1">每个智能体独立登录空间，互不串号；新智能体持续接入中。</p>
         </article>
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg></div>
           <h3 data-i18n="f2t">群聊协作与引用定向</h3>
-          <p data-i18n="f2">把多个智能体拉进同一个群分工协作；引用某条回复再发送，只有被引用的智能体收到并作答，相当于精准点名，消息仍留在群历史里。</p>
+          <p data-i18n="f2">多智能体同群分工；引用某条回复发送，只有被引用的智能体作答，精准点名。</p>
         </article>
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></div>
           <h3 data-i18n="f3t">跨设备同步</h3>
-          <p data-i18n="f3">账号、分组与设置经自建服务器在设备间同步，手机上配好的工作台，在电脑上登录并设置端到端加密口令后即可同步恢复，不用逐台重新登录每个智能体。</p>
+          <p data-i18n="f3">账号、分组与设置跨设备同步，换机登录即可恢复，不用逐台重登每个智能体。</p>
         </article>
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg></div>
           <h3 data-i18n="f4t">登录保活</h3>
-          <p data-i18n="f4">后台定期探活并刷新登录状态，到期前给出预警，尽量避免智能体账号悄悄掉线、要用时才发现要重新登录。</p>
+          <p data-i18n="f4">后台探活刷新登录状态，到期前预警，不再要用时才发现掉线。</p>
         </article>
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/><path d="M2 8h3M19 8h3" opacity="0"/></svg></div>
           <h3 data-i18n="f5t">安卓 + Windows + Mac</h3>
-          <p data-i18n="f5">手机与电脑都有原生客户端，同一账号登录即可同步。移动端做了前台保活，息屏也不容易掉线。</p>
+          <p data-i18n="f5">手机与电脑原生客户端，同一账号同步；移动端前台保活，息屏不掉线。</p>
         </article>
         <article class="card reveal">
           <div class="icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg></div>
           <h3 data-i18n="f6t">备份与快照</h3>
-          <p data-i18n="f6">工作台状态可备份、生成快照并在设备间拉取恢复，换机或重装后一键回到原来的样子。</p>
+          <p data-i18n="f6">工作台可备份、快照、跨设备恢复，换机重装一键还原。</p>
         </article>
       </div>
     </div>
@@ -577,29 +719,29 @@
   <section id="pricing">
     <div class="wrap">
       <div class="sec-head reveal">
-        <div class="sec-kicker">Pricing</div>
+        <div class="sec-kicker" data-i18n="kickerPricing">价格</div>
         <h2 data-i18n="priceTitle">软件免费开源，服务按年开通</h2>
-        <p data-i18n="priceSub">软件本身免费、开源，并会持续更新优化。¥99 / 3 年收的不是软件费，而是我们自建的账号数据管理运营服务费：服务器、存储、云端同步与日常运维都有持续成本。先免费试用，满意再付费。</p>
+        <p data-i18n="priceSub">软件免费开源。¥99 / 3 年是账号数据管理服务费（含服务器、存储与云端同步）。先免费试用，满意再付费。</p>
       </div>
       <div class="price-card reveal">
         <div class="price-inner">
           <span class="price-tag" data-i18n="priceTag">注册免费试用 <span class="js-trial">1</span> 天</span>
           <div class="price"><span class="cur">¥</span><span class="num js-price">99</span><span class="once" data-i18n="once">/ 3 年服务</span> <span class="price-original" data-i18n="originalPriceLabel">原价 ¥<span class="js-original-price">280</span></span></div>
-          <p class="price-sub" data-i18n="priceSub2"><strong>3 年服务特惠价，含账号管理、云端同步、服务器存储与数据安全管理。</strong>软件下载与更新免费。到期可续费，账号与同步数据保留。</p>
+          <p class="price-sub" data-i18n="priceSub2"><strong>含账号管理、云端同步、服务器存储与数据安全管理。</strong>到期可续费，数据保留。</p>
           <ul class="price-list">
-            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="li1">软件免费开源：多账号隔离、群聊协作、登录保活，持续更新优化</span></li>
-            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="li1b">服务费含：账号管理、跨设备云端同步、服务器存储与运维</span></li>
+            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="li1">多账号隔离、群聊协作、登录保活</span></li>
+            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="li1b">端到端加密同步，服务器只存密文</span></li>
             <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="li2">设备不限量，手机与电脑随便装</span></li>
-            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="li3">注册即享 <span class="js-trial">1</span> 天免费试用，先体验服务，再决定是否开通</span></li>
-            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="li4">试用或服务到期后付费续期即可恢复，数据与配置保留</span></li>
+            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="li3">注册即享 <span class="js-trial">1</span> 天免费试用</span></li>
+            <li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="li4">到期续费即恢复，数据与配置保留</span></li>
           </ul>
           <p class="pay-label" data-i18n="payLabel">支持的支付方式</p>
           <!-- 静态兜底与服务端默认配置一致（微信/支付宝）；JS 拉取 /v1/pay/config 成功后按后台已启用方式替换 -->
           <div class="pay-methods" id="pay-methods">
-            <span class="pay-badge"><img src="logos/pay-wxpay.png" alt="微信支付" title="微信支付" width="19" height="17" decoding="async" loading="lazy"></span>
-            <span class="pay-badge"><img src="logos/pay-alipay.png" alt="支付宝" title="支付宝" width="20" height="17" decoding="async" loading="lazy"></span>
-            <span class="pay-badge"><img src="logos/pay-ecny.png" alt="数字人民币" title="数字人民币" width="16" height="17" decoding="async" loading="lazy"></span>
-            <span class="pay-badge"><img src="logos/pay-usdt.png" alt="USDT" title="USDT" width="21" height="17" decoding="async" loading="lazy"></span>
+            <span class="pay-badge"><picture><source srcset="logos/pay-wxpay.webp" type="image/webp"><img src="logos/pay-wxpay.png" alt="微信支付" title="微信支付" width="19" height="17" decoding="async" loading="lazy"></picture></span>
+            <span class="pay-badge"><picture><source srcset="logos/pay-alipay.webp" type="image/webp"><img src="logos/pay-alipay.png" alt="支付宝" title="支付宝" width="20" height="17" decoding="async" loading="lazy"></picture></span>
+            <span class="pay-badge"><picture><source srcset="logos/pay-ecny.webp" type="image/webp"><img src="logos/pay-ecny.png" alt="数字人民币" title="数字人民币" width="16" height="17" decoding="async" loading="lazy"></picture></span>
+            <span class="pay-badge"><picture><source srcset="logos/pay-usdt.webp" type="image/webp"><img src="logos/pay-usdt.png" alt="USDT" title="USDT" width="21" height="17" decoding="async" loading="lazy"></picture></span>
           </div>
           <div class="price-cta">
             <a class="btn btn-primary" href="#start" data-i18n="trialCta">免费试用 <span class="js-trial">1</span> 天</a>
@@ -613,9 +755,9 @@
   <section id="start">
     <div class="wrap">
       <div class="sec-head reveal">
-        <div class="sec-kicker">Get Started</div>
-        <h2 data-i18n="startTitle">怎么登录，两步搞定</h2>
-        <p data-i18n="startSub">下载客户端，注册账号即可开始试用，服务器地址已默认填好。</p>
+        <div class="sec-kicker" data-i18n="kickerStart">开始使用</div>
+        <h2 data-i18n="startTitle">两步开始使用</h2>
+        <p data-i18n="startSub">下载客户端，注册即可试用。</p>
       </div>
       <div class="steps">
         <article class="step reveal">
@@ -627,7 +769,7 @@
         <article class="step reveal">
           <div class="step-num">2</div>
           <h3 data-i18n="s2t">注册账号，开始试用</h3>
-          <p data-i18n="s2">打开客户端注册账号，服务器地址已默认填好，无需填写。注册需邮箱验证码；也可以用 GitHub、谷歌或微软账号授权登录，免验证码。登录后设置端到端加密口令即可开启同步。注册完成即自动获得 <span class="js-trial">1</span> 天免费试用，添加你的第一个智能体开始协作。</p>
+          <ul class="step-list"><li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="s2i1">打开客户端注册账号，服务器地址已默认填好</span></li><li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="s2i2">邮箱验证码注册，或用 GitHub / 谷歌 / 微软账号授权登录</span></li><li><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span data-i18n="s2i3">设置端到端加密口令开启同步，注册即享 <span class="js-trial">1</span> 天免费试用</span></li></ul>
           <p data-i18n="s2b">试用满意后，在客户端内以特惠价 <span class="js-price">99</span> 元开通 <span class="js-years">3</span> 年服务（原价 <span class="js-original-price">280</span> 元）。</p>
         </article>
       </div>
@@ -638,7 +780,7 @@
   <section id="faq">
     <div class="wrap">
       <div class="sec-head reveal">
-        <div class="sec-kicker">FAQ</div>
+        <div class="sec-kicker" data-i18n="kickerFaq">常见问题</div>
         <h2 data-i18n="faqTitle">常见问题</h2>
       </div>
       <div class="faq reveal">
@@ -681,20 +823,26 @@
     <nav class="links" data-i18n-aria="footerNavAria" aria-label="页脚导航">
       <a href="#features" data-i18n="navFeatures">功能</a>
       <a href="#pricing" data-i18n="navPricing">价格</a>
-      <a href="#start" data-i18n="navStart">怎么登录</a>
+      <a href="#start" data-i18n="navStart">开始使用</a>
       <a href="#download" data-i18n="downloadClient">下载客户端</a>
       <a href="/privacy" data-i18n="privacyPolicy">隐私政策</a>
       <a href="/terms" data-i18n="userTerms">用户协议</a>
+      <a href="https://github.com/aibochinese001/opc-multi-agents" target="_blank" rel="noopener">GitHub</a>
       <a href="https://chat.opcgrow.org/?from=https%3A%2F%2Fai.opcgrow.org%2F&amp;title=%E6%99%BA%E8%83%BD%E7%BB%84%E7%BB%87%E5%BC%95%E6%93%8E" target="_blank" rel="noopener" data-i18n="supportChat">客服支持</a>
     </nav>
     <p data-i18n="footerContact">联系我们：页脚「客服支持」在线聊天、客户端内「意见反馈」；付费问题也可通过原支付渠道联系，并附上注册账号与订单信息。</p>
-    <p data-i18n="copyright">© 2026 OPCGROW</p>
+    <p><span data-i18n="copyright">© 2026 OPCGROW</span> <span id="footer-version"></span></p>
     <div class="compliance">
-      <p data-i18n="compliance1">本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发，原项目采用 Apache License 2.0，衷心感谢原作者的开源贡献。软件本身免费、开源，并会持续更新优化；我们收费的是自建的账号数据管理运营服务（服务器、存储、同步与运维），不是软件本身。本版本在此基础上增加了自托管同步服务、账号体系、更多智能体平台接入及登录保活等功能，并对品牌与界面做了调整。</p>
+      <p data-i18n="compliance1">本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发（Apache License 2.0），感谢原作者。本版本增加了自托管同步、账号体系、更多智能体接入与登录保活。</p>
       <p data-i18n="compliance2">本页及软件中出现的各智能体平台名称与图标，其商标权归各自权利人所有；本软件与这些平台无合作或授权关系，相关名称仅作入口标识使用。</p>
     </div>
   </div>
 </footer>
+
+<div class="sticky-cta" id="sticky-cta">
+  <div class="sc-text"><strong data-i18n="brand">智能组织引擎</strong><span data-i18n="stickyText">免费试用 <span class="js-trial">1</span> 天 · 设备不限量</span></div>
+  <a class="btn btn-primary js-download" href="#" data-platform="android" data-label-key="downloadClient"><span class="dl-label">下载客户端</span></a>
+</div>
 
 <script>
 (function () {
@@ -703,48 +851,60 @@
   var I18N = {
     zh: {
       title: "智能组织引擎 · OPCGROW — 多智能体账号工作台",
-      meta: "智能组织引擎：Muse、Hark、Cue、豆包、Gemini 等多智能体账号隔离，群聊协作与引用定向，跨设备同步与登录保活。软件免费开源；{years} 年账号数据管理服务特惠 {price} 元（原价 {originalPrice} 元），含云端同步、服务器存储与数据安全管理，注册免费试用 {trial} 天，设备不限量。",
+      meta: "多个智能体，一个工作台：14 个国内外智能体账号隔离、群聊协作、跨设备同步与登录保活。支持安卓、Windows 与 Mac，注册免费试用 {trial} 天。",
       brand: "智能组织引擎", brandAria: "智能组织引擎 OPCGROW", navAria: "页面导航", footerNavAria: "页脚导航",
-      navFeatures: "功能", navPricing: "价格", navStart: "怎么登录", navFaq: "常见问题",
+      navFeatures: "功能", navPricing: "价格", navStart: "开始使用", navFaq: "常见问题", menuAria: "打开菜单",
+      kickerFeatures: "功能", kickerPricing: "价格", kickerStart: "开始使用", kickerFaq: "常见问题",
+      mockGroup: "产品评审群 · 6 个智能体", mockTag: "界面示意", mockAccounts: "智能体账号", mockOnline: "已登录",
+      mockAria: "群聊调度界面示意：一个问题，多个智能体同时作答",
+      mockQ: "新版本落地页首屏怎么改，转化会更好？各给一个最关键的建议。",
+      mockA1: "先砍文案：首屏只留一句定位和一个下载按钮，其余信息往下放。",
+      mockA2: "放一张真实产品截图在标题下方，用户五秒内就懂这是什么。",
+      mockA3: "移动端加吸底下载按钮，滑到定价区也能一键下载。",
+      mockInput: "发消息给群里的智能体…",
+      statAgents: "国内外智能体接入", statPlatforms: "安卓 / Windows / Mac", statWindow: "个窗口，全部管起来",
+      stickyText: '免费试用 <span class="js-trial">{trial}</span> 天 · 设备不限量',
       downloadClient: "下载客户端", goDownload: "前往下载", downloadSoon: "下载即将开放", downloadAndroid: "安卓版下载", downloadWindows: "Windows 版下载", downloadMacos: "Mac 版下载",
-      heroBadge: '<span class="dot"></span>注册免费试用 <span class="js-trial">{trial}</span> 天 · <span class="js-years">{years}</span> 年特惠 <span class="js-price">{price}</span> 元（原价 <span class="js-original-price">{originalPrice}</span> 元）· 设备不限量',
+      heroBadge: '<span class="dot"></span>注册免费试用 <span class="js-trial">{trial}</span> 天 · 设备不限量',
       heroTitle: '多个智能体，<span class="grad">一个工作台</span>',
-      heroSub: "智能组织引擎把 Muse、豆包、Gemini 等多个智能体账号收进同一个客户端：账号彼此隔离，群聊里协作分工，跨设备同步，登录状态长期保活。不用再在十几个网页和 App 之间来回切换。",
+      heroSub: "14 个国内外智能体，一个客户端全部管起来：账号隔离、群聊协作、跨设备同步，登录长期保活。",
       heroCta: "两步开始使用",
-      heroNote: "支持安卓、Windows 与 Mac · 服务器地址已默认填好",
+      heroNote: '免费试用 <span class="js-trial">{trial}</span> 天 · 设备不限量 · 支持安卓 / Windows / Mac',
       dlMeta: "系统要求：Android 7.0+ · Windows 64 位 · macOS 14+", dlVersion: "最新版 v{version}", dlChangelog: "更新内容：{text}",
       providersTitle: "已接入的智能体", doubao: "豆包", lingguang: "灵光", yuanbao: "元宝", qianwen: "千问", domesticAgents: "国内智能体", internationalAgents: "国际智能体", more: "更多支持中",
       featTitle: "为多智能体协作而设计",
       featSub: "每个智能体一个独立账号空间，群里一起干活，换设备接着用。",
       f1t: "多智能体账号隔离",
-      f1: "Muse、Hark、Cue、Dot、豆包、Gemini 等各用各的登录空间，更多智能体持续接入中，互不串号，一个客户端全部管起来。",
+      f1: "每个智能体独立登录空间，互不串号；新智能体持续接入中。",
       f2t: "群聊协作与引用定向",
-      f2: "把多个智能体拉进同一个群分工协作；引用某条回复再发送，只有被引用的智能体收到并作答，相当于精准点名，消息仍留在群历史里。",
+      f2: "多智能体同群分工；引用某条回复发送，只有被引用的智能体作答，精准点名。",
       f3t: "跨设备同步",
-      f3: "账号、分组与设置经自建服务器在设备间同步，手机上配好的工作台，在电脑上登录并设置端到端加密口令后即可同步恢复，不用逐台重新登录每个智能体。",
+      f3: "账号、分组与设置跨设备同步，换机登录即可恢复，不用逐台重登每个智能体。",
       f4t: "登录保活",
-      f4: "后台定期探活并刷新登录状态，到期前给出预警，尽量避免智能体账号悄悄掉线、要用时才发现要重新登录。",
+      f4: "后台探活刷新登录状态，到期前预警，不再要用时才发现掉线。",
       f5t: "安卓 + Windows + Mac",
-      f5: "手机与电脑都有原生客户端，同一账号登录即可同步。移动端做了前台保活，息屏也不容易掉线。",
+      f5: "手机与电脑原生客户端，同一账号同步；移动端前台保活，息屏不掉线。",
       f6t: "备份与快照",
-      f6: "工作台状态可备份、生成快照并在设备间拉取恢复，换机或重装后一键回到原来的样子。",
+      f6: "工作台可备份、快照、跨设备恢复，换机重装一键还原。",
       priceTitle: "软件免费开源，服务按年开通",
-      priceSub: "软件本身免费、开源，并会持续更新优化。¥{price} / {years} 年收的不是软件费，而是我们自建的账号数据管理运营服务费：服务器、存储、云端同步与日常运维都有持续成本。先免费试用，满意再付费。",
+      priceSub: "软件免费开源。¥{price} / {years} 年是账号数据管理服务费（含服务器、存储与云端同步）。先免费试用，满意再付费。",
       priceTag: '注册免费试用 <span class="js-trial">{trial}</span> 天',
       once: "/ {years} 年服务", originalPriceLabel: '原价 ¥<span class="js-original-price">{originalPrice}</span>',
-      priceSub2: "<strong>{years} 年服务特惠价，含账号管理、云端同步、服务器存储与数据安全管理。</strong>软件下载与更新免费。到期可续费，账号与同步数据保留。",
-      li1: "软件免费开源：多账号隔离、群聊协作、登录保活，持续更新优化",
-      li1b: "服务费含：账号管理、跨设备云端同步、服务器存储与运维",
+      priceSub2: "<strong>含账号管理、云端同步、服务器存储与数据安全管理。</strong>到期可续费，数据保留。",
+      li1: "多账号隔离、群聊协作、登录保活",
+      li1b: "端到端加密同步，服务器只存密文",
       li2: "设备不限量，手机与电脑随便装",
-      li3: '注册即享 <span class="js-trial">{trial}</span> 天免费试用，先体验服务，再决定是否开通',
-      li4: "试用或服务到期后付费续期即可恢复，数据与配置保留",
+      li3: '注册即享 <span class="js-trial">{trial}</span> 天免费试用',
+      li4: "到期续费即恢复，数据与配置保留",
       payLabel: "支持的支付方式",
       trialCta: '免费试用 <span class="js-trial">{trial}</span> 天',
-      startTitle: "怎么登录，两步搞定",
-      startSub: "下载客户端，注册账号即可开始试用，服务器地址已默认填好。",
+      startTitle: "两步开始使用",
+      startSub: "下载客户端，注册即可试用。",
       s1t: "下载客户端", s1: "下载最新版客户端，安卓、Windows 与 Mac 均可。",
       s2t: "注册账号，开始试用",
-      s2: '打开客户端注册账号，服务器地址已默认填好，无需填写。注册需邮箱验证码；也可以用 GitHub、谷歌或微软账号授权登录，免验证码。登录后设置端到端加密口令即可开启同步。注册完成即自动获得 <span class="js-trial">{trial}</span> 天免费试用，添加你的第一个智能体开始协作。',
+      s2i1: "打开客户端注册账号，服务器地址已默认填好",
+      s2i2: "邮箱验证码注册，或用 GitHub / 谷歌 / 微软账号授权登录",
+      s2i3: '设置端到端加密口令开启同步，注册即享 <span class="js-trial">{trial}</span> 天免费试用',
       s2b: '试用满意后，在客户端内以特惠价 <span class="js-price">{price}</span> 元开通 <span class="js-years">{years}</span> 年服务（原价 <span class="js-original-price">{originalPrice}</span> 元）。',
       faqTitle: "常见问题",
       q1: "免费试用到期了怎么办？",
@@ -760,55 +920,67 @@
       footerContact: "联系我们：页脚「客服支持」在线聊天、客户端内「意见反馈」；付费问题也可通过原支付渠道联系，并附上注册账号与订单信息。",
       copyright: "© 2026 OPCGROW",
       privacyPolicy: "隐私政策", userTerms: "用户协议", supportChat: "客服支持",
-      compliance1: "本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发，原项目采用 Apache License 2.0，衷心感谢原作者的开源贡献。软件本身免费、开源，并会持续更新优化；我们收费的是自建的账号数据管理运营服务（服务器、存储、同步与运维），不是软件本身。本版本在此基础上增加了自托管同步服务、账号体系、更多智能体平台接入及登录保活等功能，并对品牌与界面做了调整。",
+      compliance1: "本软件基于开源项目 Multi-Agent Account Manager（叠号）二次开发（Apache License 2.0），感谢原作者。本版本增加了自托管同步、账号体系、更多智能体接入与登录保活。",
       compliance2: "本页及软件中出现的各智能体平台名称与图标，其商标权归各自权利人所有；本软件与这些平台无合作或授权关系，相关名称仅作入口标识使用。",
       payNone: "支付方式暂未开通，请稍后再试",
       payNames: { "微信支付": "微信支付", "支付宝": "支付宝", "数字人民币": "数字人民币", "USDT": "USDT" }
     },
     en: {
       title: "Smart Organization Engine · OPCGROW — Multi-Agent Account Workspace",
-      meta: "Smart Organization Engine: isolated accounts for Muse, Hark, Cue, Doubao, Gemini and more, group collaboration with quote-directed replies, cross-device sync and login keepalive. The software is free and open source; the {years}-year account & data management service is ¥{price} (regular ¥{originalPrice}), including cloud sync, server storage and data-security management. {trial}-day free trial, unlimited devices.",
+      meta: "Many agents, one workspace: isolated accounts for 14 Chinese & international agents, group collaboration, cross-device sync and login keepalive. Android, Windows & Mac — {trial}-day free trial.",
       brand: "Smart Organization Engine", brandAria: "Smart Organization Engine OPCGROW", navAria: "Page navigation", footerNavAria: "Footer navigation",
-      navFeatures: "Features", navPricing: "Pricing", navStart: "How to Sign In", navFaq: "FAQ",
+      navFeatures: "Features", navPricing: "Pricing", navStart: "Get Started", navFaq: "FAQ", menuAria: "Open menu",
+      kickerFeatures: "Features", kickerPricing: "Pricing", kickerStart: "Get Started", kickerFaq: "FAQ",
+      mockGroup: "Product Review Group · 6 agents", mockTag: "UI illustration", mockAccounts: "Agent Accounts", mockOnline: "Signed in",
+      mockAria: "Group dispatch UI illustration: one question, many agents answering at once",
+      mockQ: "How should we change the landing hero to convert better? One key suggestion each.",
+      mockA1: "Cut the copy first: one positioning line and one download button above the fold.",
+      mockA2: "Put a real product screenshot under the headline — understood in five seconds.",
+      mockA3: "Add a sticky download bar on mobile so pricing readers can still tap download.",
+      mockInput: "Message the agents in this group…",
+      statAgents: "Chinese & international agents", statPlatforms: "Android / Windows / Mac", statWindow: "window for everything",
+      stickyText: '{trial}-day free trial · Unlimited devices',
       downloadClient: "Download the App", goDownload: "Go to Download", downloadSoon: "Download Coming Soon", downloadAndroid: "Download for Android", downloadWindows: "Download for Windows", downloadMacos: "Download for Mac",
-      heroBadge: '<span class="dot"></span>{trial}-day free trial · <span class="js-years">{years}</span>-year special ¥<span class="js-price">{price}</span> (regular ¥<span class="js-original-price">{originalPrice}</span>) · Unlimited devices',
+      heroBadge: '<span class="dot"></span>{trial}-day free trial · Unlimited devices',
       heroTitle: 'Many agents, <span class="grad">one workspace</span>',
-      heroSub: "Smart Organization Engine brings your Muse, Doubao, Gemini and other agent accounts into a single client: accounts stay isolated, agents collaborate in group chats, everything syncs across devices, and login sessions are kept alive. No more switching between a dozen websites and apps.",
+      heroSub: "14 Chinese & international agents in one client: isolated accounts, group collaboration, cross-device sync, sessions kept alive.",
       heroCta: "Get Started in 2 Steps",
-      heroNote: "Android, Windows & Mac · Server address pre-filled",
+      heroNote: '{trial}-day free trial · Unlimited devices · Android / Windows / Mac',
       dlMeta: "Requires Android 7.0+ · Windows 64-bit · macOS 14+", dlVersion: "Latest v{version}", dlChangelog: "What's new: {text}",
       providersTitle: "Connected Agents", doubao: "Doubao", lingguang: "Lingguang", yuanbao: "Yuanbao", qianwen: "Qianwen", domesticAgents: "Chinese Agents", internationalAgents: "International Agents", more: "More coming",
       featTitle: "Built for Multi-Agent Collaboration",
       featSub: "Each agent gets its own isolated account space. Work together in groups, pick up on any device.",
       f1t: "Isolated Agent Accounts",
-      f1: "Muse, Hark, Cue, Dot, Doubao, Gemini and more each keep their own login space, with more agents being added. No cross-talk between accounts — manage them all in one client.",
+      f1: "Each agent keeps its own login space — no cross-talk. More agents are being added.",
       f2t: "Group Collaboration & Quote-Directed Replies",
-      f2: "Put multiple agents in one group and divide the work. Quote a reply before sending and only that agent receives and answers it — a precise mention, with the message staying in group history.",
+      f2: "Agents divide work in one group. Quote a reply and only that agent answers — a precise mention.",
       f3t: "Cross-Device Sync",
-      f3: "Accounts, groups and settings sync through our server. Set up your workspace on your phone; on your computer, sign in and set your end-to-end encryption passphrase to sync and restore it — no re-logging into every agent on each device.",
+      f3: "Accounts, groups and settings sync across devices. Sign in on a new device to restore — no re-logging into every agent.",
       f4t: "Login Keepalive",
-      f4: "Background probes refresh login sessions and warn you before they expire, so agent accounts do not silently sign out right when you need them.",
+      f4: "Background probes refresh sessions and warn before expiry — no surprise sign-outs.",
       f5t: "Android + Windows + Mac",
-      f5: "Native clients for phone and computer, synced under one account. A foreground keepalive service on mobile keeps sessions alive even with the screen off.",
+      f5: "Native phone & computer clients under one account; mobile foreground keepalive, even screen-off.",
       f6t: "Backup & Snapshots",
-      f6: "Back up your workspace, snapshot it, and restore it across devices. Switch phones or reinstall and get everything back in one tap.",
+      f6: "Back up, snapshot and restore your workspace across devices in one tap.",
       priceTitle: "Free Open-Source Software, Paid Service",
-      priceSub: "The software itself is free and open source, with ongoing updates and improvements. The ¥{price} / {years}-year fee is not for the software — it pays for our self-built account & data management service: servers, storage, cloud sync and day-to-day operations. Try it free first, pay only if you love it.",
+      priceSub: "The software is free and open source. ¥{price} / {years} years pays for the account & data management service (servers, storage, cloud sync). Try free first.",
       priceTag: '{trial}-day free trial on sign-up',
       once: "/ {years}-year service", originalPriceLabel: 'Regular ¥<span class="js-original-price">{originalPrice}</span>',
-      priceSub2: "<strong>{years}-year service special, including account management, cloud sync, server storage and data-security management.</strong> Software downloads and updates are free. Renew at expiry; your account and synced data are kept.",
-      li1: "Free open-source software: account isolation, group collaboration, login keepalive, ongoing updates",
-      li1b: "Service fee covers: account management, cross-device cloud sync, server storage & operations",
+      priceSub2: "<strong>Includes account management, cloud sync, server storage and data-security management.</strong> Renew at expiry; your data is kept.",
+      li1: "Account isolation, group collaboration, login keepalive",
+      li1b: "End-to-end encrypted sync — server stores ciphertext only",
       li2: "Unlimited devices — install on every phone and computer you own",
-      li3: '{trial}-day free trial when you sign up. Try the service before deciding to activate it',
-      li4: "Pay or renew after trial/service expiry to restore access; your data and settings are kept",
+      li3: '{trial}-day free trial when you sign up',
+      li4: "Renew at expiry to restore access; data and settings kept",
       payLabel: "Accepted Payment Methods",
       trialCta: 'Free {trial}-day trial',
-      startTitle: "How to Sign In, in 2 Steps",
-      startSub: "Download the client and register to start your trial — the server address is already filled in.",
+      startTitle: "Get Started in 2 Steps",
+      startSub: "Download the client and register to start your trial.",
       s1t: "Download the Client", s1: "Get the latest client for Android, Windows or Mac.",
       s2t: "Register and Start Your Trial",
-      s2: 'Open the client and register — the server address is already filled in, nothing to enter. Registration uses an email verification code; or sign in with GitHub, Google or Microsoft, no code needed. After signing in, set your end-to-end encryption passphrase to enable sync. Your {trial}-day free trial starts automatically — add your first agent and start collaborating.',
+      s2i1: "Open the client and register — server address pre-filled",
+      s2i2: "Email verification code, or sign in with GitHub / Google / Microsoft",
+      s2i3: 'Set your end-to-end encryption passphrase to enable sync — {trial}-day free trial included',
       s2b: 'Happy with the trial? Start the <span class="js-years">{years}</span>-year service in the client for the special price of ¥<span class="js-price">{price}</span> (regular ¥<span class="js-original-price">{originalPrice}</span>).',
       faqTitle: "Frequently Asked Questions",
       q1: "What happens when my free trial ends?",
@@ -824,7 +996,7 @@
       footerContact: "Contact us via the Support chat in the footer or in-app feedback; for payment issues you can also reach us through your original payment channel with your account and order details.",
       copyright: "© 2026 OPCGROW",
       privacyPolicy: "Privacy Policy", userTerms: "Terms of Service", supportChat: "Support",
-      compliance1: "This software is a secondary development based on the open-source project Multi-Agent Account Manager, licensed under the Apache License 2.0 — with sincere thanks to the original author. The software itself is free and open source with ongoing updates; what we charge for is our self-built account & data management service (servers, storage, sync and operations), not the software. This version adds a self-hosted sync service, account system, more agent platform integrations and login keepalive, with brand and interface adjustments.",
+      compliance1: "Based on the open-source Multi-Agent Account Manager (Apache License 2.0) — thanks to the original author. This version adds self-hosted sync, an account system, more agent integrations and login keepalive.",
       compliance2: "All agent platform names and icons appearing on this page and in the software are trademarks of their respective owners. This software has no partnership or authorization relationship with those platforms; names are used for entry identification only.",
       payNone: "Payment methods are not available yet — please check back later",
       payNames: { "微信支付": "WeChat Pay", "支付宝": "Alipay", "数字人民币": "e-CNY", "USDT": "USDT" }
@@ -901,6 +1073,8 @@
       parts.push(t("dlMeta"));
       meta.textContent = parts.join(" · ");
     }
+    var fv = document.getElementById("footer-version");
+    if (fv) fv.textContent = payState.latestVersion ? "· " + t("dlVersion").split("{version}").join(payState.latestVersion) : "";
     var box = document.getElementById("dl-changelog");
     if (box) {
       var text = userFacingChangelog(payState.changelog);
@@ -1001,7 +1175,8 @@
       if (icon) {
         span.className = "pay-badge";
         var img = document.createElement("img");
-        img.src = icon;
+        img.src = icon.replace(/\.png$/, ".webp");
+        img.onerror = function () { img.onerror = null; img.src = icon; };
         var displayName = (t("payNames") || {})[label] || label;
         img.alt = displayName;
         img.title = displayName;
@@ -1087,6 +1262,113 @@
     revealEls.forEach(function (el) { io.observe(el); });
   } else {
     revealEls.forEach(function (el) { el.classList.add("in"); });
+  }
+
+  /* ---------- 平台识别：首屏只亮一个主下载按钮 ---------- */
+  var ua = navigator.userAgent || "";
+  var platform = /Android/i.test(ua) ? "android"
+    : /Macintosh|Mac OS X/i.test(ua) ? "macos"
+    : /Windows/i.test(ua) ? "windows" : "windows";
+  document.body.classList.add("js-platform");
+  document.querySelectorAll(".js-download").forEach(function (el) {
+    if (el.closest(".sticky-cta")) {
+      el.setAttribute("data-platform", platform);
+      el.setAttribute("data-label-key",
+        platform === "android" ? "downloadAndroid" : platform === "macos" ? "downloadMacos" : "downloadWindows");
+    }
+    if (el.getAttribute("data-platform") === platform) el.classList.add("is-primary");
+  });
+  renderDownload();
+
+  /* ---------- 移动端汉堡菜单 ---------- */
+  var burger = document.getElementById("nav-burger");
+  var navLinks = document.getElementById("nav-links");
+  if (burger && navLinks) {
+    burger.addEventListener("click", function () {
+      var open = navLinks.classList.toggle("open");
+      burger.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    navLinks.querySelectorAll("a").forEach(function (a) {
+      a.addEventListener("click", function () {
+        navLinks.classList.remove("open");
+        burger.setAttribute("aria-expanded", "false");
+      });
+    });
+  }
+
+  /* ---------- 移动端吸底下载条 ---------- */
+  var sticky = document.getElementById("sticky-cta");
+  if (sticky) {
+    var onScroll = function () {
+      sticky.classList.toggle("show", window.scrollY > 560);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
+  }
+
+  var reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  /* ---------- FAQ 展开动画 ---------- */
+  if (!reducedMotion) {
+    document.querySelectorAll(".faq details").forEach(function (d) {
+      var summary = d.querySelector("summary");
+      var answer = d.querySelector(".answer");
+      if (!summary || !answer) return;
+      summary.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        if (d.open) {
+          var h = answer.scrollHeight;
+          answer.style.height = h + "px";
+          requestAnimationFrame(function () {
+            answer.style.transition = "height .32s cubic-bezier(.16,1,.3,1),opacity .25s";
+            answer.style.height = "0px"; answer.style.opacity = "0";
+          });
+          setTimeout(function () {
+            d.open = false;
+            answer.style.height = ""; answer.style.opacity = ""; answer.style.transition = "";
+          }, 330);
+        } else {
+          d.open = true;
+          var h2 = answer.scrollHeight;
+          answer.style.height = "0px"; answer.style.opacity = "0";
+          requestAnimationFrame(function () {
+            answer.style.transition = "height .36s cubic-bezier(.16,1,.3,1),opacity .3s";
+            answer.style.height = h2 + "px"; answer.style.opacity = "1";
+          });
+          setTimeout(function () {
+            answer.style.height = ""; answer.style.opacity = ""; answer.style.transition = "";
+          }, 380);
+        }
+      });
+    });
+  }
+
+  /* ---------- 数字 count-up ---------- */
+  function countUp(el, target) {
+    if (reducedMotion || !target) { el.textContent = String(target); return; }
+    var start = null, dur = 900;
+    function step(ts) {
+      if (!start) start = ts;
+      var p = Math.min(1, (ts - start) / dur);
+      var eased = 1 - Math.pow(1 - p, 3);
+      el.textContent = String(Math.round(target * eased));
+      if (p < 1) requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+  }
+  if ("IntersectionObserver" in window) {
+    var cio = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        cio.unobserve(entry.target);
+        var el = entry.target;
+        var target = parseFloat(el.getAttribute("data-count") || el.textContent) || 0;
+        countUp(el, target);
+      });
+    }, { threshold: 0.4 });
+    document.querySelectorAll(".count").forEach(function (el) { cio.observe(el); });
+    var priceNum = document.querySelector(".price .num");
+    if (priceNum) cio.observe(priceNum);
   }
 })();
 </script>
