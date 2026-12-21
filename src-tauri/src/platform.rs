@@ -2914,6 +2914,78 @@ fn resolve_header_base_domain(default_host: &str, allowed_hosts: &[String]) -> S
     .unwrap_or(default_clean)
 }
 
+
+/// Flatten the JSON shapes cookie tools actually export into a list of
+/// cookie objects: a bare array (Cookie-Editor / EditThisCookie), an
+/// object wrapping a `cookies` array, a domain-keyed map of arrays,
+/// a name->value map, or a name->{value,...} map.
+fn collect_json_cookie_items(val: &serde_json::Value) -> Vec<serde_json::Value> {
+  fn looks_like_cookie(v: &serde_json::Value) -> bool {
+    v.as_object().is_some_and(|o| {
+      (o.contains_key("name") || o.contains_key("key"))
+        && (o.contains_key("value") || o.contains_key("val"))
+    })
+  }
+  let mut out = Vec::new();
+  match val {
+    serde_json::Value::Array(list) => {
+      for item in list {
+        if looks_like_cookie(item) {
+          out.push(item.clone());
+        } else {
+          out.extend(collect_json_cookie_items(item));
+        }
+      }
+    }
+    serde_json::Value::Object(map) => {
+      if looks_like_cookie(val) {
+        out.push(val.clone());
+        return out;
+      }
+      if let Some(list) = map.get("cookies").and_then(|v| v.as_array()) {
+        for item in list {
+          out.extend(collect_json_cookie_items(item));
+        }
+        if !out.is_empty() {
+          return out;
+        }
+      }
+      for (key, item) in map {
+        match item {
+          serde_json::Value::Array(_) => {
+            // Domain-keyed export: {".google.com": [ {...}, ... ]}
+            for sub in collect_json_cookie_items(item) {
+              let mut sub = sub;
+              if let Some(obj) = sub.as_object_mut() {
+                obj
+                  .entry("domain".to_string())
+                  .or_insert_with(|| serde_json::Value::String(key.clone()));
+              }
+              out.push(sub);
+            }
+          }
+          serde_json::Value::Object(_) if looks_like_cookie(item) => {
+            let mut item = item.clone();
+            if let Some(obj) = item.as_object_mut() {
+              obj
+                .entry("name".to_string())
+                .or_insert_with(|| serde_json::Value::String(key.clone()));
+            }
+            out.push(item);
+          }
+          serde_json::Value::String(s) if !s.trim().is_empty() => {
+            // Name -> value map: {"__Secure-1PSID": "...", ...}
+            out.push(serde_json::json!({ "name": key, "value": s }));
+          }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
 fn parse_imported_cookies_inner(
   raw: &str,
   default_host: &str,
@@ -2921,10 +2993,20 @@ fn parse_imported_cookies_inner(
   allow_any_host: bool,
   now_secs: i64,
 ) -> Result<Vec<ImportedCookieSpec>, String> {
-  let trimmed = raw.trim();
+  // Tolerate a BOM and markdown code fences around pasted JSON.
+  let mut trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
+  if let Some(rest) = trimmed.strip_prefix("```") {
+    let rest = rest.trim_start();
+    let rest = rest
+      .strip_prefix("json")
+      .map(|r| r.trim_start())
+      .unwrap_or(rest);
+    trimmed = rest.strip_suffix("```").map(|r| r.trim()).unwrap_or(rest);
+  }
   if trimmed.is_empty() {
     return Err("请先粘贴要导入的 Cookie 内容".to_string());
   }
+  let mut json_empty_reason: Option<String> = None;
 
   let mut out = Vec::new();
   let mut seen = std::collections::HashMap::new();
@@ -2932,32 +3014,39 @@ fn parse_imported_cookies_inner(
 
   if trimmed.starts_with('[') || trimmed.starts_with('{') {
     let val: serde_json::Value = serde_json::from_str(trimmed)
-      .map_err(|_| "JSON 格式 Cookie 无法解析，请检查是否复制完整".to_string())?;
-    let single_slice;
-    let arr: &[serde_json::Value] = if let Some(list) = val.as_array() {
-      list.as_slice()
-    } else if let Some(list) = val.get("cookies").and_then(|v| v.as_array()) {
-      list.as_slice()
-    } else if val.is_object() && val.get("name").is_some() && val.get("value").is_some() {
-      single_slice = [val.clone()];
-      &single_slice
-    } else {
-      return Err("JSON Cookie 必须是数组或包含 cookies 数组的对象".to_string());
-    };
-    for item in arr {
+      .map_err(|_| "JSON 格式 Cookie 无法解析，请检查是否复制完整（需整段粘贴，不要截断）".to_string())?;
+    let items = collect_json_cookie_items(&val);
+    if items.is_empty() {
+      return Err(
+        "未在 JSON 中找到 Cookie 条目：请用 Cookie Editor 在目标站点页面导出 JSON 后整段粘贴"
+          .to_string(),
+      );
+    }
+    let mut seen_domains: Vec<String> = Vec::new();
+    for item in &items {
       let Some(obj) = item.as_object() else {
         continue;
       };
-      let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
+      let Some(name) = obj
+        .get("name")
+        .or_else(|| obj.get("key"))
+        .and_then(|v| v.as_str())
+      else {
         continue;
       };
-      let Some(value) = obj.get("value").and_then(json_cookie_value_to_string) else {
+      let Some(value) = obj
+        .get("value")
+        .or_else(|| obj.get("val"))
+        .and_then(json_cookie_value_to_string)
+      else {
         continue;
       };
       let exp_val = obj
         .get("expirationDate")
         .or_else(|| obj.get("expires"))
-        .or_else(|| obj.get("expiry"));
+        .or_else(|| obj.get("expiry"))
+        .or_else(|| obj.get("expire"))
+        .or_else(|| obj.get("expiration"));
       let max_age_secs = if let Some(exp_secs) = exp_val
         .and_then(parse_cookie_expiry_secs)
         .filter(|expiry| *expiry > 0)
@@ -2969,7 +3058,16 @@ fn parse_imported_cookies_inner(
       } else {
         None
       };
-      let domain = obj.get("domain").and_then(|v| v.as_str());
+      let domain = obj
+        .get("domain")
+        .or_else(|| obj.get("host"))
+        .and_then(|v| v.as_str());
+      if let Some(d) = domain {
+        let d = d.trim().to_ascii_lowercase();
+        if !d.is_empty() && !seen_domains.contains(&d) {
+          seen_domains.push(d);
+        }
+      }
       let domain_cookie = obj
         .get("hostOnly")
         .or_else(|| obj.get("host_only"))
@@ -3004,6 +3102,17 @@ fn parse_imported_cookies_inner(
         same_site,
         max_age_secs,
       );
+    }
+    if out.is_empty() {
+      json_empty_reason = Some(format!(
+        "JSON 中有 {} 条 Cookie，但没有适用于当前服务的（域名 {} 均不匹配或已过期），请在目标站点页面重新导出",
+        items.len(),
+        if seen_domains.is_empty() {
+          "未知".to_string()
+        } else {
+          seen_domains.join(", ")
+        }
+      ));
     }
   } else {
     let has_netscape_tabs = raw.lines().any(|line| {
@@ -3245,7 +3354,9 @@ fn parse_imported_cookies_inner(
   }
 
   if out.is_empty() {
-    return Err("未解析到适用于当前服务的有效 Cookie，请检查粘贴格式或域名".to_string());
+    return Err(json_empty_reason.unwrap_or_else(|| {
+      "未解析到适用于当前服务的有效 Cookie，请检查粘贴格式或域名".to_string()
+    }));
   }
   Ok(out)
 }
@@ -5648,6 +5759,87 @@ mod tests {
       assert_eq!(tauri_ck.name(), "__Host-sess");
       assert_eq!(tauri_ck.value(), "tok1");
     }
+  }
+
+
+  #[test]
+  fn parse_imported_cookies_accepts_cookie_editor_and_map_shapes() {
+    let allowed = vec![
+      "gemini.google.com".to_string(),
+      "google.com".to_string(),
+      "accounts.google.com".to_string(),
+    ];
+    let now = 1_700_000_000i64;
+    let exp = now + 86_400;
+
+    // Cookie-Editor export: bare JSON array, .google.com domain cookies.
+    let cookie_editor = format!(
+      r#"[{{"domain":".google.com","expirationDate":{exp}.5,"hostOnly":false,"httpOnly":true,"name":"__Secure-1PSID","path":"/","sameSite":"no_restriction","secure":true,"session":false,"storeId":"0","value":"fake-psid"}},{{"domain":".google.com","expirationDate":{exp},"hostOnly":false,"httpOnly":true,"name":"__Secure-1PSIDTS","path":"/","sameSite":"no_restriction","secure":true,"session":false,"storeId":"0","value":"fake-ts"}},{{"domain":"gemini.google.com","hostOnly":true,"httpOnly":false,"name":"SID","path":"/","secure":true,"session":true,"storeId":"0","value":"fake-sid"}}]"#
+    );
+    let parsed =
+      parse_imported_cookies(&cookie_editor, "gemini.google.com", &allowed, now).unwrap();
+    assert_eq!(parsed.len(), 3);
+    assert!(parsed.iter().any(|c| c.name == "__Secure-1PSID" && c.domain == ".google.com"));
+    assert!(parsed.iter().any(|c| c.name == "__Secure-1PSIDTS"));
+
+    // Wrapped in a markdown code fence.
+    let fenced = format!("```json\n{cookie_editor}\n```");
+    assert_eq!(
+      parse_imported_cookies(&fenced, "gemini.google.com", &allowed, now)
+        .unwrap()
+        .len(),
+      3
+    );
+
+    // {cookies: [...]} wrapper.
+    let wrapped = format!(r#"{{"cookies":{cookie_editor}}}"#);
+    assert_eq!(
+      parse_imported_cookies(&wrapped, "gemini.google.com", &allowed, now)
+        .unwrap()
+        .len(),
+      3
+    );
+
+    // Domain-keyed map of arrays.
+    let domain_map = format!(
+      r#"{{".google.com":[{{"name":"__Secure-1PSID","value":"fake-psid","expirationDate":{exp}}}]}}"#
+    );
+    let parsed_map =
+      parse_imported_cookies(&domain_map, "gemini.google.com", &allowed, now).unwrap();
+    assert_eq!(parsed_map.len(), 1);
+    assert_eq!(parsed_map[0].domain, ".google.com");
+
+    // Name -> value map.
+    let name_map = r#"{"__Secure-1PSID":"fake-psid","__Secure-1PSIDTS":"fake-ts"}"#;
+    let parsed_name_map =
+      parse_imported_cookies(name_map, "gemini.google.com", &allowed, now).unwrap();
+    assert_eq!(parsed_name_map.len(), 2);
+
+    // Header string and Netscape still work for Gemini hosts.
+    let hdr = "__Secure-1PSID=fake-psid; __Secure-1PSIDTS=fake-ts";
+    assert_eq!(
+      parse_imported_cookies(hdr, "gemini.google.com", &allowed, now)
+        .unwrap()
+        .len(),
+      2
+    );
+    let netscape = format!(
+      "#HttpOnly_.google.com\tTRUE\t/\tTRUE\t{exp}\t__Secure-1PSID\tfake-psid\n"
+    );
+    assert_eq!(
+      parse_imported_cookies(&netscape, "gemini.google.com", &allowed, now)
+        .unwrap()
+        .len(),
+      1
+    );
+
+    // JSON with only foreign domains: explicit, actionable error.
+    let foreign = r#"[{"name":"SID","value":"x","domain":".example.com"}]"#;
+    let err = parse_imported_cookies(foreign, "gemini.google.com", &allowed, now).unwrap_err();
+    assert!(err.contains("example.com"), "{err}");
+
+    // JSON without any cookie entries.
+    assert!(parse_imported_cookies(r#"{"foo":1}"#, "gemini.google.com", &allowed, now).is_err());
   }
 
   #[test]

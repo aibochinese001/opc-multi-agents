@@ -1270,7 +1270,9 @@ impl BrowserBridgeRuntime {
     };
     let connected_clients = self.active_sessions.lock().map(|s| s.len()).unwrap_or(0);
     BrowserBridgeStatus {
-      supported: true,
+      // Slim build: sync_with_config hard-disables the bridge, so report
+      // unsupported instead of implying the companion extension can work.
+      supported: false,
       enabled: cfg.enabled,
       running: self.running.load(Ordering::SeqCst),
       port: if cfg.port >= 1024 { cfg.port } else { DEFAULT_BROWSER_BRIDGE_PORT },

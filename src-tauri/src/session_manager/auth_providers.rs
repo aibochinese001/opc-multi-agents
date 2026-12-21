@@ -3162,6 +3162,13 @@ impl SessionManager {
       let can_auto_monitor = bridge_tab_id.is_some()
         || self.browser_bridge.has_connected_client()
         || monitor.has_monitorable_browsers();
+      let auto_capture_blocker = if bridge_tab_id.is_none()
+        && !self.browser_bridge.has_connected_client()
+      {
+        monitor.auto_capture_blocker()
+      } else {
+        None
+      };
 
       let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
       {
@@ -3180,10 +3187,12 @@ impl SessionManager {
         locked.gemini_browser_waiting_uuid = Some(uuid.clone());
         locked.notice = if let Some(msg) = bridge_open_notice {
           Some(msg)
+        } else if let Some(msg) = auto_capture_blocker {
+          Some(msg)
         } else if can_auto_monitor {
           None
         } else {
-          Some("已在系统默认浏览器打开 Google 账号选择页；macOS 限制第三方应用直接读取 Chrome 目录，请启用「智能组织引擎浏览器伴侣」扩展以自动回填 Cookie，或登录后点击下方「手动粘贴 Cookie」".to_string())
+          Some("已在系统默认浏览器打开 Google 账号选择页；当前环境无法自动回填 Cookie，请登录后点击下方「手动粘贴 Cookie」导入".to_string())
         };
         Self::snapshot_from_locked(&locked)
       };
@@ -3197,6 +3206,7 @@ impl SessionManager {
         let mut import_failures: u8 = 0;
         let mut wait_psidts_rounds: u8 = 0;
         let mut bridge_poll_err_notified = false;
+        let mut monitor_err_notified = false;
         loop {
           tokio::select! {
             _ = &mut cancel_rx => {
@@ -3253,23 +3263,18 @@ impl SessionManager {
                   }
                   Ok(None) => {}
                   Err(err) => {
-                    if !mgr_task.browser_bridge.has_connected_client() {
-                      {
-                        let mut guard = mgr_task.gemini_browser_pending.lock().unwrap_or_else(|e| e.into_inner());
-                        if guard.as_ref().is_some_and(|p| p.uuid == uuid_task) {
-                          *guard = None;
-                        }
-                      }
+                    // Transient read failures (locked DB, v20 profile that
+                    // is not the one being used, ...) must not kill the
+                    // whole login wait: notify once and keep polling
+                    // until the deadline or a capture succeeds.
+                    if !monitor_err_notified && !mgr_task.browser_bridge.has_connected_client() {
+                      monitor_err_notified = true;
                       let snap_err = {
                         let mut locked = mgr_task.inner.lock().await;
-                        if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid_task.as_str()) {
-                          locked.gemini_browser_waiting_uuid = None;
-                        }
                         locked.notice = Some(err);
                         Self::snapshot_from_locked(&locked)
                       };
                       mgr_task.emit_snapshot(&app_task, &snap_err);
-                      break;
                     }
                   }
                 }

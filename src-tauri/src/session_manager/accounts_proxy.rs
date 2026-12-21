@@ -2169,6 +2169,9 @@ impl SessionManager {
       &cookie_hosts,
       (now_ms() / 1000) as i64,
     )?;
+    if provider_id.is_gemini() {
+      crate::protocol_gemini::validate_gemini_cookie_specs(&specs)?;
+    }
     let cookie_hint = platform::extract_identity_hint_from_cookies(&specs);
 
     let win_cold_summary = self
@@ -2288,7 +2291,10 @@ impl SessionManager {
         self.schedule_auth_cloud_push(app);
         return Ok(snap);
       }
-      if provider_id.is_xiaodou() || provider_id.is_dot() {
+      if provider_id.is_xiaodou() || provider_id.is_dot() || provider_id.is_gemini() {
+        // Gemini is protocol-only like Dot: import must verify the login
+        // state right away, otherwise the account stays Unknown and the
+        // binding looks like it never took effect.
         let snap = self.refresh_lightweight_account_status(app, key, true).await?;
         self.schedule_auth_cloud_push(app);
         return Ok(snap);
