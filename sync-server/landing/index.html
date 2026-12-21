@@ -825,8 +825,8 @@
       <a href="#pricing" data-i18n="navPricing">价格</a>
       <a href="#start" data-i18n="navStart">开始使用</a>
       <a href="#download" data-i18n="downloadClient">下载客户端</a>
-      <a href="/privacy" data-i18n="privacyPolicy">隐私政策</a>
-      <a href="/terms" data-i18n="userTerms">用户协议</a>
+      <a href="/privacy" id="footer-privacy" data-i18n="privacyPolicy">隐私政策</a>
+      <a href="/terms" id="footer-terms" data-i18n="userTerms">用户协议</a>
       <a href="https://github.com/aibochinese001/opc-multi-agents" target="_blank" rel="noopener">GitHub</a>
       <a href="https://chat.opcgrow.org/?from=https%3A%2F%2Fai.opcgrow.org%2F&amp;title=%E6%99%BA%E8%83%BD%E7%BB%84%E7%BB%87%E5%BC%95%E6%93%8E" target="_blank" rel="noopener" data-i18n="supportChat">客服支持</a>
     </nav>
@@ -1031,6 +1031,10 @@
     });
     var toggle = document.getElementById("lang-toggle");
     if (toggle) toggle.textContent = lang === "en" ? "中文" : "EN";
+    var footerPrivacy = document.getElementById("footer-privacy");
+    if (footerPrivacy) footerPrivacy.href = lang === "en" ? "/privacy-en" : "/privacy";
+    var footerTerms = document.getElementById("footer-terms");
+    if (footerTerms) footerTerms.href = lang === "en" ? "/terms-en" : "/terms";
     renderDownload();
     renderDlMeta();
     if (payState.labels) renderPayMethods(payState.labels);
