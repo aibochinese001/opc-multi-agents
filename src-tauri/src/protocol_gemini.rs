@@ -1437,7 +1437,7 @@ mod tests {
     let clean = sanitize_gemini_cookie_header(raw);
     assert_eq!(
       clean,
-      "__Secure-1PSID=fake1; __Secure-1PSIDTS=fake2; SID=fake3"
+      "__Secure-1PSID=fake1; __Secure-1PSIDTS=fake2; CONSENT=YES+1; SID=fake3"
     );
     assert_eq!(sanitize_gemini_cookie_header("FOO=bar"), "FOO=bar");
   }
