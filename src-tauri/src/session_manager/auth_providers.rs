@@ -2526,12 +2526,20 @@ impl SessionManager {
         if remote_hosts.is_empty() {
           None
         } else {
-          Some(crate::desktop_tools::build_mobile_webview_desktop_bridge_js(&remote_hosts))
+          Some({
+          let __bridge = crate::desktop_tools::build_mobile_webview_desktop_bridge_js(&remote_hosts);
+          if account.provider_id.is_gemini() {
+            format!("(() => {{ const __maamHost = (location.hostname || '').toLowerCase(); if (__maamHost === 'accounts.google.com' || __maamHost.endsWith('.accounts.google.com') || __maamHost === 'consent.google.com' || __maamHost.endsWith('.consent.google.com')) return;\n{__bridge}\n}})();")
+          } else {
+            __bridge
+          }
+        })
         }
       };
       let timezone_init_script = Self::build_mobile_session_init_script(
         timezone.as_deref(),
         self.auto_approve.load(Ordering::SeqCst),
+        account.provider_id.is_gemini(),
       );
       let payload = crate::platform::mobile::OpenMobileAccountPayload {
         provider_id: account.provider_id.as_str().to_string(),

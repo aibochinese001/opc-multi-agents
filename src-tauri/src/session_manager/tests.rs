@@ -131,6 +131,33 @@
     );
   }
 
+  #[test]
+  fn gemini_web_mode_uses_webview_stage() {
+    // Regression: backend must agree with the frontend stage routing.
+    // Web mode (lightweight off, the new-account default) needs a real
+    // WebView; protocol mode (lightweight on) uses the native stage.
+    let mut acc = make_test_account(
+      ProviderId::gemini(),
+      "00000000-0000-4000-8000-0000000000aa",
+      "gemini",
+    );
+    assert!(!SessionManager::uses_native_direct_stage(&acc));
+    acc.lightweight_chat = true;
+    assert!(SessionManager::uses_native_direct_stage(&acc));
+    // Gemini sign-in stays inside the WebView.
+    let gemini = resolve_provider(&ProviderId::gemini()).unwrap();
+    for url in [
+      "https://gemini.google.com/app",
+      "https://accounts.google.com/v3/signin/identifier",
+    ] {
+      assert_eq!(
+        classify_top_level_url(&gemini, &Url::parse(url).unwrap(), false),
+        NavigationDecision::AllowHttps,
+        "{url}"
+      );
+    }
+  }
+
   #[tokio::test]
   async fn group_chat_eligibility_and_member_validation() {
     let temp_dir = std::env::temp_dir().join(format!("maam-group-test-{}", Uuid::new_v4()));

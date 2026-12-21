@@ -1633,6 +1633,8 @@ impl SessionManager {
     let pending_for_popup_dl = Arc::clone(&pending_downloads);
 
     let proto_capture_active = self.protocol_capture.load(Ordering::SeqCst);
+    let is_gemini_webview = key_for_load.provider_id.is_gemini();
+    let guard = |script: &str| guard_gemini_login_injection(script, is_gemini_webview);
     #[allow(unused_mut)]
     let mut builder = tauri::webview::WebviewBuilder::new(
       webview_label,
@@ -1642,7 +1644,7 @@ impl SessionManager {
     .zoom_hotkeys_enabled(true)
     .focused(false)
     .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
-    .initialization_script(&format!(
+    .initialization_script(guard(&format!(
       "window.__maamAutoApprove = {}; window.__maamProtoCapture = {};",
       if self.auto_approve.load(Ordering::SeqCst) {
         "true"
@@ -1654,16 +1656,16 @@ impl SessionManager {
       } else {
         "false"
       }
-    ))
-    .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(
+    )))
+    .initialization_script(guard(&LOGIN_CAPTURE_INIT_JS.replace(
       "__MAAM_AUTO_APPROVE_WATCHER__",
       WEBVIEW_AUTO_APPROVE_WATCHER_JS,
-    ))
-    .initialization_script(BACKGROUND_RAF_INIT_JS)
-    .initialization_script(crate::site_adapters::NET_HOOK_INIT_JS)
-    .initialization_script(PROTOCOL_CAPTURE_INIT_JS)
-    .initialization_script(desktop_bridge_js.to_string())
-    .initialization_script(external_links_script);
+    )))
+    .initialization_script(guard(BACKGROUND_RAF_INIT_JS))
+    .initialization_script(guard(crate::site_adapters::NET_HOOK_INIT_JS))
+    .initialization_script(guard(PROTOCOL_CAPTURE_INIT_JS))
+    .initialization_script(guard(desktop_bridge_js))
+    .initialization_script(guard(&external_links_script));
 
     if key_for_load.provider_id.is_hark() {
       builder = builder
@@ -1695,7 +1697,7 @@ impl SessionManager {
     let timezone_js = timezone.map(platform::build_timezone_override_init_js);
     #[cfg(not(windows))]
     if let Some(ref tz_script) = timezone_js {
-      builder = builder.initialization_script(tz_script);
+      builder = builder.initialization_script(guard(tz_script));
     }
     let popup_timezone_js = timezone_js;
 
@@ -1872,13 +1874,22 @@ impl SessionManager {
       )
       .disable_drag_drop_handler()
       .window_features(features)
-      .initialization_script(&popup_auto_approve_js)
-      .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(
-        "__MAAM_AUTO_APPROVE_WATCHER__",
-        WEBVIEW_AUTO_APPROVE_WATCHER_JS,
+      .initialization_script(guard_gemini_login_injection(
+        &popup_auto_approve_js,
+        key_for_popup.provider_id.is_gemini(),
+      ))
+      .initialization_script(guard_gemini_login_injection(
+        &LOGIN_CAPTURE_INIT_JS.replace(
+          "__MAAM_AUTO_APPROVE_WATCHER__",
+          WEBVIEW_AUTO_APPROVE_WATCHER_JS,
+        ),
+        key_for_popup.provider_id.is_gemini(),
       ));
       let popup_builder = if let Some(ref tz_script) = popup_tz_js {
-        popup_builder.initialization_script(tz_script)
+        popup_builder.initialization_script(guard_gemini_login_injection(
+          tz_script,
+          key_for_popup.provider_id.is_gemini(),
+        ))
       } else {
         popup_builder
       };
@@ -1906,6 +1917,13 @@ impl SessionManager {
       })
       .on_page_load(move |_pw, payload| {
         if let tauri::webview::PageLoadEvent::Finished = payload.event() {
+          if payload
+            .url()
+            .host_str()
+            .is_some_and(is_google_login_host)
+          {
+            return;
+          }
           if let Some(win) = app_popup_load.get_webview_window(&popup_label_for_load) {
             let sync_js = format!(
               "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
@@ -2020,6 +2038,31 @@ impl SessionManager {
           load_gen_for_load.fetch_add(1, Ordering::SeqCst);
         }
         tauri::webview::PageLoadEvent::Finished => {
+          if payload.url().host_str().is_some_and(is_google_login_host) {
+            // Zero injection on Google sign-in pages; paint/finalize
+            // still runs below so the login page itself renders.
+            if !handle_page_load {
+              return;
+            }
+            let expected_gen = load_gen_for_load.fetch_add(1, Ordering::SeqCst) + 1;
+            let loaded_url = payload.url().clone();
+            let mgr_commit = Arc::clone(&mgr_for_load);
+            let app_commit = app_for_load.clone();
+            let key_commit = key_for_load.clone();
+            tauri::async_runtime::spawn(async move {
+              mgr_commit
+                .wait_paint_and_finalize_desktop(
+                  &app_commit,
+                  key_commit,
+                  view_instance_id,
+                  loaded_url,
+                  expected_gen,
+                  false,
+                )
+                .await;
+            });
+            return;
+          }
           let sync_auto_js = format!(
             "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
             if mgr_for_load.auto_approve.load(Ordering::SeqCst) {
@@ -3002,14 +3045,22 @@ impl SessionManager {
   }
 
   #[cfg(mobile)]
-  pub(super) fn build_mobile_session_init_script(timezone: Option<&str>, auto_approve: bool) -> Option<String> {
+  pub(super) fn build_mobile_session_init_script(timezone: Option<&str>, auto_approve: bool, is_gemini: bool) -> Option<String> {
     let flag = if auto_approve { "true" } else { "false" };
     let approve_js = format!(
       "(() => {{\n  if (window !== window.top) return;\n  window.__maamAutoApprove = {flag};\n{WEBVIEW_AUTO_APPROVE_WATCHER_JS}\n  if (window.__maamAutoApprove === true && typeof window.__maamScanAutoApprove === 'function') {{\n    window.__maamScanAutoApprove();\n  }}\n}})();"
     );
-    match timezone.map(platform::build_timezone_override_init_js) {
-      Some(tz_js) if !tz_js.trim().is_empty() => Some(format!("{tz_js}\n{approve_js}")),
-      _ => Some(approve_js),
+    let combined = match timezone.map(platform::build_timezone_override_init_js) {
+      Some(tz_js) if !tz_js.trim().is_empty() => format!("{tz_js}\n{approve_js}"),
+      _ => approve_js,
+    };
+    if is_gemini {
+      // Zero injection on Google sign-in hosts; resumes on Gemini host.
+      Some(format!(
+        "(() => {{ const __maamHost = (location.hostname || '').toLowerCase(); if (__maamHost === 'accounts.google.com' || __maamHost.endsWith('.accounts.google.com') || __maamHost === 'consent.google.com' || __maamHost.endsWith('.consent.google.com')) return;\n{combined}\n}})();"
+      ))
+    } else {
+      Some(combined)
     }
   }
 
@@ -3082,7 +3133,14 @@ impl SessionManager {
       let desktop_bridge_script = if remote_hosts.is_empty() {
         None
       } else {
-        Some(crate::desktop_tools::build_mobile_webview_desktop_bridge_js(&remote_hosts))
+        Some({
+          let __bridge = crate::desktop_tools::build_mobile_webview_desktop_bridge_js(&remote_hosts);
+          if account.provider_id.is_gemini() {
+            format!("(() => {{ const __maamHost = (location.hostname || '').toLowerCase(); if (__maamHost === 'accounts.google.com' || __maamHost.endsWith('.accounts.google.com') || __maamHost === 'consent.google.com' || __maamHost.endsWith('.consent.google.com')) return;\n{__bridge}\n}})();")
+          } else {
+            __bridge
+          }
+        })
       };
       (spec, target_entry_url, resolved_mobile_proxy, desktop_bridge_script)
     };
@@ -3090,6 +3148,7 @@ impl SessionManager {
     let timezone_init_script = Self::build_mobile_session_init_script(
       account.timezone.as_deref(),
       self.auto_approve.load(Ordering::SeqCst),
+      account.provider_id.is_gemini(),
     );
     let payload = crate::platform::mobile::OpenMobileAccountPayload {
       provider_id: account.provider_id.as_str().to_string(),
@@ -4367,6 +4426,14 @@ impl SessionManager {
 
   #[cfg(desktop)]
   pub(super) async fn eval_identity_probe(webview: &tauri::Webview) -> Option<DesktopProbeResult> {
+    if webview
+      .url()
+      .ok()
+      .and_then(|u| u.host_str().map(str::to_string))
+      .is_some_and(|h| is_google_login_host(&h))
+    {
+      return None;
+    }
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     let tx_cell = Arc::new(std::sync::Mutex::new(Some(tx)));
     let tx_inner = Arc::clone(&tx_cell);

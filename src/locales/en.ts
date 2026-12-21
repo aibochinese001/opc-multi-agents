@@ -1705,7 +1705,7 @@ export const english = {
   "在外部浏览器登录 Gemini": "Sign in to Gemini in Browser",
   "在应用内网页登录": "Sign in in app web page",
   "Gemini 支持应用内网页登录与原生协议两种模式，可在账号菜单切换。": "Gemini supports in-app web sign-in and native protocol modes; switch in the account menu.",
-  "推荐点击「在应用内网页登录」，在打开的 Gemini 页面手动输入账号登录即可，登录态会长期保持。也可以在浏览器登录后用 Cookie Editor 导出 JSON 粘贴导入。": "Use in-app web sign-in and log in manually on the Gemini page; the session persists. Or export JSON with Cookie Editor from your browser and paste it below.",
+  "推荐点击「在应用内网页登录」，在打开的 Gemini 页面手动输入账号登录即可，登录态会长期保持。注意：Google 可能拦截应用内登录，如遇「浏览器可能不安全」请改用外部浏览器登录后粘贴 Cookie，不要反复重试。": "Use in-app web sign-in and log in manually on the Gemini page; the session persists. Note: Google may block in-app sign-in; if you see \u201cthis browser may not be secure\u201d, sign in in an external browser and paste the cookie instead of retrying repeatedly.",
   "点击账号即可在应用内打开 Gemini 网页手动登录；也可以在系统浏览器登录后导入 Cookie。": "Tap the account to open Gemini in-app and sign in manually, or import cookies from your system browser.",
   "正在启动登录浏览器...": "Launching login browser...",
   "重新打开登录页": "Reopen Login Page",

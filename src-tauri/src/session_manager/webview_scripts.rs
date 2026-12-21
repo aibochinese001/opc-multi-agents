@@ -1,6 +1,29 @@
 #[cfg(desktop)]
 use super::*;
 
+/// Google sign-in hosts where Gemini web mode must stay zero-injection:
+/// no init scripts, auto-approve watcher or identity probe may execute
+/// there (risk-control surface). Injection resumes automatically once
+/// navigation returns to gemini.google.com.
+#[cfg(desktop)]
+pub(super) fn is_google_login_host(host: &str) -> bool {
+  let host = host.to_ascii_lowercase();
+  host == "accounts.google.com"
+    || host.ends_with(".accounts.google.com")
+    || host == "consent.google.com"
+    || host.ends_with(".consent.google.com")
+}
+
+#[cfg(desktop)]
+pub(super) fn guard_gemini_login_injection(script: &str, is_gemini: bool) -> String {
+  if !is_gemini {
+    return script.to_string();
+  }
+  format!(
+    "(() => {{ const __maamHost = (location.hostname || '').toLowerCase(); if (__maamHost === 'accounts.google.com' || __maamHost.endsWith('.accounts.google.com') || __maamHost === 'consent.google.com' || __maamHost.endsWith('.consent.google.com')) return;\n{script}\n}})();"
+  )
+}
+
 #[cfg(desktop)]
 pub(super) const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {
   try {
