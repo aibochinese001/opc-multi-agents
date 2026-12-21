@@ -356,32 +356,6 @@ async fn logout_dot_account(
 }
 
 #[tauri::command]
-async fn start_gemini_browser_login(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  uuid: String,
-) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅智能组织引擎主界面可以发起 Gemini 外部浏览器登录".to_string());
-  }
-  mgr.start_gemini_browser_login(&app, &uuid).await
-}
-
-#[tauri::command]
-async fn cancel_gemini_browser_login(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  uuid: String,
-) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅智能组织引擎主界面可以取消 Gemini 登录等待".to_string());
-  }
-  mgr.cancel_gemini_browser_login(&app, &uuid).await
-}
-
-#[tauri::command]
 async fn send_xiaodou_sms_code(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -3800,8 +3774,6 @@ pub fn run() {
       cancel_dot_browser_login,
       complete_dot_oauth_callback,
       logout_dot_account,
-      start_gemini_browser_login,
-      cancel_gemini_browser_login,
       send_xiaodou_sms_code,
       login_xiaodou_sms_code,
       open_xiaodou_sso_login,

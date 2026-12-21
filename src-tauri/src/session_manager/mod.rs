@@ -162,8 +162,6 @@ pub struct ManagerSnapshot {
   pub dot_browser_waiting_uuid: Option<String>,
   #[serde(default)]
   pub dot_oauth_authorize_url: Option<String>,
-  #[serde(default)]
-  pub gemini_browser_waiting_uuid: Option<String>,
   pub official_relay_url: Option<String>,
   pub official_server_url: Option<String>,
   #[serde(default)]
@@ -585,11 +583,13 @@ pub(crate) struct InnerState {
   keepalive_last_probe_ms: HashMap<AccountKey, u64>,
   cookie_identity_hints: HashMap<AccountKey, String>,
   recent_synced_cookie_keys: HashMap<AccountKey, u64>,
+  /// Consecutive conclusive logged-out verdicts for Gemini from
+  /// bypass paths (protocol/group/silent sync); two required.
+  gemini_logged_out_streak: HashMap<AccountKey, u8>,
   cue_browser_waiting_uuid: Option<String>,
   hark_browser_waiting_uuid: Option<String>,
   dot_browser_waiting_uuid: Option<String>,
   dot_oauth_authorize_url: Option<String>,
-  gemini_browser_waiting_uuid: Option<String>,
   xiaodou_pending_clear: HashSet<AccountKey>,
   xiaodou_sms_pre_cookies: HashMap<String, Vec<platform::ImportedCookieSpec>>,
   pub(crate) notice: Option<String>,
@@ -777,11 +777,6 @@ struct DotOAuthPending {
   redirect_uri: String,
   #[allow(dead_code)]
   auth_url: String,
-  cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-struct GeminiBrowserLoginPending {
-  uuid: String,
   cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -1250,7 +1245,6 @@ fn build_desktop_delta_payload(
   domain!("harkBrowserWaitingUuid", hark_browser_waiting_uuid);
   domain!("dotBrowserWaitingUuid", dot_browser_waiting_uuid);
   domain!("dotOauthAuthorizeUrl", dot_oauth_authorize_url);
-  domain!("geminiBrowserWaitingUuid", gemini_browser_waiting_uuid);
   domain!("officialRelayUrl", official_relay_url);
   domain!("officialServerUrl", official_server_url);
   domain!("protocolCaptureEnabled", protocol_capture_enabled);
@@ -1355,7 +1349,6 @@ pub struct SessionManager {
   cue_login_state: std::sync::Mutex<PendingCueLoginState>,
   hark_login_state: std::sync::Mutex<PendingHarkLoginState>,
   dot_oauth_pending: std::sync::Mutex<Option<DotOAuthPending>>,
-  gemini_browser_pending: std::sync::Mutex<Option<GeminiBrowserLoginPending>>,
   direct_inflight_cancels:
     std::sync::Mutex<HashMap<(ProviderId, String, String), tokio::sync::oneshot::Sender<()>>>,
   cue_listeners: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
@@ -1629,7 +1622,6 @@ impl SessionManager {
       cue_login_state: std::sync::Mutex::new(PendingCueLoginState::default()),
       hark_login_state: std::sync::Mutex::new(PendingHarkLoginState::default()),
       dot_oauth_pending: std::sync::Mutex::new(None),
-      gemini_browser_pending: std::sync::Mutex::new(None),
       direct_inflight_cancels: std::sync::Mutex::new(HashMap::new()),
       cue_listeners: std::sync::Mutex::new(HashMap::new()),
       cue_account_turn_locks: std::sync::Mutex::new(HashMap::new()),
@@ -1679,11 +1671,11 @@ impl SessionManager {
         keepalive_last_probe_ms: HashMap::new(),
         cookie_identity_hints: HashMap::new(),
         recent_synced_cookie_keys: HashMap::new(),
+        gemini_logged_out_streak: HashMap::new(),
         cue_browser_waiting_uuid: None,
         hark_browser_waiting_uuid: None,
         dot_browser_waiting_uuid: None,
         dot_oauth_authorize_url: None,
-        gemini_browser_waiting_uuid: None,
         xiaodou_pending_clear: HashSet::new(),
         xiaodou_sms_pre_cookies: HashMap::new(),
         notice: loaded.startup_notice.or(slim_proxy_notice),
@@ -2850,7 +2842,6 @@ impl SessionManager {
       hark_browser_waiting_uuid: locked.hark_browser_waiting_uuid.clone(),
       dot_browser_waiting_uuid: locked.dot_browser_waiting_uuid.clone(),
       dot_oauth_authorize_url: locked.dot_oauth_authorize_url.clone(),
-      gemini_browser_waiting_uuid: locked.gemini_browser_waiting_uuid.clone(),
       official_relay_url: crate::sync_bundle::official_relay_url(),
       official_server_url: crate::self_hosted_sync::official_server_url(),
       protocol_capture_enabled: locked.protocol_capture_enabled,
@@ -4722,4 +4713,5 @@ struct DesktopProbeResult {
   quota_pct: Option<u8>,
   quota_detail: Option<QuotaDetail>,
   pending_hotkey: Option<u8>,
+  auth_user: Option<u32>,
 }

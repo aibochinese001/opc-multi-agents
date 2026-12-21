@@ -18,6 +18,118 @@ impl SessionManager {
     *existing_auth != AuthState::Authenticated || incoming_ts > existing_ts
   }
 
+  /// Lightweight (protocol) mode merge. Gemini merges newer-wins by
+  /// auth timestamp in both directions, so switching back to web
+  /// mode (true -> false) propagates instead of sticking a receiving
+  /// device in protocol mode forever. Dot/Xiaodou keep their local
+  /// mode; other providers keep the sticky-true merge.
+  pub(super) fn merged_lightweight_chat(
+    provider_id: &ProviderId,
+    existing: bool,
+    incoming: bool,
+    existing_ts: u64,
+    incoming_ts: u64,
+  ) -> bool {
+    if provider_id.is_gemini() {
+      if incoming_ts > existing_ts {
+        incoming
+      } else {
+        existing
+      }
+    } else if provider_id.is_dot() || provider_id.is_xiaodou() {
+      existing
+    } else {
+      existing || incoming
+    }
+  }
+
+  pub(super) fn account_expects_synced_cookie(
+    auth_state: &AuthState,
+    auth_updated_at_ms: u64,
+  ) -> bool {
+    *auth_state != AuthState::LoggedOut
+      && (*auth_state == AuthState::Authenticated || auth_updated_at_ms > 0)
+  }
+
+  pub(super) fn sync_specs_have_key_cookie(
+    provider_id: &ProviderId,
+    specs: &[platform::ImportedCookieSpec],
+  ) -> bool {
+    if provider_id.is_gemini() {
+      specs
+        .iter()
+        .any(|c| c.name == "__Secure-1PSID" && !c.value.trim().is_empty())
+    } else {
+      specs.iter().any(|c| !c.name.trim().is_empty() && !c.value.trim().is_empty())
+    }
+  }
+
+  /// A snapshot is incomplete for an account that should have a
+  /// login cookie but whose profile read failed or lacks the key
+  /// cookie. Such a snapshot must never silently succeed.
+  pub(super) fn sync_cookie_snapshot_incomplete(
+    expects_cookie: bool,
+    read_failed: bool,
+    has_key_cookie: bool,
+  ) -> bool {
+    expects_cookie && (read_failed || !has_key_cookie)
+  }
+
+  /// Auto-push may upload the rest of the bundle when some cookie
+  /// reads fail, but it must not consume the dirty marker: the next
+  /// push retries the missing login state.
+  pub(super) fn sync_push_consumes_dirty(incomplete_count: usize) -> bool {
+    incomplete_count == 0
+  }
+
+  /// Notice after a synced Gemini cookie was verified on this
+  /// device. Fallback (Unknown) means verification was blocked, not
+  /// logged out; only NeedsAuth (LoggedOut) asks for re-import.
+  pub(super) fn synced_gemini_verify_notice(auth_state: &AuthState) -> Option<&'static str> {
+    match auth_state {
+      AuthState::Authenticated => None,
+      AuthState::Unknown => Some(
+        "已同步 Gemini 登录态，验证暂被 Google 拦截或无法确认（未判定登出）；可点账号在应用内网页打开，或稍后重试，仍无法登录再重新导入 Cookie",
+      ),
+      AuthState::LoggedOut => Some(
+        "已同步 Gemini 账号，但登录态确已失效，请在应用内网页重新登录或重新导入 Cookie",
+      ),
+    }
+  }
+
+  /// Gemini cookies may only leave this device when the account is
+  /// verified, identity-bound, and not in mismatch: exporting an
+  /// unbound or wrong-account session would sync the wrong login
+  /// to every other device.
+  pub(super) fn gemini_sync_cookie_export_allowed(
+    auth_state: &AuthState,
+    bound_identity_email: Option<&str>,
+    identity_mismatch: bool,
+  ) -> bool {
+    *auth_state == AuthState::Authenticated
+      && crate::protocol_gemini::normalize_identity_email(bound_identity_email).is_some()
+      && !identity_mismatch
+  }
+
+  /// Auth state after a synced cookie write lands. A Gemini account
+  /// the sender had verified (web page usable) stays
+  /// Authenticated/green on the receiver until a local conclusive
+  /// probe says otherwise; protocol verification not running /
+  /// failing must not downgrade it to pending. Other providers keep
+  /// the verify-first Unknown reset.
+  pub(super) fn synced_auth_state_after_cookie_write(
+    provider_id: &ProviderId,
+    incoming: &AuthState,
+  ) -> AuthState {
+    if provider_id.is_custom() {
+      return AuthState::Authenticated;
+    }
+    if provider_id.is_gemini() && *incoming == AuthState::Authenticated {
+      return AuthState::Authenticated;
+    }
+    AuthState::Unknown
+  }
+
   /// Content hash of a synced cookie set (order-insensitive).
   /// FNV-1a over name/domain/path/value; used only to detect
   /// "identical to what this device already imported" so sync does
@@ -89,7 +201,14 @@ impl SessionManager {
     account_keys: Option<&[String]>,
     include_history: bool,
     include_full_config: bool,
-  ) -> Result<(crate::sync_bundle::SyncBundlePayload, usize), String> {
+  ) -> Result<
+    (
+      crate::sync_bundle::SyncBundlePayload,
+      usize,
+      Vec<String>,
+    ),
+    String,
+  > {
     let effective_include_proxy = include_proxy || include_full_config;
     let (
       accounts,
@@ -290,6 +409,7 @@ impl SessionManager {
       crate::protocol_dot::DotOAuthCredentials,
     > = std::collections::BTreeMap::new();
     let mut cookie_account_count = 0usize;
+    let mut incomplete_cookie_accounts: Vec<String> = Vec::new();
     let profiles_root = {
       let locked = self.inner.lock().await;
       locked.app_data_dir.join("profiles")
@@ -303,22 +423,21 @@ impl SessionManager {
         continue;
       }
       let key_str = format!("{}:{}", acc.provider_id.as_str(), acc.uuid);
-      let mut cookie_specs: Vec<platform::ImportedCookieSpec> = Vec::new();
+      #[allow(unused_assignments)]
+      let mut cookie_read: Result<Vec<platform::ImportedCookieSpec>, String> = Ok(Vec::new());
+      #[allow(unused_assignments)]
+      let mut cookie_read_supported = true;
 
       #[cfg(target_os = "macos")]
       {
         let _ = app;
-        if let Ok(parsed_uuid) = Uuid::parse_str(&acc.uuid) {
-          if let Ok(list) = platform::read_macos_cookie_specs_for_hosts(
-            app,
-            parsed_uuid,
-            spec.cookie_hosts(),
-          )
-          .await
-          {
-            cookie_specs = list;
+        cookie_read = match Uuid::parse_str(&acc.uuid) {
+          Ok(parsed_uuid) => {
+            platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, spec.cookie_hosts())
+              .await
           }
-        }
+          Err(_) => Err("账号资料标识无效".to_string()),
+        };
       }
 
       #[cfg(windows)]
@@ -327,12 +446,9 @@ impl SessionManager {
           provider_id: acc.provider_id.clone(),
           uuid: acc.uuid.clone(),
         };
-        if let Ok(list) = self
+        cookie_read = self
           .read_windows_cookie_specs_for_hosts(app, &key, spec.cookie_hosts())
-          .await
-        {
-          cookie_specs = list;
-        }
+          .await;
       }
 
       #[cfg(mobile)]
@@ -341,15 +457,15 @@ impl SessionManager {
           .into_iter()
           .map(|u| u.to_string())
           .collect::<Vec<_>>();
-        if let Ok(list) = platform::mobile::export_profile_cookies(
+        cookie_read = platform::mobile::export_profile_cookies(
           app,
           &acc.uuid,
           spec.cookie_hosts(),
           urls,
         )
         .await
-        {
-          cookie_specs = list
+        .map(|list| {
+          list
             .into_iter()
             .map(|c| platform::ImportedCookieSpec {
               name: c.name,
@@ -361,15 +477,51 @@ impl SessionManager {
               same_site: c.same_site,
               max_age_secs: c.max_age_secs,
             })
-            .collect();
-        }
+            .collect()
+        });
       }
 
       #[cfg(not(any(target_os = "macos", windows, mobile)))]
       {
         let _ = (app, &spec);
+        cookie_read_supported = false;
       }
 
+      let read_failed = cookie_read.is_err();
+      if let Err(err) = &cookie_read {
+        eprintln!(
+          "[sync-bundle] cookie read failed {} {}: {}",
+          acc.provider_id.as_str(),
+          acc.uuid,
+          err
+        );
+      }
+      let mut cookie_specs = cookie_read.unwrap_or_default();
+      if acc.provider_id.is_gemini() && !cookie_specs.is_empty() {
+        // Protocol rotation persists the newest __Secure-1PSIDTS only
+        // in gemini_rotated_cookie.json; merge it so the snapshot
+        // carries the freshest TS, not just the profile copy.
+        crate::protocol_gemini::merge_persisted_rotated_ts_into_specs(
+          &profiles_root.join(&acc.uuid),
+          &mut cookie_specs,
+        );
+      }
+
+      let has_key_cookie =
+        Self::sync_specs_have_key_cookie(&acc.provider_id, &cookie_specs);
+      let gemini_export_blocked = acc.provider_id.is_gemini()
+        && !Self::gemini_sync_cookie_export_allowed(
+          &acc.auth_state,
+          acc.bound_identity_email.as_deref(),
+          acc.identity_mismatch,
+        );
+      if gemini_export_blocked && !cookie_specs.is_empty() {
+        eprintln!(
+          "[sync-bundle] gemini cookie export withheld (unverified/unbound/mismatch) {}",
+          acc.uuid
+        );
+        cookie_specs.clear();
+      }
       let mut has_account_auth = false;
       if !cookie_specs.is_empty() {
         account_cookies.insert(key_str.clone(), cookie_specs);
@@ -378,12 +530,28 @@ impl SessionManager {
       if acc.provider_id.is_dot() {
         let dot_profile_dir = profiles_root.join(&acc.uuid);
         if let Some(creds) = crate::protocol_dot::load_oauth_credentials(&dot_profile_dir) {
-          dot_oauth_credentials.insert(key_str, creds);
+          dot_oauth_credentials.insert(key_str.clone(), creds);
           has_account_auth = true;
         }
       }
       if has_account_auth {
         cookie_account_count += 1;
+      }
+      let incomplete = cookie_read_supported
+        && !gemini_export_blocked
+        && Self::sync_cookie_snapshot_incomplete(
+          Self::account_expects_synced_cookie(&acc.auth_state, acc.auth_updated_at_ms),
+          read_failed,
+          has_key_cookie || (acc.provider_id.is_dot() && has_account_auth),
+        );
+      if incomplete {
+        eprintln!(
+          "[sync-bundle] incomplete cookie snapshot {} {} read_failed={}",
+          acc.provider_id.as_str(),
+          acc.uuid,
+          read_failed
+        );
+        incomplete_cookie_accounts.push(key_str);
       }
     }
 
@@ -406,7 +574,7 @@ impl SessionManager {
       provider_order,
       app_config,
     };
-    Ok((payload, cookie_account_count))
+    Ok((payload, cookie_account_count, incomplete_cookie_accounts))
   }
 
   /// Terminal replies outrank in-flight ones when the same message id is
@@ -650,6 +818,7 @@ impl SessionManager {
     // their local profiles are cleaned up after the store is persisted.
     let mut tombstoned_removed_keys: Vec<AccountKey> = Vec::new();
     let mut accepted_cookie_hash: HashMap<(ProviderId, String), String> = HashMap::new();
+    let mut accepted_incoming_auth: HashMap<(ProviderId, String), AuthState> = HashMap::new();
     let mut unchanged_cookie_keys: Vec<AccountKey> = Vec::new();
 
     {
@@ -748,9 +917,6 @@ impl SessionManager {
           if locked.dot_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
             locked.dot_browser_waiting_uuid = None;
             locked.dot_oauth_authorize_url = None;
-          }
-          if locked.gemini_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
-            locked.gemini_browser_waiting_uuid = None;
           }
           if locked
             .active_slot
@@ -1023,15 +1189,54 @@ impl SessionManager {
         if let Some(existing) = locked.store.accounts.iter_mut().find(|a| {
           a.provider_id == incoming.provider_id && a.uuid == incoming.uuid
         }) {
-          let accept_cookie = Self::should_accept_synced_cookie(
-            &existing.auth_state,
-            existing.auth_updated_at_ms,
-            incoming.auth_updated_at_ms,
-          );
+          // Identity binding merge: never let a different bound
+          // identity overwrite this account's login.
+          let bound_conflict = match (
+            crate::protocol_gemini::normalize_identity_email(
+              existing.bound_identity_email.as_deref(),
+            ),
+            crate::protocol_gemini::normalize_identity_email(
+              incoming.bound_identity_email.as_deref(),
+            ),
+          ) {
+            (Some(local), Some(remote)) => local != remote,
+            _ => false,
+          };
+          if bound_conflict {
+            existing.identity_mismatch = true;
+          } else {
+            if existing.bound_identity_email.is_none() {
+              existing.bound_identity_email = incoming.bound_identity_email.clone();
+            }
+            if existing.bound_auth_user.is_none() {
+              existing.bound_auth_user = incoming.bound_auth_user;
+            }
+          }
+          let accept_cookie = !bound_conflict
+            && Self::should_accept_synced_cookie(
+              &existing.auth_state,
+              existing.auth_updated_at_ms,
+              incoming.auth_updated_at_ms,
+            );
+          // Green travels: a verified Gemini login from the sender
+          // (not older than local) merges as Authenticated.
+          if existing.provider_id.is_gemini()
+            && !bound_conflict
+            && !incoming.identity_mismatch
+            && incoming.auth_state == AuthState::Authenticated
+            && incoming.auth_updated_at_ms >= existing.auth_updated_at_ms
+          {
+            existing.auth_state = AuthState::Authenticated;
+            existing.identity_mismatch = false;
+          }
           if accept_cookie {
             accepted_cookie_ts.insert(
               (incoming.provider_id.clone(), incoming.uuid.clone()),
               incoming.auth_updated_at_ms,
+            );
+            accepted_incoming_auth.insert(
+              (incoming.provider_id.clone(), incoming.uuid.clone()),
+              incoming.auth_state.clone(),
             );
           }
           if !incoming.alias.trim().is_empty() {
@@ -1104,13 +1309,13 @@ impl SessionManager {
           if existing.last_egress_ip.is_empty() && !incoming.last_egress_ip.is_empty() {
             existing.last_egress_ip = incoming.last_egress_ip.clone();
           }
-          if incoming.lightweight_chat
-            && !existing.provider_id.is_dot()
-            && !existing.provider_id.is_gemini()
-            && !existing.provider_id.is_xiaodou()
-          {
-            existing.lightweight_chat = true;
-          }
+          existing.lightweight_chat = Self::merged_lightweight_chat(
+            &existing.provider_id.clone(),
+            existing.lightweight_chat,
+            incoming.lightweight_chat,
+            existing.auth_updated_at_ms,
+            incoming.auth_updated_at_ms,
+          );
           if !incoming.cue_agents.is_empty() {
             for inc_agent in incoming.cue_agents {
               if !existing.cue_agents.iter().any(|a| a.agent_uid == inc_agent.agent_uid) {
@@ -1127,6 +1332,10 @@ impl SessionManager {
           accepted_cookie_ts.insert(
             (rec.provider_id.clone(), rec.uuid.clone()),
             rec.auth_updated_at_ms,
+          );
+          accepted_incoming_auth.insert(
+            (rec.provider_id.clone(), rec.uuid.clone()),
+            rec.auth_state.clone(),
           );
           if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
             if pool_id_valid.is_some() {
@@ -1872,9 +2081,6 @@ impl SessionManager {
           self.cancel_pending_dot_oauth_for_uuid(&key.uuid);
           self.cancel_dot_watchers_for_account(&key.uuid);
         }
-        if key.provider_id.is_gemini() {
-          self.cancel_pending_gemini_browser_login_for_uuid(&key.uuid);
-        }
         self.invalidate_windows_protocol_cookie_cache(key);
         Self::clear_translate_thread_cache_for_account(&key.provider_id, &key.uuid);
         if key.provider_id.is_muse() {
@@ -1978,10 +2184,15 @@ impl SessionManager {
           .iter_mut()
           .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         {
-          target.auth_state = if target.provider_id.is_custom() {
-            AuthState::Authenticated
-          } else {
+          target.auth_state = if target.identity_mismatch {
             AuthState::Unknown
+          } else {
+            Self::synced_auth_state_after_cookie_write(
+            &target.provider_id.clone(),
+              accepted_incoming_auth
+                .get(&(key.provider_id.clone(), key.uuid.clone()))
+                .unwrap_or(&AuthState::Unknown),
+            )
           };
           if let Some(&ts) = accepted_cookie_ts.get(&(key.provider_id.clone(), key.uuid.clone())) {
             if ts > target.auth_updated_at_ms {
@@ -2117,6 +2328,27 @@ impl SessionManager {
       }
     }
 
+    for key in &refreshed_keys {
+      if key.provider_id.is_gemini() {
+        let notice = {
+          let locked = self.inner.lock().await;
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+            .and_then(|a| Self::synced_gemini_verify_notice(&a.auth_state))
+        };
+        if let Some(notice) = notice {
+          let mut locked = self.inner.lock().await;
+          locked.notice = Some(notice.to_string());
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+        }
+      }
+    }
+
     #[cfg(desktop)]
     for key in &refreshed_keys {
       let should_reload = {
@@ -2160,7 +2392,7 @@ impl SessionManager {
     account_keys: Option<Vec<String>>,
     include_full_config: bool,
   ) -> Result<crate::sync_bundle::ExportSyncBundleResponse, String> {
-    let (payload, cookie_account_count) = self
+    let (payload, cookie_account_count, incomplete_cookie_accounts) = self
       .build_sync_bundle_payload(
         app,
         include_proxy,
@@ -2169,6 +2401,13 @@ impl SessionManager {
         include_full_config,
       )
       .await?;
+    if !incomplete_cookie_accounts.is_empty() {
+      return Err(format!(
+        "同步打包未完成：{} 个账号登录态读取失败或缺少关键 Cookie（{}），已中止以免覆盖完整登录态，请打开对应账号确认登录后重试",
+        incomplete_cookie_accounts.len(),
+        incomplete_cookie_accounts.join(", ")
+      ));
+    }
     let account_count = payload.accounts.len();
     let bundle_json = crate::sync_bundle::encrypt_sync_bundle(&payload, &passphrase)?;
     if bundle_json.len() > crate::sync_bundle::MAX_SYNC_BODY_BYTES {
@@ -2248,7 +2487,7 @@ impl SessionManager {
       None => crate::sync_bundle::generate_lan_pin(),
     };
 
-    let (payload, cookie_account_count) = self
+    let (payload, cookie_account_count, incomplete_cookie_accounts) = self
       .build_sync_bundle_payload(
         app,
         include_proxy,
@@ -2257,6 +2496,13 @@ impl SessionManager {
         include_full_config,
       )
       .await?;
+    if !incomplete_cookie_accounts.is_empty() {
+      return Err(format!(
+        "同步打包未完成：{} 个账号登录态读取失败或缺少关键 Cookie（{}），已中止以免覆盖完整登录态，请打开对应账号确认登录后重试",
+        incomplete_cookie_accounts.len(),
+        incomplete_cookie_accounts.join(", ")
+      ));
+    }
     let account_count = payload.accounts.len();
     let encrypted = crate::sync_bundle::encrypt_sync_bundle(&payload, &pass)?;
     let started = crate::sync_bundle::spawn_lan_sync_server(encrypted, pass.clone(), 3, 180).await?;
@@ -2295,7 +2541,7 @@ impl SessionManager {
 
     let base_url =
       crate::sync_bundle::normalize_relay_base_url(relay_url.as_deref().unwrap_or(""))?;
-    let (payload, cookie_account_count) = self
+    let (payload, cookie_account_count, incomplete_cookie_accounts) = self
       .build_sync_bundle_payload(
         app,
         include_proxy,
@@ -2304,6 +2550,13 @@ impl SessionManager {
         include_full_config,
       )
       .await?;
+    if !incomplete_cookie_accounts.is_empty() {
+      return Err(format!(
+        "同步打包未完成：{} 个账号登录态读取失败或缺少关键 Cookie（{}），已中止以免覆盖完整登录态，请打开对应账号确认登录后重试",
+        incomplete_cookie_accounts.len(),
+        incomplete_cookie_accounts.join(", ")
+      ));
+    }
     let account_count = payload.accounts.len();
     let prepared = crate::sync_bundle::prepare_relay_drop(&payload, &base_url, 3, 180)?;
     crate::sync_bundle::upload_relay_drop(app, &base_url, prepared.upload_json).await?;
@@ -2486,7 +2739,7 @@ impl SessionManager {
         .await;
     }
     let ver = self.store_mutation_version.load(Ordering::SeqCst);
-    let (payload, cookie_account_count) = self
+    let (payload, cookie_account_count, incomplete_cookie_accounts) = self
       .build_sync_bundle_payload(
         app,
         include_proxy,
@@ -2495,6 +2748,13 @@ impl SessionManager {
         include_full_config,
       )
       .await?;
+    if !incomplete_cookie_accounts.is_empty() {
+      return Err(format!(
+        "同步打包未完成：{} 个账号登录态读取失败或缺少关键 Cookie（{}），已中止以免覆盖完整登录态，请打开对应账号确认登录后重试",
+        incomplete_cookie_accounts.len(),
+        incomplete_cookie_accounts.join(", ")
+      ));
+    }
     let exported_at = payload.exported_at_ms;
     let account_count = payload.accounts.len();
     let encrypted = crate::sync_bundle::encrypt_sync_bundle(&payload, &passphrase)?;
@@ -3256,7 +3516,7 @@ impl SessionManager {
         .await;
     }
     let target_ver = self.store_mutation_version.load(Ordering::SeqCst);
-    let (payload, _) = match self
+    let (payload, _, incomplete_cookie_accounts) = match self
       .build_sync_bundle_payload(
         app,
         cfg.auto_include_proxy,
@@ -3298,10 +3558,21 @@ impl SessionManager {
     };
     match crate::sync_bundle::upload_cloud_sync_bundle(app, &req_cfg, encrypted).await {
       Ok((_, resolved_gist_id)) => {
-        self
-          .last_pushed_mutation_version
-          .store(target_ver, Ordering::SeqCst);
-        let status_label = if bypass_interval {
+        // Incomplete cookie reads: upload the rest, but keep the
+        // dirty marker so the next push retries the missing login
+        // state instead of silently consuming it.
+        if Self::sync_push_consumes_dirty(incomplete_cookie_accounts.len()) {
+          self
+            .last_pushed_mutation_version
+            .store(target_ver, Ordering::SeqCst);
+        }
+        let status_label = if !incomplete_cookie_accounts.is_empty() {
+          format!(
+            "自动同步部分完成：{} 个账号登录态读取失败或缺少关键 Cookie（{}），将重试",
+            incomplete_cookie_accounts.len(),
+            incomplete_cookie_accounts.join(", ")
+          )
+        } else if bypass_interval {
           "登录态变更已自动同步至云端".to_string()
         } else {
           "自动静默同步完成".to_string()

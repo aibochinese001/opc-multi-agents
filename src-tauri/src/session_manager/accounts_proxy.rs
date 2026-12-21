@@ -1,5 +1,63 @@
 use super::*;
 
+/// How a manual cookie import for an existing account is verified.
+///
+/// Gemini reuses the account-creation path that is known to work:
+/// close any warm WebView first so the profile is cold-written from a
+/// temporary about:blank view, clear rotated/protocol caches before
+/// opening, force web mode (`lightweight_chat = false`,
+/// `auth_state = Unknown`), then cold-open the Gemini page and let the
+/// web probe decide login state. It must not run the protocol
+/// verification (`refresh_lightweight_account_status` /
+/// RotateCookies / SNlM0e) first: that path rejected freshly imported
+/// cookies that the web page would have accepted. Every other
+/// provider keeps its existing import plan untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CookieImportPlan {
+  pub cold_write_after_closing_warm: bool,
+  pub clear_protocol_state_before_open: bool,
+  pub force_web_mode: bool,
+  pub open_web_page_after_import: bool,
+  pub verify_via_protocol_first: bool,
+}
+
+/// Auth timestamp stamped on a newly created account. An account
+/// created with pasted cookies must carry a real timestamp (like a
+/// re-bind import does): ts=0 snapshots are treated as "never
+/// stamped" by receivers and can never replace a live login, and an
+/// unverified ts=0 snapshot must not masquerade as the freshest.
+pub(super) fn created_account_auth_updated_at_ms(
+  has_imported_cookies: bool,
+  is_custom: bool,
+  now: u64,
+) -> u64 {
+  if has_imported_cookies || is_custom {
+    now
+  } else {
+    0
+  }
+}
+
+pub(super) fn cookie_import_plan(provider_id: &ProviderId) -> CookieImportPlan {
+  if provider_id.is_gemini() {
+    CookieImportPlan {
+      cold_write_after_closing_warm: true,
+      clear_protocol_state_before_open: true,
+      force_web_mode: true,
+      open_web_page_after_import: true,
+      verify_via_protocol_first: false,
+    }
+  } else {
+    CookieImportPlan {
+      cold_write_after_closing_warm: false,
+      clear_protocol_state_before_open: false,
+      force_web_mode: false,
+      open_web_page_after_import: false,
+      verify_via_protocol_first: false,
+    }
+  }
+}
+
 impl SessionManager {
   pub async fn select_provider(
     self: &Arc<Self>,
@@ -169,6 +227,13 @@ impl SessionManager {
           &hosts,
           (now_ms() / 1000) as i64,
         )?;
+        // Same hard check as re-binding an existing Gemini account, so
+        // a paste without __Secure-1PSID fails before any record or
+        // profile is created. Order stays: parse -> validate -> create
+        // record -> cold-write -> open page.
+        if provider_id.is_gemini() {
+          crate::protocol_gemini::validate_gemini_cookie_specs(&specs)?;
+        }
         let hint = platform::extract_identity_hint_from_cookies(&specs);
         (Some(specs), hint, Some(url), hosts)
       } else {
@@ -225,11 +290,11 @@ impl SessionManager {
         quota_percent: None,
         quota_detail: None,
         auth_state: initial_auth,
-        auth_updated_at_ms: if initial_auth == AuthState::Authenticated {
-          now_ms()
-        } else {
-          0
-        },
+        auth_updated_at_ms: created_account_auth_updated_at_ms(
+          parsed_cookie_specs.is_some(),
+          provider_id.is_custom(),
+          now_ms(),
+        ),
         cookie_expires_at_ms: None,
         cookie_session_only: false,
         lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot(),
@@ -240,6 +305,9 @@ impl SessionManager {
         keepalive_pinned: false,
         last_egress_ip: String::new(),
         synced_cookie_hash: String::new(),
+        bound_identity_email: None,
+        bound_auth_user: None,
+        identity_mismatch: false,
       };
       if new_record.proxy_pool_id.is_some() {
         if let Ok(Some(eff)) = Self::resolve_account_effective_proxy(&locked.store, &new_record) {
@@ -2142,7 +2210,7 @@ impl SessionManager {
       uuid: uuid.clone(),
     };
 
-    let (spec, url, default_host, proxy_raw, profile_dir) = {
+    let (spec, url, default_host, proxy_raw, profile_dir, bound_identity_email, bound_auth_user) = {
       let locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         return Err("存在 UUID 归属冲突，请先完成归属裁决".to_string());
@@ -2178,6 +2246,8 @@ impl SessionManager {
         default_host,
         effective_proxy_raw,
         locked.app_data_dir.join("profiles").join(&key.uuid),
+        account.bound_identity_email.clone(),
+        account.bound_auth_user,
       )
     };
 
@@ -2192,6 +2262,168 @@ impl SessionManager {
       crate::protocol_gemini::validate_gemini_cookie_specs(&specs)?;
     }
     let cookie_hint = platform::extract_identity_hint_from_cookies(&specs);
+    let import_plan = cookie_import_plan(&provider_id);
+
+    // Identity pre-check: when this account is bound to a target
+    // Google account, verify the pasted cookie's identity before
+    // overwriting anything. A conclusive mismatch aborts the import
+    // and preserves the original login; an inconclusive protocol
+    // result (403/no token/network) proceeds to web-first import
+    // where the page probe gate applies.
+    let mut verified_slot: Option<u32> = None;
+    if provider_id.is_gemini() && bound_identity_email.is_some() {
+      let header = specs
+        .iter()
+        .map(|c| format!("{}={}", c.name, c.value))
+        .collect::<Vec<_>>()
+        .join("; ");
+      let proxy_url = if proxy_raw.trim().is_empty() {
+        None
+      } else {
+        Url::parse(proxy_raw.trim()).ok()
+      };
+      let check_dir = profile_dir.join(".identity-check");
+      let outcome = crate::protocol_gemini::resolve_session_info_with_identity(
+        &check_dir,
+        &format!("{uuid}-identity-check"),
+        proxy_url.as_ref(),
+        &header,
+        true,
+        bound_identity_email.as_deref(),
+        bound_auth_user,
+      )
+      .await;
+      let _ = std::fs::remove_dir_all(&check_dir);
+      match outcome {
+        crate::protocol_client::ProtocolOutcome::Ok(st) => {
+          verified_slot = st.auth_user;
+        }
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(err)
+          if crate::protocol_gemini::is_gemini_identity_mismatch_msg(&err) =>
+        {
+          let mut locked = self.inner.lock().await;
+          if let Some(target) = locked
+            .store
+            .accounts
+            .iter_mut()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          {
+            target.identity_mismatch = true;
+            let _ = locked.persist_metadata();
+          }
+          return Err(format!(
+            "{err}（本次导入已取消，原登录态未被覆盖）"
+          ));
+        }
+        _ => {}
+      }
+    }
+
+    if import_plan.open_web_page_after_import {
+      // Gemini web-first import (desktop + mobile, every entry point
+      // that funnels into import_account_cookies): mirror creation.
+      // 1) Clear rotated/protocol caches and close the warm WebView
+      //    before writing, so no live Google page can clear/rotate
+      //    the freshly written cookies.
+      if import_plan.clear_protocol_state_before_open {
+        crate::protocol_gemini::clear_persisted_state(&profile_dir, &uuid);
+        self.invalidate_windows_protocol_cookie_cache(&key);
+        Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
+      }
+      let closed_warm = {
+        let mut locked = self.inner.lock().await;
+        locked.account_page_errors.remove(&key);
+        #[cfg(desktop)]
+        {
+          locked.prewarm_failed.remove(&key);
+          locked.cookie_checked_at.remove(&key);
+        }
+        if let Some(hint) = cookie_hint.clone() {
+          locked.cookie_identity_hints.insert(key.clone(), hint);
+        }
+        if import_plan.force_web_mode {
+          if let Some(target) = locked
+            .store
+            .accounts
+            .iter_mut()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          {
+            target.lightweight_chat = false;
+            target.auth_state = AuthState::Unknown;
+            target.identity_mismatch = false;
+            if let Some(slot) = verified_slot {
+              target.bound_auth_user = Some(slot);
+            }
+            target.auth_updated_at_ms = now_ms();
+            target.cookie_expires_at_ms = None;
+            target.cookie_session_only = false;
+          }
+        }
+        locked.persist_or_notify(MessageWrites::Unchanged);
+        self.mark_store_dirty();
+        let mut closed = false;
+        if import_plan.cold_write_after_closing_warm {
+          if locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|slot| slot.account_key == key)
+          {
+            let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            self.hide_foreground_slot(app, next_seq, &mut locked).await;
+          }
+          #[cfg(desktop)]
+          if let Some(entry) = locked.warm_pool.remove(&key) {
+            Self::close_warm_entry(app, entry);
+            closed = true;
+          }
+        }
+        closed
+      };
+      if closed_warm {
+        // Let the closed WebView release the profile before the
+        // temporary about:blank writer opens it.
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+      }
+      // 2) Cold-write into the isolated profile (temporary
+      //    about:blank WebView on desktop, profile store on mobile).
+      let win_cold_summary = self
+        .write_imported_cookies_to_store(
+          app,
+          &key,
+          &url,
+          &proxy_raw,
+          &profile_dir,
+          &specs,
+          &cookie_hosts,
+        )
+        .await?;
+      // 3) Clear protocol caches again before opening (the write
+      //    seeds a protocol cookie cache), then cold-open the Gemini
+      //    page; the web probe decides login state. No protocol
+      //    verification runs first.
+      if import_plan.clear_protocol_state_before_open {
+        crate::protocol_gemini::clear_persisted_state(&profile_dir, &uuid);
+        self.invalidate_windows_protocol_cookie_cache(&key);
+      }
+      #[cfg(desktop)]
+      if let Some(summary) = win_cold_summary {
+        self.apply_cookie_expiry_summary(app, &key, summary).await;
+      }
+      #[cfg(not(desktop))]
+      let _ = win_cold_summary;
+      self.schedule_auth_cloud_push(app);
+      let notice = match self.switch_account_internal(app, key.clone(), false).await {
+        Ok(_) => "已导入 Cookie 并打开 Gemini 页面验证登录态".to_string(),
+        Err(err) => format!("已导入 Cookie，但打开 Gemini 页面失败：{err}，请点击账号重试"),
+      };
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        locked.notice = Some(notice);
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+      return Ok(snap);
+    }
 
     let win_cold_summary = self
       .write_imported_cookies_to_store(
@@ -2224,9 +2456,6 @@ impl SessionManager {
         if provider_id.is_hark() && locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
           locked.hark_browser_waiting_uuid = None;
         }
-        if provider_id.is_gemini() && locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
-          locked.gemini_browser_waiting_uuid = None;
-        }
         locked.account_page_errors.remove(&key);
         locked.prewarm_failed.remove(&key);
         locked.cookie_checked_at.remove(&key);
@@ -2241,7 +2470,7 @@ impl SessionManager {
           .iter_mut()
           .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         {
-          dot_protocol_mode = target.provider_id.is_dot() || (target.provider_id.is_gemini() && target.lightweight_chat);
+          dot_protocol_mode = target.provider_id.is_dot();
           xiaodou_protocol_mode = target.provider_id.is_xiaodou() && target.lightweight_chat;
           target.auth_state = if provider_id.is_custom() {
             AuthState::Authenticated
@@ -2311,10 +2540,7 @@ impl SessionManager {
         self.schedule_auth_cloud_push(app);
         return Ok(snap);
       }
-      if provider_id.is_xiaodou() || provider_id.is_dot() || provider_id.is_gemini() {
-        // Gemini is protocol-only like Dot: import must verify the login
-        // state right away, otherwise the account stays Unknown and the
-        // binding looks like it never took effect.
+      if provider_id.is_xiaodou() || provider_id.is_dot() {
         let snap = self.refresh_lightweight_account_status(app, key, true).await?;
         self.schedule_auth_cloud_push(app);
         return Ok(snap);
@@ -2460,10 +2686,6 @@ impl SessionManager {
       if locked.dot_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
         locked.dot_browser_waiting_uuid = None;
         locked.dot_oauth_authorize_url = None;
-      }
-      if provider_id.is_gemini() && locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
-        self.cancel_pending_gemini_browser_login_for_uuid(&uuid);
-        locked.gemini_browser_waiting_uuid = None;
       }
       let active_matches = locked
         .active_slot

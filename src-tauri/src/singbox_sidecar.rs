@@ -3849,6 +3849,9 @@ default            192.168.1.1        UGScIg                en0
       keepalive_pinned: false,
       last_egress_ip: String::new(),
       synced_cookie_hash: String::new(),
+      bound_identity_email: None,
+      bound_auth_user: None,
+      identity_mismatch: false,
     };
     let picked = super::collect_active_pool_nodes_for_accounts(&pool, &[acc]);
     assert_eq!(picked.len(), 8);

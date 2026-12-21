@@ -1574,6 +1574,9 @@ impl SessionManager {
     let app_for_popup = app.clone();
     let spec_for_popup = provider_spec.clone();
     let key_for_popup = key.clone();
+    let popup_uuid = parsed_uuid;
+    let popup_profile_dir = profile_dir.to_path_buf();
+    let popup_proxy_url = proxy_url.cloned();
     let popup_counter = Arc::new(AtomicU64::new(1));
 
     let alive_load = Arc::clone(&alive_flag);
@@ -1893,10 +1896,26 @@ impl SessionManager {
       } else {
         popup_builder
       };
+      // Bind the auth popup to this account's isolated profile:
+      // an unbound popup falls back to a shared default profile,
+      // which is how a Google default account can silently replace
+      // the target account's login.
       #[cfg(target_os = "macos")]
-      let popup_builder = popup_builder.user_agent(
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
-      );
+      let popup_builder = popup_builder
+        .data_store_identifier(*popup_uuid.as_bytes())
+        .user_agent(
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+        );
+      #[cfg(not(target_os = "macos"))]
+      let popup_builder = {
+        let _ = popup_uuid;
+        popup_builder.data_directory(popup_profile_dir.clone())
+      };
+      let popup_builder = if let Some(ref proxy) = popup_proxy_url {
+        popup_builder.proxy_url(proxy.clone())
+      } else {
+        popup_builder
+      };
       let popup_builder = popup_builder
       .title(&popup_title)
       .on_download(move |_wv, event| {
@@ -2295,7 +2314,14 @@ impl SessionManager {
       let timezone = account.timezone.clone();
       let uuid = Uuid::parse_str(&key.uuid).map_err(|err| format!("非法 UUID: {err}"))?;
       let profile_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
-      (proxy_url, timezone, uuid, profile_dir, pending_url.unwrap_or(spec.info.entry_url))
+      let entry_url = pending_url.unwrap_or_else(|| {
+        if key.provider_id.is_gemini() {
+          crate::protocol_gemini::gemini_entry_url(account.bound_auth_user)
+        } else {
+          spec.info.entry_url.clone()
+        }
+      });
+      (proxy_url, timezone, uuid, profile_dir, entry_url)
     };
     let uses_proxy = proxy_url.is_some();
 
@@ -3119,10 +3145,13 @@ impl SessionManager {
           return Ok(Self::snapshot_from_locked(&locked));
         }
       };
-      let target_entry_url = locked
-        .pending_open_urls
-        .remove(&key)
-        .unwrap_or_else(|| spec.info.entry_url.clone());
+      let target_entry_url = locked.pending_open_urls.remove(&key).unwrap_or_else(|| {
+        if account.provider_id.is_gemini() {
+          crate::protocol_gemini::gemini_entry_url(account.bound_auth_user)
+        } else {
+          spec.info.entry_url.clone()
+        }
+      });
       locked.active_slot = Some(ActiveSessionSlot {
         account_key: key,
         view_instance_id,
@@ -4348,6 +4377,24 @@ impl SessionManager {
               probe.quota_detail,
             )
             .await;
+          if key.provider_id.is_gemini() {
+            if let Some(slot) = probe.auth_user {
+              let mut locked = mgr.inner.lock().await;
+              if let Some(target) = locked
+                .store
+                .accounts
+                .iter_mut()
+                .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+              {
+                // Only a matching (non-mismatch) identity may move
+                // the bound slot.
+                if !target.identity_mismatch && target.bound_auth_user != Some(slot) {
+                  target.bound_auth_user = Some(slot);
+                  let _ = locked.persist_metadata();
+                }
+              }
+            }
+          }
           if just_authenticated || needs_cookie_check {
             let mgr_cookie = Arc::clone(&mgr);
             let app_cookie = app.clone();
@@ -4518,6 +4565,10 @@ impl SessionManager {
       .get("pendingHotkey")
       .and_then(|v| v.as_u64())
       .map(|n| n as u8);
+    let auth_user = val
+      .get("authUser")
+      .and_then(|v| v.as_u64())
+      .and_then(|n| u32::try_from(n).ok());
 
     Some(DesktopProbeResult {
       is_auth,
@@ -4534,6 +4585,7 @@ impl SessionManager {
       quota_pct,
       quota_detail,
       pending_hotkey,
+      auth_user,
     })
   }
 
@@ -4663,6 +4715,31 @@ impl SessionManager {
   ) -> Option<ManagerSnapshot> {
     if key.provider_id.is_custom() || !Self::is_view_instance_valid(locked, key, view_instance_id) {
       return None;
+    }
+
+    if key.provider_id.is_gemini() {
+      let peek = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .map(|a| (a.auth_state == AuthState::Authenticated, a.last_session_verified_at_ms));
+      if let Some((was_auth, last_verified)) = peek {
+        let streak = {
+          let entry = locked.gemini_logged_out_streak.entry(key.clone()).or_insert(0);
+          *entry = entry.saturating_add(1);
+          *entry
+        };
+        if !Self::gemini_logged_out_downgrade_allowed(
+          source,
+          was_auth,
+          last_verified,
+          now_ms(),
+          streak,
+        ) {
+          return None;
+        }
+      }
     }
 
     #[cfg(desktop)]
@@ -4921,6 +4998,55 @@ impl SessionManager {
   }
 
   #[allow(clippy::too_many_arguments)]
+  /// Whether a verified-health update should schedule a cloud push:
+  /// first login always; repeat verifications only when the previous
+  /// verified stamp is at least 15 minutes old (throttle). A sync
+  /// import just received never echoes back.
+  pub(super) fn should_push_auth_on_verified(
+    became_authenticated: bool,
+    suppressed_by_recent_sync: bool,
+    ledger_recorded: bool,
+    prev_verified_at_ms: u64,
+    now: u64,
+  ) -> bool {
+    if suppressed_by_recent_sync || !ledger_recorded {
+      return false;
+    }
+    became_authenticated || now.saturating_sub(prev_verified_at_ms) >= 900_000
+  }
+
+  /// Gemini identity gate for detected metadata: a different
+  /// detected Google account than the bound one must never
+  /// authenticate, rename, or sync over the target account.
+  pub(super) fn gemini_identity_gate_allows(
+    bound_email: Option<&str>,
+    detected_email: Option<&str>,
+  ) -> bool {
+    crate::protocol_gemini::classify_gemini_slot_identity(bound_email, detected_email)
+      != crate::protocol_gemini::GeminiSlotIdentity::Mismatch
+  }
+
+  /// Whether a conclusive logged-out verdict may downgrade a Gemini
+  /// account. Recent web-verified evidence (<24h) exempts protocol /
+  /// group / silent-sync verdicts entirely; without it, two
+  /// consecutive verdicts are required. The webview probe watcher
+  /// already requires two consecutive probes and is exempt here.
+  pub(super) fn gemini_logged_out_downgrade_allowed(
+    source: &str,
+    was_authenticated: bool,
+    last_verified_at_ms: u64,
+    now: u64,
+    streak_after_this: u8,
+  ) -> bool {
+    if source == "webview_probe" || !was_authenticated {
+      return true;
+    }
+    if last_verified_at_ms > 0 && now.saturating_sub(last_verified_at_ms) < 86_400_000 {
+      return false;
+    }
+    streak_after_this >= 2
+  }
+
   pub(super) fn apply_detected_metadata_locked(
     locked: &mut InnerState,
     key: &AccountKey,
@@ -4936,7 +5062,48 @@ impl SessionManager {
       return (None, false, false, None, false);
     }
 
+    // Gemini identity gate (last line of defense): if the page /
+    // protocol session belongs to a different Google account than
+    // the bound target, flag mismatch and change nothing else: no
+    // auth flip, no alias overwrite, no cookie clearing, no push.
+    if key.provider_id.is_gemini() {
+      let detected = crate::protocol_gemini::normalize_identity_email(
+        identity_opt.as_deref(),
+      );
+      if detected.is_some() {
+        let bound = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          .and_then(|a| a.bound_identity_email.clone());
+        if !Self::gemini_identity_gate_allows(bound.as_deref(), detected.as_deref()) {
+          if let Some(target) = locked
+            .store
+            .accounts
+            .iter_mut()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          {
+            target.identity_mismatch = true;
+          }
+          locked.notice = Some(
+            "身份不一致：当前页面登录的是其他 Google 账号，与该账号绑定的目标账号不同；已保留原登录态，未标记登出，请切换到目标账号或重新导入目标账号 Cookie"
+              .to_string(),
+          );
+          let _ = locked.persist_metadata();
+          return (
+            Some(Self::snapshot_from_locked(locked)),
+            false,
+            false,
+            None,
+            false,
+          );
+        }
+      }
+    }
+
     let cleared_err = locked.account_page_errors.remove(key).is_some();
+    locked.gemini_logged_out_streak.remove(key);
     let suppressed_by_recent_sync = locked
       .recent_synced_cookie_keys
       .remove(key)
@@ -4963,7 +5130,21 @@ impl SessionManager {
       became_authenticated = true;
       changed = true;
     }
-    let should_push_auth = became_authenticated && !suppressed_by_recent_sync;
+
+    if key.provider_id.is_gemini() {
+      if target.identity_mismatch {
+        target.identity_mismatch = false;
+        changed = true;
+      }
+      if target.bound_identity_email.is_none() {
+        if let Some(email) =
+          crate::protocol_gemini::normalize_identity_email(identity_opt.as_deref())
+        {
+          target.bound_identity_email = Some(email);
+          changed = true;
+        }
+      }
+    }
 
     if target.auto_alias {
       if let Some(raw_id) = identity_opt {
@@ -5048,9 +5229,10 @@ impl SessionManager {
     // (login transitions always record) to avoid persist/log churn from
     // the identity watcher.
     let verified_now = now_ms();
-    if became_authenticated
-      || verified_now.saturating_sub(target.last_session_verified_at_ms) > 600_000
-    {
+    let prev_verified_at_ms = target.last_session_verified_at_ms;
+    let ledger_recorded = became_authenticated
+      || verified_now.saturating_sub(prev_verified_at_ms) > 600_000;
+    if ledger_recorded {
       target.last_session_verified_at_ms = verified_now;
       // A session that just verified is the freshest known-good one:
       // advance the sync-overwrite timestamp so another device's older
@@ -5075,6 +5257,18 @@ impl SessionManager {
         if became_authenticated { "login" } else { "session_probe" },
       );
     }
+
+    // Push on first login, and thereafter at most roughly every
+    // 15 minutes of verified health, so cookies Google rotated in
+    // the profile (e.g. __Secure-1PSIDTS) regularly reach the sync
+    // snapshot instead of only the first-login copy.
+    let should_push_auth = Self::should_push_auth_on_verified(
+      became_authenticated,
+      suppressed_by_recent_sync,
+      ledger_recorded,
+      prev_verified_at_ms,
+      verified_now,
+    );
 
     let needs_cookie_check = !key.provider_id.is_custom()
       && (became_authenticated

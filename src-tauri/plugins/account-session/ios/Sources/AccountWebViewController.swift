@@ -1739,6 +1739,46 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       }
       return JSON.stringify({ auth: false, loggedOut: /^\/(login|signin|signup|auth)\b/.test(path) || hasLoginInput || hasFocusedInput, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
     }
+
+    // Gemini dedicated probe: gemini.google.com is not a primary
+    // host for other providers, so without this branch a usable
+    // signed-in page never turns the account green. Auth requires
+    // a visible composer plus account evidence (account button
+    // aria/title containing an email, or a Google avatar) and no
+    // prominent Sign-in; the email rides along for identity binding
+    // comparison. Conclusive Sign-in with no account evidence is a
+    // logged-out candidate (callers require consecutive probes).
+    // Anything else is loading: never downgrade on ambiguity.
+    if (host === 'gemini.google.com') {
+      const emailRe = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
+      let accountEmail = '';
+      document.querySelectorAll('[aria-label*="@"],[title*="@"],a[href*="accounts.google.com"]').forEach((el) => {
+        if (accountEmail) return;
+        const raw = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '');
+        const m = raw.match(emailRe);
+        if (m) accountEmail = m[0].toLowerCase();
+      });
+      const hasAvatar = Array.from(document.querySelectorAll('img')).some((img) => {
+        const src = img.currentSrc || img.src || '';
+        return src.includes('googleusercontent.com') && (img.getBoundingClientRect().width > 4 && img.getBoundingClientRect().height > 4);
+      });
+      const hasSignIn = Array.from(document.querySelectorAll('a,button')).some((el) => {
+        if (!(el.getBoundingClientRect().width > 4 && el.getBoundingClientRect().height > 4)) return false;
+        const href = (el.getAttribute && el.getAttribute('href')) || '';
+        const text = (el.innerText || el.textContent || '').trim();
+        return href.includes('accounts.google.com/ServiceLogin') || /^(sign in|登录)$/i.test(text);
+      });
+      const slotMatch = path.match(/^\/u\/(\d+)\//);
+      const authUser = slotMatch ? parseInt(slotMatch[1], 10) : 0;
+      if (hasComposer && (accountEmail || hasAvatar) && !hasSignIn) {
+        return JSON.stringify({ auth: true, loggedOut: false, staleSession: false, typed, email: accountEmail, authUser, avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+      }
+      if (hasSignIn && !accountEmail && !hasAvatar) {
+        return JSON.stringify({ auth: false, loggedOut: true, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+      }
+      return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+    }
+
     if (!isPrimary || document.readyState !== 'complete') {
       return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
     }
