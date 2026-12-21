@@ -16256,6 +16256,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  // Mobile quick menu actions (发起群聊 / 多端加密同步). These entries are
+  // rendered by renderMobileQuickMenu; keep a handler branch for every
+  // data-quick-action value (guarded by scripts/check-quick-actions.mjs).
+  document.querySelectorAll<HTMLElement>("[data-quick-action]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const action = btn.dataset.quickAction;
+      mobileQuickMenuOpen = false;
+      if (action === "create-group") {
+        await openCreateGroupModal(state);
+      } else if (action === "sync") {
+        await openSyncModal();
+      }
+    });
+  });
+
   
 
   const mobileMsgSearchInput = document.querySelector<HTMLInputElement>("#mobile-messages-search");
@@ -16835,6 +16851,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       desktopQuickMenuOpen = false;
       if (!targetPid) return;
       await openAddModalForProvider(targetPid);
+    });
+  });
+
+  // Desktop quick actions (发起群聊 / 自定义站点) rendered by the quick menu,
+  // the empty chat list, and the contacts tab. stopPropagation matters: the
+  // contacts group-header "+" button sits inside the [data-toggle-desktop-group]
+  // header, so without it the click would also collapse/expand the group.
+  // Keep a handler branch for every data-desktop-quick-action value
+  // (guarded by scripts/check-quick-actions.mjs).
+  document.querySelectorAll<HTMLElement>("[data-desktop-quick-action]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const action = btn.dataset.desktopQuickAction;
+      desktopQuickMenuOpen = false;
+      if (action === "create-group") {
+        await openCreateGroupModal(state);
+      } else if (action === "custom-provider") {
+        await openCustomProviderModal();
+      }
     });
   });
 
@@ -24198,7 +24233,9 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
 
   
 
-  const openCustomProviderModal = async () => {
+  // Function declaration (hoisted within bindEvents) because the desktop
+  // quick-action handler above references it before this point.
+  async function openCustomProviderModal(): Promise<void> {
     if (modal.kind !== "none") return;
     await setModal({
       kind: "custom-provider",
@@ -24207,7 +24244,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       entryUrlDraft: "",
       allowedHostsDraft: "",
     });
-  };
+  }
 
   
 
