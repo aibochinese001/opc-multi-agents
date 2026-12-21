@@ -1,0 +1,9 @@
+User-agent: *
+Allow: /
+# /account and /admin are intentionally NOT disallowed: crawlers must be
+# able to fetch them to read their noindex meta / X-Robots-Tag header.
+Disallow: /v1/
+Disallow: /downloads/
+Disallow: /release-sync/
+
+Sitemap: https://ai.opcgrow.org/sitemap.xml
