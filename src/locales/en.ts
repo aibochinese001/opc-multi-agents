@@ -1703,12 +1703,16 @@ export const english = {
   "性能模式": "Performance Mode",
   "打开外观与毛玻璃设置": "Open appearance & glass settings",
   "在外部浏览器登录 Gemini": "Sign in to Gemini in Browser",
+  "在应用内网页登录": "Sign in in app web page",
+  "Gemini 支持应用内网页登录与原生协议两种模式，可在账号菜单切换。": "Gemini supports in-app web sign-in and native protocol modes; switch in the account menu.",
+  "推荐点击「在应用内网页登录」，在打开的 Gemini 页面手动输入账号登录即可，登录态会长期保持。也可以在浏览器登录后用 Cookie Editor 导出 JSON 粘贴导入。": "Use in-app web sign-in and log in manually on the Gemini page; the session persists. Or export JSON with Cookie Editor from your browser and paste it below.",
+  "点击账号即可在应用内打开 Gemini 网页手动登录；也可以在系统浏览器登录后导入 Cookie。": "Tap the account to open Gemini in-app and sign in manually, or import cookies from your system browser.",
   "正在启动登录浏览器...": "Launching login browser...",
   "重新打开登录页": "Reopen Login Page",
   "手动粘贴 Cookie": "Paste Cookie Manually",
   "无法自动吸取？手动粘贴 Cookie": "Auto-capture failed? Paste Cookie manually",
-  "已在系统默认浏览器打开 Google 账号选择页，选择已登录账号进入 Gemini 后将自动回填 Cookie。": "Opened the Google account chooser in your default browser. Select a signed-in account to enter Gemini and cookies will be captured automatically.",
-  "为防止内置 WebView 触发 Google 风控封号，Gemini 采用纯原生协议直连。点击下方按钮将在系统默认浏览器打开 Google 账号选择页，选择已登录账号进入 Gemini 后自动回填 Cookie（若未自动回填，请手动粘贴 Cookie）。": "To avoid Google WebView risk controls, Gemini connects via native protocol. Click below to open Google account chooser in your default browser and pick a signed-in account to auto-capture cookies (if auto-capture does not happen, paste cookies manually).",
+  "已在系统默认浏览器打开 Google 账号选择页。部分浏览器（新版 Chrome/Edge）无法自动回填 Cookie，登录后请用下方手动粘贴导入。": "Opened the Google account chooser in your default browser. Some browsers (recent Chrome/Edge) cannot auto-capture cookies; after signing in, paste cookies manually below.",
+  "为防止内置 WebView 触发 Google 风控封号，Gemini 采用纯原生协议直连。请在浏览器登录 gemini.google.com 后，用 Cookie Editor 导出 JSON 粘贴到下方导入；新版 Chrome/Edge 因应用绑定加密无法自动回填 Cookie。": "To avoid Google WebView risk controls, Gemini connects via native protocol. Sign in at gemini.google.com in your browser, export JSON with Cookie Editor, and paste it below; recent Chrome/Edge cannot auto-capture cookies due to app-bound encryption.",
   "手动导入：在已登录的 gemini.google.com 页面用 Cookie Editor 导出 JSON（需包含 .google.com 的 __Secure-1PSID），整段粘贴到上方。": "Manual import: on a signed-in gemini.google.com page, export JSON with Cookie Editor (must include the .google.com __Secure-1PSID cookie) and paste the whole text above.",
   "打开快速命令与搜索": "Open command palette & search",
   "接收消息默认译为": "Translate incoming messages to",
@@ -2183,3 +2187,5 @@ export const english = {
   "尚未绑定邮箱，点击打开用户中心在网页中绑定（不影响当前使用）": "No email bound yet. Open the user center to bind one on the web (current use is unaffected).",
   "已打开用户中心，请在网页中绑定邮箱": "User center opened. Please bind your email on the web page.",
 } as const;
+
+// gemini webview login

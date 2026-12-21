@@ -602,7 +602,7 @@ class AccountWebActivity : AppCompatActivity() {
         // Add/remove provider ids here to change the list. Android-only:
         // desktop builds already present a desktop UA, and the Custom Tab
         // browser re-auth flow cannot set a UA at all.
-        private val DESKTOP_USER_AGENT_PROVIDER_IDS = setOf("cue", "duet")
+        private val DESKTOP_USER_AGENT_PROVIDER_IDS = setOf("cue", "duet", "gemini")
 
         // Chrome version kept in step with protocol_client::CHROME_UA.
         private const val DESKTOP_USER_AGENT =

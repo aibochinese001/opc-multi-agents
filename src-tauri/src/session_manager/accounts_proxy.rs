@@ -1952,6 +1952,25 @@ impl SessionManager {
     specs: &[platform::ImportedCookieSpec],
     clear_hosts: &[String],
   ) -> Result<Option<platform::CookieExpirySummary>, String> {
+    // Seed the protocol cookie cache from the pasted specs on every
+    // platform: first verification must not depend on WebView profile
+    // write->close->reopen read-back (Windows flush/lock race).
+    {
+      let seeded_header = specs
+        .iter()
+        .filter(|c| !c.name.trim().is_empty())
+        .map(|c| format!("{}={}", c.name.trim(), c.value))
+        .collect::<Vec<_>>()
+        .join("; ");
+      if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+        let cache_key = base_account_key(key);
+        if seeded_header.is_empty() {
+          cache.remove(&cache_key);
+        } else {
+          cache.insert(cache_key, (seeded_header, now_ms()));
+        }
+      }
+    }
     #[cfg(target_os = "macos")]
     {
       let _ = (url, proxy_raw, profile_dir);
@@ -2185,7 +2204,8 @@ impl SessionManager {
         &cookie_hosts,
       )
       .await?;
-    self.invalidate_windows_protocol_cookie_cache(&key);
+    // Keep the seeded protocol cookie cache: first verification uses
+    // the pasted specs directly, not profile read-back.
     Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
     if provider_id.is_muse() {
       crate::protocol_muse::invalidate_account_caches(&uuid);
@@ -2221,7 +2241,7 @@ impl SessionManager {
           .iter_mut()
           .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         {
-          dot_protocol_mode = target.provider_id.is_dot() || target.provider_id.is_gemini();
+          dot_protocol_mode = target.provider_id.is_dot() || (target.provider_id.is_gemini() && target.lightweight_chat);
           xiaodou_protocol_mode = target.provider_id.is_xiaodou() && target.lightweight_chat;
           target.auth_state = if provider_id.is_custom() {
             AuthState::Authenticated

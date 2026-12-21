@@ -909,9 +909,11 @@ pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool)
   let Some(host) = url.host_str() else {
     return NavigationDecision::Deny;
   };
-  if host_matches(host, "accounts.google.com") {
+  if host_matches(host, "accounts.google.com") && !spec.info.id.is_gemini() {
     return NavigationDecision::ExternalGoogleOAuth;
   }
+  // Gemini accounts sign in inside the WebView: accounts.google.com is
+  // in Gemini's allowed_hosts, so it falls through to AllowHttps.
   if spec
     .allowed_hosts
     .iter()

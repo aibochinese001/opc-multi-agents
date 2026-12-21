@@ -1032,9 +1032,6 @@ impl SessionManager {
     if provider_id.is_dot() && !enabled {
       return Err("Dot 仅支持原生协议模式".to_string());
     }
-    if provider_id.is_gemini() && !enabled {
-      return Err("Gemini 仅支持原生协议模式（避免 Google WebView 风控）".to_string());
-    }
     if provider_id.is_xiaodou() && !enabled && !cfg!(desktop) {
       return Err("小豆网页模式仅支持桌面端".to_string());
     }

@@ -327,6 +327,13 @@ pub fn validate_gemini_cookie_specs(
       .iter()
       .any(|c| c.name == name && !c.value.trim().is_empty())
   };
+  if !has("SAPISID") || !has("__Secure-1PSIDTS") {
+    eprintln!(
+      "[gemini] pasted cookie missing key cookies: SAPISID={} __Secure-1PSIDTS={} (export may be incomplete; verification may hit risk control)",
+      has("SAPISID"),
+      has("__Secure-1PSIDTS")
+    );
+  }
   if !has("__Secure-1PSID") {
     return Err(
       "粘贴的 Cookie 缺少关键登录 Cookie __Secure-1PSID：请在已登录的 gemini.google.com 页面用 Cookie Editor 导出 JSON（需包含 .google.com 域的 Cookie）后整段粘贴"
@@ -364,6 +371,8 @@ pub fn sanitize_gemini_cookie_header(raw_cookie: &str) -> String {
     "__Host-GAPS",
     "__Host-1PLSID",
     "__Host-3PLSID",
+    "CONSENT",
+    "SOCS",
   ];
   let mut seen: Vec<String> = Vec::new();
   let mut parts: Vec<String> = Vec::new();
@@ -425,6 +434,20 @@ fn cookie_fingerprint(cookie_header: &str) -> String {
 fn base_headers(cookie_header: &str, referer: &str) -> HeaderMap {
   let mut h = HeaderMap::new();
   h.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
+  // Client hints must agree with the UA platform; a macOS UA replayed
+  // from Windows (or missing hints) is a risk-control signal.
+  #[cfg(target_os = "windows")]
+  {
+    h.insert("sec-ch-ua", HeaderValue::from_static("\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\""));
+    h.insert("sec-ch-ua-mobile", HeaderValue::from_static("?0"));
+    h.insert("sec-ch-ua-platform", HeaderValue::from_static("\"Windows\""));
+  }
+  #[cfg(not(target_os = "windows"))]
+  {
+    h.insert("sec-ch-ua", HeaderValue::from_static("\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\""));
+    h.insert("sec-ch-ua-mobile", HeaderValue::from_static("?0"));
+    h.insert("sec-ch-ua-platform", HeaderValue::from_static("\"macOS\""));
+  }
   h.insert(
     ACCEPT,
     HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
@@ -445,6 +468,8 @@ fn base_headers(cookie_header: &str, referer: &str) -> HeaderMap {
 pub fn extract_str_token(html: &str, key: &str) -> Option<String> {
   for quote_pair in [
     (format!("\"{key}\":\""), "\""),
+    (format!("\"{key}\" : \""), "\""),
+    (format!("\"{key}\": \""), "\""),
     (format!("\\\"{key}\\\":\\\""), "\\\""),
     (format!("'{key}':'"), "'"),
   ] {
@@ -489,6 +514,10 @@ pub async fn rotate_cookies_detailed(
   };
   let mut h = HeaderMap::new();
   h.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
+  #[cfg(target_os = "windows")]
+  h.insert("sec-ch-ua-platform", HeaderValue::from_static("\"Windows\""));
+  #[cfg(not(target_os = "windows"))]
+  h.insert("sec-ch-ua-platform", HeaderValue::from_static("\"macOS\""));
   h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
   h.insert(
     ORIGIN,
@@ -513,6 +542,7 @@ pub async fn rotate_cookies_detailed(
   };
   let status = resp.status().as_u16();
   if status == 401 || status == 403 {
+    eprintln!("[gemini] RotateCookies step rejected: HTTP {status} (auxiliary, downgraded; /app decides)");
     return GeminiRotateOutcome::AuthFailed(
       "Gemini 登录态已失效，请在外部浏览器重新登录后导入最新 Cookie".to_string(),
     );
@@ -585,8 +615,10 @@ pub async fn keepalive_rotate_once(
       }
     }
     GeminiRotateOutcome::AuthFailed(_) => {
-      invalidate_account_caches(account_uuid);
-      set_keepalive_pause(account_uuid, u64::MAX);
+      // RotateCookies is an auxiliary refresh: a 401/403 there must not
+      // veto a session the /app page would accept. Back off briefly
+      // instead of pausing keepalive forever / invalidating the session.
+      set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
     }
     GeminiRotateOutcome::RateLimited => {
       set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
@@ -653,10 +685,10 @@ pub async fn resolve_session_info(
             }
           }
         }
-        GeminiRotateOutcome::AuthFailed(msg) => {
-          invalidate_account_caches(account_uuid);
-          set_keepalive_pause(account_uuid, u64::MAX);
-          return ProtocolOutcome::NeedsAuth(msg);
+        GeminiRotateOutcome::AuthFailed(_) => {
+          // Auxiliary rotate rejected: keep the cached session, /app is
+          // the authority on login state.
+          set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
         }
         GeminiRotateOutcome::RateLimited => {
           set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
@@ -680,10 +712,10 @@ pub async fn resolve_session_info(
       save_persisted_rotated_1psidts(profile_dir, cookie_header, &new_ts);
       effective_cookie = merge_rotated_cookie_header(cookie_header, &new_ts);
     }
-    GeminiRotateOutcome::AuthFailed(msg) => {
-      invalidate_account_caches(account_uuid);
-      set_keepalive_pause(account_uuid, u64::MAX);
-      return ProtocolOutcome::NeedsAuth(msg);
+    GeminiRotateOutcome::AuthFailed(_) => {
+      // Do not veto the import on the auxiliary RotateCookies call;
+      // fall through and let GET /app decide.
+      set_keepalive_pause(account_uuid, now_ms_u64().saturating_add(GEMINI_429_BACKOFF_MS));
     }
     GeminiRotateOutcome::RateLimited => {
       set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
@@ -701,81 +733,130 @@ pub async fn resolve_session_info(
       "Gemini Cookie 内容含非法字符，无法构造请求头，请重新从浏览器导出完整 Cookie 后导入".to_string(),
     );
   }
-  let app_url = gemini_app_url(auth_user);
-  let first_attempt = client
-    .get(&app_url)
-    .headers(base_headers(&effective_cookie, &app_url))
-    .send()
-    .await;
-  let resp = match first_attempt {
-    Ok(r) => r,
-    Err(first_err) => {
-      // One retry on a fresh HTTP/1.1 connection: HTTP/2 resets and
-      // stale pooled connections surface as a bare send error even
-      // though the site is reachable in the browser.
-      let retry = match build_fresh_protocol_http_client_http1(proxy_url, 25) {
-        Ok(fresh) => {
-          fresh
-            .get(&app_url)
-            .headers(base_headers(&effective_cookie, &app_url))
-            .send()
-            .await
-        }
-        Err(_) => Err(first_err),
-      };
-      match retry {
-        Ok(r) => r,
-        Err(err) => {
-          let route = if proxy_url.is_some() {
-            "账号代理"
-          } else {
-            "直连（系统 VPN/TUN）"
-          };
-          return ProtocolOutcome::FallbackWebView(format!(
-            "连接 Gemini 失败（出口：{route}，已自动重试一次）: {}",
-            format_reqwest_error(&err)
-          ));
+  // Probe multi-account slots: a cookie exported while account /u/1
+  // (etc.) was active returns a logged-out landing page (200, no
+  // SNlM0e) at the default /app. Try the persisted slot first, then
+  // /u/1../u/3, before concluding anything about the cookie.
+  let mut candidates: Vec<Option<u32>> = vec![auth_user];
+  for n in 1..=3u32 {
+    if auth_user != Some(n) {
+      candidates.push(Some(n));
+    }
+  }
+  if auth_user.is_some() {
+    candidates.push(None);
+  }
+  let mut found: Option<(String, Option<u32>)> = None;
+  let mut last_diag = String::new();
+  for cand in candidates {
+    let app_url = gemini_app_url(cand);
+    let first_attempt = client
+      .get(&app_url)
+      .headers(base_headers(&effective_cookie, &app_url))
+      .send()
+      .await;
+    let resp = match first_attempt {
+      Ok(r) => r,
+      Err(first_err) => {
+        let retry = match build_fresh_protocol_http_client_http1(proxy_url, 25) {
+          Ok(fresh) => {
+            fresh
+              .get(&app_url)
+              .headers(base_headers(&effective_cookie, &app_url))
+              .send()
+              .await
+          }
+          Err(_) => Err(first_err),
+        };
+        match retry {
+          Ok(r) => r,
+          Err(err) => {
+            let route = if proxy_url.is_some() {
+              "账号代理"
+            } else {
+              "直连（系统 VPN/TUN）"
+            };
+            return ProtocolOutcome::FallbackWebView(format!(
+              "连接 Gemini 失败（出口：{route}，已自动重试一次）: {}",
+              format_reqwest_error(&err)
+            ));
+          }
         }
       }
+    };
+    let status = resp.status().as_u16();
+    let final_url = resp.url().to_string();
+    let final_host = resp
+      .url()
+      .host_str()
+      .map(|h| h.to_ascii_lowercase())
+      .unwrap_or_default();
+    if status == 401 || final_host.contains("accounts.google.com") {
+      invalidate_account_caches(account_uuid);
+      return ProtocolOutcome::NeedsAuth(
+        "Gemini 登录态已失效，请在外部浏览器重新登录后导入最新 Cookie".to_string(),
+      );
     }
-  };
-
-  let status = resp.status().as_u16();
-  let final_host = resp
-    .url()
-    .host_str()
-    .map(|h| h.to_ascii_lowercase())
-    .unwrap_or_default();
-
-  if status == 401 || status == 403 || final_host.contains("accounts.google.com") {
-    invalidate_account_caches(account_uuid);
-    return ProtocolOutcome::NeedsAuth(
-      "Gemini 登录态已失效或触发 Google 安全验证，请在外部浏览器重新登录后导入最新 Cookie"
-        .to_string(),
-    );
-  }
-  if status == 429 {
-    return ProtocolOutcome::FallbackWebView(
-      "Gemini 当前触发频控 (HTTP 429)，已熔断请求，请稍后再试或检查固定代理 IP".to_string(),
-    );
-  }
-  if !(200..300).contains(&status) {
-    return ProtocolOutcome::FallbackWebView(format!("访问 Gemini 页面失败 (HTTP {status})"));
-  }
-
-  let html = match resp.text().await {
-    Ok(t) => t,
-    Err(err) => {
-      return ProtocolOutcome::FallbackWebView(format!("读取 Gemini 页面响应失败: {err}"));
+    if status == 403
+      || final_host.contains("consent.google.com")
+      || final_host.contains("sorry.google.com")
+    {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "Gemini 校验在访问 /app 页面时被 Google 安全验证拦截（HTTP {status}，{final_host}），Cookie 已导入保留，请稍后重试校验或在浏览器打开 gemini.google.com 完成验证后再试"
+      ));
     }
-  };
-
-  let Some(snlm0e) = extract_str_token(&html, "SNlM0e") else {
-    invalidate_account_caches(account_uuid);
-    return ProtocolOutcome::NeedsAuth(
-      "未能提取 Gemini 会话令牌 (SNlM0e)，Cookie 可能已过期，请从外部浏览器重新导入".to_string(),
+    if status == 429 {
+      return ProtocolOutcome::FallbackWebView(
+        "Gemini 当前触发频控 (HTTP 429)，已熔断请求，请稍后再试或检查固定代理 IP".to_string(),
+      );
+    }
+    if !(200..300).contains(&status) {
+      return ProtocolOutcome::FallbackWebView(format!("访问 Gemini 页面失败 (HTTP {status})"));
+    }
+    let html = match resp.text().await {
+      Ok(t) => t,
+      Err(err) => {
+        return ProtocolOutcome::FallbackWebView(format!("读取 Gemini 页面响应失败: {err}"));
+      }
+    };
+    if extract_str_token(&html, "SNlM0e").is_some() {
+      found = Some((html, cand));
+      break;
+    }
+    // Diagnostics only: final host/url path + page markers, never
+    // cookie values.
+    let markers = [
+      ("WIZ_global_data", html.contains("WIZ_global_data")),
+      ("consent", html.contains("consent.google.com")),
+      ("sorry", html.contains("sorry.google.com")),
+      ("signin", html.contains("accounts.google.com/ServiceLogin") || html.contains(">Sign in<")),
+      ("region", html.contains("not available in your country") || html.contains("isn't available") || html.contains("所在地区")),
+      ("oPEP7c", html.contains("oPEP7c")),
+    ]
+    .iter()
+    .filter(|(_, on)| *on)
+    .map(|(name, _)| *name)
+    .collect::<Vec<_>>()
+    .join(",");
+    last_diag = format!(
+      "slot={cand:?} status={status} final={final_url} html_len={} markers=[{markers}]",
+      html.len()
     );
+    eprintln!("[gemini] /app 200 without SNlM0e: {last_diag}");
+  }
+  let Some((html, probed_auth_user)) = found else {
+    // 200 without SNlM0e on every slot: consent/region/logged-out
+    // landing or page-format change. Retain cookie as
+    // pending-verification; never mark (and sync) logged-out here.
+    return ProtocolOutcome::FallbackWebView(format!(
+      "Gemini 页面未返回会话令牌 (SNlM0e)，可能触发地区/同意页或多账号槽位不匹配；Cookie 已导入保留，暂无法确认登录态，请确认浏览器中 Gemini 已登录后重试校验。诊断：{last_diag}"
+    ));
   };
+  let auth_user = probed_auth_user;
+  if let Some(psid) = extract_cookie_value(&effective_cookie, "__Secure-1PSID") {
+    save_persisted_auth_user_for_psid(profile_dir, &psid, auth_user);
+  }
+  let snlm0e = extract_str_token(&html, "SNlM0e").unwrap_or_default();
 
   let bl = extract_str_token(&html, "cfb2h").unwrap_or_else(|| GEMINI_DEFAULT_BL.to_string());
   let fsid = extract_str_token(&html, "FdrFJe").unwrap_or_default();
@@ -2469,11 +2550,22 @@ pub mod desktop_browser_login {
       if self.cdp_available {
         return None;
       }
+      // Only the DEFAULT browser matters: the login page opens there.
+      // Previously any installed Firefox profile (or any readable PSID
+      // in any profile) suppressed the warning, so Windows Chrome v20
+      // users silently waited the full 600s with no capture.
+      let default_hint = detect_default_browser_hint();
+      let is_default = |profile: &MonitoredProfile| match &default_hint {
+        Some(hint) => browser_matches_default(&profile.browser, hint),
+        None => true,
+      };
       let mut v20_browser: Option<&str> = None;
-      for profile in &self.profiles {
+      let mut default_chromium: Option<&str> = None;
+      for profile in self.profiles.iter().filter(|p| is_default(p)) {
         match profile.browser.engine {
           BrowserEngine::Firefox => return None,
           BrowserEngine::Chromium => {
+            default_chromium = Some(profile.browser.display_name);
             let Ok((_guard, conn)) = open_sqlite_readonly_copy(&profile.cookies_path) else {
               continue;
             };
@@ -2502,9 +2594,16 @@ pub mod desktop_browser_login {
           }
         }
       }
+      // Windows Chromium with no readable PSID yet (fresh profile /
+      // first login) will still write v20 cookies we cannot read.
+      #[cfg(windows)]
+      if v20_browser.is_none() {
+        v20_browser = default_chromium;
+      }
+      let _ = default_chromium;
       v20_browser.map(|name| {
         format!(
-          "{name} 启用了系统应用绑定加密 (v20)，无法直接从磁盘自动回填 Cookie；请登录后点击下方「手动粘贴 Cookie」导入（或改用 Firefox 登录后自动回填）"
+          "{name} 启用了系统应用绑定加密 (v20)，外部浏览器登录后无法自动回填 Cookie；请登录后点击下方「手动粘贴 Cookie」导入（或改用 Firefox 登录后自动回填）"
         )
       })
     }
