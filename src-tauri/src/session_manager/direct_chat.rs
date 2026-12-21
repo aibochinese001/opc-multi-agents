@@ -636,16 +636,28 @@ impl SessionManager {
         // in for the full cookie set in the protocol cache.
         self.invalidate_windows_protocol_cookie_cache(key);
         if verified {
-          let mut locked = self.inner.lock().await;
-          if let Some(target) = locked
-            .store
-            .accounts
-            .iter_mut()
-            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-          {
-            target.auth_updated_at_ms = now_ms();
-            target.synced_cookie_hash = String::new();
-            let _ = locked.persist_metadata();
+          let prev_auth_updated_at_ms = {
+            let mut locked = self.inner.lock().await;
+            let mut prev = 0u64;
+            if let Some(target) = locked
+              .store
+              .accounts
+              .iter_mut()
+              .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+            {
+              prev = target.auth_updated_at_ms;
+              target.auth_updated_at_ms = now_ms();
+              target.synced_cookie_hash = String::new();
+              let _ = locked.persist_metadata();
+            }
+            prev
+          };
+          // Rotated cookies written back here must reach the sync
+          // snapshot: always mark dirty (periodic push picks it up),
+          // and schedule an auth push throttled to ~15 minutes.
+          self.mark_store_dirty();
+          if now_ms().saturating_sub(prev_auth_updated_at_ms) >= 900_000 {
+            self.schedule_auth_cloud_push(app);
           }
         }
         super::keepalive::append_auth_event_log(
@@ -678,7 +690,7 @@ impl SessionManager {
     key: AccountKey,
     emit_notice: bool,
   ) -> Result<ManagerSnapshot, String> {
-    let (proxy_url, profile_dir, bound_thread_url) = {
+    let (proxy_url, profile_dir, bound_thread_url, bound_identity_email, bound_auth_user) = {
       let locked = self.inner.lock().await;
       let acc = locked
         .store
@@ -700,6 +712,8 @@ impl SessionManager {
         Self::resolve_account_effective_proxy(&locked.store, &acc)?,
         locked.app_data_dir.join("profiles").join(&key.uuid),
         bound_thread_url,
+        acc.bound_identity_email.clone(),
+        acc.bound_auth_user,
       )
     };
     let cookie_header = match self.read_protocol_cookie_header_for_key(app, &key).await {
@@ -882,16 +896,34 @@ impl SessionManager {
         crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
       }
     } else if key.provider_id.is_gemini() {
-      match crate::protocol_gemini::resolve_session_info(
+      match crate::protocol_gemini::resolve_session_info_with_identity(
         &profile_dir,
         &key.uuid,
         proxy_url.as_ref(),
         &cookie_header,
         true,
+        bound_identity_email.as_deref(),
+        bound_auth_user,
       )
       .await
       {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
+          // Record the verified slot (Some(0) included) so opening
+          // the web page and future scans go straight to the target.
+          if let Some(slot) = st.auth_user {
+            let mut locked = self.inner.lock().await;
+            if let Some(target) = locked
+              .store
+              .accounts
+              .iter_mut()
+              .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+            {
+              if target.bound_auth_user != Some(slot) {
+                target.bound_auth_user = Some(slot);
+                let _ = locked.persist_metadata();
+              }
+            }
+          }
           let resolved_id = st.email.or(st.display_name);
           let _ = self
             .apply_detected_metadata(
@@ -927,10 +959,23 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
-          // Transport failure is not an auth failure: the imported
-          // cookie stays in place and verification can be retried.
+          // Transport failure / identity mismatch is not an auth
+          // failure: keep the original login state, never mark
+          // logged out, never advance auth timestamp or push sync.
+          let is_mismatch = crate::protocol_gemini::is_gemini_identity_mismatch_msg(&err);
           let mut locked = self.inner.lock().await;
-          if emit_notice {
+          if is_mismatch {
+            if let Some(target) = locked
+              .store
+              .accounts
+              .iter_mut()
+              .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+            {
+              target.identity_mismatch = true;
+              let _ = locked.persist_metadata();
+            }
+            locked.notice = Some(err);
+          } else if emit_notice {
             locked.notice = Some(format!(
               "Cookie 已导入保留，但 Gemini 校验请求失败，可稍后重试校验：{err}"
             ));
@@ -1039,7 +1084,7 @@ impl SessionManager {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
-    let (is_active, is_authed, snap) = {
+    let (is_active, is_authed, mode_changed, snap) = {
       let mut locked = self.inner.lock().await;
       let idx = locked
         .store
@@ -1051,6 +1096,11 @@ impl SessionManager {
       let mut store_dirty = false;
       if changed {
         locked.store.accounts[idx].lightweight_chat = enabled;
+        if provider_id.is_gemini() {
+          // Mode merges newer-wins by auth timestamp on receivers;
+          // stamp the switch so true->false can actually propagate.
+          locked.store.accounts[idx].auth_updated_at_ms = now_ms();
+        }
         store_dirty = true;
       }
       let is_active = locked
@@ -1127,10 +1177,14 @@ impl SessionManager {
         locked.persist_metadata()?;
       }
       let snap = Self::snapshot_from_locked(&locked);
-      (is_active, is_authed, snap)
+      (is_active, is_authed, changed, snap)
     };
     if provider_id.is_dot() && !enabled {
       self.cancel_pending_dot_oauth_for_uuid(&uuid);
+    }
+    if mode_changed {
+      self.mark_store_dirty();
+      self.schedule_auth_cloud_push(app);
     }
     self.emit_snapshot(app, &snap);
     if !enabled && is_active {

@@ -444,6 +444,9 @@ export interface AccountRecord {
   cookieExpiresAtMs: number | null;
   cookieSessionOnly: boolean;
   lightweightChat?: boolean;
+  boundIdentityEmail?: string | null;
+  boundAuthUser?: number | null;
+  identityMismatch?: boolean;
   /** Keepalive health ledger (backend-maintained, may be absent on old snapshots). */
   lastSessionVerifiedAtMs?: number;
   lastAuthEvent?: string;
@@ -871,7 +874,6 @@ export interface ManagerSnapshot {
   harkBrowserWaitingUuid?: string | null;
   dotBrowserWaitingUuid?: string | null;
   dotOauthAuthorizeUrl?: string | null;
-  geminiBrowserWaitingUuid?: string | null;
   officialRelayUrl?: string | null;
   officialServerUrl?: string | null;
   protocolCaptureEnabled?: boolean;

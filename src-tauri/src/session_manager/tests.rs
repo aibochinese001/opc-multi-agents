@@ -33,6 +33,9 @@
       keepalive_pinned: false,
       last_egress_ip: String::new(),
       synced_cookie_hash: String::new(),
+      bound_identity_email: None,
+      bound_auth_user: None,
+      identity_mismatch: false,
     }
   }
 
@@ -2808,4 +2811,247 @@
     assert!(mgr.direct_section_delivered(&direct_key, "", "").is_none());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn cookie_import_plan_gemini_web_first_others_unchanged() {
+    let gemini = super::accounts_proxy::cookie_import_plan(&ProviderId::gemini());
+    assert!(gemini.cold_write_after_closing_warm);
+    assert!(gemini.clear_protocol_state_before_open);
+    assert!(gemini.force_web_mode);
+    assert!(gemini.open_web_page_after_import);
+    assert!(!gemini.verify_via_protocol_first);
+
+    for provider in [
+      ProviderId::muse(),
+      ProviderId::hark(),
+      ProviderId::cue(),
+      ProviderId::xiaodou(),
+      ProviderId::dot(),
+    ] {
+      let plan = super::accounts_proxy::cookie_import_plan(&provider);
+      assert!(!plan.cold_write_after_closing_warm, "{provider:?}");
+      assert!(!plan.clear_protocol_state_before_open, "{provider:?}");
+      assert!(!plan.force_web_mode, "{provider:?}");
+      assert!(!plan.open_web_page_after_import, "{provider:?}");
+      assert!(!plan.verify_via_protocol_first, "{provider:?}");
+    }
+  }
+
+  #[test]
+  fn created_account_cookie_import_stamps_auth_timestamp() {
+    let now = 1_700_000_000_000u64;
+    assert_eq!(
+      super::accounts_proxy::created_account_auth_updated_at_ms(true, false, now),
+      now
+    );
+    assert!(super::accounts_proxy::created_account_auth_updated_at_ms(true, false, now) > 0);
+    assert_eq!(
+      super::accounts_proxy::created_account_auth_updated_at_ms(false, false, now),
+      0
+    );
+    assert_eq!(
+      super::accounts_proxy::created_account_auth_updated_at_ms(false, true, now),
+      now
+    );
+  }
+
+  #[test]
+  fn health_ledger_repeat_verification_pushes_throttled() {
+    let t0 = 1_700_000_000_000u64;
+    // First login always pushes.
+    assert!(SessionManager::should_push_auth_on_verified(true, false, true, t0, t0));
+    // Repeat verification >=15min after previous stamp pushes (rotated
+    // cookies reach the snapshot).
+    assert!(SessionManager::should_push_auth_on_verified(
+      false, false, true, t0, t0 + 900_000
+    ));
+    // Repeat inside the throttle window does not.
+    assert!(!SessionManager::should_push_auth_on_verified(
+      false, false, true, t0, t0 + 11 * 60_000
+    ));
+    // Just-received sync import never echoes back.
+    assert!(!SessionManager::should_push_auth_on_verified(
+      true, true, true, t0, t0 + 3_600_000
+    ));
+    // No ledger record, no push.
+    assert!(!SessionManager::should_push_auth_on_verified(
+      true, false, false, t0, t0 + 3_600_000
+    ));
+  }
+
+  #[test]
+  fn sync_snapshot_incomplete_keeps_dirty_marker() {
+    assert!(SessionManager::account_expects_synced_cookie(
+      &AuthState::Authenticated, 0
+    ));
+    assert!(SessionManager::account_expects_synced_cookie(
+      &AuthState::Unknown, 123
+    ));
+    assert!(!SessionManager::account_expects_synced_cookie(
+      &AuthState::Unknown, 0
+    ));
+    assert!(!SessionManager::account_expects_synced_cookie(
+      &AuthState::LoggedOut, 123
+    ));
+
+    let spec = |name: &str, value: &str| platform::ImportedCookieSpec {
+      name: name.to_string(),
+      value: value.to_string(),
+      domain: ".google.com".to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: None,
+    };
+    assert!(SessionManager::sync_specs_have_key_cookie(
+      &ProviderId::gemini(),
+      &[spec("__Secure-1PSID", "x")]
+    ));
+    assert!(!SessionManager::sync_specs_have_key_cookie(
+      &ProviderId::gemini(),
+      &[spec("__Secure-1PSIDTS", "x")]
+    ));
+    assert!(!SessionManager::sync_specs_have_key_cookie(
+      &ProviderId::gemini(),
+      &[spec("__Secure-1PSID", "  ")]
+    ));
+
+    // Read failure or missing key cookie on an account that should
+    // have one: incomplete, dirty marker retained for retry.
+    assert!(SessionManager::sync_cookie_snapshot_incomplete(true, true, true));
+    assert!(SessionManager::sync_cookie_snapshot_incomplete(true, false, false));
+    assert!(!SessionManager::sync_cookie_snapshot_incomplete(true, false, true));
+    assert!(!SessionManager::sync_cookie_snapshot_incomplete(false, true, false));
+    assert!(SessionManager::sync_push_consumes_dirty(0));
+    assert!(!SessionManager::sync_push_consumes_dirty(1));
+  }
+
+  #[test]
+  fn gemini_lightweight_mode_syncs_newer_wins_both_directions() {
+    let g = ProviderId::gemini();
+    // true -> false (back to web mode) propagates when newer.
+    assert!(!SessionManager::merged_lightweight_chat(&g, true, false, 100, 200));
+    // false -> true propagates when newer.
+    assert!(SessionManager::merged_lightweight_chat(&g, false, true, 100, 200));
+    // Older or equal incoming never flips local mode.
+    assert!(SessionManager::merged_lightweight_chat(&g, true, false, 200, 100));
+    assert!(SessionManager::merged_lightweight_chat(&g, true, false, 200, 200));
+    // Non-Gemini sticky-true preserved; Dot/Xiaodou keep local.
+    assert!(SessionManager::merged_lightweight_chat(
+      &ProviderId::muse(), true, false, 100, 200
+    ));
+    assert!(!SessionManager::merged_lightweight_chat(
+      &ProviderId::dot(), false, true, 100, 200
+    ));
+    assert!(SessionManager::merged_lightweight_chat(
+      &ProviderId::xiaodou(), true, false, 100, 200
+    ));
+  }
+
+  #[test]
+  fn synced_gemini_fallback_notice_is_not_logged_out() {
+    let fallback = SessionManager::synced_gemini_verify_notice(&AuthState::Unknown)
+      .expect("fallback notice");
+    assert!(fallback.contains("未判定登出"));
+    let expired = SessionManager::synced_gemini_verify_notice(&AuthState::LoggedOut)
+      .expect("expired notice");
+    assert!(expired.contains("确已失效"));
+    assert!(SessionManager::synced_gemini_verify_notice(&AuthState::Authenticated).is_none());
+  }
+
+  #[test]
+  fn synced_gemini_authenticated_stays_green_on_receiver() {
+    // Sender verified the web page: receiver keeps Authenticated
+    // (green dot / badge / detail) even before local protocol
+    // verification runs.
+    assert_eq!(
+      SessionManager::synced_auth_state_after_cookie_write(
+        &ProviderId::gemini(),
+        &AuthState::Authenticated
+      ),
+      AuthState::Authenticated
+    );
+    assert_eq!(
+      SessionManager::synced_auth_state_after_cookie_write(
+        &ProviderId::gemini(),
+        &AuthState::Unknown
+      ),
+      AuthState::Unknown
+    );
+    // Other providers keep verify-first reset.
+    assert_eq!(
+      SessionManager::synced_auth_state_after_cookie_write(
+        &ProviderId::muse(),
+        &AuthState::Authenticated
+      ),
+      AuthState::Unknown
+    );
+  }
+
+  #[test]
+  fn gemini_identity_gate_and_sync_export_rules() {
+    assert!(SessionManager::gemini_identity_gate_allows(
+      Some("target@example.com"),
+      Some("target@example.com")
+    ));
+    assert!(!SessionManager::gemini_identity_gate_allows(
+      Some("target@example.com"),
+      Some("other@example.com")
+    ));
+    assert!(SessionManager::gemini_identity_gate_allows(None, Some("a@example.com")));
+    assert!(SessionManager::gemini_identity_gate_allows(
+      Some("target@example.com"),
+      None
+    ));
+
+    // Sync export: only verified + bound + non-mismatch.
+    assert!(SessionManager::gemini_sync_cookie_export_allowed(
+      &AuthState::Authenticated,
+      Some("target@example.com"),
+      false
+    ));
+    assert!(!SessionManager::gemini_sync_cookie_export_allowed(
+      &AuthState::Authenticated,
+      None,
+      false
+    ));
+    assert!(!SessionManager::gemini_sync_cookie_export_allowed(
+      &AuthState::Authenticated,
+      Some("target@example.com"),
+      true
+    ));
+    assert!(!SessionManager::gemini_sync_cookie_export_allowed(
+      &AuthState::Unknown,
+      Some("target@example.com"),
+      false
+    ));
+  }
+
+  #[test]
+  fn gemini_logged_out_downgrade_requires_evidence() {
+    let now = 1_700_000_000_000u64;
+    // Recent web-verified evidence exempts protocol verdicts.
+    assert!(!SessionManager::gemini_logged_out_downgrade_allowed(
+      "protocol_status", true, now - 60_000, now, 5
+    ));
+    // No recent evidence: two consecutive verdicts required.
+    assert!(!SessionManager::gemini_logged_out_downgrade_allowed(
+      "protocol_status", true, 0, now, 1
+    ));
+    assert!(SessionManager::gemini_logged_out_downgrade_allowed(
+      "protocol_status", true, 0, now, 2
+    ));
+    assert!(!SessionManager::gemini_logged_out_downgrade_allowed(
+      "group_execution", true, now - 90_000_000, now, 1
+    ));
+    // Webview probe watcher already enforces consecutive probes.
+    assert!(SessionManager::gemini_logged_out_downgrade_allowed(
+      "webview_probe", true, now - 60_000, now, 1
+    ));
+    // Not authenticated: nothing to protect.
+    assert!(SessionManager::gemini_logged_out_downgrade_allowed(
+      "protocol_status", false, 0, now, 1
+    ));
   }

@@ -3647,6 +3647,53 @@ pub fn imported_cookie_to_tauri(
   Ok(cookie)
 }
 
+
+/// Compare expected cookie specs against a Windows profile read-back.
+///
+/// Pure and platform-independent so the gate can be unit-tested off
+/// Windows. A scope is (name, domain, path): the domain is lower-cased
+/// but a leading dot is preserved, so `.google.com` and `google.com`
+/// stay distinct scopes (matching WebView2 cookie identity). When the
+/// read-back holds duplicate entries for one scope (e.g. partitioned
+/// cookies), any single matching entry passes that expected spec.
+/// Returned descriptors carry only name/domain/path/attribute flags,
+/// never cookie values.
+pub fn windows_cookie_readback_mismatches(
+  expected: &[ImportedCookieSpec],
+  written: &[ImportedCookieSpec],
+) -> Vec<String> {
+  fn scope(spec: &ImportedCookieSpec) -> (String, String, String) {
+    let path = if spec.path.is_empty() { "/".to_string() } else { spec.path.clone() };
+    (spec.name.clone(), spec.domain.to_ascii_lowercase(), path)
+  }
+  let mut mismatches = Vec::new();
+  for spec in expected {
+    let want = scope(spec);
+    let matched = written.iter().any(|cookie| {
+      scope(cookie) == want
+        && cookie.value == spec.value
+        && cookie.secure == spec.secure
+        && cookie.http_only == spec.http_only
+        && spec
+          .same_site
+          .as_ref()
+          .is_none_or(|same_site| cookie.same_site.as_ref() == Some(same_site))
+    });
+    if !matched {
+      mismatches.push(format!(
+        "{}@{} path={} secure={} httpOnly={} sameSite={}",
+        want.0,
+        want.1,
+        want.2,
+        spec.secure,
+        spec.http_only,
+        spec.same_site.as_deref().unwrap_or("-")
+      ));
+    }
+  }
+  mismatches
+}
+
 #[cfg(windows)]
 pub async fn write_windows_cookie_specs(
   webview: &tauri::Webview,
@@ -3777,36 +3824,23 @@ pub async fn write_windows_cookie_specs(
     .map_err(|_| "写入账号 Cookie 超时".to_string())?
     .ok_or_else(|| "写入账号 Cookie 中断".to_string())??;
 
+  // Read-back gate: keep verifying, but tolerate duplicate-scope
+  // entries (any match passes) and one delayed re-read, since a live
+  // page rotating cookies or a slow profile flush can make the first
+  // read-back disagree with a write that actually landed.
   let written = read_windows_cookie_specs(webview, Vec::new()).await?;
-  let written_by_scope: std::collections::HashMap<_, _> = written
-    .iter()
-    .map(|cookie| {
-      let path = if cookie.path.is_empty() { "/" } else { cookie.path.as_str() };
-      ((cookie.name.as_str(), cookie.domain.as_str(), path), cookie)
-    })
-    .collect();
-  let mut expected_by_scope = std::collections::HashMap::new();
-  for spec in specs {
-    let path = if spec.path.is_empty() { "/" } else { spec.path.as_str() };
-    expected_by_scope.insert(
-      (spec.name.as_str(), spec.domain.to_ascii_lowercase(), path),
-      spec,
-    );
+  let mut mismatches = windows_cookie_readback_mismatches(specs, &written);
+  if !mismatches.is_empty() {
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    let reread = read_windows_cookie_specs(webview, Vec::new()).await?;
+    mismatches = windows_cookie_readback_mismatches(specs, &reread);
   }
-  if expected_by_scope.iter().any(|((name, domain, path), spec)| {
-    written_by_scope
-      .get(&(*name, domain.as_str(), *path))
-      .is_none_or(|cookie| {
-        cookie.value != spec.value
-          || cookie.secure != spec.secure
-          || cookie.http_only != spec.http_only
-          || spec
-            .same_site
-            .as_ref()
-            .is_some_and(|same_site| cookie.same_site.as_ref() != Some(same_site))
-      })
-  }) {
-    return Err("部分 Cookie 未写入 Windows 隔离资料".to_string());
+  if !mismatches.is_empty() {
+    // Names/domains/paths/flags only -- never cookie values.
+    return Err(format!(
+      "部分 Cookie 未写入 Windows 隔离资料（{}）",
+      mismatches.join(", ")
+    ));
   }
   Ok(())
 }
@@ -5933,5 +5967,47 @@ Set-Cookie: hostonly=2; Expires=Wed, 15-Nov-23 00:13:20 GMT; Path=/";
     assert_eq!(parsed[1].name, "hostonly");
     assert_eq!(parsed[1].domain, "sub.example.com");
     assert_eq!(parsed[1].max_age_secs, Some(7200));
+  }
+  #[test]
+  fn windows_cookie_readback_mismatches_rules() {
+    let mk = |name: &str, value: &str, domain: &str, same_site: Option<&str>| ImportedCookieSpec {
+      name: name.to_string(),
+      value: value.to_string(),
+      domain: domain.to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: same_site.map(ToString::to_string),
+      max_age_secs: Some(3600),
+    };
+    let expected = vec![mk("__Secure-1PSID", "fake-a", ".google.com", Some("lax"))];
+
+    // Duplicate scope entries: any single match passes.
+    let written = vec![
+      mk("__Secure-1PSID", "rotated-other", ".google.com", Some("lax")),
+      mk("__Secure-1PSID", "fake-a", ".google.com", Some("lax")),
+    ];
+    assert!(windows_cookie_readback_mismatches(&expected, &written).is_empty());
+
+    // Value mismatch fails and never leaks the value.
+    let written = vec![mk("__Secure-1PSID", "different", ".google.com", Some("lax"))];
+    let miss = windows_cookie_readback_mismatches(&expected, &written);
+    assert_eq!(miss.len(), 1);
+    assert!(miss[0].contains("__Secure-1PSID@.google.com"), "{miss:?}");
+    assert!(!miss[0].contains("fake-a") && !miss[0].contains("different"), "{miss:?}");
+
+    // sameSite mismatch fails.
+    let written = vec![mk("__Secure-1PSID", "fake-a", ".google.com", Some("strict"))];
+    assert_eq!(windows_cookie_readback_mismatches(&expected, &written).len(), 1);
+
+    // Missing entry fails.
+    assert_eq!(windows_cookie_readback_mismatches(&expected, &[]).len(), 1);
+
+    // Leading dot is significant: google.com does not satisfy .google.com,
+    // and vice versa (domain case is not significant).
+    let written = vec![mk("__Secure-1PSID", "fake-a", "google.com", Some("lax"))];
+    assert_eq!(windows_cookie_readback_mismatches(&expected, &written).len(), 1);
+    let written = vec![mk("__Secure-1PSID", "fake-a", ".GOOGLE.COM", Some("lax"))];
+    assert!(windows_cookie_readback_mismatches(&expected, &written).is_empty());
   }
 }

@@ -318,24 +318,6 @@ enum ClientIncomingMsg {
     error: Option<String>,
     snapshot: Option<PageSnapshot>,
   },
-  GeminiRpcResult {
-    #[serde(rename = "requestId")]
-    request_id: String,
-    #[serde(default)]
-    ok: bool,
-    #[serde(default, rename = "tabId")]
-    tab_id: Option<i64>,
-    #[serde(default)]
-    ready: bool,
-    #[serde(default, rename = "tabClosed")]
-    tab_closed: bool,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    cookies: Option<Value>,
-    #[serde(default)]
-    error: Option<String>,
-  },
 }
 
 struct SnapshotRpcOutcome {
@@ -349,23 +331,6 @@ struct ActionRpcOutcome {
   detail: String,
   error: Option<String>,
   snapshot: Option<PageSnapshot>,
-}
-
-struct GeminiBridgeRpcOutcome {
-  ok: bool,
-  tab_id: Option<i64>,
-  ready: bool,
-  tab_closed: bool,
-  url: Option<String>,
-  cookies: Option<Value>,
-  error: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub enum GeminiBridgePollResult {
-  Pending,
-  TabClosed,
-  Captured(crate::protocol_gemini::desktop_browser_login::CapturedGeminiBrowserCookies),
 }
 
 pub fn generate_bridge_token() -> String {
@@ -1015,7 +980,6 @@ pub fn export_bundled_extension(app_data_dir: &Path) -> Result<PathBuf, String> 
 struct ClientPendingRpc {
   snapshot_waiters: StdMutex<HashMap<String, oneshot::Sender<SnapshotRpcOutcome>>>,
   action_waiters: StdMutex<HashMap<String, oneshot::Sender<ActionRpcOutcome>>>,
-  gemini_waiters: StdMutex<HashMap<String, oneshot::Sender<GeminiBridgeRpcOutcome>>>,
 }
 
 #[derive(Clone)]
@@ -1108,36 +1072,6 @@ impl ClientSession {
     }
   }
 
-  async fn gemini_rpc(
-    &self,
-    mut payload: Value,
-    timeout_secs: u64,
-  ) -> Result<GeminiBridgeRpcOutcome, String> {
-    let request_id = Uuid::new_v4().hyphenated().to_string();
-    if let Some(obj) = payload.as_object_mut() {
-      obj.insert("requestId".to_string(), Value::String(request_id.clone()));
-    }
-    let (tx, rx) = oneshot::channel();
-    if let Ok(mut map) = self.rpc.gemini_waiters.lock() {
-      map.insert(request_id.clone(), tx);
-    }
-    if !self.send_json(payload) {
-      if let Ok(mut map) = self.rpc.gemini_waiters.lock() {
-        map.remove(&request_id);
-      }
-      return Err("浏览器扩展连接已断开".to_string());
-    }
-    match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
-      Ok(Ok(res)) => Ok(res),
-      Ok(Err(_)) => Err("浏览器扩展请求被中断".to_string()),
-      Err(_) => {
-        if let Ok(mut map) = self.rpc.gemini_waiters.lock() {
-          map.remove(&request_id);
-        }
-        Err("浏览器扩展未响应（请确认已更新并重新加载「智能组织引擎浏览器伴侣」扩展）".to_string())
-      }
-    }
-  }
 }
 
 pub struct BrowserBridgeRuntime {
@@ -1172,91 +1106,6 @@ impl BrowserBridgeRuntime {
       shutdown_tx,
       generation: AtomicU64::new(0),
     })
-  }
-
-  fn latest_live_session(&self) -> Option<Arc<ClientSession>> {
-    self.live_sessions.lock().ok().and_then(|map| {
-      map
-        .iter()
-        .max_by_key(|(id, _)| *id)
-        .map(|(_, s)| Arc::clone(s))
-    })
-  }
-
-  pub fn has_connected_client(&self) -> bool {
-    self
-      .live_sessions
-      .lock()
-      .map(|m| !m.is_empty())
-      .unwrap_or(false)
-  }
-
-  pub async fn gemini_open_login(&self, url: &str) -> Result<i64, String> {
-    let Some(session) = self.latest_live_session() else {
-      return Err("未检测到已连接的浏览器伴侣扩展".to_string());
-    };
-    let res = session
-      .gemini_rpc(json!({ "type": "gemini_open_login", "url": url }), 4)
-      .await?;
-    if !res.ok {
-      return Err(res.error.unwrap_or_else(|| "通过扩展打开登录页失败".to_string()));
-    }
-    res
-      .tab_id
-      .ok_or_else(|| "浏览器扩展未返回登录标签页 ID".to_string())
-  }
-
-  pub async fn gemini_poll_login(
-    &self,
-    tab_id: Option<i64>,
-  ) -> Result<GeminiBridgePollResult, String> {
-    let Some(session) = self.latest_live_session() else {
-      return Err("浏览器伴侣扩展连接已断开".to_string());
-    };
-    let res = session
-      .gemini_rpc(
-        json!({ "type": "gemini_poll_login", "tabId": tab_id }),
-        4,
-      )
-      .await?;
-    if !res.ok {
-      return Err(res.error.unwrap_or_else(|| "读取浏览器 Cookie 失败".to_string()));
-    }
-    if res.tab_closed {
-      return Ok(GeminiBridgePollResult::TabClosed);
-    }
-    if !res.ready {
-      return Ok(GeminiBridgePollResult::Pending);
-    }
-    let Some(cookies_val) = res.cookies else {
-      return Ok(GeminiBridgePollResult::Pending);
-    };
-    let Some(arr) = cookies_val.as_array() else {
-      return Ok(GeminiBridgePollResult::Pending);
-    };
-    let Some(psid) = arr
-      .iter()
-      .find(|item| item.get("name").and_then(Value::as_str) == Some("__Secure-1PSID"))
-      .and_then(|item| item.get("value").and_then(Value::as_str))
-      .map(str::trim)
-      .filter(|v| !v.is_empty())
-      .map(ToString::to_string)
-    else {
-      return Ok(GeminiBridgePollResult::Pending);
-    };
-    let cookies_json = serde_json::to_string(&cookies_val)
-      .map_err(|e| format!("序列化浏览器 Cookie 失败: {e}"))?;
-    let auth_user = res
-      .url
-      .as_deref()
-      .and_then(crate::protocol_gemini::extract_auth_user_from_url);
-    Ok(GeminiBridgePollResult::Captured(
-      crate::protocol_gemini::desktop_browser_login::CapturedGeminiBrowserCookies {
-        cookies_json,
-        psid,
-        auth_user,
-      },
-    ))
   }
 
   pub fn status(&self) -> BrowserBridgeStatus {
@@ -1626,30 +1475,6 @@ impl BrowserBridgeRuntime {
                 detail,
                 error,
                 snapshot,
-              });
-            }
-          }
-        }
-        ClientIncomingMsg::GeminiRpcResult {
-          request_id,
-          ok,
-          tab_id,
-          ready,
-          tab_closed,
-          url,
-          cookies,
-          error,
-        } => {
-          if let Ok(mut map) = session.rpc.gemini_waiters.lock() {
-            if let Some(tx) = map.remove(&request_id) {
-              let _ = tx.send(GeminiBridgeRpcOutcome {
-                ok,
-                tab_id,
-                ready,
-                tab_closed,
-                url,
-                cookies,
-                error,
               });
             }
           }

@@ -1113,6 +1113,17 @@ pub struct AccountRecord {
   /// Hash only — cookie values are never stored or logged here.
   #[serde(default, skip_serializing_if = "String::is_empty")]
   pub synced_cookie_hash: String,
+  /// Gemini identity binding: the Google account this record is
+  /// supposed to be. Once bound, a different detected identity must
+  /// never overwrite alias/auth/sync state (identity mismatch).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub bound_identity_email: Option<String>,
+  /// Google multi-account slot (/u/<N>); Some(0) is the default
+  /// account and is distinct from unknown (None).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub bound_auth_user: Option<u32>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub identity_mismatch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2464,6 +2475,22 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         keepalive_pinned,
         last_egress_ip,
         synced_cookie_hash: String::new(),
+        bound_identity_email: item_obj
+          .get("boundIdentityEmail")
+          .or_else(|| item_obj.get("bound_identity_email"))
+          .and_then(|v| v.as_str())
+          .map(|v| v.trim().to_ascii_lowercase())
+          .filter(|v| v.contains('@')),
+        bound_auth_user: item_obj
+          .get("boundAuthUser")
+          .or_else(|| item_obj.get("bound_auth_user"))
+          .and_then(|v| v.as_u64())
+          .and_then(|v| u32::try_from(v).ok()),
+        identity_mismatch: item_obj
+          .get("identityMismatch")
+          .or_else(|| item_obj.get("identity_mismatch"))
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false),
       });
     }
   }

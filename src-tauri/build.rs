@@ -28,8 +28,6 @@ const APP_COMMANDS: &[&str] = &[
   "cancel_dot_browser_login",
   "complete_dot_oauth_callback",
   "logout_dot_account",
-  "start_gemini_browser_login",
-  "cancel_gemini_browser_login",
   "send_xiaodou_sms_code",
   "login_xiaodou_sms_code",
   "open_xiaodou_sso_login",

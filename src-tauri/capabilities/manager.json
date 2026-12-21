@@ -37,8 +37,6 @@
     "allow-cancel-dot-browser-login",
     "allow-complete-dot-oauth-callback",
     "allow-logout-dot-account",
-    "allow-start-gemini-browser-login",
-    "allow-cancel-gemini-browser-login",
     "allow-send-xiaodou-sms-code",
     "allow-login-xiaodou-sms-code",
     "allow-open-xiaodou-sso-login",
