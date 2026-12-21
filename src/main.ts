@@ -12649,6 +12649,7 @@ function renderNativeDirectStageCard(
             <button id="gemini-toggle-paste-btn" class="mini-link-btn" type="button">${tHtml("收起")}</button>
           </div>
           <textarea id="gemini-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴包含 __Secure-1PSID / __Secure-1PSIDTS 的 Cookie（Header / Netscape / JSON）")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(geminiCookieDraft)}</textarea>
+          <div class="modal-hint">${tHtml("手动导入：在已登录的 gemini.google.com 页面用 Cookie Editor 导出 JSON（需包含 .google.com 的 __Secure-1PSID），整段粘贴到上方。")}</div>
           <div class="cue-token-actions">
             <button id="gemini-import-cookie-btn" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并更新")}</button>
           </div>
@@ -12867,6 +12868,7 @@ function renderNativeDirectStageCard(
               ${!isMobile ? `<button id="gemini-toggle-paste-btn" class="mini-link-btn" type="button">${tHtml("收起")}</button>` : ""}
             </div>
             <textarea id="gemini-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴 Cookie 请求头（__Secure-1PSID=...; __Secure-1PSIDTS=...）、Netscape cookies.txt 或 JSON 数组...")}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(geminiCookieDraft)}</textarea>
+            <div class="modal-hint">${tHtml("手动导入：在已登录的 gemini.google.com 页面用 Cookie Editor 导出 JSON（需包含 .google.com 的 __Secure-1PSID），整段粘贴到上方。")}</div>
             <div class="cue-stage-actions">
               <button id="gemini-import-cookie-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("导入 Cookie 并验证")}</button>
               ${isMobile ? `<button id="gemini-open-browser-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("在外部浏览器打开 Gemini")}</button>` : ""}
@@ -12892,7 +12894,7 @@ function renderNativeDirectStageCard(
               ? t("为防止内置 WebView 触发 Google 风控封号，Gemini 采用纯原生协议直连。请在系统浏览器登录 gemini.google.com 后导入 Cookie 接入，建议固定代理线路使用。")
               : isWaiting
                 ? t("已在系统默认浏览器打开 Google 账号选择页，选择已登录账号进入 Gemini 后将自动回填 Cookie。")
-                : t("为防止内置 WebView 触发 Google 风控封号，Gemini 采用纯原生协议直连。点击下方按钮将在系统默认浏览器打开 Google 账号选择页，可直接选择已登录账号并自动回填 Cookie。")
+                : t("为防止内置 WebView 触发 Google 风控封号，Gemini 采用纯原生协议直连。点击下方按钮将在系统默认浏览器打开 Google 账号选择页，选择已登录账号进入 Gemini 后自动回填 Cookie（若未自动回填，请手动粘贴 Cookie）。")
           }
         </div>
         ${isWaiting ? `<div class="progress-track"><div class="progress-bar"></div></div>` : ""}
@@ -22661,9 +22663,19 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     });
 
     document.querySelector("#gemini-open-browser-btn")?.addEventListener("click", () => {
-      void invoke("open_external_url", { url: "https://gemini.google.com/app" }).catch((err) => {
-        cueStageError = String(err);
-        rerenderPreservingScroll();
+      if (isMobilePlatform(snapshot?.platform)) {
+        void invoke("open_external_url", { url: "https://gemini.google.com/app" }).catch((err) => {
+          cueStageError = String(err);
+          rerenderPreservingScroll();
+        });
+        return;
+      }
+      // Desktop: go through the monitored login flow so cookies are
+      // auto-captured, instead of just opening the page.
+      void runCueStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("start_gemini_browser_login", {
+          uuid: activeCueUuid,
+        });
       });
     });
 

@@ -50,11 +50,36 @@ pub fn build_fresh_protocol_http_client(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
+  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, false, false)
+}
+
+/// Fresh client pinned to HTTP/1.1, for retrying a request whose HTTP/2
+/// connection was reset by the upstream (seen as a bare
+/// "error sending request" from reqwest).
+pub fn build_fresh_protocol_http_client_http1(
+  proxy_url: Option<&url::Url>,
+  timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
+  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, true, true)
+}
+
+fn build_fresh_protocol_http_client_inner(
+  proxy_url: Option<&url::Url>,
+  timeout_secs: u64,
+  http1_only: bool,
+  fake_ip_aware_dns: bool,
+) -> Result<reqwest::Client, String> {
   let is_dynamic = proxy_url.is_some_and(crate::proxy_bridge::is_dynamic_rotating_proxy);
   let mut builder = crate::platform::new_reqwest_client_builder()
     .user_agent(CHROME_UA)
     .connect_timeout(Duration::from_secs(10))
     .timeout(Duration::from_secs(timeout_secs));
+  if http1_only {
+    builder = builder.http1_only();
+  }
+  if fake_ip_aware_dns && proxy_url.is_none() {
+    builder = builder.dns_resolver(std::sync::Arc::new(FakeIpAwareDnsResolver));
+  }
   if is_dynamic {
     builder = builder.pool_max_idle_per_host(0);
   } else {
@@ -100,6 +125,12 @@ pub fn classify_transport_hint(chain: &str, is_timeout: bool, is_connect: bool) 
     Some("连接超时")
   } else if is_connect {
     Some("网络连接失败，请检查代理或网络")
+  } else if lower.contains("error sending request")
+    || lower.contains("connection reset")
+    || lower.contains("connection closed")
+    || lower.contains("broken pipe")
+  {
+    Some("请求发送失败（连接被重置），请确认 VPN/代理节点可访问目标站点后重试")
   } else {
     None
   }
@@ -528,6 +559,45 @@ async fn resolve_media_fake_ip(
     }
   }
   None
+}
+
+/// DNS resolver for direct (system VPN / TUN) connections: prefers
+/// IPv4, and when the system resolver only returns TUN fake-IP
+/// addresses (198.18.0.0/15 or fc00::/16) that reqwest cannot reach
+/// directly, falls back to real addresses via DoH, mirroring the
+/// media-fetch handling.
+pub struct FakeIpAwareDnsResolver;
+
+impl reqwest::dns::Resolve for FakeIpAwareDnsResolver {
+  fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+    Box::pin(async move {
+      let host = name.as_str().to_string();
+      let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 443))
+        .await?
+        .collect();
+      let all_fake = !resolved.is_empty()
+        && resolved.iter().all(|address| match address.ip().to_canonical() {
+          IpAddr::V4(ip) => matches!(ip.octets(), [198, 18 | 19, ..]),
+          IpAddr::V6(ip) => ip.segments()[..2] == [0xfc00, 0],
+        });
+      let mut addresses = if all_fake {
+        resolve_media_fake_ip(&host, 443, None)
+          .await
+          .filter(|addrs| !addrs.is_empty())
+          .unwrap_or(resolved)
+      } else {
+        resolved
+      };
+      // IPv4 first: a broken IPv6 path under TUN must not mask IPv4.
+      addresses.sort_by_key(|address| !address.is_ipv4());
+      if addresses.is_empty() {
+        return Err(Box::new(std::io::Error::other(
+          "no addresses resolved for host",
+        )) as Box<dyn std::error::Error + Send + Sync>);
+      }
+      Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+    })
+  }
 }
 
 struct MediaDnsResolver;

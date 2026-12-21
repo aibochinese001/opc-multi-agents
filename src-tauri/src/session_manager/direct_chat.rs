@@ -927,9 +927,13 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+          // Transport failure is not an auth failure: the imported
+          // cookie stays in place and verification can be retried.
           let mut locked = self.inner.lock().await;
           if emit_notice {
-            locked.notice = Some(err);
+            locked.notice = Some(format!(
+              "Cookie 已导入保留，但 Gemini 校验请求失败，可稍后重试校验：{err}"
+            ));
           }
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);

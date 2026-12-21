@@ -1,6 +1,6 @@
 use crate::protocol_client::{
-  build_protocol_http_client, extract_markdown_media, format_reqwest_error, ProtocolOutcome,
-  ProtocolReply, CHROME_UA, DirectUploadAttachment,
+  build_fresh_protocol_http_client_http1, build_protocol_http_client, extract_markdown_media,
+  format_reqwest_error, ProtocolOutcome, ProtocolReply, CHROME_UA, DirectUploadAttachment,
 };
 use crate::storage::GroupMediaAttachment;
 use base64::Engine as _;
@@ -316,6 +316,76 @@ pub fn has_gemini_auth_cookie(cookie_header: &str) -> bool {
   extract_cookie_value(cookie_header, "__Secure-1PSID").is_some()
 }
 
+/// Pre-validate pasted/imported Gemini cookies before writing them, so a
+/// paste that lacks the key login cookie fails with actionable guidance
+/// instead of a generic auth failure after import.
+pub fn validate_gemini_cookie_specs(
+  specs: &[crate::platform::ImportedCookieSpec],
+) -> Result<(), String> {
+  let has = |name: &str| {
+    specs
+      .iter()
+      .any(|c| c.name == name && !c.value.trim().is_empty())
+  };
+  if !has("__Secure-1PSID") {
+    return Err(
+      "粘贴的 Cookie 缺少关键登录 Cookie __Secure-1PSID：请在已登录的 gemini.google.com 页面用 Cookie Editor 导出 JSON（需包含 .google.com 域的 Cookie）后整段粘贴"
+        .to_string(),
+    );
+  }
+  Ok(())
+}
+
+/// Keep only the Google auth cookies Gemini actually needs. A full
+/// Cookie-Editor export can carry dozens of unrelated .google.com
+/// cookies; sending them all makes an oversized Cookie header that
+/// Google's front end may reset (surfacing as "error sending request").
+pub fn sanitize_gemini_cookie_header(raw_cookie: &str) -> String {
+  const KEEP: &[&str] = &[
+    "__Secure-1PSID",
+    "__Secure-1PSIDTS",
+    "__Secure-1PSIDCC",
+    "__Secure-3PSID",
+    "__Secure-3PSIDTS",
+    "__Secure-3PSIDCC",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+    "__Secure-ENID",
+    "SID",
+    "HSID",
+    "SSID",
+    "APISID",
+    "SAPISID",
+    "SIDCC",
+    "NID",
+    "AEC",
+    "OTZ",
+    "LSID",
+    "__Host-GAPS",
+    "__Host-1PLSID",
+    "__Host-3PLSID",
+  ];
+  let mut seen: Vec<String> = Vec::new();
+  let mut parts: Vec<String> = Vec::new();
+  for seg in raw_cookie.split(';') {
+    let t = seg.trim();
+    let Some((k, v)) = t.split_once('=') else {
+      continue;
+    };
+    let name = k.trim();
+    if !KEEP.contains(&name) || v.trim().is_empty() || seen.iter().any(|s| s == name) {
+      continue;
+    }
+    seen.push(name.to_string());
+    parts.push(format!("{name}={}", v.trim()));
+  }
+  if parts.is_empty() {
+    raw_cookie.trim().to_string()
+  } else {
+    parts.join("; ")
+  }
+}
+
 pub fn merge_rotated_cookie_header(raw_cookie: &str, new_1psidts: &str) -> String {
   let clean_ts = new_1psidts.trim();
   if clean_ts.is_empty() {
@@ -538,6 +608,8 @@ pub async fn resolve_session_info(
       "缺少 Gemini 登录 Cookie（需包含 __Secure-1PSID），请在外部浏览器登录 gemini.google.com 后导入 Cookie".to_string(),
     );
   }
+  let sanitized = sanitize_gemini_cookie_header(cookie_header);
+  let cookie_header: &str = &sanitized;
   if force_refresh {
     reset_keepalive_backoff(account_uuid);
   }
@@ -624,19 +696,47 @@ pub async fn resolve_session_info(
     Err(err) => return ProtocolOutcome::FallbackWebView(err),
   };
 
+  if HeaderValue::from_str(&effective_cookie).is_err() {
+    return ProtocolOutcome::FallbackWebView(
+      "Gemini Cookie 内容含非法字符，无法构造请求头，请重新从浏览器导出完整 Cookie 后导入".to_string(),
+    );
+  }
   let app_url = gemini_app_url(auth_user);
-  let resp = match client
+  let first_attempt = client
     .get(&app_url)
     .headers(base_headers(&effective_cookie, &app_url))
     .send()
-    .await
-  {
+    .await;
+  let resp = match first_attempt {
     Ok(r) => r,
-    Err(err) => {
-      return ProtocolOutcome::FallbackWebView(format!(
-        "连接 Gemini 失败: {}",
-        format_reqwest_error(&err)
-      ));
+    Err(first_err) => {
+      // One retry on a fresh HTTP/1.1 connection: HTTP/2 resets and
+      // stale pooled connections surface as a bare send error even
+      // though the site is reachable in the browser.
+      let retry = match build_fresh_protocol_http_client_http1(proxy_url, 25) {
+        Ok(fresh) => {
+          fresh
+            .get(&app_url)
+            .headers(base_headers(&effective_cookie, &app_url))
+            .send()
+            .await
+        }
+        Err(_) => Err(first_err),
+      };
+      match retry {
+        Ok(r) => r,
+        Err(err) => {
+          let route = if proxy_url.is_some() {
+            "账号代理"
+          } else {
+            "直连（系统 VPN/TUN）"
+          };
+          return ProtocolOutcome::FallbackWebView(format!(
+            "连接 Gemini 失败（出口：{route}，已自动重试一次）: {}",
+            format_reqwest_error(&err)
+          ));
+        }
+      }
     }
   };
 
@@ -1251,6 +1351,35 @@ mod tests {
   }
 
   #[test]
+  fn sanitize_gemini_cookie_header_keeps_only_auth_cookies() {
+    let raw = "__Secure-1PSID=fake1; PREF=dark; __Secure-1PSIDTS=fake2;                CONSENT=YES+1; SID=fake3; __Secure-1PSID=dup; SEARCH_SAMESITE=Cg";
+    let clean = sanitize_gemini_cookie_header(raw);
+    assert_eq!(
+      clean,
+      "__Secure-1PSID=fake1; __Secure-1PSIDTS=fake2; SID=fake3"
+    );
+    assert_eq!(sanitize_gemini_cookie_header("FOO=bar"), "FOO=bar");
+  }
+
+  #[test]
+  fn validate_gemini_cookie_specs_requires_psid() {
+    let mk = |name: &str| crate::platform::ImportedCookieSpec {
+      name: name.to_string(),
+      value: "fake".to_string(),
+      domain: ".google.com".to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: Some(3600),
+    };
+    assert!(validate_gemini_cookie_specs(&[mk("__Secure-1PSID")]).is_ok());
+    let err = validate_gemini_cookie_specs(&[mk("SID"), mk("NID")]).unwrap_err();
+    assert!(err.contains("__Secure-1PSID"), "{err}");
+    assert!(err.contains("gemini.google.com"), "{err}");
+  }
+
+  #[test]
   fn html_session_token_and_email_extraction_work() {
     let html = r#"<script>window.WIZ_global_data = {"SNlM0e":"AJv123456:999","cfb2h":"boq_assistant-bard-web-server_20260101.00_p0","FdrFJe":"-1234567890","oPEP7c":"tester@gmail.com"};</script><img src="https://lh3.googleusercontent.com/a/ACg8ocAvatar123=s64-c">"#;
     assert_eq!(extract_str_token(html, "SNlM0e").as_deref(), Some("AJv123456:999"));
@@ -1392,6 +1521,7 @@ pub mod desktop_browser_login {
     baseline_visit_us: i64,
     baseline_cookie_us: i64,
     matched: bool,
+    activity_since_baseline: bool,
     matched_auth_user: Option<u32>,
   }
 
@@ -2285,6 +2415,7 @@ pub mod desktop_browser_login {
             baseline_visit_us,
             baseline_cookie_us,
             matched: false,
+            activity_since_baseline: false,
             matched_auth_user: None,
           });
         }
@@ -2328,6 +2459,75 @@ pub mod desktop_browser_login {
 
     pub fn has_monitorable_browsers(&self) -> bool {
       !self.profiles.is_empty() || self.cdp_available
+    }
+
+    /// Detect up front that disk-based auto-capture cannot work (Chrome /
+    /// Edge app-bound v20 cookie encryption on Windows), so the UI can
+    /// guide the user to manual paste instead
+    /// of silently waiting for a capture that will never happen.
+    pub fn auto_capture_blocker(&self) -> Option<String> {
+      if self.cdp_available {
+        return None;
+      }
+      let mut v20_browser: Option<&str> = None;
+      for profile in &self.profiles {
+        match profile.browser.engine {
+          BrowserEngine::Firefox => return None,
+          BrowserEngine::Chromium => {
+            let Ok((_guard, conn)) = open_sqlite_readonly_copy(&profile.cookies_path) else {
+              continue;
+            };
+            let Ok(mut stmt) = conn.prepare(
+              "SELECT value, encrypted_value FROM cookies WHERE name = '__Secure-1PSID' AND host_key LIKE '%google.com'",
+            ) else {
+              continue;
+            };
+            let rows: Vec<(String, Vec<u8>)> = stmt
+              .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+              })
+              .map(|mapped| mapped.flatten().collect())
+              .unwrap_or_default();
+            for (value, encrypted) in rows {
+              if !value.trim().is_empty()
+                || encrypted.starts_with(b"v10")
+                || encrypted.starts_with(b"v11")
+              {
+                return None;
+              }
+              if encrypted.starts_with(b"v20") {
+                v20_browser = Some(profile.browser.display_name);
+              }
+            }
+          }
+        }
+      }
+      v20_browser.map(|name| {
+        format!(
+          "{name} 启用了系统应用绑定加密 (v20)，无法直接从磁盘自动回填 Cookie；请登录后点击下方「手动粘贴 Cookie」导入（或改用 Firefox 登录后自动回填）"
+        )
+      })
+    }
+
+    async fn reprobe_cdp(&mut self) {
+      if self.cdp_available {
+        return;
+      }
+      if let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(300))
+        .build()
+      {
+        if let Ok(resp) = client
+          .get(format!("http://127.0.0.1:{DEFAULT_CDP_PORT}/json/list"))
+          .send()
+          .await
+        {
+          if resp.status().is_success() {
+            self.cdp_available = true;
+          }
+        }
+      }
     }
 
     async fn poll_local_cdp(&self) -> Result<Option<CapturedGeminiBrowserCookies>, String> {
@@ -2618,6 +2818,8 @@ pub mod desktop_browser_login {
     }
 
     pub async fn poll(&mut self) -> Result<Option<CapturedGeminiBrowserCookies>, String> {
+      // The browser may only expose CDP after the login flow starts.
+      self.reprobe_cdp().await;
       if let Ok(Some(captured)) = self.poll_local_cdp().await {
         return Ok(Some(captured));
       }
@@ -2630,6 +2832,7 @@ pub mod desktop_browser_login {
         let cur_history_sig = file_with_wal_sig(&self.profiles[idx].history_path);
         if cur_history_sig != self.profiles[idx].history_sig {
           self.profiles[idx].history_sig = cur_history_sig;
+          self.profiles[idx].activity_since_baseline = true;
           if let Some((visit_us, url)) =
             query_latest_gemini_visit(self.profiles[idx].browser.engine, &self.profiles[idx].history_path)
           {
@@ -2646,6 +2849,7 @@ pub mod desktop_browser_login {
         let cookies_changed = cur_cookies_sig != self.profiles[idx].cookies_sig;
         if cookies_changed {
           self.profiles[idx].cookies_sig = cur_cookies_sig;
+          self.profiles[idx].activity_since_baseline = true;
           if !self.profiles[idx].matched {
             if let Some(cookie_us) = query_latest_google_cookie_ts(
               self.profiles[idx].browser.engine,
@@ -2660,13 +2864,14 @@ pub mod desktop_browser_login {
           }
         }
 
-        if self.profiles[idx].matched && (newly_matched || cookies_changed || self.profiles[idx].profile_dir.exists()) {
+        if (self.profiles[idx].matched || self.profiles[idx].activity_since_baseline)
+          && (newly_matched || cookies_changed || self.profiles[idx].profile_dir.exists())
+        {
           match self.read_profile_cookies(idx) {
             Ok(Some(captured)) => return Ok(Some(captured)),
             Ok(None) => {}
             Err(err) => {
               last_fatal_err = Some(err);
-              self.profiles[idx].matched = false;
             }
           }
         }
