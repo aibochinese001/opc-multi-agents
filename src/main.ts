@@ -1466,7 +1466,7 @@ let cueDirectSending = false;
 let dotCallbackDraft = "";
 let dotShowManualPaste = false;
 let geminiCookieDraft = "";
-let geminiShowCookiePaste = false;
+let geminiShowCookiePaste = true;
 type XiaodouQrState = {
   uuid: string;
   token: string;
@@ -11946,7 +11946,8 @@ function renderDownloadToast(): string {
 
 function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
   if (!acc) return false;
-  if (acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini") return true;
+  if (acc.providerId === "cue" || acc.providerId === "dot") return true;
+  if (acc.providerId === "gemini") return Boolean(acc.lightweightChat);
   if (acc.providerId === "xiaodou") {
     return Boolean(acc.lightweightChat) || isMobilePlatform(snapshot?.platform);
   }
@@ -12590,7 +12591,7 @@ function renderNativeDirectStageCard(
   const isDot = acc.providerId === "dot";
   const isGemini = acc.providerId === "gemini";
   const isPureNative = isCue || isXiaodou || isDot || isGemini;
-  const canSwitchWebView = !isPureNative || (isXiaodou && !isMobilePlatform(state.platform));
+  const canSwitchWebView = !isPureNative || isGemini || (isXiaodou && !isMobilePlatform(state.platform));
   const supportsNativeSheet =
     state.platform === "macos" ||
     state.platform === "windows" ||
@@ -12838,7 +12839,7 @@ function renderNativeDirectStageCard(
           : isDot
             ? t("已通过 OpenAI 官方 OAuth 授权直连 ChatGPT Dot，支持实时流式单聊与多 AI 群聊协同；无需打开网页。")
             : isGemini
-              ? t("已接入 Gemini 原生协议（无内置 WebView 避免封控），支持流式对话、附件上传、多图生成与群聊协同。")
+              ? t("Gemini 支持应用内网页登录与原生协议两种模式，可在账号菜单切换。")
               : t("当前已关闭右侧网页视图以节省内存并避免跳转遮挡；涉及授权确认或复杂网页操作时，可随时点击右上角「切回网页端」。"),
       isModal,
       canSwitchWebView,
@@ -12891,10 +12892,10 @@ function renderNativeDirectStageCard(
         <div class="placeholder-desc">
           ${
             isMobile
-              ? t("为防止内置 WebView 触发 Google 风控封号，Gemini 采用纯原生协议直连。请在系统浏览器登录 gemini.google.com 后导入 Cookie 接入，建议固定代理线路使用。")
+              ? t("点击账号即可在应用内打开 Gemini 网页手动登录；也可以在系统浏览器登录后导入 Cookie。")
               : isWaiting
-                ? t("已在系统默认浏览器打开 Google 账号选择页，选择已登录账号进入 Gemini 后将自动回填 Cookie。")
-                : t("为防止内置 WebView 触发 Google 风控封号，Gemini 采用纯原生协议直连。点击下方按钮将在系统默认浏览器打开 Google 账号选择页，选择已登录账号进入 Gemini 后自动回填 Cookie（若未自动回填，请手动粘贴 Cookie）。")
+                ? t("已在系统默认浏览器打开 Google 账号选择页。部分浏览器（新版 Chrome/Edge）无法自动回填 Cookie，登录后请用下方手动粘贴导入。")
+                : t("推荐点击「在应用内网页登录」，在打开的 Gemini 页面手动输入账号登录即可，登录态会长期保持。也可以在浏览器登录后用 Cookie Editor 导出 JSON 粘贴导入。")
           }
         </div>
         ${isWaiting ? `<div class="progress-track"><div class="progress-bar"></div></div>` : ""}
@@ -12910,7 +12911,8 @@ function renderNativeDirectStageCard(
                   isWaiting
                     ? `<button id="gemini-start-browser-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重新打开登录页")}</button>
                        <button id="gemini-cancel-browser-login-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("取消等待")}</button>`
-                    : `<button id="gemini-start-browser-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("正在启动登录浏览器...") : t("在外部浏览器登录 Gemini")}</button>
+                    : `<button class="btn primary" data-provider-id="gemini" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="1" type="button">${tHtml("在应用内网页登录")}</button>
+                       <button id="gemini-start-browser-login-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("正在启动登录浏览器...") : t("在外部浏览器登录 Gemini")}</button>
                        <button id="gemini-toggle-paste-btn" class="btn" type="button">${tHtml("手动粘贴 Cookie")}</button>`
                 }
               </div>

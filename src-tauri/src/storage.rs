@@ -2341,7 +2341,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("cookie_session_only"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-      let lightweight_chat = if provider_id.is_dot() || provider_id.is_gemini() {
+      let lightweight_chat = if provider_id.is_dot() {
         true
       } else {
         item_obj

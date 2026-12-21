@@ -4664,6 +4664,7 @@ impl SessionManager {
         .iter()
         .filter(|a| {
           a.provider_id.is_gemini()
+            && a.lightweight_chat
             && a.auth_state == AuthState::Authenticated
             && !crate::protocol_gemini::is_keepalive_paused(&a.uuid)
         })
@@ -4698,11 +4699,9 @@ impl SessionManager {
         &cookie_header,
       )
       .await;
-      if let crate::protocol_gemini::GeminiRotateOutcome::AuthFailed(_) = outcome {
-        self
-          .apply_logged_out_state_with_context(app, key, 0, "keepalive_probe", None)
-          .await;
-      }
+      // RotateCookies 401/403 is auxiliary and downgraded: never mark
+      // (and sync) logged-out from keepalive alone.
+      let _ = outcome;
     }
   }
 }
