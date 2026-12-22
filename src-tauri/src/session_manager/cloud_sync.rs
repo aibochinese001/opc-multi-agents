@@ -864,6 +864,7 @@ impl SessionManager {
     let mut merged_mcp_servers = 0usize;
     let mut restored_app_config = false;
     let mut proxy_changed_keys: Vec<AccountKey> = Vec::new();
+    let mut gemini_binding_changed_keys: Vec<AccountKey> = Vec::new();
     let mut pending_cookie_writes: Vec<(
       AccountKey,
       ProviderSpec,
@@ -1252,6 +1253,12 @@ impl SessionManager {
         if let Some(existing) = locked.store.accounts.iter_mut().find(|a| {
           a.provider_id == incoming.provider_id && a.uuid == incoming.uuid
         }) {
+          let prev_gemini_binding = (
+            crate::protocol_gemini::normalize_identity_email(
+              existing.bound_identity_email.as_deref(),
+            ),
+            existing.bound_auth_user,
+          );
           // Identity binding merge: never let a different bound
           // identity overwrite this account's login.
           let bound_conflict = match (
@@ -1297,6 +1304,22 @@ impl SessionManager {
           {
             existing.auth_state = AuthState::Authenticated;
             existing.identity_mismatch = false;
+          }
+          if existing.provider_id.is_gemini() {
+            let next_gemini_binding = (
+              crate::protocol_gemini::normalize_identity_email(
+                existing.bound_identity_email.as_deref(),
+              ),
+              existing.bound_auth_user,
+            );
+            if next_gemini_binding != prev_gemini_binding {
+              // A session resolved under the old binding/slot must
+              // not serve sends for the new one.
+              gemini_binding_changed_keys.push(AccountKey {
+                provider_id: existing.provider_id.clone(),
+                uuid: existing.uuid.clone(),
+              });
+            }
           }
           if accept_cookie {
             accepted_cookie_ts.insert(
@@ -2146,6 +2169,11 @@ impl SessionManager {
           locked.persist_or_notify(MessageWrites::Unchanged);
         }
       }
+    }
+
+    for key in &gemini_binding_changed_keys {
+      crate::protocol_gemini::invalidate_account_caches(&key.uuid);
+      self.invalidate_windows_protocol_cookie_cache(key);
     }
 
     // Tombstone removals also resync the singbox runtime: a deleted

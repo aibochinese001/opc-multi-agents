@@ -1257,6 +1257,16 @@ impl SessionManager {
     if provider_id.is_dot() && !enabled {
       self.cancel_pending_dot_oauth_for_uuid(&uuid);
     }
+    if enabled && provider_id.is_gemini() {
+      // Switching to protocol mode closes the warm WebView; the
+      // Windows protocol-cookie snapshot (300s fresh / 600s stale)
+      // and the Gemini session cache may predate the latest web
+      // login/rotation. Drop both so the first protocol send
+      // re-reads the profile cookie instead of eating a stale
+      // snapshot.
+      self.invalidate_windows_protocol_cookie_cache(&key);
+      crate::protocol_gemini::invalidate_account_caches(&uuid);
+    }
     if mode_changed {
       self.mark_store_dirty();
       self.schedule_auth_cloud_push(app);

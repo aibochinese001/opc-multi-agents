@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -63,19 +64,94 @@ pub enum GeminiAppResponseClass {
   ProbeBody,
 }
 
+/// Exact host match: myaccounts.google.com (account management, a
+/// page a signed-in user can land on) must never be read as the
+/// accounts.google.com sign-in redirect.
+pub fn is_accounts_google_host(host: &str) -> bool {
+  host
+    .trim()
+    .trim_end_matches('.')
+    .eq_ignore_ascii_case("accounts.google.com")
+}
+
+fn is_exact_google_host(host: &str, expected: &str) -> bool {
+  host
+    .trim()
+    .trim_end_matches('.')
+    .eq_ignore_ascii_case(expected)
+}
+
 pub fn classify_gemini_app_response(status: u16, final_host: &str) -> GeminiAppResponseClass {
-  let host = final_host.to_ascii_lowercase();
-  if status == 401 || host.contains("accounts.google.com") {
-    GeminiAppResponseClass::NeedsAuth
-  } else if status == 403 || host.contains("consent.google.com") || host.contains("sorry.google.com") {
-    GeminiAppResponseClass::FallbackBlocked
-  } else if status == 429 {
+  // Evidence priority: a 429/403 is rate-limit / risk-control evidence
+  // even when the redirect chain ends on accounts.google.com; the
+  // landing host must not swallow it into a logged-out verdict.
+  if status == 429 {
     GeminiAppResponseClass::FallbackRateLimited
+  } else if status == 403
+    || is_exact_google_host(final_host, "consent.google.com")
+    || is_exact_google_host(final_host, "sorry.google.com")
+  {
+    GeminiAppResponseClass::FallbackBlocked
+  } else if status == 401 || is_accounts_google_host(final_host) {
+    GeminiAppResponseClass::NeedsAuth
   } else if !(200..300).contains(&status) {
     GeminiAppResponseClass::FallbackHttp
   } else {
     GeminiAppResponseClass::ProbeBody
   }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeminiStreamResponseClass {
+  NeedsAuth,
+  Blocked,
+  RateLimited,
+  Http,
+  Ok,
+}
+
+pub fn classify_gemini_stream_response(status: u16, final_host: &str) -> GeminiStreamResponseClass {
+  if status == 429 {
+    GeminiStreamResponseClass::RateLimited
+  } else if status == 403
+    || is_exact_google_host(final_host, "consent.google.com")
+    || is_exact_google_host(final_host, "sorry.google.com")
+  {
+    GeminiStreamResponseClass::Blocked
+  } else if status == 401 || is_accounts_google_host(final_host) {
+    GeminiStreamResponseClass::NeedsAuth
+  } else if !(200..300).contains(&status) {
+    GeminiStreamResponseClass::Http
+  } else {
+    GeminiStreamResponseClass::Ok
+  }
+}
+
+/// A StreamGenerate auth failure may be retried once after a
+/// force-refresh re-resolve, but only when no streamed content was
+/// received/emitted yet (retrying after partial output could
+/// duplicate the send).
+pub fn should_retry_stream_auth(
+  class: GeminiStreamResponseClass,
+  emitted_any_content: bool,
+  already_retried: bool,
+) -> bool {
+  class == GeminiStreamResponseClass::NeedsAuth && !emitted_any_content && !already_retried
+}
+
+/// Non-sensitive NeedsAuth diagnostic: stage/status/host/slot/retry/
+/// TS source only — never cookie values or email addresses.
+fn log_gemini_needs_auth(
+  stage: &str,
+  status: u16,
+  final_host: &str,
+  slot: Option<u32>,
+  retried: bool,
+  ts_source: &str,
+) {
+  eprintln!(
+    "[gemini] needs_auth stage={stage} status={status} final_host={final_host} slot={slot:?} retried={retried} ts_source={ts_source}"
+  );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +262,10 @@ pub struct GeminiSessionInfo {
   pub avatar_url: Option<String>,
   pub cookie_header: String,
   pub auth_user: Option<u32>,
+  /// "rotated" when the TS came from the persisted rotation shadow
+  /// store / a rotation response, "webview" for the raw profile
+  /// cookie. Diagnostics only.
+  pub ts_source: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +273,11 @@ struct CachedGeminiSession {
   cookie_fingerprint: String,
   proxy_key: String,
   auth_user: Option<u32>,
+  /// Binding the session was resolved under. A binding change (local
+  /// or via sync merge) must not reuse a session resolved for a
+  /// different bound identity/slot.
+  bound_email: Option<String>,
+  bound_auth_user: Option<u32>,
   info: GeminiSessionInfo,
   rotated_1psidts: Option<String>,
   last_rotate_ms: u64,
@@ -455,7 +540,89 @@ pub fn merge_persisted_rotated_ts_into_specs(
 pub fn clear_persisted_state(profile_dir: &Path, account_uuid: &str) {
   invalidate_account_caches(account_uuid);
   reset_keepalive_backoff(account_uuid);
+  clear_rotated_cookie_file(profile_dir);
+}
+
+pub fn clear_rotated_cookie_file(profile_dir: &Path) {
   let _ = std::fs::remove_file(profile_dir.join(GEMINI_ROTATED_COOKIE_FILE));
+}
+
+/// The in-app web page just proved the profile (WebView) cookie is
+/// signed in. Any persisted rotated TS is now suspect — it may be
+/// older than the WebView's own rotation and would otherwise keep
+/// overriding it in protocol mode — so drop the shadow store and
+/// the protocol session cache; the next protocol send re-reads the
+/// WebView cookie and re-resolves from scratch.
+pub fn on_web_probe_authenticated(profile_dir: &Path, account_uuid: &str) {
+  clear_rotated_cookie_file(profile_dir);
+  invalidate_account_caches(account_uuid);
+  reset_keepalive_backoff(account_uuid);
+}
+
+/// After the raw WebView cookie succeeded where the rotated-shadow
+/// cookie failed, make the shadow store agree with reality: persist
+/// the raw TS with a fresh timestamp, or delete the file when the
+/// raw cookie carries no TS.
+fn reconcile_rotated_cookie_after_raw_success(profile_dir: &Path, raw_cookie: &str) {
+  match extract_cookie_value(raw_cookie, "__Secure-1PSIDTS") {
+    Some(ts) => save_persisted_rotated_1psidts(profile_dir, raw_cookie, &ts),
+    None => clear_rotated_cookie_file(profile_dir),
+  }
+}
+
+fn ts_source_for(effective_cookie: &str, raw_cookie: &str) -> &'static str {
+  if effective_cookie == raw_cookie {
+    "webview"
+  } else {
+    "rotated"
+  }
+}
+
+/// Whether a freshly resolved session may enter the cache. With a
+/// bound identity, an identity-less session must never be cached:
+/// a later send would hit it and fail Unconfirmed (or worse, be
+/// trusted) instead of re-scanning slots.
+pub fn should_cache_gemini_session(bound_email: Option<&str>, session_email: Option<&str>) -> bool {
+  normalize_identity_email(bound_email).is_none()
+    || normalize_identity_email(session_email).is_some()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedSessionDecision {
+  Use,
+  /// Cached identity mismatches / is unconfirmed, or the binding
+  /// changed since caching: drop the entry and re-scan slots once
+  /// before reporting anything.
+  Rescan,
+  Miss,
+}
+
+fn cached_session_decision(
+  entry: &CachedGeminiSession,
+  cookie_fingerprint: &str,
+  proxy_key: &str,
+  persisted_auth_user: Option<u32>,
+  bound_email: Option<&str>,
+  bound_auth_user: Option<u32>,
+) -> CachedSessionDecision {
+  if entry.cookie_fingerprint != cookie_fingerprint
+    || entry.proxy_key != proxy_key
+    || entry.auth_user != persisted_auth_user
+    || entry.fetched_at.elapsed() >= GEMINI_SESSION_TTL
+  {
+    return CachedSessionDecision::Miss;
+  }
+  if entry.bound_email != normalize_identity_email(bound_email)
+    || entry.bound_auth_user != bound_auth_user
+  {
+    return CachedSessionDecision::Rescan;
+  }
+  match classify_gemini_slot_identity(bound_email, entry.info.email.as_deref()) {
+    GeminiSlotIdentity::Match => CachedSessionDecision::Use,
+    GeminiSlotIdentity::Mismatch | GeminiSlotIdentity::Unconfirmed => {
+      CachedSessionDecision::Rescan
+    }
+  }
 }
 
 pub fn effective_cookie_header(profile_dir: &Path, raw_cookie: &str) -> String {
@@ -763,7 +930,24 @@ pub async fn keepalive_rotate_once(
     effective_cookie_header(profile_dir, raw_cookie_header)
   };
   let now_ms = now_ms_u64();
-  let outcome = rotate_cookies_detailed(proxy_url, &effective_cookie).await;
+  let mut outcome = rotate_cookies_detailed(proxy_url, &effective_cookie).await;
+  if matches!(outcome, GeminiRotateOutcome::AuthFailed(_))
+    && effective_cookie != raw_cookie_header
+  {
+    // The persisted rotated TS may be stale while the WebView cookie
+    // is fine (web re-login/rotation never updates the shadow file).
+    // Retry rotation once with the raw cookie before backing off.
+    match rotate_cookies_detailed(proxy_url, raw_cookie_header).await {
+      GeminiRotateOutcome::Rotated(new_ts) => {
+        outcome = GeminiRotateOutcome::Rotated(new_ts);
+      }
+      GeminiRotateOutcome::Unchanged => {
+        reconcile_rotated_cookie_after_raw_success(profile_dir, raw_cookie_header);
+        outcome = GeminiRotateOutcome::Unchanged;
+      }
+      _ => {}
+    }
+  }
   match &outcome {
     GeminiRotateOutcome::Rotated(new_ts) => {
       save_persisted_rotated_1psidts(profile_dir, raw_cookie_header, new_ts);
@@ -817,6 +1001,206 @@ pub async fn resolve_session_info(
   .await
 }
 
+#[derive(Default)]
+struct GeminiSlotProbe {
+  found: Option<(String, Option<u32>)>,
+  found_emails: Vec<String>,
+  saw_mismatch: bool,
+  saw_fallback: Option<String>,
+  needs_auth_slots: usize,
+  last_diag: String,
+  last_status: u16,
+  last_host: String,
+  last_slot: Option<u32>,
+}
+
+impl GeminiSlotProbe {
+  /// Every candidate slot conclusively signed out, with no competing
+  /// evidence (identity mismatch, block, rate limit, network error,
+  /// token-less 200). Only this shape may become NeedsAuth — and
+  /// only after the raw-cookie fallback below has had its chance.
+  fn is_conclusive_needs_auth(&self) -> bool {
+    self.found.is_none()
+      && !self.saw_mismatch
+      && self.saw_fallback.is_none()
+      && self.needs_auth_slots > 0
+      && self.last_diag.is_empty()
+  }
+}
+
+/// Probe /app across candidate slots with one cookie header.
+async fn probe_gemini_slots(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  candidates: &[u32],
+  bound_email: Option<&str>,
+  proxy_url: Option<&url::Url>,
+) -> GeminiSlotProbe {
+  let mut probe = GeminiSlotProbe::default();
+  for &cand_slot in candidates {
+    let cand = Some(cand_slot);
+    let app_url = gemini_app_url(cand);
+    let first_attempt = client
+      .get(&app_url)
+      .headers(base_headers(cookie_header, &app_url))
+      .send()
+      .await;
+    let resp = match first_attempt {
+      Ok(r) => r,
+      Err(first_err) => {
+        let retry = match build_fresh_protocol_http_client_http1(proxy_url, 25) {
+          Ok(fresh) => {
+            fresh
+              .get(&app_url)
+              .headers(base_headers(cookie_header, &app_url))
+              .send()
+              .await
+          }
+          Err(_) => Err(first_err),
+        };
+        match retry {
+          Ok(r) => r,
+          Err(err) => {
+            let route = if proxy_url.is_some() {
+              "账号代理"
+            } else {
+              "直连（系统 VPN/TUN）"
+            };
+            probe.saw_fallback = Some(format!(
+              "连接 Gemini 失败（出口：{route}，已自动重试一次）: {}",
+              format_reqwest_error(&err)
+            ));
+            continue;
+          }
+        }
+      }
+    };
+    let status = resp.status().as_u16();
+    let final_url = resp.url().to_string();
+    let final_host = resp
+      .url()
+      .host_str()
+      .map(|h| h.to_ascii_lowercase())
+      .unwrap_or_default();
+    probe.last_status = status;
+    probe.last_host = final_host.clone();
+    probe.last_slot = cand;
+    match classify_gemini_app_response(status, &final_host) {
+      GeminiAppResponseClass::NeedsAuth => {
+        // One slot 401/accounts redirect is not conclusive: the
+        // bound account may live in another /u/N slot. Keep scanning;
+        // NeedsAuth only when every slot is conclusively signed out.
+        probe.needs_auth_slots += 1;
+        continue;
+      }
+      GeminiAppResponseClass::FallbackBlocked => {
+        probe.saw_fallback = Some(format!(
+          "Gemini 校验在访问 /app 页面时被 Google 安全验证拦截（HTTP {status}，{final_host}），Cookie 已导入保留，请稍后重试校验或在应用内打开 Gemini 完成验证后再试"
+        ));
+        continue;
+      }
+      GeminiAppResponseClass::FallbackRateLimited => {
+        probe.saw_fallback = Some(
+          "Gemini 当前触发频控 (HTTP 429)，已熔断请求，请稍后再试或检查固定代理 IP".to_string(),
+        );
+        continue;
+      }
+      GeminiAppResponseClass::FallbackHttp => {
+        probe.saw_fallback = Some(format!("访问 Gemini 页面失败 (HTTP {status})"));
+        continue;
+      }
+      GeminiAppResponseClass::ProbeBody => {}
+    }
+    let html = match resp.text().await {
+      Ok(t) => t,
+      Err(err) => {
+        probe.saw_fallback = Some(format!("读取 Gemini 页面响应失败: {err}"));
+        continue;
+      }
+    };
+    if classify_gemini_app_body(extract_str_token(&html, "SNlM0e").is_some())
+      == GeminiAppBodyClass::Found
+    {
+      let slot_email = extract_str_token(&html, "oPEP7c").filter(|e| e.contains('@'));
+      match classify_gemini_slot_identity(bound_email, slot_email.as_deref()) {
+        GeminiSlotIdentity::Match => {
+          if let Some(e) = normalize_identity_email(slot_email.as_deref()) {
+            if !probe.found_emails.contains(&e) {
+              probe.found_emails.push(e);
+            }
+          }
+          if bound_email.is_some() {
+            probe.found = Some((html, cand));
+            break;
+          }
+          // No binding yet: keep scanning so a multi-account cookie
+          // with several usable identities is not silently bound to
+          // the default slot. Single identity binds below.
+          if probe.found.is_none() {
+            probe.found = Some((html, cand));
+          }
+          continue;
+        }
+        GeminiSlotIdentity::Mismatch => {
+          probe.saw_mismatch = true;
+          continue;
+        }
+        GeminiSlotIdentity::Unconfirmed => {
+          probe.saw_fallback = Some(
+            "Gemini 页面可用但未能确认账号身份，已保留原登录态，请在应用内打开 Gemini 页面确认".to_string(),
+          );
+          continue;
+        }
+      }
+    }
+    // Diagnostics only: final host/url path + page markers, never
+    // cookie values.
+    let markers = [
+      ("WIZ_global_data", html.contains("WIZ_global_data")),
+      ("consent", html.contains("consent.google.com")),
+      ("sorry", html.contains("sorry.google.com")),
+      ("signin", html.contains("accounts.google.com/ServiceLogin") || html.contains(">Sign in<")),
+      ("region", html.contains("not available in your country") || html.contains("isn't available") || html.contains("所在地区")),
+      ("oPEP7c", html.contains("oPEP7c")),
+    ]
+    .iter()
+    .filter(|(_, on)| *on)
+    .map(|(name, _)| *name)
+    .collect::<Vec<_>>()
+    .join(",");
+    probe.last_diag = format!(
+      "slot={cand:?} status={status} final={final_url} html_len={} markers=[{markers}]",
+      html.len()
+    );
+    eprintln!("[gemini] /app 200 without SNlM0e: {}", probe.last_diag);
+  }
+  probe
+}
+
+/// Probe with the effective (possibly rotated-shadow) cookie first.
+/// If every slot is conclusively signed out and the raw WebView
+/// cookie differs, the shadow TS is the prime suspect — web
+/// re-login/rotation never updates it, and with an unchanged PSID it
+/// would poison protocol mode forever while the web page stays
+/// green. Retry the whole slot scan once with the raw cookie.
+/// Returns (probe, cookie actually used, retried_with_raw).
+async fn probe_with_stale_ts_fallback<F, Fut>(
+  effective_cookie: String,
+  raw_cookie: String,
+  mut probe: F,
+) -> (GeminiSlotProbe, String, bool)
+where
+  F: FnMut(String) -> Fut,
+  Fut: Future<Output = GeminiSlotProbe>,
+{
+  let first = probe(effective_cookie.clone()).await;
+  if first.is_conclusive_needs_auth() && effective_cookie != raw_cookie {
+    let second = probe(raw_cookie.clone()).await;
+    return (second, raw_cookie, true);
+  }
+  (first, effective_cookie, false)
+}
+
 pub async fn resolve_session_info_with_identity(
   profile_dir: &Path,
   account_uuid: &str,
@@ -844,73 +1228,78 @@ pub async fn resolve_session_info_with_identity(
   let now_ms = now_ms_u64();
 
   let cached = if !force_refresh {
-    sessions_map().lock().ok().and_then(|g| {
-      g.get(account_uuid)
-        .filter(|entry| {
-          entry.cookie_fingerprint == fp
-            && entry.proxy_key == proxy_key
-            && entry.auth_user == auth_user
-            && entry.fetched_at.elapsed() < GEMINI_SESSION_TTL
-        })
-        .cloned()
-    })
+    sessions_map()
+      .lock()
+      .ok()
+      .and_then(|g| g.get(account_uuid).cloned())
   } else {
     None
   };
 
   if let Some(mut entry) = cached {
-    let mut effective_cookie = if let Some(ref ts) = entry.rotated_1psidts {
-      merge_rotated_cookie_header(cookie_header, ts)
-    } else {
-      effective_cookie_header(profile_dir, cookie_header)
-    };
-    if now_secs_u64().saturating_sub(entry.last_rotate_ms / 1000) >= GEMINI_ROTATE_INTERVAL_SECS {
-      match rotate_cookies_detailed(proxy_url, &effective_cookie).await {
-        GeminiRotateOutcome::Rotated(new_ts) => {
-          save_persisted_rotated_1psidts(profile_dir, cookie_header, &new_ts);
-          effective_cookie = merge_rotated_cookie_header(cookie_header, &new_ts);
-          if let Ok(mut guard) = sessions_map().lock() {
-            if let Some(cur) = guard.get_mut(account_uuid) {
-              cur.rotated_1psidts = Some(new_ts);
-              cur.last_rotate_ms = now_ms;
-              cur.info.cookie_header = effective_cookie.clone();
+    match cached_session_decision(
+      &entry,
+      &fp,
+      &proxy_key,
+      auth_user,
+      bound_email.as_deref(),
+      bound_auth_user,
+    ) {
+      CachedSessionDecision::Use => {
+        let mut effective_cookie = if let Some(ref ts) = entry.rotated_1psidts {
+          merge_rotated_cookie_header(cookie_header, ts)
+        } else {
+          effective_cookie_header(profile_dir, cookie_header)
+        };
+        if now_secs_u64().saturating_sub(entry.last_rotate_ms / 1000)
+          >= GEMINI_ROTATE_INTERVAL_SECS
+        {
+          match rotate_cookies_detailed(proxy_url, &effective_cookie).await {
+            GeminiRotateOutcome::Rotated(new_ts) => {
+              save_persisted_rotated_1psidts(profile_dir, cookie_header, &new_ts);
+              effective_cookie = merge_rotated_cookie_header(cookie_header, &new_ts);
+              if let Ok(mut guard) = sessions_map().lock() {
+                if let Some(cur) = guard.get_mut(account_uuid) {
+                  cur.rotated_1psidts = Some(new_ts);
+                  cur.last_rotate_ms = now_ms;
+                  cur.info.cookie_header = effective_cookie.clone();
+                  cur.info.ts_source = "rotated";
+                }
+              }
+            }
+            GeminiRotateOutcome::AuthFailed(_) => {
+              // Auxiliary rotate rejected: keep the cached session,
+              // /app (or the StreamGenerate retry) is the authority.
+              set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
+            }
+            GeminiRotateOutcome::RateLimited => {
+              set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
+            }
+            GeminiRotateOutcome::Unchanged | GeminiRotateOutcome::TransientError(_) => {
+              if let Ok(mut guard) = sessions_map().lock() {
+                if let Some(cur) = guard.get_mut(account_uuid) {
+                  cur.last_rotate_ms = now_ms;
+                }
+              }
             }
           }
         }
-        GeminiRotateOutcome::AuthFailed(_) => {
-          // Auxiliary rotate rejected: keep the cached session, /app is
-          // the authority on login state.
-          set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
-        }
-        GeminiRotateOutcome::RateLimited => {
-          set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
-        }
-        GeminiRotateOutcome::Unchanged | GeminiRotateOutcome::TransientError(_) => {
-          if let Ok(mut guard) = sessions_map().lock() {
-            if let Some(cur) = guard.get_mut(account_uuid) {
-              cur.last_rotate_ms = now_ms;
-            }
-          }
-        }
+        entry.info.ts_source = ts_source_for(&effective_cookie, cookie_header);
+        entry.info.cookie_header = effective_cookie;
+        return ProtocolOutcome::Ok(entry.info);
       }
+      CachedSessionDecision::Rescan => {
+        // Identity mismatch/unconfirmed or binding changed: the
+        // cached verdict may be stale (re-login in the web page, a
+        // sync-merged binding, another slot becoming usable). Drop
+        // it and re-scan slots below before reporting anything;
+        // anti-串号 is preserved because the fresh scan re-checks
+        // identity per slot.
+        eprintln!("[gemini] cached session identity/binding stale; invalidating and re-scanning slots");
+        invalidate_account_caches(account_uuid);
+      }
+      CachedSessionDecision::Miss => {}
     }
-    match classify_gemini_slot_identity(bound_email.as_deref(), entry.info.email.as_deref()) {
-      GeminiSlotIdentity::Match => {}
-      GeminiSlotIdentity::Mismatch => {
-        return ProtocolOutcome::FallbackWebView(format!(
-          "{GEMINI_IDENTITY_MISMATCH_PREFIX}当前登录的是其他 Google 账号，与该账号绑定的目标账号不同；已保留原登录态，未标记登出，请切换到目标账号或重新导入目标账号 Cookie"
-        ));
-      }
-      GeminiSlotIdentity::Unconfirmed => {
-        // A bound identity exists but the cached session carries no
-        // readable identity: never send on an unconfirmed slot.
-        return ProtocolOutcome::FallbackWebView(
-          "Gemini 页面可用但未能确认账号身份，已保留原登录态，请在应用内打开 Gemini 页面确认".to_string(),
-        );
-      }
-    }
-    entry.info.cookie_header = effective_cookie;
-    return ProtocolOutcome::Ok(entry.info);
   }
 
   let mut effective_cookie = effective_cookie_header(profile_dir, cookie_header);
@@ -920,9 +1309,29 @@ pub async fn resolve_session_info_with_identity(
       effective_cookie = merge_rotated_cookie_header(cookie_header, &new_ts);
     }
     GeminiRotateOutcome::AuthFailed(_) => {
-      // Do not veto the import on the auxiliary RotateCookies call;
-      // fall through and let GET /app decide.
-      set_keepalive_pause(account_uuid, now_ms_u64().saturating_add(GEMINI_429_BACKOFF_MS));
+      // Do not veto on the auxiliary RotateCookies call. If the
+      // rejected cookie carried the shadow TS, retry rotation once
+      // with the raw WebView cookie; otherwise let GET /app decide
+      // (with its own raw-cookie fallback).
+      let mut recovered = false;
+      if effective_cookie != cookie_header {
+        match rotate_cookies_detailed(proxy_url, cookie_header).await {
+          GeminiRotateOutcome::Rotated(new_ts) => {
+            save_persisted_rotated_1psidts(profile_dir, cookie_header, &new_ts);
+            effective_cookie = merge_rotated_cookie_header(cookie_header, &new_ts);
+            recovered = true;
+          }
+          GeminiRotateOutcome::Unchanged => {
+            reconcile_rotated_cookie_after_raw_success(profile_dir, cookie_header);
+            effective_cookie = cookie_header.to_string();
+            recovered = true;
+          }
+          _ => {}
+        }
+      }
+      if !recovered {
+        set_keepalive_pause(account_uuid, now_ms_u64().saturating_add(GEMINI_429_BACKOFF_MS));
+      }
     }
     GeminiRotateOutcome::RateLimited => {
       set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
@@ -945,145 +1354,36 @@ pub async fn resolve_session_info_with_identity(
   // SNlM0e) at the default /app. Try the persisted slot first, then
   // /u/1../u/3, before concluding anything about the cookie.
   let candidates = gemini_slot_candidates(bound_auth_user, auth_user);
-  let mut found: Option<(String, Option<u32>)> = None;
-  let mut found_emails: Vec<String> = Vec::new();
-  let mut saw_mismatch = false;
-  let mut saw_fallback: Option<String> = None;
-  let mut needs_auth_slots = 0usize;
-  let mut last_diag = String::new();
-  for cand_slot in candidates {
-    let cand = Some(cand_slot);
-    let app_url = gemini_app_url(cand);
-    let first_attempt = client
-      .get(&app_url)
-      .headers(base_headers(&effective_cookie, &app_url))
-      .send()
-      .await;
-    let resp = match first_attempt {
-      Ok(r) => r,
-      Err(first_err) => {
-        let retry = match build_fresh_protocol_http_client_http1(proxy_url, 25) {
-          Ok(fresh) => {
-            fresh
-              .get(&app_url)
-              .headers(base_headers(&effective_cookie, &app_url))
-              .send()
-              .await
-          }
-          Err(_) => Err(first_err),
-        };
-        match retry {
-          Ok(r) => r,
-          Err(err) => {
-            let route = if proxy_url.is_some() {
-              "账号代理"
-            } else {
-              "直连（系统 VPN/TUN）"
-            };
-            saw_fallback = Some(format!(
-              "连接 Gemini 失败（出口：{route}，已自动重试一次）: {}",
-              format_reqwest_error(&err)
-            ));
-            continue;
-          }
-        }
-      }
-    };
-    let status = resp.status().as_u16();
-    let final_url = resp.url().to_string();
-    let final_host = resp
-      .url()
-      .host_str()
-      .map(|h| h.to_ascii_lowercase())
-      .unwrap_or_default();
-    match classify_gemini_app_response(status, &final_host) {
-      GeminiAppResponseClass::NeedsAuth => {
-        // One slot 401/accounts redirect is not conclusive: the
-        // bound account may live in another /u/N slot. Keep scanning;
-        // NeedsAuth only when every slot is conclusively signed out.
-        needs_auth_slots += 1;
-        continue;
-      }
-      GeminiAppResponseClass::FallbackBlocked => {
-        saw_fallback = Some(format!(
-          "Gemini 校验在访问 /app 页面时被 Google 安全验证拦截（HTTP {status}，{final_host}），Cookie 已导入保留，请稍后重试校验或在应用内打开 Gemini 完成验证后再试"
-        ));
-        continue;
-      }
-      GeminiAppResponseClass::FallbackRateLimited => {
-        saw_fallback = Some(
-          "Gemini 当前触发频控 (HTTP 429)，已熔断请求，请稍后再试或检查固定代理 IP".to_string(),
-        );
-        continue;
-      }
-      GeminiAppResponseClass::FallbackHttp => {
-        saw_fallback = Some(format!("访问 Gemini 页面失败 (HTTP {status})"));
-        continue;
-      }
-      GeminiAppResponseClass::ProbeBody => {}
-    }
-    let html = match resp.text().await {
-      Ok(t) => t,
-      Err(err) => {
-        saw_fallback = Some(format!("读取 Gemini 页面响应失败: {err}"));
-        continue;
-      }
-    };
-    if classify_gemini_app_body(extract_str_token(&html, "SNlM0e").is_some())
-      == GeminiAppBodyClass::Found
-    {
-      let slot_email = extract_str_token(&html, "oPEP7c").filter(|e| e.contains('@'));
-      match classify_gemini_slot_identity(bound_email.as_deref(), slot_email.as_deref()) {
-        GeminiSlotIdentity::Match => {
-          if let Some(e) = normalize_identity_email(slot_email.as_deref()) {
-            if !found_emails.contains(&e) {
-              found_emails.push(e);
-            }
-          }
-          if bound_email.is_some() {
-            found = Some((html, cand));
-            break;
-          }
-          // No binding yet: keep scanning so a multi-account cookie
-          // with several usable identities is not silently bound to
-          // the default slot. Single identity binds below.
-          if found.is_none() {
-            found = Some((html, cand));
-          }
-          continue;
-        }
-        GeminiSlotIdentity::Mismatch => {
-          saw_mismatch = true;
-          continue;
-        }
-        GeminiSlotIdentity::Unconfirmed => {
-          saw_fallback = Some(
-            "Gemini 页面可用但未能确认账号身份，已保留原登录态，请在应用内打开 Gemini 页面确认".to_string(),
-          );
-          continue;
-        }
-      }
-    }
-    // Diagnostics only: final host/url path + page markers, never
-    // cookie values.
-    let markers = [
-      ("WIZ_global_data", html.contains("WIZ_global_data")),
-      ("consent", html.contains("consent.google.com")),
-      ("sorry", html.contains("sorry.google.com")),
-      ("signin", html.contains("accounts.google.com/ServiceLogin") || html.contains(">Sign in<")),
-      ("region", html.contains("not available in your country") || html.contains("isn't available") || html.contains("所在地区")),
-      ("oPEP7c", html.contains("oPEP7c")),
-    ]
-    .iter()
-    .filter(|(_, on)| *on)
-    .map(|(name, _)| *name)
-    .collect::<Vec<_>>()
-    .join(",");
-    last_diag = format!(
-      "slot={cand:?} status={status} final={final_url} html_len={} markers=[{markers}]",
-      html.len()
+  let raw_cookie = cookie_header.to_string();
+  let (probe, cookie_used, retried_with_raw) = probe_with_stale_ts_fallback(
+    effective_cookie,
+    raw_cookie.clone(),
+    |cookie: String| {
+      let client = &client;
+      let candidates = &candidates;
+      let bound = bound_email.as_deref();
+      async move { probe_gemini_slots(client, &cookie, candidates, bound, proxy_url).await }
+    },
+  )
+  .await;
+  let GeminiSlotProbe {
+    found,
+    found_emails,
+    saw_mismatch,
+    saw_fallback,
+    needs_auth_slots,
+    last_diag,
+    last_status,
+    last_host,
+    last_slot,
+  } = probe;
+  if retried_with_raw && found.is_some() {
+    // The shadow TS was stale; the WebView cookie is authoritative.
+    eprintln!(
+      "[gemini] stale rotated TS recovered via raw WebView cookie stage=app slot={last_slot:?} retried=true ts_source=webview"
     );
-    eprintln!("[gemini] /app 200 without SNlM0e: {last_diag}");
+    reconcile_rotated_cookie_after_raw_success(profile_dir, &raw_cookie);
+    reset_keepalive_backoff(account_uuid);
   }
   if bound_email.is_none() && found_emails.len() > 1 {
     return ProtocolOutcome::FallbackWebView(format!(
@@ -1100,6 +1400,14 @@ pub async fn resolve_session_info_with_identity(
       return ProtocolOutcome::FallbackWebView(fallback);
     }
     if needs_auth_slots > 0 && last_diag.is_empty() {
+      log_gemini_needs_auth(
+        "app",
+        last_status,
+        &last_host,
+        last_slot,
+        retried_with_raw,
+        ts_source_for(&cookie_used, &raw_cookie),
+      );
       invalidate_account_caches(account_uuid);
       return ProtocolOutcome::NeedsAuth(
         "Gemini 登录态已失效，请在应用内网页重新登录，或按说明导入最新 Cookie".to_string(),
@@ -1113,7 +1421,7 @@ pub async fn resolve_session_info_with_identity(
     ));
   };
   let auth_user = probed_auth_user;
-  if let Some(psid) = extract_cookie_value(&effective_cookie, "__Secure-1PSID") {
+  if let Some(psid) = extract_cookie_value(&cookie_used, "__Secure-1PSID") {
     save_persisted_auth_user_for_psid(profile_dir, &psid, auth_user);
   }
   let snlm0e = extract_str_token(&html, "SNlM0e").unwrap_or_default();
@@ -1129,7 +1437,7 @@ pub async fn resolve_session_info_with_identity(
     .map(ToString::to_string);
   let avatar_url = extract_avatar_url(&html);
 
-  let rotated_1psidts = extract_cookie_value(&effective_cookie, "__Secure-1PSIDTS");
+  let rotated_1psidts = extract_cookie_value(&cookie_used, "__Secure-1PSIDTS");
   let info = GeminiSessionInfo {
     snlm0e,
     bl,
@@ -1137,23 +1445,28 @@ pub async fn resolve_session_info_with_identity(
     email,
     display_name,
     avatar_url,
-    cookie_header: effective_cookie,
+    ts_source: ts_source_for(&cookie_used, &raw_cookie),
+    cookie_header: cookie_used,
     auth_user,
   };
 
-  if let Ok(mut guard) = sessions_map().lock() {
-    guard.insert(
-      account_uuid.to_string(),
-      CachedGeminiSession {
-        cookie_fingerprint: fp,
-        proxy_key,
-        auth_user,
-        info: info.clone(),
-        rotated_1psidts,
-        last_rotate_ms: now_ms,
-        fetched_at: Instant::now(),
-      },
-    );
+  if should_cache_gemini_session(bound_email.as_deref(), info.email.as_deref()) {
+    if let Ok(mut guard) = sessions_map().lock() {
+      guard.insert(
+        account_uuid.to_string(),
+        CachedGeminiSession {
+          cookie_fingerprint: fp,
+          proxy_key,
+          auth_user,
+          bound_email: bound_email.clone(),
+          bound_auth_user,
+          info: info.clone(),
+          rotated_1psidts,
+          last_rotate_ms: now_ms,
+          fetched_at: Instant::now(),
+        },
+      );
+    }
   }
 
   ProtocolOutcome::Ok(info)
@@ -1471,10 +1784,316 @@ pub async fn send_and_stream_reply(
   .await
 }
 
+enum GeminiStreamAttempt {
+  Done(ProtocolOutcome<ProtocolReply>),
+  /// Auth failure before any streamed content was received/emitted:
+  /// safe to force-refresh the session and retry the send once.
+  AuthFailedNoContent { status: u16, host: String },
+}
+
+/// Run a StreamGenerate attempt; on an auth failure with no content
+/// emitted, refresh the session once (force-refresh re-resolve,
+/// which includes the stale-TS raw-cookie fallback) and retry once.
+/// A second auth failure, or any failure after content, is final —
+/// the send is never duplicated after partial output.
+async fn run_stream_with_auth_retry<A, AFut, R, RFut>(
+  initial: GeminiSessionInfo,
+  mut attempt: A,
+  mut refresh: R,
+) -> ProtocolOutcome<ProtocolReply>
+where
+  A: FnMut(GeminiSessionInfo, bool) -> AFut,
+  AFut: Future<Output = GeminiStreamAttempt>,
+  R: FnMut() -> RFut,
+  RFut: Future<Output = ProtocolOutcome<GeminiSessionInfo>>,
+{
+  let first_slot = initial.auth_user;
+  let first_ts_source = initial.ts_source;
+  match attempt(initial, false).await {
+    GeminiStreamAttempt::Done(outcome) => outcome,
+    GeminiStreamAttempt::AuthFailedNoContent { status, host } => {
+      log_gemini_needs_auth("stream", status, &host, first_slot, false, first_ts_source);
+      let refreshed = match refresh().await {
+        ProtocolOutcome::Ok(s) => s,
+        ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+        ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+        ProtocolOutcome::NeedsApproval {
+          partial_text,
+          thread_url,
+          approval,
+        } => {
+          return ProtocolOutcome::NeedsApproval {
+            partial_text,
+            thread_url,
+            approval,
+          };
+        }
+      };
+      let retry_slot = refreshed.auth_user;
+      let retry_ts_source = refreshed.ts_source;
+      match attempt(refreshed, true).await {
+        GeminiStreamAttempt::Done(outcome) => outcome,
+        GeminiStreamAttempt::AuthFailedNoContent { status, host } => {
+          log_gemini_needs_auth("stream", status, &host, retry_slot, true, retry_ts_source);
+          ProtocolOutcome::NeedsAuth(
+            "Gemini 登录态已失效，请在应用内网页重新登录，或按说明导入最新 Cookie".to_string(),
+          )
+        }
+      }
+    }
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attempt_stream_generate(
+  client: &reqwest::Client,
+  account_uuid: &str,
+  session: &GeminiSessionInfo,
+  inner_payload: &str,
+  cid: &str,
+  rid: &str,
+  rcid: &str,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  is_retry: bool,
+) -> GeminiStreamAttempt {
+  let f_req = json!([null, inner_payload]).to_string();
+  let req_id = GEMINI_REQ_COUNTER.fetch_add(100_000, Ordering::Relaxed) % 9_000_000 + 100_000;
+  let generate_url = gemini_generate_url(session.auth_user);
+  let mut url = match url::Url::parse(&generate_url) {
+    Ok(u) => u,
+    Err(e) => {
+      return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(format!(
+        "Gemini 接口地址无效: {e}"
+      )));
+    }
+  };
+  {
+    let mut qp = url.query_pairs_mut();
+    qp.append_pair("bl", &session.bl);
+    if !session.fsid.is_empty() {
+      qp.append_pair("f.sid", &session.fsid);
+    }
+    qp.append_pair("_reqid", &req_id.to_string());
+    qp.append_pair("rt", "c");
+  }
+
+  let form_body = url::form_urlencoded::Serializer::new(String::new())
+    .append_pair("at", &session.snlm0e)
+    .append_pair("f.req", &f_req)
+    .finish();
+
+  let mut h = HeaderMap::new();
+  h.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
+  h.insert(
+    CONTENT_TYPE,
+    HeaderValue::from_static("application/x-www-form-urlencoded;charset=UTF-8"),
+  );
+  h.insert(
+    ORIGIN,
+    HeaderValue::from_static("https://gemini.google.com"),
+  );
+  h.insert(REFERER, HeaderValue::from_static("https://gemini.google.com/"));
+  h.insert(
+    HeaderName::from_static("x-same-domain"),
+    HeaderValue::from_static("1"),
+  );
+  if let Ok(v) = HeaderValue::from_str(&session.cookie_header) {
+    h.insert(COOKIE, v);
+  }
+
+  let mut resp = match client.post(url).headers(h).body(form_body).send().await {
+    Ok(r) => r,
+    Err(err) => {
+      return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(format!(
+        "发送 Gemini 请求失败: {}",
+        format_reqwest_error(&err)
+      )));
+    }
+  };
+
+  let status = resp.status().as_u16();
+  let final_host = resp
+    .url()
+    .host_str()
+    .map(|x| x.to_ascii_lowercase())
+    .unwrap_or_default();
+  match classify_gemini_stream_response(status, &final_host) {
+    GeminiStreamResponseClass::Blocked => {
+      // A 403 is a risk/interstitial block, not proof of logout:
+      // keep the session as pending-verification.
+      return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(
+        "Gemini 请求被 Google 安全验证拦截（HTTP 403），登录态已保留，请稍后重试或在应用内打开 Gemini 完成验证".to_string(),
+      ));
+    }
+    GeminiStreamResponseClass::NeedsAuth => {
+      if should_retry_stream_auth(
+        GeminiStreamResponseClass::NeedsAuth,
+        false,
+        is_retry,
+      ) {
+        return GeminiStreamAttempt::AuthFailedNoContent {
+          status,
+          host: final_host,
+        };
+      }
+      invalidate_account_caches(account_uuid);
+      log_gemini_needs_auth(
+        "stream",
+        status,
+        &final_host,
+        session.auth_user,
+        is_retry,
+        session.ts_source,
+      );
+      return GeminiStreamAttempt::Done(ProtocolOutcome::NeedsAuth(
+        "Gemini 登录态已失效，请在应用内网页重新登录，或按说明导入最新 Cookie".to_string(),
+      ));
+    }
+    GeminiStreamResponseClass::RateLimited => {
+      return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(
+        "Gemini 触发限流 (HTTP 429)，已自动停止重试，请稍后再试".to_string(),
+      ));
+    }
+    GeminiStreamResponseClass::Http => {
+      return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(format!(
+        "Gemini 接口返回异常状态 HTTP {status}"
+      )));
+    }
+    GeminiStreamResponseClass::Ok => {}
+  }
+
+  let mut full_raw = String::new();
+  let mut last_emitted = String::new();
+  loop {
+    let chunk = match resp.chunk().await {
+      Ok(Some(c)) => c,
+      Ok(None) => break,
+      Err(err) => {
+        return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(format!(
+          "接收 Gemini 流式响应中断: {}",
+          format_reqwest_error(&err)
+        )));
+      }
+    };
+    full_raw.push_str(&String::from_utf8_lossy(&chunk));
+    let cur = parse_stream_generate_frames(&full_raw);
+    if cur.auth_error {
+      let emitted_any = !last_emitted.trim().is_empty()
+        || cur
+          .text
+          .as_deref()
+          .is_some_and(|t| !t.trim().is_empty());
+      if should_retry_stream_auth(
+        GeminiStreamResponseClass::NeedsAuth,
+        emitted_any,
+        is_retry,
+      ) {
+        return GeminiStreamAttempt::AuthFailedNoContent {
+          status,
+          host: final_host,
+        };
+      }
+      invalidate_account_caches(account_uuid);
+      log_gemini_needs_auth(
+        "stream",
+        status,
+        &final_host,
+        session.auth_user,
+        is_retry,
+        session.ts_source,
+      );
+      return GeminiStreamAttempt::Done(ProtocolOutcome::NeedsAuth(
+        "Gemini 返回认证异常（会话已过期），请在应用内网页重新登录，或按说明重新导入 Cookie".to_string(),
+      ));
+    }
+    if cur.rate_limited {
+      return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(
+        "Gemini 触发账号或 IP 限流，已熔断停止，请稍后再试".to_string(),
+      ));
+    }
+    if let Some(ref txt) = cur.text {
+      if txt != &last_emitted {
+        last_emitted = txt.clone();
+        if let Some(ref tx) = progress_tx {
+          let _ = tx.send(last_emitted.clone());
+        }
+      }
+    }
+  }
+
+  let final_parsed = parse_stream_generate_frames(&full_raw);
+  if final_parsed.auth_error {
+    let emitted_any = !last_emitted.trim().is_empty()
+      || final_parsed
+        .text
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+    if should_retry_stream_auth(GeminiStreamResponseClass::NeedsAuth, emitted_any, is_retry) {
+      return GeminiStreamAttempt::AuthFailedNoContent {
+        status,
+        host: final_host,
+      };
+    }
+    invalidate_account_caches(account_uuid);
+    log_gemini_needs_auth(
+      "stream",
+      status,
+      &final_host,
+      session.auth_user,
+      is_retry,
+      session.ts_source,
+    );
+    return GeminiStreamAttempt::Done(ProtocolOutcome::NeedsAuth(
+      "Gemini 返回认证失效，请重新导入 Cookie".to_string(),
+    ));
+  }
+  if final_parsed.rate_limited {
+    return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(
+      "Gemini 当前限流中，请稍后再试".to_string(),
+    ));
+  }
+  let final_text = final_parsed
+    .text
+    .or(final_parsed.thought)
+    .unwrap_or_default();
+  if final_text.trim().is_empty() && final_parsed.media.is_empty() {
+    if let Some(code) = final_parsed.rpc_error_code {
+      return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(format!(
+        "Gemini 返回服务错误码 {code}"
+      )));
+    }
+    return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(
+      "Gemini 未返回有效内容，请检查代理或重新导入 Cookie".to_string(),
+    ));
+  }
+
+  let mut media = final_parsed.media;
+  let md_media = extract_markdown_media(&final_text);
+  for m in md_media {
+    if !media.iter().any(|existing| existing.url == m.url) {
+      media.push(m);
+    }
+  }
+
+  let thread_url = format_thread_state(
+    final_parsed.cid.as_deref().unwrap_or(cid),
+    final_parsed.rid.as_deref().unwrap_or(rid),
+    final_parsed.rcid.as_deref().unwrap_or(rcid),
+  );
+
+  GeminiStreamAttempt::Done(ProtocolOutcome::Ok(ProtocolReply {
+    text: final_text,
+    media,
+    thread_url,
+  }))
+}
+
 /// Send with the account's bound Google identity threaded through
 /// session resolution: a usable session for a different account (or
 /// an unconfirmable one) fails safe instead of sending as the wrong
 /// account. Callers that know the account record must use this.
+/// Serves direct chat, group chat, IM, translation and gateway —
+/// all share the stale-TS fallback and the one-shot auth retry.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_and_stream_reply_with_identity(
   profile_dir: &Path,
@@ -1555,166 +2174,49 @@ pub async fn send_and_stream_reply_with_identity(
     json!([effective_prompt, 0, null, files_val])
   };
   let inner_payload = json!([msg_slot, null, [cid, rid, rcid]]).to_string();
-  let f_req = json!([null, inner_payload]).to_string();
 
-  let req_id = GEMINI_REQ_COUNTER.fetch_add(100_000, Ordering::Relaxed) % 9_000_000 + 100_000;
-  let generate_url = gemini_generate_url(session.auth_user);
-  let mut url = match url::Url::parse(&generate_url) {
-    Ok(u) => u,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Gemini 接口地址无效: {e}")),
-  };
-  {
-    let mut qp = url.query_pairs_mut();
-    qp.append_pair("bl", &session.bl);
-    if !session.fsid.is_empty() {
-      qp.append_pair("f.sid", &session.fsid);
-    }
-    qp.append_pair("_reqid", &req_id.to_string());
-    qp.append_pair("rt", "c");
-  }
-
-  let form_body = url::form_urlencoded::Serializer::new(String::new())
-    .append_pair("at", &session.snlm0e)
-    .append_pair("f.req", &f_req)
-    .finish();
-
-  let mut h = HeaderMap::new();
-  h.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
-  h.insert(
-    CONTENT_TYPE,
-    HeaderValue::from_static("application/x-www-form-urlencoded;charset=UTF-8"),
-  );
-  h.insert(
-    ORIGIN,
-    HeaderValue::from_static("https://gemini.google.com"),
-  );
-  h.insert(REFERER, HeaderValue::from_static("https://gemini.google.com/"));
-  h.insert(
-    HeaderName::from_static("x-same-domain"),
-    HeaderValue::from_static("1"),
-  );
-  if let Ok(v) = HeaderValue::from_str(&session.cookie_header) {
-    h.insert(COOKIE, v);
-  }
-
-  let mut resp = match client.post(url).headers(h).body(form_body).send().await {
-    Ok(r) => r,
-    Err(err) => {
-      return ProtocolOutcome::FallbackWebView(format!(
-        "发送 Gemini 请求失败: {}",
-        format_reqwest_error(&err)
-      ));
-    }
-  };
-
-  let status = resp.status().as_u16();
-  let final_host = resp
-    .url()
-    .host_str()
-    .map(|x| x.to_ascii_lowercase())
-    .unwrap_or_default();
-  if status == 403 {
-    // A 403 is a risk/interstitial block, not proof of logout: keep
-    // the session as pending-verification, never mark logged out.
-    return ProtocolOutcome::FallbackWebView(
-      "Gemini 请求被 Google 安全验证拦截（HTTP 403），登录态已保留，请稍后重试或在应用内打开 Gemini 完成验证".to_string(),
-    );
-  }
-  if status == 401 || final_host.contains("accounts.google.com") {
-    invalidate_account_caches(account_uuid);
-    return ProtocolOutcome::NeedsAuth(
-      "Gemini 登录态已失效，请在应用内网页重新登录，或按说明导入最新 Cookie".to_string(),
-    );
-  }
-  if status == 429 {
-    return ProtocolOutcome::FallbackWebView(
-      "Gemini 触发限流 (HTTP 429)，已自动停止重试，请稍后再试".to_string(),
-    );
-  }
-  if !(200..300).contains(&status) {
-    return ProtocolOutcome::FallbackWebView(format!("Gemini 接口返回异常状态 HTTP {status}"));
-  }
-
-  let mut full_raw = String::new();
-  let mut last_emitted = String::new();
-  loop {
-    let chunk = match resp.chunk().await {
-      Ok(Some(c)) => c,
-      Ok(None) => break,
-      Err(err) => {
-        return ProtocolOutcome::FallbackWebView(format!(
-          "接收 Gemini 流式响应中断: {}",
-          format_reqwest_error(&err)
-        ));
+  run_stream_with_auth_retry(
+    session,
+    |attempt_session: GeminiSessionInfo, is_retry: bool| {
+      let client = &client;
+      let inner_payload = &inner_payload;
+      let cid = &cid;
+      let rid = &rid;
+      let rcid = &rcid;
+      let progress_tx = progress_tx.clone();
+      async move {
+        attempt_stream_generate(
+          client,
+          account_uuid,
+          &attempt_session,
+          inner_payload,
+          cid,
+          rid,
+          rcid,
+          progress_tx,
+          is_retry,
+        )
+        .await
       }
-    };
-    full_raw.push_str(&String::from_utf8_lossy(&chunk));
-    let cur = parse_stream_generate_frames(&full_raw);
-    if cur.auth_error {
+    },
+    || async move {
+      // StreamGenerate said auth is gone but /app resolution was
+      // cache-served: drop the session cache and force a fresh
+      // resolve (rotate + slot probe + stale-TS fallback).
       invalidate_account_caches(account_uuid);
-      return ProtocolOutcome::NeedsAuth(
-        "Gemini 返回认证异常（会话已过期），请在应用内网页重新登录，或按说明重新导入 Cookie".to_string(),
-      );
-    }
-    if cur.rate_limited {
-      return ProtocolOutcome::FallbackWebView(
-        "Gemini 触发账号或 IP 限流，已熔断停止，请稍后再试".to_string(),
-      );
-    }
-    if let Some(ref txt) = cur.text {
-      if txt != &last_emitted {
-        last_emitted = txt.clone();
-        if let Some(ref tx) = progress_tx {
-          let _ = tx.send(last_emitted.clone());
-        }
-      }
-    }
-  }
-
-  let final_parsed = parse_stream_generate_frames(&full_raw);
-  if final_parsed.auth_error {
-    invalidate_account_caches(account_uuid);
-    return ProtocolOutcome::NeedsAuth(
-      "Gemini 返回认证失效，请重新导入 Cookie".to_string(),
-    );
-  }
-  if final_parsed.rate_limited {
-    return ProtocolOutcome::FallbackWebView(
-      "Gemini 当前限流中，请稍后再试".to_string(),
-    );
-  }
-  let final_text = final_parsed
-    .text
-    .or(final_parsed.thought)
-    .unwrap_or_default();
-  if final_text.trim().is_empty() && final_parsed.media.is_empty() {
-    if let Some(code) = final_parsed.rpc_error_code {
-      return ProtocolOutcome::FallbackWebView(format!("Gemini 返回服务错误码 {code}"));
-    }
-    return ProtocolOutcome::FallbackWebView(
-      "Gemini 未返回有效内容，请检查代理或重新导入 Cookie".to_string(),
-    );
-  }
-
-  let mut media = final_parsed.media;
-  let md_media = extract_markdown_media(&final_text);
-  for m in md_media {
-    if !media.iter().any(|existing| existing.url == m.url) {
-      media.push(m);
-    }
-  }
-
-  let thread_url = format_thread_state(
-    final_parsed.cid.as_deref().unwrap_or(&cid),
-    final_parsed.rid.as_deref().unwrap_or(&rid),
-    final_parsed.rcid.as_deref().unwrap_or(&rcid),
-  );
-
-  ProtocolOutcome::Ok(ProtocolReply {
-    text: final_text,
-    media,
-    thread_url,
-  })
+      resolve_session_info_with_identity(
+        profile_dir,
+        account_uuid,
+        proxy_url,
+        cookie_header,
+        true,
+        bound_identity_email,
+        bound_auth_user,
+      )
+      .await
+    },
+  )
+  .await
 }
 
 #[cfg(test)]
@@ -1869,6 +2371,27 @@ mod tests {
     assert_eq!(classify_gemini_app_response(429, "gemini.google.com"), GeminiAppResponseClass::FallbackRateLimited);
     assert_eq!(classify_gemini_app_response(500, "gemini.google.com"), GeminiAppResponseClass::FallbackHttp);
     assert_eq!(classify_gemini_app_response(200, "gemini.google.com"), GeminiAppResponseClass::ProbeBody);
+    // Exact accounts host: myaccounts is not a sign-in redirect.
+    assert!(is_accounts_google_host("accounts.google.com"));
+    assert!(!is_accounts_google_host("myaccounts.google.com"));
+    assert!(!is_accounts_google_host("accounts.google.com.evil.example"));
+    assert_eq!(classify_gemini_app_response(200, "myaccounts.google.com"), GeminiAppResponseClass::ProbeBody);
+    // 403/429 evidence is not swallowed by an accounts landing host.
+    assert_eq!(classify_gemini_app_response(403, "accounts.google.com"), GeminiAppResponseClass::FallbackBlocked);
+    assert_eq!(classify_gemini_app_response(429, "accounts.google.com"), GeminiAppResponseClass::FallbackRateLimited);
+    assert_eq!(classify_gemini_app_response(401, "accounts.google.com"), GeminiAppResponseClass::NeedsAuth);
+    // StreamGenerate classification follows the same priority.
+    assert_eq!(classify_gemini_stream_response(401, "gemini.google.com"), GeminiStreamResponseClass::NeedsAuth);
+    assert_eq!(classify_gemini_stream_response(200, "accounts.google.com"), GeminiStreamResponseClass::NeedsAuth);
+    assert_eq!(classify_gemini_stream_response(200, "myaccounts.google.com"), GeminiStreamResponseClass::Ok);
+    assert_eq!(classify_gemini_stream_response(403, "accounts.google.com"), GeminiStreamResponseClass::Blocked);
+    assert_eq!(classify_gemini_stream_response(429, "accounts.google.com"), GeminiStreamResponseClass::RateLimited);
+    assert_eq!(classify_gemini_stream_response(500, "gemini.google.com"), GeminiStreamResponseClass::Http);
+    // Retry gate: only auth failure, no content, not already retried.
+    assert!(should_retry_stream_auth(GeminiStreamResponseClass::NeedsAuth, false, false));
+    assert!(!should_retry_stream_auth(GeminiStreamResponseClass::NeedsAuth, true, false));
+    assert!(!should_retry_stream_auth(GeminiStreamResponseClass::NeedsAuth, false, true));
+    assert!(!should_retry_stream_auth(GeminiStreamResponseClass::Blocked, false, false));
 
     // 200 without SNlM0e -> Fallback (pending), not NeedsAuth.
     assert_eq!(classify_gemini_app_body(false), GeminiAppBodyClass::FallbackNoToken);
@@ -1943,6 +2466,22 @@ mod tests {
   }
 
   fn seed_cached_gemini_session(account_uuid: &str, cookie_header: &str, email: Option<&str>) {
+    seed_cached_gemini_session_bound(
+      account_uuid,
+      cookie_header,
+      email,
+      Some("target@example.com"),
+      Some(2),
+    );
+  }
+
+  fn seed_cached_gemini_session_bound(
+    account_uuid: &str,
+    cookie_header: &str,
+    email: Option<&str>,
+    bound_email: Option<&str>,
+    bound_auth_user: Option<u32>,
+  ) {
     let info = GeminiSessionInfo {
       snlm0e: "token".to_string(),
       bl: GEMINI_DEFAULT_BL.to_string(),
@@ -1952,6 +2491,7 @@ mod tests {
       avatar_url: None,
       cookie_header: cookie_header.to_string(),
       auth_user: None,
+      ts_source: "webview",
     };
     sessions_map().lock().unwrap().insert(
       account_uuid.to_string(),
@@ -1959,6 +2499,8 @@ mod tests {
         cookie_fingerprint: cookie_fingerprint(cookie_header),
         proxy_key: String::new(),
         auth_user: None,
+        bound_email: normalize_identity_email(bound_email),
+        bound_auth_user,
         info,
         rotated_1psidts: None,
         last_rotate_ms: now_ms_u64(),
@@ -1967,74 +2509,76 @@ mod tests {
     );
   }
 
-  #[tokio::test]
-  async fn identity_bound_send_session_rejects_mismatch_and_unconfirmed() {
-    let dir = std::env::temp_dir().join(format!("gemini_identity_test_{}", Uuid::new_v4().simple()));
-    let cookie = "__Secure-1PSID=fake-psid; __Secure-1PSIDTS=fake-ts";
+  fn fake_session(email: Option<&str>) -> GeminiSessionInfo {
+    GeminiSessionInfo {
+      snlm0e: "token".to_string(),
+      bl: GEMINI_DEFAULT_BL.to_string(),
+      fsid: String::new(),
+      email: email.map(str::to_string),
+      display_name: None,
+      avatar_url: None,
+      cookie_header: "__Secure-1PSID=fake-psid; __Secure-1PSIDTS=fake-ts".to_string(),
+      auth_user: Some(0),
+      ts_source: "webview",
+    }
+  }
 
-    // Cached session belongs to a different Google account than the
-    // binding: fail safe, never send as the wrong account.
+  #[test]
+  fn cached_identity_mismatch_unconfirmed_and_binding_change_rescan() {
+    let cookie = "__Secure-1PSID=fake-psid; __Secure-1PSIDTS=fake-ts";
+    let fp = cookie_fingerprint(cookie);
+    let decide = |uuid: &str, bound: Option<&str>, slot: Option<u32>| {
+      let entry = sessions_map().lock().unwrap().get(uuid).cloned().unwrap();
+      cached_session_decision(&entry, &fp, "", None, bound, slot)
+    };
+
+    // Mismatch / unconfirmed cached identity: never used, re-scan.
     let mismatch_uuid = format!("acc-{}", Uuid::new_v4().simple());
     seed_cached_gemini_session(&mismatch_uuid, cookie, Some("other@example.com"));
-    match resolve_session_info_with_identity(
-      &dir,
-      &mismatch_uuid,
-      None,
-      cookie,
-      false,
-      Some("target@example.com"),
-      Some(2),
-    )
-    .await
-    {
-      ProtocolOutcome::FallbackWebView(msg) => {
-        assert!(is_gemini_identity_mismatch_msg(&msg), "{msg}");
-      }
-      _ => panic!("mismatched identity must not resolve a send session"),
-    }
-    // The identity-bound send entry surfaces the same safe error.
-    match send_and_stream_reply_with_identity(
-      &dir,
-      &mismatch_uuid,
-      None,
-      cookie,
-      "hello",
-      &[],
-      None,
-      None,
-      Some("target@example.com"),
-      Some(2),
-    )
-    .await
-    {
-      ProtocolOutcome::FallbackWebView(msg) => {
-        assert!(is_gemini_identity_mismatch_msg(&msg), "{msg}");
-      }
-      _ => panic!("mismatched identity must not send"),
-    }
-
-    // Bound identity but cached session identity unreadable:
-    // unconfirmed slots must not send either.
+    assert_eq!(
+      decide(&mismatch_uuid, Some("target@example.com"), Some(2)),
+      CachedSessionDecision::Rescan
+    );
     let unconfirmed_uuid = format!("acc-{}", Uuid::new_v4().simple());
     seed_cached_gemini_session(&unconfirmed_uuid, cookie, None);
-    match resolve_session_info_with_identity(
-      &dir,
-      &unconfirmed_uuid,
-      None,
+    assert_eq!(
+      decide(&unconfirmed_uuid, Some("target@example.com"), Some(2)),
+      CachedSessionDecision::Rescan
+    );
+    // Binding changed since caching (e.g. sync merge): re-scan even
+    // when the cached identity itself looks fine.
+    let rebound_uuid = format!("acc-{}", Uuid::new_v4().simple());
+    seed_cached_gemini_session_bound(
+      &rebound_uuid,
       cookie,
-      false,
       Some("target@example.com"),
-      Some(2),
-    )
-    .await
-    {
-      ProtocolOutcome::FallbackWebView(msg) => {
-        assert!(msg.contains("未能确认账号身份"), "{msg}");
-      }
-      _ => panic!("unconfirmed identity must not resolve a send session"),
+      None,
+      None,
+    );
+    assert_eq!(
+      decide(&rebound_uuid, Some("target@example.com"), Some(2)),
+      CachedSessionDecision::Rescan
+    );
+    // Matching identity + binding: cache is usable (anti-串号 kept).
+    let match_uuid = format!("acc-{}", Uuid::new_v4().simple());
+    seed_cached_gemini_session(&match_uuid, cookie, Some("Target@Example.com"));
+    assert_eq!(
+      decide(&match_uuid, Some("target@example.com"), Some(2)),
+      CachedSessionDecision::Use
+    );
+    for uuid in [&mismatch_uuid, &unconfirmed_uuid, &rebound_uuid, &match_uuid] {
+      sessions_map().lock().unwrap().remove(uuid);
     }
+    // Identity-less sessions are not cached under a binding.
+    assert!(!should_cache_gemini_session(Some("target@example.com"), None));
+    assert!(should_cache_gemini_session(Some("target@example.com"), Some("target@example.com")));
+    assert!(should_cache_gemini_session(None, None));
+  }
 
-    // Matching identity resolves normally.
+  #[tokio::test]
+  async fn identity_bound_matching_cached_session_resolves() {
+    let dir = std::env::temp_dir().join(format!("gemini_identity_test_{}", Uuid::new_v4().simple()));
+    let cookie = "__Secure-1PSID=fake-psid; __Secure-1PSIDTS=fake-ts";
     let match_uuid = format!("acc-{}", Uuid::new_v4().simple());
     seed_cached_gemini_session(&match_uuid, cookie, Some("Target@Example.com"));
     match resolve_session_info_with_identity(
@@ -2053,10 +2597,171 @@ mod tests {
       }
       _ => panic!("matching identity should resolve"),
     }
-
-    for uuid in [&mismatch_uuid, &unconfirmed_uuid, &match_uuid] {
-      sessions_map().lock().unwrap().remove(uuid);
-    }
+    sessions_map().lock().unwrap().remove(&match_uuid);
     let _ = std::fs::remove_dir_all(&dir);
   }
+
+  #[tokio::test]
+  async fn stale_rotated_ts_falls_back_to_raw_webview_cookie() {
+    use std::sync::atomic::AtomicUsize;
+    let raw = "__Secure-1PSID=fake-psid; __Secure-1PSIDTS=webview-ts".to_string();
+    let effective = "__Secure-1PSID=fake-psid; __Secure-1PSIDTS=stale-rotated-ts".to_string();
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let calls_probe = std::sync::Arc::clone(&calls);
+    let (probe, cookie_used, retried) =
+      probe_with_stale_ts_fallback(effective.clone(), raw.clone(), move |cookie: String| {
+        let calls = std::sync::Arc::clone(&calls_probe);
+        async move {
+          calls.fetch_add(1, Ordering::Relaxed);
+          if cookie.contains("stale-rotated-ts") {
+            GeminiSlotProbe {
+              needs_auth_slots: 4,
+              last_status: 401,
+              last_host: "accounts.google.com".to_string(),
+              last_slot: Some(3),
+              ..Default::default()
+            }
+          } else {
+            GeminiSlotProbe {
+              found: Some(("<html>ok</html>".to_string(), Some(0))),
+              ..Default::default()
+            }
+          }
+        }
+      })
+      .await;
+    assert!(retried);
+    assert_eq!(cookie_used, raw);
+    assert!(probe.found.is_some());
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    // No fallback when effective == raw (nothing stale to bypass),
+    // and no fallback when the first probe found a session.
+    let calls2 = std::sync::Arc::new(AtomicUsize::new(0));
+    let calls2_probe = std::sync::Arc::clone(&calls2);
+    let (_, _, retried2) =
+      probe_with_stale_ts_fallback(raw.clone(), raw.clone(), move |_cookie: String| {
+        let calls = std::sync::Arc::clone(&calls2_probe);
+        async move {
+          calls.fetch_add(1, Ordering::Relaxed);
+          GeminiSlotProbe {
+            needs_auth_slots: 4,
+            ..Default::default()
+          }
+        }
+      })
+      .await;
+    assert!(!retried2);
+    assert_eq!(calls2.load(Ordering::Relaxed), 1);
+
+    // Raw success reconciles the shadow store to the WebView TS;
+    // a web-probe success clears it outright.
+    let dir = std::env::temp_dir().join(format!("gemini_stale_ts_test_{}", Uuid::new_v4().simple()));
+    save_persisted_rotated_1psidts(&dir, &raw, "stale-rotated-ts");
+    assert_eq!(
+      extract_cookie_value(&effective_cookie_header(&dir, &raw), "__Secure-1PSIDTS").as_deref(),
+      Some("stale-rotated-ts")
+    );
+    reconcile_rotated_cookie_after_raw_success(&dir, &raw);
+    assert_eq!(
+      extract_cookie_value(&effective_cookie_header(&dir, &raw), "__Secure-1PSIDTS").as_deref(),
+      Some("webview-ts")
+    );
+    on_web_probe_authenticated(&dir, "acc-web-probe-test");
+    assert!(!dir.join(GEMINI_ROTATED_COOKIE_FILE).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[tokio::test]
+  async fn stream_auth_failure_retries_once_after_refresh() {
+    use std::sync::atomic::AtomicUsize;
+    // First attempt 401 (no content), refresh ok, retry succeeds.
+    let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+    let refreshes = std::sync::Arc::new(AtomicUsize::new(0));
+    let attempts_a = std::sync::Arc::clone(&attempts);
+    let refreshes_r = std::sync::Arc::clone(&refreshes);
+    let outcome = run_stream_with_auth_retry(
+      fake_session(Some("target@example.com")),
+      move |_session: GeminiSessionInfo, is_retry: bool| {
+        let attempts = std::sync::Arc::clone(&attempts_a);
+        async move {
+          attempts.fetch_add(1, Ordering::Relaxed);
+          if is_retry {
+            GeminiStreamAttempt::Done(ProtocolOutcome::Ok(ProtocolReply {
+              text: "hello".to_string(),
+              media: Vec::new(),
+              thread_url: None,
+            }))
+          } else {
+            GeminiStreamAttempt::AuthFailedNoContent {
+              status: 401,
+              host: "accounts.google.com".to_string(),
+            }
+          }
+        }
+      },
+      move || {
+        let refreshes = std::sync::Arc::clone(&refreshes_r);
+        async move {
+          refreshes.fetch_add(1, Ordering::Relaxed);
+          ProtocolOutcome::Ok(fake_session(Some("target@example.com")))
+        }
+      },
+    )
+    .await;
+    match outcome {
+      ProtocolOutcome::Ok(reply) => assert_eq!(reply.text, "hello"),
+      _ => panic!("retry after refresh should succeed"),
+    }
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+
+    // Second auth failure is final: NeedsAuth, exactly two attempts.
+    let attempts2 = std::sync::Arc::new(AtomicUsize::new(0));
+    let attempts2_a = std::sync::Arc::clone(&attempts2);
+    let outcome2 = run_stream_with_auth_retry(
+      fake_session(Some("target@example.com")),
+      move |_session: GeminiSessionInfo, _is_retry: bool| {
+        let attempts = std::sync::Arc::clone(&attempts2_a);
+        async move {
+          attempts.fetch_add(1, Ordering::Relaxed);
+          GeminiStreamAttempt::AuthFailedNoContent {
+            status: 401,
+            host: "gemini.google.com".to_string(),
+          }
+        }
+      },
+      || async { ProtocolOutcome::Ok(fake_session(Some("target@example.com"))) },
+    )
+    .await;
+    match outcome2 {
+      ProtocolOutcome::NeedsAuth(msg) => assert!(msg.contains("登录态已失效"), "{msg}"),
+      _ => panic!("second auth failure must report NeedsAuth"),
+    }
+    assert_eq!(attempts2.load(Ordering::Relaxed), 2);
+
+    // A final outcome (e.g. auth error after content emitted) never
+    // refreshes or retries: no duplicate send.
+    let refreshes3 = std::sync::Arc::new(AtomicUsize::new(0));
+    let refreshes3_r = std::sync::Arc::clone(&refreshes3);
+    let outcome3 = run_stream_with_auth_retry(
+      fake_session(Some("target@example.com")),
+      |_session: GeminiSessionInfo, _is_retry: bool| async {
+        GeminiStreamAttempt::Done(ProtocolOutcome::NeedsAuth(
+          "Gemini 返回认证异常（会话已过期），请在应用内网页重新登录，或按说明重新导入 Cookie".to_string(),
+        ))
+      },
+      move || {
+        let refreshes = std::sync::Arc::clone(&refreshes3_r);
+        async move {
+          refreshes.fetch_add(1, Ordering::Relaxed);
+          ProtocolOutcome::Ok(fake_session(Some("target@example.com")))
+        }
+      },
+    )
+    .await;
+    assert!(matches!(outcome3, ProtocolOutcome::NeedsAuth(_)));
+    assert_eq!(refreshes3.load(Ordering::Relaxed), 0);
+  }
+
 }

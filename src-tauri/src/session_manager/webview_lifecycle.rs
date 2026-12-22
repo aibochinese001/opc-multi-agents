@@ -5432,6 +5432,7 @@ impl SessionManager {
     quota_pct_opt: Option<u8>,
     quota_detail_opt: Option<QuotaDetail>,
   ) -> (bool, bool) {
+    let probe_identity = identity_opt.clone();
     let (snap_opt, became_authenticated, needs_cookie_check, fg_title, should_push_auth) = {
       let mut locked = self.inner.lock().await;
       Self::apply_detected_metadata_locked(
@@ -5449,6 +5450,37 @@ impl SessionManager {
 
     if became_authenticated {
       self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
+    }
+    if key.provider_id.is_gemini() && snap_opt.is_some() {
+      // Web probe proved the profile cookie signed in (transition,
+      // or a probe carrying a readable identity for the bound
+      // account): the persisted rotated TS may be older than the
+      // WebView's own rotation and must not keep overriding it in
+      // protocol mode. Clear the shadow store plus protocol
+      // cookie/session caches.
+      let probe_confirmed = became_authenticated
+        || crate::protocol_gemini::normalize_identity_email(probe_identity.as_deref())
+          .is_some();
+      if probe_confirmed {
+        let (authenticated, mismatch, app_data_dir) = {
+          let locked = self.inner.lock().await;
+          let acc = locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid);
+          (
+            acc.is_some_and(|a| a.auth_state == AuthState::Authenticated),
+            acc.is_some_and(|a| a.identity_mismatch),
+            locked.app_data_dir.clone(),
+          )
+        };
+        if authenticated && !mismatch {
+          let profile_dir = app_data_dir.join("profiles").join(&key.uuid);
+          crate::protocol_gemini::on_web_probe_authenticated(&profile_dir, &key.uuid);
+          self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
+        }
+      }
     }
     if let Some(title) = fg_title {
       #[cfg(desktop)]
