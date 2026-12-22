@@ -6665,13 +6665,14 @@ body,
   color: var(--primary);
 }
 
-/* Role chips + the sync / add-role actions share one grid flow: the two
-   action buttons are appended after the last chip instead of living in a
-   separate right-hand column (which squeezed the chips into two narrow
-   columns and left the buttons floating mid-height on mobile). The
-   "角色" label gets its own compact head row (with the expand toggle) so
-   the chip columns stay aligned. Desktop columns adapt to the available
-   width via auto-fit; mobile is locked to three columns. */
+/* Role bar: a compact label head row, the role chips, then an
+   always-visible ops row (More/Collapse, Sync Agents, + Role) below the
+   chips. Mobile collapsed renders at most 9 roles (3 columns x 3 rows,
+   sliced in cueAgentBar.ts). Desktop columns adapt to width and
+   collapsed keeps an approximately three-row capped scroll area
+   instead of the strict 9. The ops row is its own grid outside any
+   scroll area, so the three buttons keep one stable row at every
+   role count. */
 .cue-agent-bar {
   padding: 6px 14px;
   border-bottom: 1px solid var(--border);
@@ -6681,7 +6682,6 @@ body,
 .cue-agent-bar-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 6px;
   min-height: 18px;
   margin-bottom: 4px;
@@ -6689,7 +6689,9 @@ body,
 
 .cue-agent-pills {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+  /* auto-fill (not auto-fit): with few roles the empty tracks remain,
+     so chips keep a sane width instead of stretching across the bar. */
+  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
   gap: 6px;
   align-items: stretch;
   min-width: 0;
@@ -6705,9 +6707,13 @@ body,
   }
 }
 
-/* Many roles: cap the area and scroll inside it so the message list below
-   keeps its height; the head-row toggle expands to the full list. */
-.cue-agent-bar.collapsed .cue-agent-pills {
+/* Desktop collapsed (including a narrow <=640px desktop window, which
+   gets three columns but not the strict mobile 9): approximately
+   three rows, height-capped with internal scrolling, scrolled to the
+   selected role after render. Mobile collapsed has no cap/scroll at
+   all -- slicing to 9 already bounds it, and every shown role
+   (including a swapped-in active one) is really visible. */
+.cue-agent-bar.collapsed:not(.is-mobile) .cue-agent-pills {
   max-height: min(20vh, 118px);
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -6715,12 +6721,19 @@ body,
   padding-right: 2px;
 }
 
+/* Expanded shows every role but stays height-capped with internal
+   scrolling so it cannot squeeze the message list below; mobile gets
+   a lower cap because the ops row below also takes height. */
 .cue-agent-bar.expanded .cue-agent-pills {
   max-height: min(50vh, 420px);
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   padding-right: 2px;
+}
+
+.cue-agent-bar.is-mobile.expanded .cue-agent-pills {
+  max-height: min(42vh, 360px);
 }
 
 .cue-agent-bar-label {
@@ -6776,16 +6789,6 @@ body,
   white-space: nowrap;
 }
 
-.cue-agent-bar-head .cue-agent-toggle-btn {
-  padding: 0 6px;
-  border: none;
-  background: transparent;
-  color: var(--text-sub);
-  font-size: 13px;
-  line-height: 1;
-  cursor: pointer;
-}
-
 .cue-agent-pill-btn.active {
   font-weight: 600;
   color: var(--primary);
@@ -6818,31 +6821,18 @@ body,
   color: var(--danger);
 }
 
-/* Desktop: the wrapper dissolves so both buttons are ordinary grid items
-   in the adaptive columns. Mobile / narrow: it spans two of the three
-   columns, which keeps "同步 Agent" and "+ 角色" side by side on the last
-   row for every chip count instead of splitting across two rows. */
-.cue-agent-ops-flow {
-  display: contents;
-}
-
-.cue-agent-bar.is-mobile .cue-agent-ops-flow {
+/* Always-visible ops row below the chips: three equal columns at every
+   width, in More/Collapse, Sync Agents, + Role order. minmax(0, 1fr)
+   plus nowrap/ellipsis on the buttons keeps the English labels
+   (More / Sync Agents / + Role) inside their column. */
+.cue-agent-ops-row {
   display: grid;
-  grid-column: span 2;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
+  margin-top: 6px;
 }
 
-@media (max-width: 640px) {
-  .cue-agent-ops-flow {
-    display: grid;
-    grid-column: span 2;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: 6px;
-  }
-}
-
-.cue-agent-pills .cue-agent-op-btn {
+.cue-agent-ops-row .cue-agent-op-btn {
   min-width: 0;
   min-height: 30px;
   padding: 3px 8px;
@@ -6860,9 +6850,16 @@ body,
   transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
 }
 
-.cue-agent-pills .cue-agent-op-btn:hover:not(:disabled) {
+.cue-agent-ops-row .cue-agent-op-btn:hover:not(:disabled) {
   border-color: var(--primary);
   color: var(--primary);
+}
+
+/* At most 9 roles: More stays in the row (stable three-button shape)
+   but disabled, since there is nothing more to expand. */
+.cue-agent-ops-row .cue-agent-op-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 /* Three columns on a phone leave ~110px per chip: tighten padding and
@@ -6884,7 +6881,7 @@ body,
   padding: 2px 4px 2px 0;
 }
 
-.cue-agent-bar.is-mobile .cue-agent-pills .cue-agent-op-btn {
+.cue-agent-bar.is-mobile .cue-agent-ops-row .cue-agent-op-btn {
   padding: 3px 4px;
   font-size: 11px;
 }
@@ -6906,7 +6903,7 @@ body,
     padding: 2px 4px 2px 0;
   }
 
-  .cue-agent-pills .cue-agent-op-btn {
+  .cue-agent-ops-row .cue-agent-op-btn {
     padding: 3px 4px;
     font-size: 11px;
   }
