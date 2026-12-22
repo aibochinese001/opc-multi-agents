@@ -2225,7 +2225,7 @@ export const english = {
   "Gemini 仅支持导入 Cookie 登录，请按下方三步操作。": "Gemini sign-in is by cookie import only. Follow the three steps below.",
   "Gemini 登录已失效，请导入 Cookie 后重试": "Gemini session expired. Import a cookie and retry",
   "1. 使用 Cookie Editor：在电脑浏览器登录 Gemini（gemini.google.com），并安装 Cookie Editor 扩展。": "1. Use Cookie Editor: Sign in to Gemini (gemini.google.com) in a desktop browser and install the Cookie Editor extension.",
-  "2. 导出 JSON：在已登录的 Gemini 页面导出完整 JSON，不要只复制一部分；关键 Cookie 在 .google.com 域。": "2. Export JSON: On the signed-in Gemini page, export the full JSON. Do not copy only part of it; the key cookies are on the .google.com domain.",
+  "2. 导出 JSON：须在 gemini.google.com 页面导出完整 JSON（含 OSID），不要只复制一部分；关键 Cookie 在 .google.com 域。": "2. Export JSON: Export the full JSON (including OSID) on the gemini.google.com page. Do not copy only part of it; the key cookies are on the .google.com domain.",
   "3. 复制到这里：将导出的 JSON 整段粘贴到下方。Cookie 等同登录凭据，不要发给他人。": "3. Paste it here: Paste the entire exported JSON into the box below. Cookies are login credentials — never share them.",
   "3. 复制到这里：每份账号重复第 1、2 步，将多份 JSON 整段粘贴到下方，多份之间用单独一行 --- 分隔（也可选择多个 Cookie 文件）。Cookie 等同登录凭据，不要发给他人。": "3. Paste it here: Repeat steps 1 and 2 for each account, paste each full JSON below, and separate multiple exports with a line containing only --- (or select multiple cookie files). Cookies are login credentials — never share them.",
   "将第 2 步导出的完整 JSON 整段粘贴到这里": "Paste the entire JSON exported in step 2 here",

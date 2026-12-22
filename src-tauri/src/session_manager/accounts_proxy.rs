@@ -227,6 +227,16 @@ impl SessionManager {
           &hosts,
           (now_ms() / 1000) as i64,
         )?;
+        // Gemini: collapse same-name scope copies before anything
+        // reads them (domain priority, newest wins at equal rank),
+        // so no stale copy can participate in verification. The
+        // write below clears every google scope in the profile,
+        // so the new import replaces all old copies wholesale.
+        let specs = if provider_id.is_gemini() {
+          crate::protocol_gemini::normalize_gemini_cookie_specs(specs)
+        } else {
+          specs
+        };
         // Same hard check as re-binding an existing Gemini account, so
         // a paste without __Secure-1PSID fails before any record or
         // profile is created. Order stays: parse -> validate -> create
@@ -1845,6 +1855,11 @@ impl SessionManager {
       let uuid = Uuid::parse_str(&key.uuid).map_err(|_| "账号资料标识无效".to_string())?;
       let specs =
         platform::read_macos_cookie_specs_for_hosts(app, uuid, spec.cookie_hosts()).await?;
+      let specs = if provider_id.is_gemini() {
+        crate::protocol_gemini::normalize_gemini_export_specs(specs)
+      } else {
+        specs
+      };
       if specs.is_empty() {
         return Err("该账号暂无可复制的 Cookie，请先登录".to_string());
       }
@@ -1863,6 +1878,11 @@ impl SessionManager {
         .await;
       let summary_res = self.read_windows_cookies_for_url(app, &key, url).await;
       let specs = specs_res?;
+      let specs = if provider_id.is_gemini() {
+        crate::protocol_gemini::normalize_gemini_export_specs(specs)
+      } else {
+        specs
+      };
       if specs.is_empty() {
         return Err("该账号暂无可复制的 Cookie，请先登录".to_string());
       }
@@ -1902,6 +1922,13 @@ impl SessionManager {
           max_age_secs: c.max_age_secs,
         })
         .collect();
+      // Android export double-scope copies collapse to one
+      // .google.com copy per auth name, newest wins.
+      let specs = if provider_id.is_gemini() {
+        crate::protocol_gemini::normalize_gemini_export_specs(specs)
+      } else {
+        specs
+      };
       let json = platform::format_exported_cookies_json(&specs, (now_ms() / 1000) as i64);
       platform::mobile::copy_profile_cookie(app, &key.uuid, url.as_str(), Some(json)).await
     }
@@ -2113,20 +2140,11 @@ impl SessionManager {
       let _ = (url, proxy_raw, profile_dir);
       let parsed_uuid = Uuid::parse_str(&key.uuid).map_err(|_| "账号资料标识无效".to_string())?;
       platform::write_macos_cookies_to_store(app, parsed_uuid, specs, clear_hosts).await?;
-      let seeded_header = specs
-        .iter()
-        .filter(|c| !c.name.trim().is_empty())
-        .map(|c| format!("{}={}", c.name.trim(), c.value))
-        .collect::<Vec<_>>()
-        .join("; ");
-      if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
-        let cache_key = base_account_key(key);
-        if seeded_header.is_empty() {
-          cache.remove(&cache_key);
-        } else {
-          cache.insert(cache_key, (seeded_header, now_ms()));
-        }
-      }
+      // Do not reseed the protocol cache from the written specs:
+      // a partial spec list (e.g. Set-Cookie write-back) would
+      // masquerade as the full cookie set. Invalidate so the
+      // next read comes from the profile store.
+      self.invalidate_windows_protocol_cookie_cache(key);
       return Ok(None);
     }
 
@@ -2328,6 +2346,12 @@ impl SessionManager {
       (now_ms() / 1000) as i64,
     )?;
     if provider_id.is_gemini() {
+      crate::protocol_gemini::clear_gemini_pending_set_cookies(&uuid);
+      // Newest import wins over every same-name old scope copy:
+      // normalize the pasted list (domain priority, later copy
+      // wins at equal rank), then the cold write clears all
+      // google scopes in the profile before writing these.
+      specs = crate::protocol_gemini::normalize_gemini_cookie_specs(specs);
       crate::protocol_gemini::validate_gemini_cookie_specs(&specs)?;
     }
     let cookie_hint = platform::extract_identity_hint_from_cookies(&specs);
@@ -2358,7 +2382,10 @@ impl SessionManager {
         Url::parse(proxy_raw.trim()).ok()
       };
       let check_dir = profile_dir.join(".identity-check");
-      let outcome = crate::protocol_gemini::resolve_session_info_with_identity(
+      // Identity pre-check probes /app only and must not rotate:
+      // rotating first can invalidate the pasted TS before it is
+      // written, poisoning the import it is checking.
+      let outcome = crate::protocol_gemini::resolve_session_info_with_options(
         &check_dir,
         &format!("{uuid}-identity-check"),
         proxy_url.as_ref(),
@@ -2366,8 +2393,25 @@ impl SessionManager {
         true,
         bound_identity_email.as_deref(),
         bound_auth_user,
+        crate::protocol_gemini::GeminiResolveOptions {
+          skip_rotate: true,
+          auth_retry: false,
+        },
       )
       .await;
+      // Merge /app Set-Cookie rotations captured during the
+      // pre-check into the specs about to be written (newest
+      // wins), instead of losing them with the throwaway dir.
+      let precheck_set_cookies = crate::protocol_gemini::drain_gemini_set_cookies_for(
+        &format!("{uuid}-identity-check"),
+        &header,
+      );
+      if !precheck_set_cookies.is_empty() {
+        crate::protocol_gemini::merge_set_cookies_into_specs(
+          &mut specs,
+          precheck_set_cookies,
+        );
+      }
       let _ = std::fs::remove_dir_all(&check_dir);
       // The pre-check session cache is keyed by the throwaway
       // "{uuid}-identity-check" id; never leave it behind.

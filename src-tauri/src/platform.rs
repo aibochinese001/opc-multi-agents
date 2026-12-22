@@ -3,6 +3,58 @@ use std::path::Path;
 #[cfg(desktop)]
 use uuid::Uuid;
 
+/// Auth health ledger: append-only file log under
+/// app_data_dir/logs/auth-events.log. Lines are
+/// `ts_ms provider uuid event reason` (reason <=200 chars).
+/// Cookie/token values must never be passed as `reason`.
+/// Shared by session-manager keepalive and protocol diagnostics.
+pub fn append_auth_event_log(
+  app_data_dir: &std::path::Path,
+  provider_id: &str,
+  uuid: &str,
+  event: &str,
+  reason: &str,
+) {
+  use std::io::Write as _;
+  const AUTH_LOG_MAX_BYTES: u64 = 1024 * 1024;
+  let clean_reason: String = reason
+    .chars()
+    .map(|c| if c.is_control() { ' ' } else { c })
+    .take(200)
+    .collect();
+  let log_dir = app_data_dir.join("logs");
+  if std::fs::create_dir_all(&log_dir).is_err() {
+    return;
+  }
+  let log_path = log_dir.join("auth-events.log");
+  if let Ok(meta) = std::fs::metadata(&log_path) {
+    if meta.len() > AUTH_LOG_MAX_BYTES {
+      let rotated = log_dir.join("auth-events.log.1");
+      let _ = std::fs::remove_file(&rotated);
+      let _ = std::fs::rename(&log_path, &rotated);
+    }
+  }
+  if let Ok(mut file) = std::fs::OpenOptions::new()
+    .create(true)
+    .append(true)
+    .open(&log_path)
+  {
+    let ts_ms = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map(|d| d.as_millis() as u64)
+      .unwrap_or(0);
+    let _ = writeln!(
+      file,
+      "{} {} {} {} {}",
+      ts_ms,
+      provider_id,
+      uuid,
+      event,
+      clean_reason.trim()
+    );
+  }
+}
+
 pub fn current_platform_name() -> &'static str {
   #[cfg(target_os = "macos")]
   {

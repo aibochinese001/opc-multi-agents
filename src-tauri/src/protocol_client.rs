@@ -53,7 +53,17 @@ pub fn build_fresh_protocol_http_client(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
-  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, false, false)
+  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, false, false, false)
+}
+
+/// Same protocol client construction (proxy resolution, DNS,
+/// connection pool) with redirects disabled, for callers that
+/// classify the redirect Location themselves.
+pub fn build_protocol_http_client_no_redirect(
+  proxy_url: Option<&url::Url>,
+  timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
+  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, false, false, true)
 }
 
 /// Fresh client pinned to HTTP/1.1, for retrying a request whose HTTP/2
@@ -63,7 +73,7 @@ pub fn build_fresh_protocol_http_client_http1(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
-  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, true, true)
+  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, true, true, false)
 }
 
 fn build_fresh_protocol_http_client_inner(
@@ -71,6 +81,7 @@ fn build_fresh_protocol_http_client_inner(
   timeout_secs: u64,
   http1_only: bool,
   fake_ip_aware_dns: bool,
+  no_redirect: bool,
 ) -> Result<reqwest::Client, String> {
   let is_dynamic = proxy_url.is_some_and(crate::proxy_bridge::is_dynamic_rotating_proxy);
   let mut builder = crate::platform::new_reqwest_client_builder()
@@ -79,6 +90,9 @@ fn build_fresh_protocol_http_client_inner(
     .timeout(Duration::from_secs(timeout_secs));
   if http1_only {
     builder = builder.http1_only();
+  }
+  if no_redirect {
+    builder = builder.redirect(reqwest::redirect::Policy::none());
   }
   if fake_ip_aware_dns && proxy_url.is_none() {
     builder = builder.dns_resolver(std::sync::Arc::new(FakeIpAwareDnsResolver));

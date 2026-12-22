@@ -508,6 +508,35 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 }
                 RecentAccountPages.discardProfile(args.uuid)
                 val clearOps = ArrayList<Pair<String, String>>()
+                // Gemini import (clearHosts carries both
+                // gemini.google.com and google.com): the new
+                // import must overwrite same-name old copies in
+                // every scope, including copies not visible at a
+                // clear-host URL (other paths/scopes). Expire
+                // every imported name at every clear host, host
+                // and domain variants, before writing the new set.
+                val clearHostSet = (args.clearHosts.map { it.trim().trimStart('.').lowercase() } + "accounts.google.com").toSet()
+                if (clearHostSet.contains("gemini.google.com") && clearHostSet.contains("google.com")) {
+                    val importedNames = args.cookieSpecs.map { it.name.trim() }.filter { it.isNotEmpty() }.toSet()
+                    val importedPaths = args.cookieSpecs.map { it.path.ifBlank { "/" } }.toSet() + "/"
+                    for (host in clearHostSet) {
+                        if (host.isEmpty() || host.contains('/') || host.contains(' ')) continue
+                        val hostUrl = "https://$host/"
+                        for (cname in importedNames) {
+                            val secureAttr = if (cname.startsWith("__Secure-") || cname.startsWith("__Host-")) "; Secure" else ""
+                            // __Host- cookies are host-only with
+                            // Path=/ by definition; expire only
+                            // that exact scope.
+                            val paths = if (cname.startsWith("__Host-")) setOf("/") else importedPaths
+                            for (cpath in paths) {
+                                clearOps.add(Pair(hostUrl, "$cname=; Path=$cpath; Max-Age=0$secureAttr"))
+                                if (!cname.startsWith("__Host-")) {
+                                    clearOps.add(Pair(hostUrl, "$cname=; Domain=.$host; Path=$cpath; Max-Age=0$secureAttr"))
+                                }
+                            }
+                        }
+                    }
+                }
                 for (rawHost in args.clearHosts) {
                     val host = rawHost.trim().trimStart('.').lowercase()
                     if (host.isEmpty() || host.contains('/') || host.contains(' ')) continue

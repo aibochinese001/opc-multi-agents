@@ -1,6 +1,6 @@
 use crate::protocol_client::{
   build_fresh_protocol_http_client_http1, build_protocol_http_client, extract_markdown_media,
-  format_reqwest_error, ProtocolOutcome, ProtocolReply, CHROME_UA, DirectUploadAttachment,
+  format_reqwest_error, DirectUploadAttachment, ProtocolOutcome, ProtocolReply,
 };
 use crate::storage::GroupMediaAttachment;
 use base64::Engine as _;
@@ -31,10 +31,105 @@ const GEMINI_SESSION_TTL: Duration = Duration::from_secs(600);
 const GEMINI_ROTATE_INTERVAL_SECS: u64 = 480;
 const GEMINI_MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 const GEMINI_429_BACKOFF_MS: u64 = 3_600_000;
+/// Persisted rotated-TS shadow lifetime. Older than this the shadow
+/// is dropped instead of overriding the profile cookie forever.
+const GEMINI_SHADOW_TTL_MS: u64 = 24 * 3600 * 1000;
+/// Single source for the Chrome major version replayed by Gemini
+/// protocol requests: UA and sec-ch-ua are both built from it.
+pub const GEMINI_CHROME_MAJOR: u32 = 136;
+/// Marker prefix for a 403 risk/interstitial block. Callers use it
+/// to fall back to web mode (pending confirmation) instead of
+/// judging logout; 429/network fallbacks must not carry it.
+pub const GEMINI_BLOCKED_PREFIX: &str = "Gemini 请求被 Google 安全验证拦截（HTTP 403）";
+
+pub fn is_gemini_blocked_msg(msg: &str) -> bool {
+  msg.starts_with(GEMINI_BLOCKED_PREFIX)
+}
+
+/// Google auth cookies Gemini protocol replay needs. OSID /
+/// __Secure-OSID are part of the set: exports taken on
+/// gemini.google.com carry them and dropping them can make the
+/// replay look like a different (partial) session to Google.
+pub const GEMINI_AUTH_COOKIE_NAMES: &[&str] = &[
+  "__Secure-1PSID",
+  "__Secure-1PSIDTS",
+  "__Secure-1PSIDCC",
+  "__Secure-3PSID",
+  "__Secure-3PSIDTS",
+  "__Secure-3PSIDCC",
+  "__Secure-1PAPISID",
+  "__Secure-3PAPISID",
+  "__Secure-ENID",
+  "SID",
+  "HSID",
+  "SSID",
+  "APISID",
+  "SAPISID",
+  "SIDCC",
+  "NID",
+  "AEC",
+  "OTZ",
+  "LSID",
+  "OSID",
+  "__Secure-OSID",
+  "__Host-GAPS",
+  "__Host-1PLSID",
+  "__Host-3PLSID",
+  "CONSENT",
+  "SOCS",
+];
+
+pub fn is_gemini_auth_cookie_name(name: &str) -> bool {
+  GEMINI_AUTH_COOKIE_NAMES.contains(&name.trim())
+}
 
 static GEMINI_REQ_COUNTER: AtomicU64 = AtomicU64::new(100_000);
 static GEMINI_SESSIONS: OnceLock<Mutex<HashMap<String, CachedGeminiSession>>> = OnceLock::new();
 static GEMINI_KEEPALIVE_BACKOFF: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+/// Last RotateCookies attempt per account (ms), for the unified
+/// 480s rotation throttle across resolve / keepalive / refresh.
+static GEMINI_LAST_ROTATE_ATTEMPT: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+/// Set-Cookie rotations captured from rotate / /app / stream
+/// responses, drained by the session manager into the profile.
+/// Merged newest-wins per (name, domain, path).
+struct PendingGeminiSetCookies {
+  psid_hash: Option<String>,
+  generation: u64,
+  specs: Vec<crate::platform::ImportedCookieSpec>,
+}
+static GEMINI_PENDING_SET_COOKIES: OnceLock<
+  Mutex<HashMap<String, PendingGeminiSetCookies>>,
+> = OnceLock::new();
+static GEMINI_COOKIE_GENERATION: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+static GEMINI_ROTATE_INFLIGHT: OnceLock<Mutex<std::collections::HashSet<String>>> =
+  OnceLock::new();
+
+fn gemini_cookie_generation(account_uuid: &str) -> u64 {
+  GEMINI_COOKIE_GENERATION
+    .get_or_init(|| Mutex::new(HashMap::new()))
+    .lock()
+    .ok()
+    .and_then(|g| g.get(account_uuid).copied())
+    .unwrap_or(0)
+}
+
+/// Drop queued Set-Cookie rotations and bump the generation.
+/// Called on import / sync replace / state clear so a rotation
+/// captured from the old login can never overwrite a new import.
+pub fn clear_gemini_pending_set_cookies(account_uuid: &str) {
+  if account_uuid.trim().is_empty() {
+    return;
+  }
+  if let Ok(mut g) = GEMINI_COOKIE_GENERATION
+    .get_or_init(|| Mutex::new(HashMap::new()))
+    .lock()
+  {
+    *g.entry(account_uuid.to_string()).or_insert(0) += 1;
+  }
+  if let Ok(mut g) = pending_set_cookies_map().lock() {
+    g.remove(account_uuid);
+  }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GeminiRotateOutcome {
@@ -81,7 +176,25 @@ fn is_exact_google_host(host: &str, expected: &str) -> bool {
     .eq_ignore_ascii_case(expected)
 }
 
-pub fn classify_gemini_app_response(status: u16, final_host: &str) -> GeminiAppResponseClass {
+/// Only a sign-in path on accounts.google.com proves logout.
+/// /CheckCookie, /CookieMismatch and unknown accounts paths are
+/// cookie-check interstitials: keep the cookie, pending check.
+pub fn is_google_signin_path(path: &str) -> bool {
+  let p = path.trim();
+  p == "/ServiceLogin"
+    || p.starts_with("/ServiceLogin/")
+    || p == "/signin"
+    || p.starts_with("/signin/")
+    || p == "/v3/signin"
+    || p.starts_with("/v3/signin/")
+    || p.starts_with("/v3/signin?")
+}
+
+pub fn classify_gemini_app_response(
+  status: u16,
+  final_host: &str,
+  final_path: &str,
+) -> GeminiAppResponseClass {
   // Evidence priority: a 429/403 is rate-limit / risk-control evidence
   // even when the redirect chain ends on accounts.google.com; the
   // landing host must not swallow it into a logged-out verdict.
@@ -92,9 +205,13 @@ pub fn classify_gemini_app_response(status: u16, final_host: &str) -> GeminiAppR
     || is_exact_google_host(final_host, "sorry.google.com")
   {
     GeminiAppResponseClass::FallbackBlocked
-  } else if status == 401 || is_accounts_google_host(final_host) {
+  } else if status == 401
+    || (is_accounts_google_host(final_host) && is_google_signin_path(final_path))
+  {
     GeminiAppResponseClass::NeedsAuth
-  } else if !(200..300).contains(&status) {
+  } else if !(200..300).contains(&status) || is_accounts_google_host(final_host) {
+    // Non-2xx, or an accounts.google.com landing that is not a
+    // sign-in page (/CheckCookie etc.): retain cookie as pending.
     GeminiAppResponseClass::FallbackHttp
   } else {
     GeminiAppResponseClass::ProbeBody
@@ -110,7 +227,11 @@ pub enum GeminiStreamResponseClass {
   Ok,
 }
 
-pub fn classify_gemini_stream_response(status: u16, final_host: &str) -> GeminiStreamResponseClass {
+pub fn classify_gemini_stream_response(
+  status: u16,
+  final_host: &str,
+  final_path: &str,
+) -> GeminiStreamResponseClass {
   if status == 429 {
     GeminiStreamResponseClass::RateLimited
   } else if status == 403
@@ -118,9 +239,11 @@ pub fn classify_gemini_stream_response(status: u16, final_host: &str) -> GeminiS
     || is_exact_google_host(final_host, "sorry.google.com")
   {
     GeminiStreamResponseClass::Blocked
-  } else if status == 401 || is_accounts_google_host(final_host) {
+  } else if status == 401
+    || (is_accounts_google_host(final_host) && is_google_signin_path(final_path))
+  {
     GeminiStreamResponseClass::NeedsAuth
-  } else if !(200..300).contains(&status) {
+  } else if !(200..300).contains(&status) || is_accounts_google_host(final_host) {
     GeminiStreamResponseClass::Http
   } else {
     GeminiStreamResponseClass::Ok
@@ -176,6 +299,88 @@ fn log_gemini_needs_auth(
 ) {
   eprintln!(
     "[gemini] needs_auth stage={stage} status={status} final_host={final_host} slot={slot:?} retried={retried} ts_source={ts_source}"
+  );
+}
+
+/// Cookie names present in a header (names only, never values),
+/// restricted to the Gemini auth set, for diagnostics.
+pub fn gemini_cookie_names_present(cookie_header: &str) -> Vec<&'static str> {
+  GEMINI_AUTH_COOKIE_NAMES
+    .iter()
+    .copied()
+    .filter(|name| extract_cookie_value(cookie_header, name).is_some())
+    .collect()
+}
+
+/// One-line Gemini diagnostic for auth-events.log. Carries stage /
+/// class / status / host / path / slot / retried / TS source /
+/// OSID presence / SAPISIDHASH presence / cookie names only —
+/// never cookie values, email, or query strings. <=200 chars.
+#[allow(clippy::too_many_arguments)]
+pub fn gemini_diag_reason(
+  stage: &str,
+  class: &str,
+  status: u16,
+  host: &str,
+  path: &str,
+  slot: Option<u32>,
+  retried: bool,
+  ts_source: &str,
+  cookie_header: &str,
+) -> String {
+  let clean_path: String = path
+    .split(['?', '#'])
+    .next()
+    .unwrap_or("")
+    .chars()
+    .filter(|c| !c.is_control() && *c != ' ')
+    .take(48)
+    .collect();
+  let osid = extract_cookie_value(cookie_header, "OSID").is_some()
+    || extract_cookie_value(cookie_header, "__Secure-OSID").is_some();
+  let sapisid_hash = extract_cookie_value(cookie_header, "SAPISID").is_some();
+  let names = gemini_cookie_names_present(cookie_header).join(",");
+  let reason = format!(
+    "stage={stage} class={class} status={status} host={host} path={clean_path} slot={slot:?} retried={} ts={ts_source} osid={} sapisid_hash={} cookies=[{names}]",
+    u8::from(retried),
+    u8::from(osid),
+    u8::from(sapisid_hash),
+  );
+  reason.chars().take(200).collect()
+}
+
+/// Append a Gemini diagnostic line to auth-events.log (shared
+/// writer in platform). profile_dir is <app_data>/profiles/<uuid>;
+/// the import identity-check throwaway dir is skipped.
+#[allow(clippy::too_many_arguments)]
+pub fn log_gemini_diag(
+  profile_dir: &Path,
+  account_uuid: &str,
+  stage: &str,
+  class: &str,
+  status: u16,
+  host: &str,
+  path: &str,
+  slot: Option<u32>,
+  retried: bool,
+  ts_source: &str,
+  cookie_header: &str,
+) {
+  if profile_dir.file_name().is_some_and(|n| n == ".identity-check") {
+    return;
+  }
+  let Some(app_data_dir) = profile_dir.parent().and_then(|p| p.parent()) else {
+    return;
+  };
+  let reason = gemini_diag_reason(
+    stage, class, status, host, path, slot, retried, ts_source, cookie_header,
+  );
+  crate::platform::append_auth_event_log(
+    app_data_dir,
+    "gemini",
+    account_uuid,
+    "gemini_diag",
+    &reason,
   );
 }
 
@@ -393,11 +598,22 @@ fn psid_hash(cookie_header: &str) -> Option<String> {
   Some(format!("{digest:x}"))
 }
 
+pub fn gemini_shadow_is_fresh(updated_at_ms: u64, now_ms: u64) -> bool {
+  updated_at_ms > 0 && now_ms.saturating_sub(updated_at_ms) < GEMINI_SHADOW_TTL_MS
+}
+
 fn load_persisted_rotated_1psidts(profile_dir: &Path, cookie_header: &str) -> Option<String> {
   let expected_hash = psid_hash(cookie_header)?;
   let raw = std::fs::read_to_string(profile_dir.join(GEMINI_ROTATED_COOKIE_FILE)).ok()?;
   let parsed: PersistedGeminiRotatedCookie = serde_json::from_str(&raw).ok()?;
   if parsed.psid_hash != expected_hash || parsed.secure_1psidts.trim().is_empty() {
+    return None;
+  }
+  if !gemini_shadow_is_fresh(parsed.updated_at_ms, now_ms_u64()) {
+    // Expired shadow: clear it so the profile cookie is
+    // authoritative again instead of being overridden forever.
+    eprintln!("[gemini] rotated TS shadow expired (>{}h); cleared", GEMINI_SHADOW_TTL_MS / 3_600_000);
+    clear_rotated_cookie_file(profile_dir);
     return None;
   }
   Some(parsed.secure_1psidts)
@@ -521,8 +737,29 @@ pub fn merge_rotated_ts_value_into_specs(
   if clean.is_empty() {
     return;
   }
-  if let Some(existing) = specs.iter_mut().find(|c| c.name == "__Secure-1PSIDTS") {
-    existing.value = clean.to_string();
+  // Newest value wins over every same-name scope copy: keep one
+  // spec (the .google.com one when present) with the new value and
+  // drop the rest, so no stale TS copy can be read back first.
+  let ts_positions: Vec<usize> = specs
+    .iter()
+    .enumerate()
+    .filter(|(_, c)| c.name == "__Secure-1PSIDTS")
+    .map(|(i, _)| i)
+    .collect();
+  if !ts_positions.is_empty() {
+    let keep = ts_positions
+      .iter()
+      .copied()
+      .max_by_key(|&i| (gemini_domain_rank(&specs[i].domain), i))
+      .unwrap();
+    specs[keep].value = clean.to_string();
+    specs[keep].domain = ".google.com".to_string();
+    let mut idx = 0usize;
+    specs.retain(|c| {
+      let cur = idx;
+      idx += 1;
+      c.name != "__Secure-1PSIDTS" || cur == keep
+    });
     return;
   }
   let template = specs
@@ -563,6 +800,7 @@ pub fn merge_persisted_rotated_ts_into_specs(
 }
 
 pub fn clear_persisted_state(profile_dir: &Path, account_uuid: &str) {
+  clear_gemini_pending_set_cookies(account_uuid);
   invalidate_account_caches(account_uuid);
   reset_keepalive_backoff(account_uuid);
   clear_rotated_cookie_file(profile_dir);
@@ -579,6 +817,7 @@ pub fn clear_rotated_cookie_file(profile_dir: &Path) {
 /// the protocol session cache; the next protocol send re-reads the
 /// WebView cookie and re-resolves from scratch.
 pub fn on_web_probe_authenticated(profile_dir: &Path, account_uuid: &str) {
+  clear_gemini_pending_set_cookies(account_uuid);
   clear_rotated_cookie_file(profile_dir);
   invalidate_account_caches(account_uuid);
   reset_keepalive_backoff(account_uuid);
@@ -658,19 +897,123 @@ pub fn effective_cookie_header(profile_dir: &Path, raw_cookie: &str) -> String {
   }
 }
 
+/// Last occurrence wins: headers assembled from multiple scopes /
+/// sources append newer copies later, and a stale first copy must
+/// never shadow the newest value.
 pub fn extract_cookie_value(cookie_header: &str, name: &str) -> Option<String> {
+  let mut found: Option<String> = None;
   for part in cookie_header.split(';') {
     let trimmed = part.trim();
     if let Some((k, v)) = trimmed.split_once('=') {
       if k.trim() == name {
         let val = v.trim().trim_matches('"').trim();
         if !val.is_empty() {
-          return Some(val.to_string());
+          found = Some(val.to_string());
         }
       }
     }
   }
-  None
+  found
+}
+
+/// Domain-scope priority for same-name Gemini auth cookies:
+/// .google.com > google.com (host) > other google subdomains.
+pub fn gemini_domain_rank(domain: &str) -> u8 {
+  let d = domain.trim().to_ascii_lowercase();
+  if d == ".google.com" {
+    3
+  } else if d == "google.com" {
+    2
+  } else if d.trim_start_matches('.').ends_with(".google.com") {
+    1
+  } else {
+    0
+  }
+}
+
+/// Normalize an imported Gemini cookie list so each auth name
+/// survives exactly once. A newer import as a whole replaces old
+/// profile copies (callers clear all google scopes before
+/// writing); within the list the later copy is newer and wins
+/// regardless of domain rank. __Host-* and host-scoped OSID/LSID
+/// are kept per domain. Dropped copies log name+domain only.
+pub fn normalize_gemini_cookie_specs(
+  specs: Vec<crate::platform::ImportedCookieSpec>,
+) -> Vec<crate::platform::ImportedCookieSpec> {
+  normalize_gemini_specs_inner(specs, false)
+}
+
+/// Export normalization: Android export order is scope
+/// enumeration, not recency, so an accounts-scope copy listed
+/// last must not win. Domain rank decides (.google.com >
+/// google.com > subdomain), later copy wins at equal rank.
+/// Auth domains unify to .google.com except __Host-* and
+/// host-scoped OSID/LSID, whose domains are kept as exported.
+pub fn normalize_gemini_export_specs(
+  specs: Vec<crate::platform::ImportedCookieSpec>,
+) -> Vec<crate::platform::ImportedCookieSpec> {
+  // Rank on the original exported domain first, then unify the
+  // winner's domain; unifying first would erase the rank signal.
+  let mut out = normalize_gemini_specs_inner(specs, true);
+  for c in &mut out {
+    if is_gemini_auth_cookie_name(&c.name)
+      && !c.name.starts_with("__Host-")
+      && !is_host_scoped_gemini_cookie(&c.name)
+    {
+      c.domain = ".google.com".to_string();
+    }
+  }
+  out
+}
+
+fn normalize_gemini_specs_inner(
+  specs: Vec<crate::platform::ImportedCookieSpec>,
+  domain_rank_decides: bool,
+) -> Vec<crate::platform::ImportedCookieSpec> {
+  let mut out: Vec<crate::platform::ImportedCookieSpec> = Vec::new();
+  for spec in specs {
+    let name = spec.name.trim().to_string();
+    if name.is_empty() {
+      continue;
+    }
+    let mut spec = spec;
+    spec.name = name;
+    let is_auth = is_gemini_auth_cookie_name(&spec.name);
+    let per_domain = spec.name.starts_with("__Host-")
+      || is_host_scoped_gemini_cookie(&spec.name);
+    let existing = out.iter().position(|c: &crate::platform::ImportedCookieSpec| {
+      if is_auth && !per_domain {
+        c.name == spec.name
+      } else {
+        c.name == spec.name
+          && c.domain.eq_ignore_ascii_case(&spec.domain)
+          && c.path == spec.path
+      }
+    });
+    match existing {
+      None => out.push(spec),
+      Some(pos) => {
+        let keep_new = if domain_rank_decides && is_auth && !per_domain {
+          gemini_domain_rank(&spec.domain) >= gemini_domain_rank(&out[pos].domain)
+        } else {
+          true
+        };
+        if keep_new {
+          eprintln!(
+            "[gemini] cookie dedupe drop name={} domain={} (kept domain={})",
+            out[pos].name, out[pos].domain, spec.domain
+          );
+          out[pos] = spec;
+        } else {
+          eprintln!(
+            "[gemini] cookie dedupe drop name={} domain={} (kept domain={})",
+            spec.name, spec.domain, out[pos].domain
+          );
+        }
+      }
+    }
+  }
+  out
 }
 
 pub fn has_gemini_auth_cookie(cookie_header: &str) -> bool {
@@ -688,11 +1031,13 @@ pub fn validate_gemini_cookie_specs(
       .iter()
       .any(|c| c.name == name && !c.value.trim().is_empty())
   };
-  if !has("SAPISID") || !has("__Secure-1PSIDTS") {
+  let has_osid = has("OSID") || has("__Secure-OSID");
+  if !has("SAPISID") || !has("__Secure-1PSIDTS") || !has_osid {
     eprintln!(
-      "[gemini] pasted cookie missing key cookies: SAPISID={} __Secure-1PSIDTS={} (export may be incomplete; verification may hit risk control)",
+      "[gemini] pasted cookie missing key cookies: SAPISID={} __Secure-1PSIDTS={} OSID={} (export may be incomplete; export the full JSON on the gemini.google.com page; verification may hit risk control)",
       has("SAPISID"),
-      has("__Secure-1PSIDTS")
+      has("__Secure-1PSIDTS"),
+      has_osid
     );
   }
   if !has("__Secure-1PSID") {
@@ -709,50 +1054,32 @@ pub fn validate_gemini_cookie_specs(
 /// cookies; sending them all makes an oversized Cookie header that
 /// Google's front end may reset (surfacing as "error sending request").
 pub fn sanitize_gemini_cookie_header(raw_cookie: &str) -> String {
-  const KEEP: &[&str] = &[
-    "__Secure-1PSID",
-    "__Secure-1PSIDTS",
-    "__Secure-1PSIDCC",
-    "__Secure-3PSID",
-    "__Secure-3PSIDTS",
-    "__Secure-3PSIDCC",
-    "__Secure-1PAPISID",
-    "__Secure-3PAPISID",
-    "__Secure-ENID",
-    "SID",
-    "HSID",
-    "SSID",
-    "APISID",
-    "SAPISID",
-    "SIDCC",
-    "NID",
-    "AEC",
-    "OTZ",
-    "LSID",
-    "__Host-GAPS",
-    "__Host-1PLSID",
-    "__Host-3PLSID",
-    "CONSENT",
-    "SOCS",
-  ];
-  let mut seen: Vec<String> = Vec::new();
-  let mut parts: Vec<String> = Vec::new();
+  // Newest copy wins: a later same-name segment replaces the
+  // earlier value in place instead of being dropped as a dup.
+  let mut order: Vec<String> = Vec::new();
+  let mut values: HashMap<String, String> = HashMap::new();
   for seg in raw_cookie.split(';') {
     let t = seg.trim();
     let Some((k, v)) = t.split_once('=') else {
       continue;
     };
     let name = k.trim();
-    if !KEEP.contains(&name) || v.trim().is_empty() || seen.iter().any(|s| s == name) {
+    if !GEMINI_AUTH_COOKIE_NAMES.contains(&name) || v.trim().is_empty() {
       continue;
     }
-    seen.push(name.to_string());
-    parts.push(format!("{name}={}", v.trim()));
+    if !values.contains_key(name) {
+      order.push(name.to_string());
+    }
+    values.insert(name.to_string(), v.trim().to_string());
   }
-  if parts.is_empty() {
+  if order.is_empty() {
     raw_cookie.trim().to_string()
   } else {
-    parts.join("; ")
+    order
+      .iter()
+      .map(|name| format!("{name}={}", values[name]))
+      .collect::<Vec<_>>()
+      .join("; ")
   }
 }
 
@@ -792,27 +1119,67 @@ fn cookie_fingerprint(cookie_header: &str) -> String {
   format!("{psid}|{psidts}|{sapisid}")
 }
 
-fn base_headers(cookie_header: &str, referer: &str) -> HeaderMap {
-  let mut h = HeaderMap::new();
-  h.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
-  // Client hints must agree with the UA platform; a macOS UA replayed
-  // from Windows (or missing hints) is a risk-control signal.
+/// Desktop Chrome UA replayed by Gemini protocol requests. The
+/// platform segment always matches sec-ch-ua-platform; Android /
+/// iOS replay a Linux desktop UA instead of a macOS one so UA and
+/// client hints stay self-consistent.
+pub fn gemini_user_agent() -> String {
+  #[cfg(target_os = "windows")]
+  let platform = "Windows NT 10.0; Win64; x64";
+  #[cfg(target_os = "macos")]
+  let platform = "Macintosh; Intel Mac OS X 10_15_7";
+  #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+  let platform = "X11; Linux x86_64";
+  format!(
+    "Mozilla/5.0 ({platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{GEMINI_CHROME_MAJOR}.0.0.0 Safari/537.36"
+  )
+}
+
+pub fn gemini_sec_ch_ua() -> String {
+  format!(
+    "\"Chromium\";v=\"{GEMINI_CHROME_MAJOR}\", \"Google Chrome\";v=\"{GEMINI_CHROME_MAJOR}\", \"Not.A/Brand\";v=\"99\""
+  )
+}
+
+fn gemini_sec_ch_ua_platform() -> &'static str {
   #[cfg(target_os = "windows")]
   {
-    h.insert("sec-ch-ua", HeaderValue::from_static("\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\""));
-    h.insert("sec-ch-ua-mobile", HeaderValue::from_static("?0"));
-    h.insert("sec-ch-ua-platform", HeaderValue::from_static("\"Windows\""));
+    "\"Windows\""
   }
-  #[cfg(not(target_os = "windows"))]
+  #[cfg(target_os = "macos")]
   {
-    h.insert("sec-ch-ua", HeaderValue::from_static("\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\""));
-    h.insert("sec-ch-ua-mobile", HeaderValue::from_static("?0"));
-    h.insert("sec-ch-ua-platform", HeaderValue::from_static("\"macOS\""));
+    "\"macOS\""
   }
+  #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+  {
+    "\"Linux\""
+  }
+}
+
+/// SAPISIDHASH Authorization value:
+/// `SAPISIDHASH {ts}_{sha1("{ts} {SAPISID} {origin}")}`.
+pub fn sapisid_hash_authorization(sapisid: &str, origin: &str, ts_secs: u64) -> String {
+  let digest = sha1::Sha1::digest(format!("{ts_secs} {sapisid} {origin}").as_bytes());
+  format!("SAPISIDHASH {ts_secs}_{digest:x}")
+}
+
+/// Shared browser-like headers for every Gemini protocol request
+/// (rotate / /app / StreamGenerate / upload), so no single leg
+/// replays a thinner fingerprint than the others.
+fn browser_headers(cookie_header: &str, referer: &str, accept: &'static str) -> HeaderMap {
+  let mut h = HeaderMap::new();
+  if let Ok(v) = HeaderValue::from_str(&gemini_user_agent()) {
+    h.insert(USER_AGENT, v);
+  }
+  if let Ok(v) = HeaderValue::from_str(&gemini_sec_ch_ua()) {
+    h.insert("sec-ch-ua", v);
+  }
+  h.insert("sec-ch-ua-mobile", HeaderValue::from_static("?0"));
   h.insert(
-    ACCEPT,
-    HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+    "sec-ch-ua-platform",
+    HeaderValue::from_static(gemini_sec_ch_ua_platform()),
   );
+  h.insert(ACCEPT, HeaderValue::from_static(accept));
   h.insert(
     ACCEPT_LANGUAGE,
     HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"),
@@ -824,6 +1191,420 @@ fn base_headers(cookie_header: &str, referer: &str) -> HeaderMap {
     h.insert(COOKIE, v);
   }
   h
+}
+
+fn base_headers(cookie_header: &str, referer: &str) -> HeaderMap {
+  let mut h = browser_headers(
+    cookie_header,
+    referer,
+    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  );
+  h.insert("sec-fetch-dest", HeaderValue::from_static("document"));
+  h.insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
+  h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+  h.insert("sec-fetch-user", HeaderValue::from_static("?1"));
+  h.insert("upgrade-insecure-requests", HeaderValue::from_static("1"));
+  h
+}
+
+/// StreamGenerate headers: full browser set + SAPISIDHASH when a
+/// SAPISID cookie is present (omitted entirely when missing).
+fn stream_headers(session: &GeminiSessionInfo) -> HeaderMap {
+  let referer = gemini_app_url(session.auth_user);
+  let mut h = browser_headers(&session.cookie_header, &referer, "*/*");
+  h.insert(
+    CONTENT_TYPE,
+    HeaderValue::from_static("application/x-www-form-urlencoded;charset=UTF-8"),
+  );
+  h.insert(
+    ORIGIN,
+    HeaderValue::from_static("https://gemini.google.com"),
+  );
+  h.insert(
+    HeaderName::from_static("x-same-domain"),
+    HeaderValue::from_static("1"),
+  );
+  h.insert("sec-fetch-dest", HeaderValue::from_static("empty"));
+  h.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+  h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+  if let Some(sapisid) = extract_cookie_value(&session.cookie_header, "SAPISID") {
+    let auth = sapisid_hash_authorization(
+      &sapisid,
+      "https://gemini.google.com",
+      now_secs_u64(),
+    );
+    if let Ok(v) = HeaderValue::from_str(&auth) {
+      h.insert(reqwest::header::AUTHORIZATION, v);
+    }
+  }
+  h
+}
+
+/// Parse an HTTP-date (RFC 1123) to unix seconds. Small local
+/// parser; no chrono dependency for one header.
+fn parse_http_date_secs(raw: &str) -> Option<i64> {
+  let months = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+  ];
+  let parts: Vec<&str> = raw.split_whitespace().collect();
+  // Wed, 21 Oct 2015 07:28:00 GMT
+  if parts.len() < 5 {
+    return None;
+  }
+  let day: i64 = parts[1].parse().ok()?;
+  let month = months.iter().position(|m| *m == parts[2])? as i64 + 1;
+  let year: i64 = parts[3].parse().ok()?;
+  let mut hms = parts[4].split(':');
+  let hh: i64 = hms.next()?.parse().ok()?;
+  let mm: i64 = hms.next()?.parse().ok()?;
+  let ss: i64 = hms.next()?.parse().ok()?;
+  // days_from_civil (Howard Hinnant)
+  let y = if month <= 2 { year - 1 } else { year };
+  let era = if y >= 0 { y } else { y - 399 } / 400;
+  let yoe = y - era * 400;
+  let mp = (month + 9) % 12;
+  let doy = (153 * mp + 2) / 5 + day - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  let days = era * 146_097 + doe - 719_468;
+  Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// Parse Set-Cookie response headers into specs. Only Gemini auth
+/// names on google domains are kept. Missing Domain means
+/// host-only on `default_host`; Max-Age<=0 / past Expires / empty
+/// value are deletion directives. __Secure-*/__Host-* without
+/// Secure, and __Host-* with a Domain attribute or Path != /,
+/// are rejected as invalid.
+pub fn parse_set_cookies(
+  headers: &HeaderMap,
+  default_host: &str,
+) -> Vec<crate::platform::ImportedCookieSpec> {
+  let mut out: Vec<crate::platform::ImportedCookieSpec> = Vec::new();
+  for val in headers.get_all(SET_COOKIE) {
+    let Ok(raw) = val.to_str() else { continue };
+    let mut parts = raw.split(';');
+    let Some(first) = parts.next() else { continue };
+    let Some((k, v)) = first.trim().split_once('=') else {
+      continue;
+    };
+    let name = k.trim().to_string();
+    if !is_gemini_auth_cookie_name(&name) {
+      continue;
+    }
+    let mut spec = crate::platform::ImportedCookieSpec {
+      name,
+      value: v.trim().to_string(),
+      domain: default_host.trim().to_ascii_lowercase(),
+      path: "/".to_string(),
+      secure: false,
+      http_only: false,
+      same_site: None,
+      max_age_secs: None,
+    };
+    let mut saw_domain_attr = false;
+    let mut expires_secs: Option<i64> = None;
+    for attr in parts {
+      let attr = attr.trim();
+      let (ak, av) = match attr.split_once('=') {
+        Some((ak, av)) => (ak.trim().to_ascii_lowercase(), av.trim().to_string()),
+        None => (attr.to_ascii_lowercase(), String::new()),
+      };
+      match ak.as_str() {
+        "domain" if !av.is_empty() => {
+          saw_domain_attr = true;
+          spec.domain = av.to_ascii_lowercase();
+        }
+        "path" if !av.is_empty() => spec.path = av,
+        "max-age" => spec.max_age_secs = av.parse::<i64>().ok(),
+        "expires" => expires_secs = parse_http_date_secs(&av),
+        "secure" => spec.secure = true,
+        "httponly" => spec.http_only = true,
+        "samesite" => {
+          spec.same_site = Some(av.to_ascii_lowercase());
+        }
+        _ => {}
+      }
+    }
+    let domain_bare = spec.domain.trim_start_matches('.');
+    if domain_bare != "google.com" && !domain_bare.ends_with(".google.com") {
+      continue;
+    }
+    if (spec.name.starts_with("__Secure-") || spec.name.starts_with("__Host-"))
+      && !spec.secure
+    {
+      continue;
+    }
+    if spec.name.starts_with("__Host-") && (saw_domain_attr || spec.path != "/") {
+      continue;
+    }
+    if spec.max_age_secs.is_none() {
+      if let Some(exp) = expires_secs {
+        spec.max_age_secs = Some(exp - now_secs_u64() as i64);
+      }
+    }
+    if spec.value.trim().is_empty() {
+      spec.max_age_secs = Some(0);
+    }
+    // Newest wins per (name, domain, path) within one response.
+    if let Some(pos) = out.iter().position(|c: &crate::platform::ImportedCookieSpec| {
+      c.name == spec.name
+        && c.domain.eq_ignore_ascii_case(&spec.domain)
+        && c.path == spec.path
+    }) {
+      out[pos] = spec;
+    } else {
+      out.push(spec);
+    }
+  }
+  out
+}
+
+fn pending_set_cookies_map(
+) -> &'static Mutex<HashMap<String, PendingGeminiSetCookies>> {
+  GEMINI_PENDING_SET_COOKIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Queue captured Set-Cookie rotations for profile write-back by
+/// the session manager (protocol layer has no profile store).
+/// Tagged with the request cookie's PSID fingerprint and the
+/// current generation: drain drops entries from a replaced login.
+/// Newest wins per (name, domain, path).
+pub fn queue_gemini_set_cookies(
+  account_uuid: &str,
+  request_cookie_header: &str,
+  specs: Vec<crate::platform::ImportedCookieSpec>,
+) {
+  if specs.is_empty() || account_uuid.trim().is_empty() {
+    return;
+  }
+  let psid = psid_hash(request_cookie_header);
+  let generation = gemini_cookie_generation(account_uuid);
+  if let Ok(mut guard) = pending_set_cookies_map().lock() {
+    let entry = guard
+      .entry(account_uuid.to_string())
+      .or_insert_with(|| PendingGeminiSetCookies {
+        psid_hash: psid.clone(),
+        generation,
+        specs: Vec::new(),
+      });
+    if entry.psid_hash != psid || entry.generation != generation {
+      // A newer login's rotation replaces the stale queue whole.
+      entry.psid_hash = psid;
+      entry.generation = generation;
+      entry.specs.clear();
+    }
+    for spec in specs {
+      if let Some(pos) = entry.specs.iter().position(|c| {
+        c.name == spec.name
+          && c.domain.eq_ignore_ascii_case(&spec.domain)
+          && c.path == spec.path
+      }) {
+        entry.specs[pos] = spec;
+      } else {
+        entry.specs.push(spec);
+      }
+    }
+  }
+}
+
+/// Drain queued rotations, validating PSID fingerprint and
+/// generation against the account's current cookie. A mismatch
+/// (new import replaced the login) discards the queue.
+pub fn drain_gemini_set_cookies_for(
+  account_uuid: &str,
+  current_cookie_header: &str,
+) -> Vec<crate::platform::ImportedCookieSpec> {
+  let Some(pending) = pending_set_cookies_map()
+    .lock()
+    .ok()
+    .and_then(|mut g| g.remove(account_uuid))
+  else {
+    return Vec::new();
+  };
+  let current_psid = psid_hash(current_cookie_header);
+  if pending.generation != gemini_cookie_generation(account_uuid)
+    || (pending.psid_hash.is_some()
+      && current_psid.is_some()
+      && pending.psid_hash != current_psid)
+  {
+    eprintln!(
+      "[gemini] dropping {} queued set-cookies from replaced login",
+      pending.specs.len()
+    );
+    return Vec::new();
+  }
+  pending.specs
+}
+
+/// Merge captured Set-Cookie rotations into import specs (newest
+/// wins; deletions remove the name). Used by the import identity
+/// pre-check so /app rotations travel with the specs being
+/// written instead of being lost with the throwaway check dir.
+pub fn merge_set_cookies_into_specs(
+  specs: &mut Vec<crate::platform::ImportedCookieSpec>,
+  set_cookies: Vec<crate::platform::ImportedCookieSpec>,
+) {
+  for sc in set_cookies {
+    if sc.max_age_secs.is_some_and(|n| n <= 0) || sc.value.trim().is_empty() {
+      specs.retain(|c| c.name != sc.name);
+      continue;
+    }
+    if let Some(pos) = specs.iter().position(|c| c.name == sc.name) {
+      specs[pos].value = sc.value;
+      if !sc.name.starts_with("__Host-") && !is_host_scoped_gemini_cookie(&sc.name) {
+        specs[pos].domain = ".google.com".to_string();
+      }
+    } else {
+      specs.push(sc);
+    }
+  }
+  *specs = normalize_gemini_cookie_specs(std::mem::take(specs));
+}
+
+/// OSID / LSID are host-scoped in practice (accounts.google.com):
+/// never blindly widen them to .google.com or collapse copies
+/// across domains.
+pub fn is_host_scoped_gemini_cookie(name: &str) -> bool {
+  matches!(name.trim(), "OSID" | "__Secure-OSID" | "LSID")
+}
+
+/// Unified rotation gate: a 403/429 pause always blocks; within
+/// 480s of the last attempt only an auth-failure retry may rotate.
+pub fn gemini_should_rotate(
+  last_attempt_ms: Option<u64>,
+  pause_until_ms: Option<u64>,
+  now_ms: u64,
+  auth_retry: bool,
+) -> bool {
+  if pause_until_ms.is_some_and(|until| until == u64::MAX || now_ms < until) {
+    return false;
+  }
+  match last_attempt_ms {
+    None => true,
+    Some(last) => {
+      let elapsed = now_ms.saturating_sub(last);
+      if auth_retry {
+        // Auth retry bypasses the 480s window but keeps a 30s
+        // floor so a failure loop cannot hammer RotateCookies.
+        elapsed >= 30_000
+      } else {
+        elapsed >= GEMINI_ROTATE_INTERVAL_SECS.saturating_mul(1000)
+      }
+    }
+  }
+}
+
+fn last_rotate_attempt_map() -> &'static Mutex<HashMap<String, u64>> {
+  GEMINI_LAST_ROTATE_ATTEMPT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn keepalive_pause_until(account_uuid: &str) -> Option<u64> {
+  keepalive_backoff_map()
+    .lock()
+    .ok()
+    .and_then(|g| g.get(account_uuid.trim()).copied())
+}
+
+/// Rotate through the unified throttle. Returns None when the
+/// rotation was skipped (paused or inside the 480s window and not
+/// an auth retry). Records the attempt, applies 403/429 backoff,
+/// queues Set-Cookie rotations, and logs a diagnostic line.
+async fn rotate_throttled(
+  profile_dir: &Path,
+  account_uuid: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  auth_retry: bool,
+) -> Option<GeminiRotateOutcome> {
+  let now_ms = now_ms_u64();
+  // Atomic claim: throttle check, attempt stamp, and in-flight
+  // mark happen under the locks together so concurrent resolves
+  // cannot double-rotate (each rotation can invalidate the
+  // other's TS).
+  let claimed = {
+    let inflight = GEMINI_ROTATE_INFLIGHT
+      .get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let mut inflight_guard = match inflight.lock() {
+      Ok(g) => g,
+      Err(_) => return None,
+    };
+    if inflight_guard.contains(account_uuid) {
+      false
+    } else {
+      let mut last_guard = match last_rotate_attempt_map().lock() {
+        Ok(g) => g,
+        Err(_) => return None,
+      };
+      let last = last_guard.get(account_uuid).copied();
+      if gemini_should_rotate(
+        last,
+        keepalive_pause_until(account_uuid),
+        now_ms,
+        auth_retry,
+      ) {
+        last_guard.insert(account_uuid.to_string(), now_ms);
+        inflight_guard.insert(account_uuid.to_string());
+        true
+      } else {
+        false
+      }
+    }
+  };
+  if !claimed {
+    eprintln!(
+      "[gemini] rotate skipped (throttle/pause/inflight) auth_retry={auth_retry}"
+    );
+    return None;
+  }
+  struct RotateClaim(String);
+  impl Drop for RotateClaim {
+    fn drop(&mut self) {
+      if let Some(m) = GEMINI_ROTATE_INFLIGHT.get() {
+        if let Ok(mut g) = m.lock() {
+          g.remove(&self.0);
+        }
+      }
+    }
+  }
+  let _claim = RotateClaim(account_uuid.to_string());
+  let (outcome, set_cookies, status) =
+    rotate_cookies_detailed_with_set_cookies(proxy_url, cookie_header).await;
+  queue_gemini_set_cookies(account_uuid, cookie_header, set_cookies);
+  match &outcome {
+    GeminiRotateOutcome::AuthFailed(_) | GeminiRotateOutcome::RateLimited => {
+      set_keepalive_pause(
+        account_uuid,
+        now_ms_u64().saturating_add(GEMINI_429_BACKOFF_MS),
+      );
+    }
+    GeminiRotateOutcome::Rotated(_) | GeminiRotateOutcome::Unchanged => {
+      // A successful rotation is the one place a pause clears
+      // itself; generic resets must not erase a live backoff.
+      reset_keepalive_backoff(account_uuid);
+    }
+    GeminiRotateOutcome::TransientError(_) => {}
+  }
+  let class = match &outcome {
+    GeminiRotateOutcome::Rotated(_) => "rotated",
+    GeminiRotateOutcome::Unchanged => "unchanged",
+    GeminiRotateOutcome::AuthFailed(_) => "auth_failed",
+    GeminiRotateOutcome::RateLimited => "rate_limited",
+    GeminiRotateOutcome::TransientError(_) => "transient",
+  };
+  log_gemini_diag(
+    profile_dir,
+    account_uuid,
+    "rotate",
+    class,
+    status,
+    "accounts.google.com",
+    "/RotateCookies",
+    None,
+    auth_retry,
+    "unknown",
+    cookie_header,
+  );
+  Some(outcome)
 }
 
 pub fn extract_str_token(html: &str, key: &str) -> Option<String> {
@@ -869,28 +1650,35 @@ pub async fn rotate_cookies_detailed(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> GeminiRotateOutcome {
+  rotate_cookies_detailed_with_set_cookies(proxy_url, cookie_header)
+    .await
+    .0
+}
+
+/// RotateCookies with full Set-Cookie capture: every auth cookie
+/// Google rotates (not just __Secure-1PSIDTS) is parsed so the
+/// caller can write it back to the profile.
+async fn rotate_cookies_detailed_with_set_cookies(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+) -> (
+  GeminiRotateOutcome,
+  Vec<crate::platform::ImportedCookieSpec>,
+  u16,
+) {
   let client = match build_protocol_http_client(proxy_url, 20) {
     Ok(c) => c,
-    Err(e) => return GeminiRotateOutcome::TransientError(e),
+    Err(e) => return (GeminiRotateOutcome::TransientError(e), Vec::new(), 0),
   };
-  let mut h = HeaderMap::new();
-  h.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
-  #[cfg(target_os = "windows")]
-  h.insert("sec-ch-ua-platform", HeaderValue::from_static("\"Windows\""));
-  #[cfg(not(target_os = "windows"))]
-  h.insert("sec-ch-ua-platform", HeaderValue::from_static("\"macOS\""));
+  let mut h = browser_headers(cookie_header, "https://accounts.google.com/", "*/*");
   h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
   h.insert(
     ORIGIN,
     HeaderValue::from_static("https://accounts.google.com"),
   );
-  h.insert(
-    REFERER,
-    HeaderValue::from_static("https://accounts.google.com/"),
-  );
-  if let Ok(v) = HeaderValue::from_str(cookie_header) {
-    h.insert(COOKIE, v);
-  }
+  h.insert("sec-fetch-dest", HeaderValue::from_static("empty"));
+  h.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+  h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
   let resp = match client
     .post(GEMINI_ROTATE_URL)
     .headers(h)
@@ -899,35 +1687,46 @@ pub async fn rotate_cookies_detailed(
     .await
   {
     Ok(r) => r,
-    Err(err) => return GeminiRotateOutcome::TransientError(format_reqwest_error(&err)),
+    Err(err) => {
+      return (
+        GeminiRotateOutcome::TransientError(format_reqwest_error(&err)),
+        Vec::new(),
+        0,
+      )
+    }
   };
   let status = resp.status().as_u16();
+  let set_cookies = parse_set_cookies(resp.headers(), "accounts.google.com");
   if status == 401 || status == 403 {
     eprintln!("[gemini] RotateCookies step rejected: HTTP {status} (auxiliary, downgraded; /app decides)");
-    return GeminiRotateOutcome::AuthFailed(
-      "Gemini 登录态已失效，请按说明重新导入最新 Cookie 登录".to_string(),
+    return (
+      GeminiRotateOutcome::AuthFailed(
+        "Gemini 登录态已失效，请按说明重新导入最新 Cookie 登录".to_string(),
+      ),
+      set_cookies,
+      status,
     );
   }
   if status == 429 {
-    return GeminiRotateOutcome::RateLimited;
+    return (GeminiRotateOutcome::RateLimited, set_cookies, status);
   }
   if !(200..300).contains(&status) {
-    return GeminiRotateOutcome::TransientError(format!("RotateCookies HTTP {status}"));
+    return (
+      GeminiRotateOutcome::TransientError(format!("RotateCookies HTTP {status}")),
+      set_cookies,
+      status,
+    );
   }
-  for val in resp.headers().get_all(SET_COOKIE) {
-    if let Ok(raw) = val.to_str() {
-      let first = raw.split(';').next().unwrap_or("").trim();
-      if let Some((k, v)) = first.split_once('=') {
-        if k.trim() == "__Secure-1PSIDTS" {
-          let clean = v.trim();
-          if !clean.is_empty() {
-            return GeminiRotateOutcome::Rotated(clean.to_string());
-          }
-        }
-      }
-    }
+  // Newest TS wins if the response carries several copies.
+  if let Some(ts) = set_cookies
+    .iter()
+    .rev()
+    .find(|c| c.name == "__Secure-1PSIDTS" && !c.value.trim().is_empty())
+    .map(|c| c.value.trim().to_string())
+  {
+    return (GeminiRotateOutcome::Rotated(ts), set_cookies, status);
   }
-  GeminiRotateOutcome::Unchanged
+  (GeminiRotateOutcome::Unchanged, set_cookies, status)
 }
 
 pub async fn keepalive_rotate_once(
@@ -936,9 +1735,15 @@ pub async fn keepalive_rotate_once(
   proxy_url: Option<&url::Url>,
   raw_cookie_header: &str,
 ) -> GeminiRotateOutcome {
+  // Keepalive replays the same sanitized auth set as protocol
+  // sends (OSID included, newest copy wins).
+  let sanitized = sanitize_gemini_cookie_header(raw_cookie_header);
+  let raw_cookie_header: &str = &sanitized;
   if !has_gemini_auth_cookie(raw_cookie_header) {
+    // No PSID: nothing to rotate. Record no pause (a permanent
+    // pause would survive a later cookie import in-process);
+    // the next tick re-checks the profile cookie.
     invalidate_account_caches(account_uuid);
-    set_keepalive_pause(account_uuid, u64::MAX);
     return GeminiRotateOutcome::AuthFailed(
       "缺少 __Secure-1PSID，停止自动保活".to_string(),
     );
@@ -955,14 +1760,48 @@ pub async fn keepalive_rotate_once(
     effective_cookie_header(profile_dir, raw_cookie_header)
   };
   let now_ms = now_ms_u64();
-  let mut outcome = rotate_cookies_detailed(proxy_url, &effective_cookie).await;
+  let Some(mut outcome) = rotate_throttled(
+    profile_dir,
+    account_uuid,
+    proxy_url,
+    &effective_cookie,
+    false,
+  )
+  .await
+  else {
+    return GeminiRotateOutcome::Unchanged;
+  };
   if matches!(outcome, GeminiRotateOutcome::AuthFailed(_))
     && effective_cookie != raw_cookie_header
   {
     // The persisted rotated TS may be stale while the WebView cookie
     // is fine (web re-login/rotation never updates the shadow file).
     // Retry rotation once with the raw cookie before backing off.
-    match rotate_cookies_detailed(proxy_url, raw_cookie_header).await {
+    // Auth retry bypasses the 480s window but not a live pause:
+    // rotate_throttled just recorded a pause for this 403, so clear
+    // only that self-inflicted pause for the raw attempt. A
+    // transient raw failure restores the original pause below.
+    let original_pause = keepalive_pause_until(account_uuid);
+    reset_keepalive_backoff(account_uuid);
+    let raw_outcome = rotate_throttled(
+      profile_dir,
+      account_uuid,
+      proxy_url,
+      raw_cookie_header,
+      true,
+    )
+    .await;
+    if matches!(
+      raw_outcome,
+      None | Some(GeminiRotateOutcome::TransientError(_))
+    ) {
+      if let Some(until) = original_pause {
+        set_keepalive_pause(account_uuid, until);
+      }
+    }
+    match raw_outcome.unwrap_or(GeminiRotateOutcome::TransientError(
+      "rotate skipped".to_string(),
+    )) {
       GeminiRotateOutcome::Rotated(new_ts) => {
         outcome = GeminiRotateOutcome::Rotated(new_ts);
       }
@@ -1032,9 +1871,12 @@ struct GeminiSlotProbe {
   found_emails: Vec<String>,
   saw_mismatch: bool,
   saw_fallback: Option<String>,
-  /// 403/429/network/HTTP fallback evidence: a raw-cookie re-scan
-  /// must not override a block/rate-limit verdict.
+  /// 429/network/HTTP fallback evidence: a raw-cookie re-scan
+  /// must not override a rate-limit/network verdict. A 403 block
+  /// is tracked separately: it may be the stale shadow TS, so it
+  /// allows one raw re-scan.
   saw_hard_fallback: bool,
+  saw_blocked: bool,
   needs_auth_slots: usize,
   last_diag: String,
   last_status: u16,
@@ -1056,27 +1898,30 @@ impl GeminiSlotProbe {
   }
 
   /// Raw-cookie re-scan gate for a possibly stale rotated TS.
-  /// Covers the mixed shape too: some slots conclusively signed
-  /// out (401/accounts) while others returned a token-less 200 —
-  /// the shadow TS is still the prime suspect. A 403/429 (or
-  /// network/HTTP) fallback mixed in blocks the re-scan: that
-  /// evidence outranks the signed-out slots and must not be
-  /// retried away.
+  /// Covers signed-out slots and a 403 block (the shadow TS can
+  /// be what Google is rejecting), including mixed shapes with a
+  /// token-less 200. A 429/network/HTTP fallback mixed in blocks
+  /// the re-scan: that evidence must not be retried away.
   fn should_retry_with_raw_cookie(&self) -> bool {
     self.found.is_none()
       && !self.saw_mismatch
       && !self.saw_hard_fallback
-      && self.needs_auth_slots > 0
+      && (self.needs_auth_slots > 0 || self.saw_blocked)
   }
 }
 
 /// Probe /app across candidate slots with one cookie header.
+#[allow(clippy::too_many_arguments)]
 async fn probe_gemini_slots(
   client: &reqwest::Client,
+  profile_dir: &Path,
+  account_uuid: &str,
   cookie_header: &str,
   candidates: &[u32],
   bound_email: Option<&str>,
   proxy_url: Option<&url::Url>,
+  ts_source: &'static str,
+  retried_with_raw: bool,
 ) -> GeminiSlotProbe {
   let mut probe = GeminiSlotProbe::default();
   for &cand_slot in candidates {
@@ -1125,10 +1970,38 @@ async fn probe_gemini_slots(
       .host_str()
       .map(|h| h.to_ascii_lowercase())
       .unwrap_or_default();
+    let final_path = resp.url().path().to_string();
+    // Capture any auth-cookie rotation on the final /app response
+    // for profile write-back (newest wins in the queue).
+    queue_gemini_set_cookies(
+      account_uuid,
+      cookie_header,
+      parse_set_cookies(resp.headers(), &final_host),
+    );
     probe.last_status = status;
     probe.last_host = final_host.clone();
     probe.last_slot = cand;
-    match classify_gemini_app_response(status, &final_host) {
+    let app_class = classify_gemini_app_response(status, &final_host, &final_path);
+    log_gemini_diag(
+      profile_dir,
+      account_uuid,
+      "app",
+      match app_class {
+        GeminiAppResponseClass::NeedsAuth => "needs_auth",
+        GeminiAppResponseClass::FallbackBlocked => "blocked",
+        GeminiAppResponseClass::FallbackRateLimited => "rate_limited",
+        GeminiAppResponseClass::FallbackHttp => "fallback_http",
+        GeminiAppResponseClass::ProbeBody => "probe_body",
+      },
+      status,
+      &final_host,
+      &final_path,
+      cand,
+      retried_with_raw,
+      ts_source,
+      cookie_header,
+    );
+    match app_class {
       GeminiAppResponseClass::NeedsAuth => {
         // One slot 401/accounts redirect is not conclusive: the
         // bound account may live in another /u/N slot. Keep scanning;
@@ -1137,9 +2010,9 @@ async fn probe_gemini_slots(
         continue;
       }
       GeminiAppResponseClass::FallbackBlocked => {
-        probe.saw_hard_fallback = true;
+        probe.saw_blocked = true;
         probe.saw_fallback = Some(format!(
-          "Gemini 校验在访问 /app 页面时被 Google 安全验证拦截（HTTP {status}，{final_host}），Cookie 已导入保留，请稍后重试校验，仍无法登录再重新导入 Cookie"
+          "{GEMINI_BLOCKED_PREFIX}，访问 /app 时被拦截（{final_host}），Cookie 已导入保留，请稍后重试校验，仍无法登录再重新导入 Cookie"
         ));
         continue;
       }
@@ -1215,8 +2088,9 @@ async fn probe_gemini_slots(
     .map(|(name, _)| *name)
     .collect::<Vec<_>>()
     .join(",");
+    let _ = &final_url;
     probe.last_diag = format!(
-      "slot={cand:?} status={status} final={final_url} html_len={} markers=[{markers}]",
+      "slot={cand:?} status={status} final={final_host}{final_path} html_len={} markers=[{markers}]",
       html.len()
     );
     eprintln!("[gemini] /app 200 without SNlM0e: {}", probe.last_diag);
@@ -1248,6 +2122,79 @@ where
   (first, effective_cookie, false)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GeminiResolveOptions {
+  /// Import identity pre-check: probe /app only, never rotate.
+  /// Rotating first can invalidate the pasted TS before it is
+  /// even written, poisoning the import.
+  pub skip_rotate: bool,
+  /// This resolve follows an auth failure: rotation may bypass
+  /// the 480s window (a live 403/429 pause still blocks it).
+  pub auth_retry: bool,
+}
+
+/// Rotate (throttled) and reconcile a stale shadow: on rotate
+/// auth-failure with a shadow-carrying cookie, retry rotation
+/// once with the raw cookie. Returns the effective cookie to
+/// probe with. RotateCookies never vetoes the session.
+async fn rotate_and_reconcile(
+  profile_dir: &Path,
+  account_uuid: &str,
+  proxy_url: Option<&url::Url>,
+  raw_cookie: &str,
+  effective_cookie: String,
+  options: GeminiResolveOptions,
+) -> String {
+  if options.skip_rotate {
+    return effective_cookie;
+  }
+  let Some(outcome) = rotate_throttled(
+    profile_dir,
+    account_uuid,
+    proxy_url,
+    &effective_cookie,
+    options.auth_retry,
+  )
+  .await
+  else {
+    return effective_cookie;
+  };
+  match outcome {
+    GeminiRotateOutcome::Rotated(new_ts) => {
+      save_persisted_rotated_1psidts(profile_dir, raw_cookie, &new_ts);
+      merge_rotated_cookie_header(raw_cookie, &new_ts)
+    }
+    GeminiRotateOutcome::AuthFailed(_) if effective_cookie != raw_cookie => {
+      // Clear only the pause this attempt just recorded, then one
+      // raw-cookie rotation attempt (auth retry). A transient raw
+      // failure restores the original pause instead of erasing
+      // the backoff.
+      let original_pause = keepalive_pause_until(account_uuid);
+      reset_keepalive_backoff(account_uuid);
+      match rotate_throttled(profile_dir, account_uuid, proxy_url, raw_cookie, true).await {
+        Some(GeminiRotateOutcome::Rotated(new_ts)) => {
+          save_persisted_rotated_1psidts(profile_dir, raw_cookie, &new_ts);
+          merge_rotated_cookie_header(raw_cookie, &new_ts)
+        }
+        Some(GeminiRotateOutcome::Unchanged) => {
+          reconcile_rotated_cookie_after_raw_success(profile_dir, raw_cookie);
+          raw_cookie.to_string()
+        }
+        Some(GeminiRotateOutcome::AuthFailed(_))
+        | Some(GeminiRotateOutcome::RateLimited) => effective_cookie,
+        _ => {
+          if let Some(until) = original_pause {
+            set_keepalive_pause(account_uuid, until);
+          }
+          effective_cookie
+        }
+      }
+    }
+    _ => effective_cookie,
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn resolve_session_info_with_identity(
   profile_dir: &Path,
   account_uuid: &str,
@@ -1257,6 +2204,30 @@ pub async fn resolve_session_info_with_identity(
   bound_email: Option<&str>,
   bound_auth_user: Option<u32>,
 ) -> ProtocolOutcome<GeminiSessionInfo> {
+  resolve_session_info_with_options(
+    profile_dir,
+    account_uuid,
+    proxy_url,
+    cookie_header,
+    force_refresh,
+    bound_email,
+    bound_auth_user,
+    GeminiResolveOptions::default(),
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_session_info_with_options(
+  profile_dir: &Path,
+  account_uuid: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  force_refresh: bool,
+  bound_email: Option<&str>,
+  bound_auth_user: Option<u32>,
+  options: GeminiResolveOptions,
+) -> ProtocolOutcome<GeminiSessionInfo> {
   let bound_email = normalize_identity_email(bound_email);
   if !has_gemini_auth_cookie(cookie_header) {
     return ProtocolOutcome::NeedsAuth(
@@ -1265,9 +2236,9 @@ pub async fn resolve_session_info_with_identity(
   }
   let sanitized = sanitize_gemini_cookie_header(cookie_header);
   let cookie_header: &str = &sanitized;
-  if force_refresh {
-    reset_keepalive_backoff(account_uuid);
-  }
+  // force_refresh must not erase a 403/429 rotation pause: the
+  // throttle in rotate_throttled is the only gate, and a pause
+  // clears on a successful rotation or explicit state clear.
 
   let fp = cookie_fingerprint(cookie_header);
   let proxy_key = proxy_url.map(|u| u.as_str().to_string()).unwrap_or_default();
@@ -1293,78 +2264,30 @@ pub async fn resolve_session_info_with_identity(
       bound_auth_user,
     ) {
       CachedSessionDecision::Use => {
-        let mut effective_cookie = if let Some(ref ts) = entry.rotated_1psidts {
+        let effective_cookie = if let Some(ref ts) = entry.rotated_1psidts {
           merge_rotated_cookie_header(cookie_header, ts)
         } else {
           effective_cookie_header(profile_dir, cookie_header)
         };
-        if now_secs_u64().saturating_sub(entry.last_rotate_ms / 1000)
-          >= GEMINI_ROTATE_INTERVAL_SECS
-        {
-          match rotate_cookies_detailed(proxy_url, &effective_cookie).await {
-            GeminiRotateOutcome::Rotated(new_ts) => {
-              save_persisted_rotated_1psidts(profile_dir, cookie_header, &new_ts);
-              effective_cookie = merge_rotated_cookie_header(cookie_header, &new_ts);
-              if let Ok(mut guard) = sessions_map().lock() {
-                if let Some(cur) = guard.get_mut(account_uuid) {
-                  cur.rotated_1psidts = Some(new_ts);
-                  cur.last_rotate_ms = now_ms;
-                  cur.info.cookie_header = effective_cookie.clone();
-                  cur.info.ts_source = "rotated";
-                }
-              }
-            }
-            GeminiRotateOutcome::AuthFailed(_) => {
-              // Auxiliary rotate rejected. If the rejected cookie
-              // carried the shadow TS, retry rotation once with the
-              // raw WebView cookie before pausing keepalive.
-              let mut recovered = false;
-              if effective_cookie != cookie_header {
-                match rotate_cookies_detailed(proxy_url, cookie_header).await {
-                  GeminiRotateOutcome::Rotated(new_ts) => {
-                    save_persisted_rotated_1psidts(profile_dir, cookie_header, &new_ts);
-                    effective_cookie = merge_rotated_cookie_header(cookie_header, &new_ts);
-                    if let Ok(mut guard) = sessions_map().lock() {
-                      if let Some(cur) = guard.get_mut(account_uuid) {
-                        cur.rotated_1psidts = Some(new_ts);
-                        cur.last_rotate_ms = now_ms;
-                        cur.info.cookie_header = effective_cookie.clone();
-                        cur.info.ts_source = "rotated";
-                      }
-                    }
-                    recovered = true;
-                  }
-                  GeminiRotateOutcome::Unchanged => {
-                    reconcile_rotated_cookie_after_raw_success(profile_dir, cookie_header);
-                    effective_cookie = cookie_header.to_string();
-                    recovered = true;
-                  }
-                  _ => {}
-                }
-              }
-              if recovered {
-                reset_keepalive_backoff(account_uuid);
-              } else {
-                // Keep the cached session; /app (or the
-                // StreamGenerate retry) is the authority.
-                set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
-              }
-            }
-            GeminiRotateOutcome::RateLimited => {
-              set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
-            }
-            GeminiRotateOutcome::Unchanged | GeminiRotateOutcome::TransientError(_) => {
-              if let Ok(mut guard) = sessions_map().lock() {
-                if let Some(cur) = guard.get_mut(account_uuid) {
-                  cur.last_rotate_ms = now_ms;
-                }
-              }
-            }
+        let effective_cookie = rotate_and_reconcile(
+          profile_dir,
+          account_uuid,
+          proxy_url,
+          cookie_header,
+          effective_cookie,
+          options,
+        )
+        .await;
+        if let Ok(mut guard) = sessions_map().lock() {
+          if let Some(cur) = guard.get_mut(account_uuid) {
+            cur.rotated_1psidts =
+              extract_cookie_value(&effective_cookie, "__Secure-1PSIDTS");
+            cur.last_rotate_ms = now_ms;
+            cur.info.cookie_header = effective_cookie.clone();
           }
         }
         entry.info.ts_source = ts_source_for(&effective_cookie, cookie_header);
         entry.info.cookie_header = effective_cookie;
-        reset_keepalive_backoff(account_uuid);
         return ProtocolOutcome::Ok(entry.info);
       }
       CachedSessionDecision::Rescan => {
@@ -1381,42 +2304,16 @@ pub async fn resolve_session_info_with_identity(
     }
   }
 
-  let mut effective_cookie = effective_cookie_header(profile_dir, cookie_header);
-  match rotate_cookies_detailed(proxy_url, &effective_cookie).await {
-    GeminiRotateOutcome::Rotated(new_ts) => {
-      save_persisted_rotated_1psidts(profile_dir, cookie_header, &new_ts);
-      effective_cookie = merge_rotated_cookie_header(cookie_header, &new_ts);
-    }
-    GeminiRotateOutcome::AuthFailed(_) => {
-      // Do not veto on the auxiliary RotateCookies call. If the
-      // rejected cookie carried the shadow TS, retry rotation once
-      // with the raw WebView cookie; otherwise let GET /app decide
-      // (with its own raw-cookie fallback).
-      let mut recovered = false;
-      if effective_cookie != cookie_header {
-        match rotate_cookies_detailed(proxy_url, cookie_header).await {
-          GeminiRotateOutcome::Rotated(new_ts) => {
-            save_persisted_rotated_1psidts(profile_dir, cookie_header, &new_ts);
-            effective_cookie = merge_rotated_cookie_header(cookie_header, &new_ts);
-            recovered = true;
-          }
-          GeminiRotateOutcome::Unchanged => {
-            reconcile_rotated_cookie_after_raw_success(profile_dir, cookie_header);
-            effective_cookie = cookie_header.to_string();
-            recovered = true;
-          }
-          _ => {}
-        }
-      }
-      if !recovered {
-        set_keepalive_pause(account_uuid, now_ms_u64().saturating_add(GEMINI_429_BACKOFF_MS));
-      }
-    }
-    GeminiRotateOutcome::RateLimited => {
-      set_keepalive_pause(account_uuid, now_ms.saturating_add(GEMINI_429_BACKOFF_MS));
-    }
-    GeminiRotateOutcome::Unchanged | GeminiRotateOutcome::TransientError(_) => {}
-  }
+  let effective_cookie = effective_cookie_header(profile_dir, cookie_header);
+  let effective_cookie = rotate_and_reconcile(
+    profile_dir,
+    account_uuid,
+    proxy_url,
+    cookie_header,
+    effective_cookie,
+    options,
+  )
+  .await;
 
   let client = match build_protocol_http_client(proxy_url, 25) {
     Ok(c) => c,
@@ -1434,6 +2331,7 @@ pub async fn resolve_session_info_with_identity(
   // /u/1../u/3, before concluding anything about the cookie.
   let candidates = gemini_slot_candidates(bound_auth_user, auth_user);
   let raw_cookie = cookie_header.to_string();
+  let effective_for_probe = effective_cookie.clone();
   let (probe, cookie_used, retried_with_raw) = probe_with_stale_ts_fallback(
     effective_cookie,
     raw_cookie.clone(),
@@ -1441,7 +2339,23 @@ pub async fn resolve_session_info_with_identity(
       let client = &client;
       let candidates = &candidates;
       let bound = bound_email.as_deref();
-      async move { probe_gemini_slots(client, &cookie, candidates, bound, proxy_url).await }
+      let raw = &raw_cookie;
+      let eff = &effective_for_probe;
+      async move {
+        let retried = cookie == *raw && eff != raw;
+        probe_gemini_slots(
+          client,
+          profile_dir,
+          account_uuid,
+          &cookie,
+          candidates,
+          bound,
+          proxy_url,
+          ts_source_for(&cookie, raw),
+          retried,
+        )
+        .await
+      }
     },
   )
   .await;
@@ -1451,6 +2365,7 @@ pub async fn resolve_session_info_with_identity(
     saw_mismatch,
     saw_fallback,
     saw_hard_fallback: _,
+    saw_blocked: _,
     needs_auth_slots,
     last_diag,
     last_status,
@@ -1463,7 +2378,6 @@ pub async fn resolve_session_info_with_identity(
       "[gemini] stale rotated TS recovered via raw WebView cookie stage=app slot={last_slot:?} retried=true ts_source=webview"
     );
     reconcile_rotated_cookie_after_raw_success(profile_dir, &raw_cookie);
-    reset_keepalive_backoff(account_uuid);
   }
   if bound_email.is_none() && found_emails.len() > 1 {
     return ProtocolOutcome::FallbackWebView(format!(
@@ -1549,7 +2463,6 @@ pub async fn resolve_session_info_with_identity(
     }
   }
 
-  reset_keepalive_backoff(account_uuid);
   ProtocolOutcome::Ok(info)
 }
 
@@ -1637,8 +2550,7 @@ async fn upload_attachment(
   body.extend_from_slice(&bytes);
   body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-  let mut h = HeaderMap::new();
-  h.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
+  let mut h = browser_headers(cookie_header, GEMINI_APP_URL, "*/*");
   h.insert(
     HeaderName::from_static("push-id"),
     HeaderValue::from_static("feeds/mcudyrk2a4khkz"),
@@ -1646,9 +2558,13 @@ async fn upload_attachment(
   if let Ok(v) = HeaderValue::from_str(&format!("multipart/form-data; boundary={boundary}")) {
     h.insert(CONTENT_TYPE, v);
   }
-  if let Ok(v) = HeaderValue::from_str(cookie_header) {
-    h.insert(COOKIE, v);
-  }
+  h.insert(
+    ORIGIN,
+    HeaderValue::from_static("https://gemini.google.com"),
+  );
+  h.insert("sec-fetch-dest", HeaderValue::from_static("empty"));
+  h.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+  h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
 
   let resp = client
     .post(GEMINI_UPLOAD_URL)
@@ -1946,9 +2862,22 @@ where
   }
 }
 
+/// (host, path) of a redirect Location, resolved against the
+/// request URL. Query strings are dropped.
+pub fn redirect_host_path(location: &str, base: &url::Url) -> (String, String) {
+  match base.join(location.trim()) {
+    Ok(u) => (
+      u.host_str().map(|h| h.to_ascii_lowercase()).unwrap_or_default(),
+      u.path().to_string(),
+    ),
+    Err(_) => (String::new(), String::new()),
+  }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn attempt_stream_generate(
   client: &reqwest::Client,
+  profile_dir: &Path,
   account_uuid: &str,
   session: &GeminiSessionInfo,
   inner_payload: &str,
@@ -1984,25 +2913,9 @@ async fn attempt_stream_generate(
     .append_pair("f.req", &f_req)
     .finish();
 
-  let mut h = HeaderMap::new();
-  h.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
-  h.insert(
-    CONTENT_TYPE,
-    HeaderValue::from_static("application/x-www-form-urlencoded;charset=UTF-8"),
-  );
-  h.insert(
-    ORIGIN,
-    HeaderValue::from_static("https://gemini.google.com"),
-  );
-  h.insert(REFERER, HeaderValue::from_static("https://gemini.google.com/"));
-  h.insert(
-    HeaderName::from_static("x-same-domain"),
-    HeaderValue::from_static("1"),
-  );
-  if let Ok(v) = HeaderValue::from_str(&session.cookie_header) {
-    h.insert(COOKIE, v);
-  }
+  let h = stream_headers(session);
 
+  let request_url = url.clone();
   let mut resp = match client.post(url).headers(h).body(form_body).send().await {
     Ok(r) => r,
     Err(err) => {
@@ -2014,18 +2927,65 @@ async fn attempt_stream_generate(
   };
 
   let status = resp.status().as_u16();
-  let final_host = resp
-    .url()
-    .host_str()
-    .map(|x| x.to_ascii_lowercase())
-    .unwrap_or_default();
-  match classify_gemini_stream_response(status, &final_host) {
+  // No-redirect client: classify a 3xx by its Location host+path.
+  let (final_host, final_path) = if (300..400).contains(&status) {
+    resp
+      .headers()
+      .get(reqwest::header::LOCATION)
+      .and_then(|v| v.to_str().ok())
+      .map(|loc| redirect_host_path(loc, &request_url))
+      .unwrap_or_else(|| {
+        (
+          resp
+            .url()
+            .host_str()
+            .map(|x| x.to_ascii_lowercase())
+            .unwrap_or_default(),
+          resp.url().path().to_string(),
+        )
+      })
+  } else {
+    (
+      resp
+        .url()
+        .host_str()
+        .map(|x| x.to_ascii_lowercase())
+        .unwrap_or_default(),
+      resp.url().path().to_string(),
+    )
+  };
+  queue_gemini_set_cookies(
+    account_uuid,
+    &session.cookie_header,
+    parse_set_cookies(resp.headers(), &final_host),
+  );
+  let stream_class = classify_gemini_stream_response(status, &final_host, &final_path);
+  log_gemini_diag(
+    profile_dir,
+    account_uuid,
+    "stream",
+    match stream_class {
+      GeminiStreamResponseClass::NeedsAuth => "needs_auth",
+      GeminiStreamResponseClass::Blocked => "blocked",
+      GeminiStreamResponseClass::RateLimited => "rate_limited",
+      GeminiStreamResponseClass::Http => "fallback_http",
+      GeminiStreamResponseClass::Ok => "ok",
+    },
+    status,
+    &final_host,
+    &final_path,
+    session.auth_user,
+    is_retry,
+    session.ts_source,
+    &session.cookie_header,
+  );
+  match stream_class {
     GeminiStreamResponseClass::Blocked => {
       // A 403 is a risk/interstitial block, not proof of logout:
       // keep the session as pending-verification.
-      return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(
-        "Gemini 请求被 Google 安全验证拦截（HTTP 403），登录态已保留，请稍后重试，仍无法登录再重新导入 Cookie".to_string(),
-      ));
+      return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(format!(
+        "{GEMINI_BLOCKED_PREFIX}，登录态已保留，请稍后重试，仍无法登录再重新导入 Cookie"
+      )));
     }
     GeminiStreamResponseClass::NeedsAuth => {
       if should_retry_stream_auth(
@@ -2058,7 +3018,7 @@ async fn attempt_stream_generate(
     }
     GeminiStreamResponseClass::Http => {
       return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(format!(
-        "Gemini 接口返回异常状态 HTTP {status}"
+        "Gemini 接口返回异常状态 HTTP {status}（{final_host}{final_path}）"
       )));
     }
     GeminiStreamResponseClass::Ok => {}
@@ -2232,6 +3192,10 @@ pub async fn send_and_stream_reply_with_identity(
     Ok(c) => c,
     Err(err) => return ProtocolOutcome::FallbackWebView(err),
   };
+  let stream_client = match crate::protocol_client::build_protocol_http_client_no_redirect(proxy_url, 150) {
+    Ok(c) => c,
+    Err(err) => return ProtocolOutcome::FallbackWebView(err),
+  };
 
   let mut text_blocks = Vec::new();
   let mut uploaded_files: Vec<(String, String)> = Vec::new();
@@ -2253,7 +3217,7 @@ pub async fn send_and_stream_reply_with_identity(
         // force-refresh resolve once, then retry this upload with
         // the fresh session (also used for the send below).
         invalidate_account_caches(account_uuid);
-        session = match resolve_session_info_with_identity(
+        session = match resolve_session_info_with_options(
           profile_dir,
           account_uuid,
           proxy_url,
@@ -2261,6 +3225,10 @@ pub async fn send_and_stream_reply_with_identity(
           true,
           bound_identity_email,
           bound_auth_user,
+          GeminiResolveOptions {
+            skip_rotate: false,
+            auth_retry: true,
+          },
         )
         .await
         {
@@ -2320,7 +3288,7 @@ pub async fn send_and_stream_reply_with_identity(
   run_stream_with_auth_retry(
     session,
     |attempt_session: GeminiSessionInfo, is_retry: bool| {
-      let client = &client;
+      let client = &stream_client;
       let inner_payload = &inner_payload;
       let cid = &cid;
       let rid = &rid;
@@ -2329,6 +3297,7 @@ pub async fn send_and_stream_reply_with_identity(
       async move {
         attempt_stream_generate(
           client,
+          profile_dir,
           account_uuid,
           &attempt_session,
           inner_payload,
@@ -2346,7 +3315,7 @@ pub async fn send_and_stream_reply_with_identity(
       // cache-served: drop the session cache and force a fresh
       // resolve (rotate + slot probe + stale-TS fallback).
       invalidate_account_caches(account_uuid);
-      resolve_session_info_with_identity(
+      resolve_session_info_with_options(
         profile_dir,
         account_uuid,
         proxy_url,
@@ -2354,6 +3323,10 @@ pub async fn send_and_stream_reply_with_identity(
         true,
         bound_identity_email,
         bound_auth_user,
+        GeminiResolveOptions {
+          skip_rotate: false,
+          auth_retry: true,
+        },
       )
       .await
     },
@@ -2387,11 +3360,18 @@ mod tests {
 
   #[test]
   fn sanitize_gemini_cookie_header_keeps_only_auth_cookies() {
-    let raw = "__Secure-1PSID=fake1; PREF=dark; __Secure-1PSIDTS=fake2;                CONSENT=YES+1; SID=fake3; __Secure-1PSID=dup; SEARCH_SAMESITE=Cg";
+    // Newest copy wins: the later __Secure-1PSID replaces fake1.
+    let raw = "__Secure-1PSID=fake1; PREF=dark; __Secure-1PSIDTS=fake2;                CONSENT=YES+1; SID=fake3; __Secure-1PSID=newest; SEARCH_SAMESITE=Cg; OSID=osid1; __Secure-OSID=osid2";
     let clean = sanitize_gemini_cookie_header(raw);
     assert_eq!(
       clean,
-      "__Secure-1PSID=fake1; __Secure-1PSIDTS=fake2; CONSENT=YES+1; SID=fake3"
+      "__Secure-1PSID=newest; __Secure-1PSIDTS=fake2; CONSENT=YES+1; SID=fake3; OSID=osid1; __Secure-OSID=osid2"
+    );
+    // extract also takes the newest copy.
+    assert_eq!(
+      extract_cookie_value("__Secure-1PSID=old; __Secure-1PSID=new", "__Secure-1PSID")
+        .as_deref(),
+      Some("new")
     );
     assert_eq!(sanitize_gemini_cookie_header("FOO=bar"), "FOO=bar");
   }
@@ -2505,30 +3485,30 @@ mod tests {
     assert!(!gemini_rotate_outcome_vetoes_session(&GeminiRotateOutcome::RateLimited));
 
     // /app classification.
-    assert_eq!(classify_gemini_app_response(403, "gemini.google.com"), GeminiAppResponseClass::FallbackBlocked);
-    assert_eq!(classify_gemini_app_response(200, "consent.google.com"), GeminiAppResponseClass::FallbackBlocked);
-    assert_eq!(classify_gemini_app_response(200, "sorry.google.com"), GeminiAppResponseClass::FallbackBlocked);
-    assert_eq!(classify_gemini_app_response(401, "gemini.google.com"), GeminiAppResponseClass::NeedsAuth);
-    assert_eq!(classify_gemini_app_response(200, "accounts.google.com"), GeminiAppResponseClass::NeedsAuth);
-    assert_eq!(classify_gemini_app_response(429, "gemini.google.com"), GeminiAppResponseClass::FallbackRateLimited);
-    assert_eq!(classify_gemini_app_response(500, "gemini.google.com"), GeminiAppResponseClass::FallbackHttp);
-    assert_eq!(classify_gemini_app_response(200, "gemini.google.com"), GeminiAppResponseClass::ProbeBody);
+    assert_eq!(classify_gemini_app_response(403, "gemini.google.com", "/app"), GeminiAppResponseClass::FallbackBlocked);
+    assert_eq!(classify_gemini_app_response(200, "consent.google.com", "/app"), GeminiAppResponseClass::FallbackBlocked);
+    assert_eq!(classify_gemini_app_response(200, "sorry.google.com", "/app"), GeminiAppResponseClass::FallbackBlocked);
+    assert_eq!(classify_gemini_app_response(401, "gemini.google.com", "/app"), GeminiAppResponseClass::NeedsAuth);
+    assert_eq!(classify_gemini_app_response(200, "accounts.google.com", "/ServiceLogin"), GeminiAppResponseClass::NeedsAuth);
+    assert_eq!(classify_gemini_app_response(429, "gemini.google.com", "/app"), GeminiAppResponseClass::FallbackRateLimited);
+    assert_eq!(classify_gemini_app_response(500, "gemini.google.com", "/app"), GeminiAppResponseClass::FallbackHttp);
+    assert_eq!(classify_gemini_app_response(200, "gemini.google.com", "/app"), GeminiAppResponseClass::ProbeBody);
     // Exact accounts host: myaccounts is not a sign-in redirect.
     assert!(is_accounts_google_host("accounts.google.com"));
     assert!(!is_accounts_google_host("myaccounts.google.com"));
     assert!(!is_accounts_google_host("accounts.google.com.evil.example"));
-    assert_eq!(classify_gemini_app_response(200, "myaccounts.google.com"), GeminiAppResponseClass::ProbeBody);
+    assert_eq!(classify_gemini_app_response(200, "myaccounts.google.com", "/app"), GeminiAppResponseClass::ProbeBody);
     // 403/429 evidence is not swallowed by an accounts landing host.
-    assert_eq!(classify_gemini_app_response(403, "accounts.google.com"), GeminiAppResponseClass::FallbackBlocked);
-    assert_eq!(classify_gemini_app_response(429, "accounts.google.com"), GeminiAppResponseClass::FallbackRateLimited);
-    assert_eq!(classify_gemini_app_response(401, "accounts.google.com"), GeminiAppResponseClass::NeedsAuth);
+    assert_eq!(classify_gemini_app_response(403, "accounts.google.com", "/app"), GeminiAppResponseClass::FallbackBlocked);
+    assert_eq!(classify_gemini_app_response(429, "accounts.google.com", "/app"), GeminiAppResponseClass::FallbackRateLimited);
+    assert_eq!(classify_gemini_app_response(401, "accounts.google.com", "/app"), GeminiAppResponseClass::NeedsAuth);
     // StreamGenerate classification follows the same priority.
-    assert_eq!(classify_gemini_stream_response(401, "gemini.google.com"), GeminiStreamResponseClass::NeedsAuth);
-    assert_eq!(classify_gemini_stream_response(200, "accounts.google.com"), GeminiStreamResponseClass::NeedsAuth);
-    assert_eq!(classify_gemini_stream_response(200, "myaccounts.google.com"), GeminiStreamResponseClass::Ok);
-    assert_eq!(classify_gemini_stream_response(403, "accounts.google.com"), GeminiStreamResponseClass::Blocked);
-    assert_eq!(classify_gemini_stream_response(429, "accounts.google.com"), GeminiStreamResponseClass::RateLimited);
-    assert_eq!(classify_gemini_stream_response(500, "gemini.google.com"), GeminiStreamResponseClass::Http);
+    assert_eq!(classify_gemini_stream_response(401, "gemini.google.com", "/_/StreamGenerate"), GeminiStreamResponseClass::NeedsAuth);
+    assert_eq!(classify_gemini_stream_response(302, "accounts.google.com", "/v3/signin/identifier"), GeminiStreamResponseClass::NeedsAuth);
+    assert_eq!(classify_gemini_stream_response(200, "myaccounts.google.com", "/_/StreamGenerate"), GeminiStreamResponseClass::Ok);
+    assert_eq!(classify_gemini_stream_response(403, "accounts.google.com", "/_/StreamGenerate"), GeminiStreamResponseClass::Blocked);
+    assert_eq!(classify_gemini_stream_response(429, "accounts.google.com", "/_/StreamGenerate"), GeminiStreamResponseClass::RateLimited);
+    assert_eq!(classify_gemini_stream_response(500, "gemini.google.com", "/_/StreamGenerate"), GeminiStreamResponseClass::Http);
     // Retry gate: only auth failure, no content, not already retried.
     assert!(should_retry_stream_auth(GeminiStreamResponseClass::NeedsAuth, false, false));
     assert!(!should_retry_stream_auth(GeminiStreamResponseClass::NeedsAuth, true, false));
@@ -2960,9 +3940,20 @@ mod tests {
     probe.last_diag = "slot 0: 200 no token".to_string();
     probe.needs_auth_slots = 1;
     assert!(probe.should_retry_with_raw_cookie());
-    // 403/429 hard fallback mixed in: no raw retry.
+    // 429/network hard fallback mixed in: no raw retry.
     probe.saw_hard_fallback = true;
     assert!(!probe.should_retry_with_raw_cookie());
+    // A 403 block alone (stale shadow suspect): raw retry once.
+    probe.saw_hard_fallback = false;
+    probe.needs_auth_slots = 0;
+    probe.saw_blocked = true;
+    assert!(probe.should_retry_with_raw_cookie());
+    // 403 + 429: rate limit wins, no retry.
+    probe.saw_hard_fallback = true;
+    assert!(!probe.should_retry_with_raw_cookie());
+    probe.saw_hard_fallback = false;
+    probe.saw_blocked = false;
+    probe.needs_auth_slots = 1;
     // Identity mismatch: no raw retry.
     probe.saw_hard_fallback = false;
     probe.saw_mismatch = true;
@@ -2971,6 +3962,307 @@ mod tests {
     probe.saw_mismatch = false;
     probe.needs_auth_slots = 0;
     assert!(!probe.should_retry_with_raw_cookie());
+  }
+
+  fn spec(name: &str, value: &str, domain: &str) -> crate::platform::ImportedCookieSpec {
+    crate::platform::ImportedCookieSpec {
+      name: name.to_string(),
+      value: value.to_string(),
+      domain: domain.to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: Some(3600),
+    }
+  }
+
+  #[test]
+  fn normalize_specs_domain_priority_and_newest_wins() {
+    // Import list: later copy is newer and wins regardless of
+    // domain rank (new import overrides old scope copies).
+    let out = normalize_gemini_cookie_specs(vec![
+      spec("SID", "root", ".google.com"),
+      spec("SID", "newer-sub", ".gemini.google.com"),
+    ]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].value, "newer-sub");
+    // Export list: domain rank decides, an accounts-scope copy
+    // enumerated last must not win.
+    let out = normalize_gemini_export_specs(vec![
+      spec("SID", "root", ".google.com"),
+      spec("SID", "accounts", ".accounts.google.com"),
+    ]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].value, "root");
+    let out = normalize_gemini_export_specs(vec![
+      spec("SID", "sub", ".gemini.google.com"),
+      spec("SID", "root", ".google.com"),
+    ]);
+    assert_eq!(out[0].value, "root");
+    // Host-scoped OSID kept per domain, never widened.
+    let out = normalize_gemini_export_specs(vec![
+      spec("OSID", "a", "accounts.google.com"),
+      spec("OSID", "b", ".google.com"),
+      spec("LSID", "l", "accounts.google.com"),
+    ]);
+    assert_eq!(out.len(), 3);
+    assert!(out.iter().any(|c| c.name == "OSID" && c.domain == "accounts.google.com"));
+    assert!(out.iter().any(|c| c.name == "LSID" && c.domain == "accounts.google.com"));
+    // __Host-* kept per domain.
+    let out = normalize_gemini_cookie_specs(vec![
+      spec("__Host-GAPS", "a", "accounts.google.com"),
+      spec("__Host-GAPS", "b", "gemini.google.com"),
+    ]);
+    assert_eq!(out.len(), 2);
+  }
+
+  #[test]
+  fn export_specs_unify_android_double_scope() {
+    // Android export double copy: .gemini.google.com + .google.com.
+    let out = normalize_gemini_export_specs(vec![
+      spec("__Secure-1PSID", "old", ".gemini.google.com"),
+      spec("__Secure-1PSID", "new", ".google.com"),
+      spec("OSID", "osid", ".gemini.google.com"),
+      spec("__Host-1PLSID", "host", "gemini.google.com"),
+    ]);
+    assert_eq!(out.len(), 3);
+    let psid = out.iter().find(|c| c.name == "__Secure-1PSID").unwrap();
+    assert_eq!(psid.value, "new");
+    assert_eq!(psid.domain, ".google.com");
+    let osid = out.iter().find(|c| c.name == "OSID").unwrap();
+    // Host-scoped: domain kept as exported, not widened.
+    assert_eq!(osid.domain, ".gemini.google.com");
+    let host = out.iter().find(|c| c.name == "__Host-1PLSID").unwrap();
+    assert_eq!(host.domain, "gemini.google.com");
+  }
+
+  #[test]
+  fn import_overwrite_drops_all_old_scopes() {
+    // Simulates a fresh import list containing every scope copy:
+    // after normalization only the newest .google.com value can
+    // participate in verification; no old scope copy remains.
+    let out = normalize_gemini_cookie_specs(vec![
+      spec("__Secure-1PSID", "old-sub", ".gemini.google.com"),
+      spec("__Secure-1PSID", "old-host", "google.com"),
+      spec("__Secure-1PSID", "old-accounts", ".accounts.google.com"),
+      spec("__Secure-1PSID", "new-import", ".google.com"),
+      spec("__Secure-1PSIDTS", "old-ts", ".gemini.google.com"),
+      spec("__Secure-1PSIDTS", "new-ts", ".google.com"),
+    ]);
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(|c| !c.value.starts_with("old")));
+    // Rotation merge also newest-wins over duplicate TS scopes.
+    let mut specs = vec![
+      spec("__Secure-1PSIDTS", "old1", ".gemini.google.com"),
+      spec("__Secure-1PSIDTS", "old2", ".google.com"),
+    ];
+    merge_rotated_ts_value_into_specs(&mut specs, "rotated-new");
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].value, "rotated-new");
+    assert_eq!(specs[0].domain, ".google.com");
+    // Header rotation merge replaces every old TS copy once.
+    let merged = merge_rotated_cookie_header(
+      "__Secure-1PSIDTS=old1; SID=x; __Secure-1PSIDTS=old2",
+      "rotated-new",
+    );
+    assert_eq!(merged.matches("__Secure-1PSIDTS=").count(), 1);
+    assert!(merged.contains("__Secure-1PSIDTS=rotated-new"));
+  }
+
+  #[test]
+  fn shadow_ttl_expires_after_24h() {
+    let now = 10 * GEMINI_SHADOW_TTL_MS;
+    assert!(gemini_shadow_is_fresh(now - 1000, now));
+    assert!(!gemini_shadow_is_fresh(now - GEMINI_SHADOW_TTL_MS, now));
+    assert!(!gemini_shadow_is_fresh(0, now));
+    // Expired file is cleared on load.
+    let dir = std::env::temp_dir().join(format!("gemini_shadow_ttl_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = "__Secure-1PSID=psid_ttl; __Secure-1PSIDTS=raw_ts";
+    save_persisted_rotated_1psidts(&dir, base, "shadow_ts");
+    let path = dir.join(GEMINI_ROTATED_COOKIE_FILE);
+    let mut payload: PersistedGeminiRotatedCookie =
+      serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    payload.updated_at_ms = now_ms_u64() - GEMINI_SHADOW_TTL_MS - 1000;
+    std::fs::write(&path, serde_json::to_string(&payload).unwrap()).unwrap();
+    assert_eq!(effective_cookie_header(&dir, base), base);
+    assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn sapisid_hash_vector_and_header_set() {
+    assert_eq!(
+      sapisid_hash_authorization("fake-sapisid", "https://gemini.google.com", 1_700_000_000),
+      "SAPISIDHASH 1700000000_2789cd22a1656c1bb14d3d13f709d25b4415b564"
+    );
+    let session = GeminiSessionInfo {
+      snlm0e: "tok".to_string(),
+      bl: "bl".to_string(),
+      fsid: String::new(),
+      email: None,
+      display_name: None,
+      avatar_url: None,
+      cookie_header: "__Secure-1PSID=p; SAPISID=fake-sapisid; OSID=o".to_string(),
+      auth_user: Some(2),
+      ts_source: "webview",
+    };
+    let h = stream_headers(&session);
+    for name in [
+      "user-agent",
+      "sec-ch-ua",
+      "sec-ch-ua-mobile",
+      "sec-ch-ua-platform",
+      "accept",
+      "accept-language",
+      "sec-fetch-dest",
+      "sec-fetch-mode",
+      "sec-fetch-site",
+      "referer",
+      "authorization",
+      "x-same-domain",
+      "origin",
+      "cookie",
+    ] {
+      assert!(h.contains_key(name), "missing header {name}");
+    }
+    assert_eq!(h.get("accept").unwrap(), "*/*");
+    assert_eq!(
+      h.get("referer").unwrap(),
+      "https://gemini.google.com/u/2/app"
+    );
+    let ua = h.get("user-agent").unwrap().to_str().unwrap();
+    assert!(ua.contains(&format!("Chrome/{GEMINI_CHROME_MAJOR}.")));
+    assert!(h
+      .get("sec-ch-ua")
+      .unwrap()
+      .to_str()
+      .unwrap()
+      .contains(&GEMINI_CHROME_MAJOR.to_string()));
+    // No SAPISID -> no Authorization header at all.
+    let mut bare = session.clone();
+    bare.cookie_header = "__Secure-1PSID=p".to_string();
+    assert!(!stream_headers(&bare).contains_key("authorization"));
+  }
+
+  #[test]
+  fn redirect_path_classification_matrix() {
+    use GeminiAppResponseClass as A;
+    use GeminiStreamResponseClass as S;
+    // Sign-in paths on accounts: NeedsAuth.
+    for path in ["/ServiceLogin", "/signin", "/v3/signin", "/v3/signin/identifier"] {
+      assert_eq!(classify_gemini_app_response(302, "accounts.google.com", path), A::NeedsAuth, "{path}");
+      assert_eq!(classify_gemini_stream_response(302, "accounts.google.com", path), S::NeedsAuth, "{path}");
+    }
+    // Cookie-check / unknown accounts paths: fallback, keep cookie.
+    for path in ["/CheckCookie", "/CookieMismatch", "/unknown", "/"] {
+      assert_eq!(classify_gemini_app_response(302, "accounts.google.com", path), A::FallbackHttp, "{path}");
+      assert_eq!(classify_gemini_stream_response(302, "accounts.google.com", path), S::Http, "{path}");
+    }
+    // 403/429 keep priority over sign-in landing.
+    assert_eq!(classify_gemini_app_response(403, "accounts.google.com", "/ServiceLogin"), A::FallbackBlocked);
+    assert_eq!(classify_gemini_stream_response(429, "accounts.google.com", "/ServiceLogin"), S::RateLimited);
+    let base = url::Url::parse("https://gemini.google.com/app").unwrap();
+    assert_eq!(
+      redirect_host_path("https://accounts.google.com/CheckCookie?x=1", &base),
+      ("accounts.google.com".to_string(), "/CheckCookie".to_string())
+    );
+  }
+
+  #[test]
+  fn rotate_throttle_and_pause_rules() {
+    let now = 10_000_000u64;
+    assert!(gemini_should_rotate(None, None, now, false));
+    // Inside 480s: non-auth retry skipped; auth retry needs 30s.
+    assert!(!gemini_should_rotate(Some(now - 1000), None, now, false));
+    assert!(!gemini_should_rotate(Some(now - 1000), None, now, true));
+    assert!(gemini_should_rotate(Some(now - 31_000), None, now, true));
+    // After 480s: allowed.
+    assert!(gemini_should_rotate(
+      Some(now - GEMINI_ROTATE_INTERVAL_SECS * 1000),
+      None,
+      now,
+      false
+    ));
+    // Live pause blocks even auth retry; expired pause does not.
+    assert!(!gemini_should_rotate(None, Some(now + 60_000), now, true));
+    assert!(gemini_should_rotate(None, Some(now - 1), now, false));
+    assert!(!gemini_should_rotate(None, Some(u64::MAX), now, true));
+  }
+
+  #[test]
+  fn parse_set_cookies_full_capture_newest_wins() {
+    let mut h = HeaderMap::new();
+    h.append(SET_COOKIE, HeaderValue::from_static("__Secure-1PSIDTS=old; Domain=.google.com; Path=/; Secure; HttpOnly"));
+    h.append(SET_COOKIE, HeaderValue::from_static("OSID=osid-new; Domain=.google.com; Path=/; Secure"));
+    h.append(SET_COOKIE, HeaderValue::from_static("__Secure-1PSIDTS=new; Domain=.google.com; Path=/; Secure; HttpOnly; SameSite=None"));
+    h.append(SET_COOKIE, HeaderValue::from_static("PREF=dark; Domain=.google.com; Path=/"));
+    h.append(SET_COOKIE, HeaderValue::from_static("SID=; Domain=.google.com; Path=/; Max-Age=0"));
+    let specs = parse_set_cookies(&h, "accounts.google.com");
+    assert_eq!(specs.len(), 3);
+    let ts = specs.iter().find(|c| c.name == "__Secure-1PSIDTS").unwrap();
+    assert_eq!(ts.value, "new");
+    assert!(specs.iter().any(|c| c.name == "OSID" && c.value == "osid-new"));
+    let sid = specs.iter().find(|c| c.name == "SID").unwrap();
+    assert_eq!(sid.max_age_secs, Some(0));
+    // Validation: non-google domain, __Secure- without Secure,
+    // __Host- with Domain, past Expires, empty value.
+    let mut h = HeaderMap::new();
+    h.append(SET_COOKIE, HeaderValue::from_static("SID=x; Domain=.evil.example; Path=/"));
+    h.append(SET_COOKIE, HeaderValue::from_static("__Secure-1PSID=x; Domain=.google.com; Path=/"));
+    h.append(SET_COOKIE, HeaderValue::from_static("__Host-GAPS=x; Domain=.google.com; Path=/; Secure"));
+    h.append(SET_COOKIE, HeaderValue::from_static("NID=x; Domain=.google.com; Path=/; Expires=Wed, 21 Oct 2015 07:28:00 GMT"));
+    h.append(SET_COOKIE, HeaderValue::from_static("AEC=; Domain=.google.com; Path=/"));
+    let specs = parse_set_cookies(&h, "gemini.google.com");
+    assert_eq!(specs.len(), 2);
+    let nid = specs.iter().find(|c| c.name == "NID").unwrap();
+    assert!(nid.max_age_secs.is_some_and(|n| n <= 0));
+    let aec = specs.iter().find(|c| c.name == "AEC").unwrap();
+    assert_eq!(aec.max_age_secs, Some(0));
+  }
+
+  #[test]
+  fn set_cookie_queue_psid_and_generation_guard() {
+    let uid = format!("acc-queue-{}", Uuid::new_v4().simple());
+    let header_a = "__Secure-1PSID=psid-a; SID=1";
+    let header_b = "__Secure-1PSID=psid-b; SID=2";
+    queue_gemini_set_cookies(&uid, header_a, vec![spec("SID", "rotated", ".google.com")]);
+    // Same login drains.
+    assert_eq!(drain_gemini_set_cookies_for(&uid, header_a).len(), 1);
+    // Replaced login discards.
+    queue_gemini_set_cookies(&uid, header_a, vec![spec("SID", "rotated", ".google.com")]);
+    assert!(drain_gemini_set_cookies_for(&uid, header_b).is_empty());
+    // Generation bump (import/clear) discards.
+    queue_gemini_set_cookies(&uid, header_a, vec![spec("SID", "rotated", ".google.com")]);
+    clear_gemini_pending_set_cookies(&uid);
+    assert!(drain_gemini_set_cookies_for(&uid, header_a).is_empty());
+    // Pre-check merge into import specs, newest wins.
+    let mut specs = vec![spec("__Secure-1PSID", "p", ".google.com"), spec("SID", "old", ".google.com")];
+    merge_set_cookies_into_specs(&mut specs, vec![spec("SID", "new", ".accounts.google.com")]);
+    assert_eq!(specs.iter().find(|c| c.name == "SID").unwrap().value, "new");
+  }
+
+  #[test]
+  fn diag_reason_has_no_values_or_query() {
+    let reason = gemini_diag_reason(
+      "app",
+      "blocked",
+      403,
+      "gemini.google.com",
+      "/app?secret=1",
+      Some(0),
+      true,
+      "rotated",
+      "__Secure-1PSID=secret-value; OSID=osid-value; SAPISID=sap-value",
+    );
+    assert!(reason.len() <= 200);
+    assert!(reason.contains("osid=1"));
+    assert!(reason.contains("sapisid_hash=1"));
+    assert!(reason.contains("path=/app"));
+    assert!(!reason.contains("secret"));
+    assert!(!reason.contains("osid-value"));
+    assert!(!reason.contains("sap-value"));
   }
 
 }

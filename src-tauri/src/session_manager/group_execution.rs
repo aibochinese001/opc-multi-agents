@@ -493,7 +493,7 @@ impl SessionManager {
       )
       .await
     } else if member_key.provider_id.is_gemini() {
-      crate::protocol_gemini::send_and_stream_reply_with_identity(
+      let outcome = crate::protocol_gemini::send_and_stream_reply_with_identity(
         &dot_profile_dir,
         &base_key.uuid,
         proxy_url.as_ref(),
@@ -505,7 +505,11 @@ impl SessionManager {
         bound_identity_email.as_deref(),
         bound_auth_user,
       )
-      .await
+      .await;
+      // Group chat: write back captured rotations, log only on
+      // failure, never switch mode.
+      self.apply_gemini_pending_set_cookies(app, &base_key).await;
+      outcome
     } else if member_key.provider_id.is_dot() {
       self.cancel_dot_watcher(&format!("group:{group_id}:{msg_id}:{}", base_key.uuid));
       let dot_prompt = if await_dispatch {

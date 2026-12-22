@@ -3280,6 +3280,17 @@
     assert!(!SessionManager::gemini_protocol_needs_auth_falls_back_to_web(
       &AuthState::LoggedOut
     ));
+    // Fallback transition: Unknown + web mode, mode/auth
+    // timestamps unchanged; LoggedOut never revived.
+    let (auth, lightweight, mode_ts, auth_ts) =
+      SessionManager::gemini_fallback_transition(&AuthState::Authenticated, 111, 222)
+        .unwrap();
+    assert_eq!(auth, AuthState::Unknown);
+    assert!(!lightweight);
+    assert_eq!(mode_ts, 111);
+    assert_eq!(auth_ts, 222);
+    assert!(SessionManager::gemini_fallback_transition(&AuthState::LoggedOut, 111, 222)
+      .is_none());
   }
 
   #[test]

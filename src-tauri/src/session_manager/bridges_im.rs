@@ -322,6 +322,9 @@ impl SessionManager {
       } => out,
     };
 
+    if key.provider_id.is_gemini() {
+      self.apply_gemini_pending_set_cookies(app, &key).await;
+    }
     match outcome {
       crate::protocol_client::ProtocolOutcome::Ok(reply) => Ok(reply.text),
       crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {

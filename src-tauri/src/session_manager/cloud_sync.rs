@@ -643,6 +643,11 @@ impl SessionManager {
           &profiles_root.join(&acc.uuid),
           &mut cookie_specs,
         );
+        // Collapse Android double-scope copies (.gemini.google.com
+        // + .google.com) to one .google.com copy per auth name,
+        // newest wins, before the snapshot is built.
+        cookie_specs =
+          crate::protocol_gemini::normalize_gemini_export_specs(cookie_specs);
       }
 
       let has_key_cookie =
@@ -2412,6 +2417,14 @@ impl SessionManager {
     let mut cookie_ok_keys: HashSet<AccountKey> = HashSet::new();
 
     for (key, spec, proxy_raw, profile_dir, specs) in pending_cookie_writes {
+      // Synced Gemini cookie is the newest import: normalize
+      // same-name scope copies (newest wins) and let the write's
+      // clear-hosts pass remove every old google-scope copy.
+      let specs = if key.provider_id.is_gemini() {
+        crate::protocol_gemini::normalize_gemini_cookie_specs(specs)
+      } else {
+        specs
+      };
       let Ok(url) = Url::parse(&spec.info.entry_url) else {
         skipped_cookie_accounts += 1;
         continue;
@@ -2428,6 +2441,7 @@ impl SessionManager {
             // login and would poison protocol mode. Clear it plus
             // the protocol session cache and the Windows snapshot.
             crate::protocol_gemini::clear_rotated_cookie_file(&profile_dir);
+            crate::protocol_gemini::clear_gemini_pending_set_cookies(&key.uuid);
             crate::protocol_gemini::invalidate_account_caches(&key.uuid);
             self.invalidate_windows_protocol_cookie_cache(&key);
           }

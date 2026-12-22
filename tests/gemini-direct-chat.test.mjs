@@ -80,7 +80,7 @@ test("gemini is cookie-only in the frontend", () => {
   // Three-step instructions, batch step 3, unified placeholder/label.
   for (const step of [
     "1. 使用 Cookie Editor：在电脑浏览器登录 Gemini（gemini.google.com），并安装 Cookie Editor 扩展。",
-    "2. 导出 JSON：在已登录的 Gemini 页面导出完整 JSON，不要只复制一部分；关键 Cookie 在 .google.com 域。",
+    "2. 导出 JSON：须在 gemini.google.com 页面导出完整 JSON（含 OSID），不要只复制一部分；关键 Cookie 在 .google.com 域。",
     "3. 复制到这里：将导出的 JSON 整段粘贴到下方。Cookie 等同登录凭据，不要发给他人。",
     "每份账号重复第 1、2 步",
     "将第 2 步导出的完整 JSON 整段粘贴到这里",

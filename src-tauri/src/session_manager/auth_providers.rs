@@ -70,6 +70,35 @@ impl SessionManager {
         .map(|u| u.to_string())
         .collect::<Vec<_>>();
       let specs = platform::mobile::export_profile_cookies(app, &key.uuid, spec.cookie_hosts(), urls).await?;
+      if key.provider_id.is_gemini() {
+        // Android export emits auth cookies under both
+        // .gemini.google.com and .google.com; collapse to one
+        // .google.com copy per name (newest wins) before the
+        // header is built, so no stale scope copy is replayed.
+        let converted: Vec<platform::ImportedCookieSpec> = specs
+          .into_iter()
+          .map(|c| platform::ImportedCookieSpec {
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path,
+            secure: c.secure,
+            http_only: c.http_only,
+            same_site: c.same_site,
+            max_age_secs: c.max_age_secs,
+          })
+          .collect();
+        let normalized =
+          crate::protocol_gemini::normalize_gemini_export_specs(converted);
+        return Ok(
+          normalized
+            .into_iter()
+            .filter(|c| !c.name.trim().is_empty())
+            .map(|c| format!("{}={}", c.name.trim(), c.value))
+            .collect::<Vec<_>>()
+            .join("; "),
+        );
+      }
       return Ok(
         specs
           .into_iter()

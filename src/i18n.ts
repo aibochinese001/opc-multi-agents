@@ -650,7 +650,7 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
 const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[]) => string]> = [
   [/^仅智能组织引擎主界面可以(.+)$/, (_, action) => { const a = tBackend(action); return `Only the Smart Organization Engine main window can ${a.charAt(0).toLowerCase()}${a.slice(1)}`; }],
   [/^身份不一致[:：]\s*(.*)$/, (_, rest) => `Identity mismatch: ${tBackend(rest)}`],
-  [/^Gemini 校验在访问 \/app 页面时被 Google 安全验证拦截（HTTP (\d+)，([^）]+)），Cookie 已导入保留，请稍后重试校验，仍无法登录再重新导入 Cookie$/, (_, code, host) => `Gemini verification was blocked by Google security verification while loading /app (HTTP ${code}, ${host}). The cookie was imported and kept; retry verification later, and re-import the cookie if sign-in still fails.`],
+  [/^Gemini 请求被 Google 安全验证拦截（HTTP 403），访问 \/app 时被拦截（([^）]+)），Cookie 已导入保留，请稍后重试校验，仍无法登录再重新导入 Cookie$/, (_, host) => `Gemini request blocked by Google security verification (HTTP 403) while loading /app (${host}). The cookie was imported and kept; retry verification later, and re-import the cookie if sign-in still fails.`],
   [/^连接 Gemini 失败（出口：([^，]+)，已自动重试一次）: (.*)$/, (_, route, err) => `Failed to connect to Gemini (route: ${tBackend(route)}, retried once automatically): ${tBackend(err)}`],
   [/^访问 Gemini 页面失败 \(HTTP (\d+)\)$/, (_, code) => `Failed to load the Gemini page (HTTP ${code})`],
   [/^Gemini 接口返回异常状态 HTTP (\d+)$/, (_, code) => `Gemini endpoint returned an unexpected status (HTTP ${code})`],

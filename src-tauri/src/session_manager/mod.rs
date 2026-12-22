@@ -4701,6 +4701,8 @@ impl SessionManager {
       // RotateCookies 401/403 is auxiliary and downgraded: never mark
       // (and sync) logged-out from keepalive alone.
       let _ = outcome;
+      // Write captured Set-Cookie rotations back to the profile.
+      self.apply_gemini_pending_set_cookies(app, &key).await;
     }
   }
 }

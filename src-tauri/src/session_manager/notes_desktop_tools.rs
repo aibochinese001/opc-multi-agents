@@ -3559,7 +3559,7 @@ impl SessionManager {
   }
 
   async fn run_translate_candidates(
-    &self,
+    self: &Arc<Self>,
     app: &AppHandle,
     engine_label: &str,
     candidates: &[TranslateCandidate],
@@ -3706,6 +3706,9 @@ impl SessionManager {
             }
           };
 
+          if key.provider_id.is_gemini() {
+            self.apply_gemini_pending_set_cookies(app, key).await;
+          }
           match outcome {
             crate::protocol_client::ProtocolOutcome::Ok(reply) if !reply.text.trim().is_empty() => {
               let turl = reply.thread_url.as_deref().map(str::trim).unwrap_or("");
@@ -3782,7 +3785,7 @@ impl SessionManager {
   }
 
   pub async fn translate_text(
-    &self,
+    self: &Arc<Self>,
     app: &AppHandle,
     raw_text: &str,
     target_lang_override: Option<&str>,

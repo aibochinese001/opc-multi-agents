@@ -1,10 +1,8 @@
 use super::*;
-use std::io::Write as _;
 
 /// Auth health ledger: append-only file log under app_data_dir/logs.
 /// Lines are `ts_ms provider uuid event reason`. Cookie/token values must
 /// never be passed as `reason`.
-const AUTH_LOG_MAX_BYTES: u64 = 1024 * 1024;
 const KEEPALIVE_PROBE_INTERVAL_MS: u64 = 8 * 3600 * 1000;
 const KEEPALIVE_MAX_PER_TICK: usize = 4;
 
@@ -40,38 +38,7 @@ pub(super) fn append_auth_event_log(
   event: &str,
   reason: &str,
 ) {
-  let clean_reason: String = reason
-    .chars()
-    .map(|c| if c.is_control() { ' ' } else { c })
-    .take(200)
-    .collect();
-  let log_dir = app_data_dir.join("logs");
-  if std::fs::create_dir_all(&log_dir).is_err() {
-    return;
-  }
-  let log_path = log_dir.join("auth-events.log");
-  if let Ok(meta) = std::fs::metadata(&log_path) {
-    if meta.len() > AUTH_LOG_MAX_BYTES {
-      let rotated = log_dir.join("auth-events.log.1");
-      let _ = std::fs::remove_file(&rotated);
-      let _ = std::fs::rename(&log_path, &rotated);
-    }
-  }
-  if let Ok(mut file) = std::fs::OpenOptions::new()
-    .create(true)
-    .append(true)
-    .open(&log_path)
-  {
-    let _ = writeln!(
-      file,
-      "{} {} {} {} {}",
-      now_ms(),
-      provider_id,
-      uuid,
-      event,
-      clean_reason.trim()
-    );
-  }
+  crate::platform::append_auth_event_log(app_data_dir, provider_id, uuid, event, reason);
 }
 
 fn keepalive_hash(uuid: &str) -> u64 {

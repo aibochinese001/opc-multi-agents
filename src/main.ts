@@ -14,7 +14,7 @@ import { CUE_AGENT_COLLAPSED_LIMIT, visibleCueAgents } from "./cueAgentBar";
 const GEMINI_COOKIE_STEP_1 =
   "1. 使用 Cookie Editor：在电脑浏览器登录 Gemini（gemini.google.com），并安装 Cookie Editor 扩展。";
 const GEMINI_COOKIE_STEP_2 =
-  "2. 导出 JSON：在已登录的 Gemini 页面导出完整 JSON，不要只复制一部分；关键 Cookie 在 .google.com 域。";
+  "2. 导出 JSON：须在 gemini.google.com 页面导出完整 JSON（含 OSID），不要只复制一部分；关键 Cookie 在 .google.com 域。";
 const GEMINI_COOKIE_STEP_3 =
   "3. 复制到这里：将导出的 JSON 整段粘贴到下方。Cookie 等同登录凭据，不要发给他人。";
 const GEMINI_COOKIE_STEP_3_BATCH =

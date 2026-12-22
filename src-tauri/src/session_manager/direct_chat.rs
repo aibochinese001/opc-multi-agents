@@ -306,6 +306,11 @@ impl SessionManager {
       progress_tx,
     )
     .await;
+    if target_key.provider_id.is_gemini() {
+      self
+        .apply_gemini_pending_set_cookies(app, target_key)
+        .await;
+    }
     if matches!(outcome, crate::protocol_client::ProtocolOutcome::NeedsAuth(_)) {
       self.invalidate_windows_protocol_cookie_cache(&base_account_key(target_key));
     }
@@ -345,6 +350,152 @@ impl SessionManager {
     // not stamp mode_updated_at_ms, so it never propagates as a
     // mode change to other devices.
     *auth_state != AuthState::LoggedOut
+  }
+
+  /// Pure fallback transition: Unknown + web mode, with mode and
+  /// auth timestamps untouched (a local repair, not a mode/auth
+  /// decision, so it never propagates as one). LoggedOut is never
+  /// revived by a protocol failure.
+  pub(super) fn gemini_fallback_transition(
+    auth_state: &AuthState,
+    mode_updated_at_ms: u64,
+    auth_updated_at_ms: u64,
+  ) -> Option<(AuthState, bool, u64, u64)> {
+    if *auth_state == AuthState::LoggedOut {
+      return None;
+    }
+    Some((
+      AuthState::Unknown,
+      false,
+      mode_updated_at_ms,
+      auth_updated_at_ms,
+    ))
+  }
+
+  /// Shared Gemini protocol-failure fallback for direct send and
+  /// brain-target send: NeedsAuth and 403-blocked outcomes fall
+  /// back to web mode pending confirmation, never judged logged
+  /// out. 429/network outcomes must not call this. Group chat
+  /// never calls this (log only, no mode switch).
+  pub(super) async fn apply_gemini_protocol_fallback_to_web(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+    reason_kind: &str,
+  ) -> bool {
+    if !key.provider_id.is_gemini() {
+      return false;
+    }
+    let (applied, app_data_dir) = {
+      let mut locked = self.inner.lock().await;
+      let app_data_dir = locked.app_data_dir.clone();
+      let target = locked
+        .store
+        .accounts
+        .iter_mut()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid);
+      match target {
+        Some(target) => match Self::gemini_fallback_transition(
+          &target.auth_state,
+          target.mode_updated_at_ms,
+          target.auth_updated_at_ms,
+        ) {
+          Some((auth_state, lightweight, mode_ts, auth_ts)) => {
+            target.auth_state = auth_state;
+            target.lightweight_chat = lightweight;
+            target.mode_updated_at_ms = mode_ts;
+            target.auth_updated_at_ms = auth_ts;
+            let _ = locked.persist_metadata();
+            locked.notice = Some(
+              "Gemini 协议校验未通过，已回退网页模式待确认（未判定登出）；请打开账号网页确认，仍无法登录再重新导入 Cookie"
+                .to_string(),
+            );
+            (true, app_data_dir)
+          }
+          None => (false, app_data_dir),
+        },
+        None => (false, app_data_dir),
+      }
+    };
+    if applied {
+      super::keepalive::append_auth_event_log(
+        &app_data_dir,
+        key.provider_id.as_str(),
+        &key.uuid,
+        "gemini_fallback_web",
+        &format!("kind={reason_kind}"),
+      );
+      let snap = {
+        let locked = self.inner.lock().await;
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+    }
+    applied
+  }
+
+  /// Drain Set-Cookie rotations captured by Gemini protocol
+  /// requests (rotate / /app / stream) into the profile and mark
+  /// the store dirty so they sync. The queue is validated
+  /// against the current profile cookie's PSID fingerprint, so
+  /// rotations from a replaced login are discarded. Auth
+  /// timestamp is not advanced: write-back alone is not a
+  /// verification verdict, and advancing it could propagate an
+  /// Unknown state over a green one; the dirty push carries the
+  /// rotated cookie, and the next verification advances the
+  /// timestamp if a receiver rejects an equal-timestamp update.
+  pub(super) async fn apply_gemini_pending_set_cookies(
+    self: &std::sync::Arc<Self>,
+    app: &AppHandle,
+    key: &AccountKey,
+  ) {
+    if !key.provider_id.is_gemini() {
+      return;
+    }
+    let current_header = self
+      .read_protocol_cookie_header_for_key(app, key)
+      .await
+      .unwrap_or_default();
+    let specs = crate::protocol_gemini::drain_gemini_set_cookies_for(
+      &key.uuid,
+      &current_header,
+    );
+    if specs.is_empty() {
+      return;
+    }
+    // Collapse same-name scopes newest-wins, unify auth domains
+    // to .google.com (host-scoped OSID/LSID keep their domain),
+    // and expire same-name copies in other google scopes so no
+    // stale copy survives in the profile.
+    let specs = crate::protocol_gemini::normalize_gemini_export_specs(specs);
+    let mut expanded = specs.clone();
+    for spec in &specs {
+      if spec.name.starts_with("__Host-")
+        || crate::protocol_gemini::is_host_scoped_gemini_cookie(&spec.name)
+        || !crate::protocol_gemini::is_gemini_auth_cookie_name(&spec.name)
+      {
+        continue;
+      }
+      for domain in [
+        ".gemini.google.com",
+        "gemini.google.com",
+        ".accounts.google.com",
+        "accounts.google.com",
+        "google.com",
+      ] {
+        let mut deletion = spec.clone();
+        deletion.value = String::new();
+        deletion.domain = domain.to_string();
+        deletion.max_age_secs = Some(0);
+        expanded.push(deletion);
+      }
+    }
+    let written = self
+      .apply_protocol_set_cookies(app, key, &expanded, false)
+      .await;
+    if written {
+      self.mark_store_dirty();
+    }
   }
 
   /// Providers whose native-protocol direct chat is implemented.
@@ -456,6 +607,7 @@ impl SessionManager {
       bound_slot,
     )
     .await;
+    self.apply_gemini_pending_set_cookies(app, key).await;
     match outcome {
       crate::protocol_client::ProtocolOutcome::Ok(st) => {
         // Bind directly (apply_detected_metadata's future is not
@@ -552,6 +704,17 @@ impl SessionManager {
       return self.read_xiaodou_cookie_header_for_key(app, key).await;
     }
     let spec = resolve_provider(&key.provider_id).ok_or_else(|| "未找到对应的服务配置".to_string())?;
+    if key.provider_id.is_gemini() {
+      // Multi-host read so accounts-scope OSID/LSID are included,
+      // then sanitize to the auth set with newest copy winning
+      // (desktop profile reads can carry duplicate scopes).
+      let header = self
+        .read_multi_host_cookie_header(app, key, spec.cookie_hosts())
+        .await?;
+      return Ok(crate::protocol_gemini::sanitize_gemini_cookie_header(
+        &header,
+      ));
+    }
     #[cfg(target_os = "macos")]
     {
       let url = Url::parse(&spec.info.entry_url).map_err(|_| "服务入口地址无效".to_string())?;
@@ -646,6 +809,25 @@ impl SessionManager {
       )
       .await
       .map(|specs| {
+        // Gemini Android double-scope copies collapse newest-wins.
+        let specs: Vec<platform::ImportedCookieSpec> = specs
+          .into_iter()
+          .map(|c| platform::ImportedCookieSpec {
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path,
+            secure: c.secure,
+            http_only: c.http_only,
+            same_site: c.same_site,
+            max_age_secs: c.max_age_secs,
+          })
+          .collect();
+        let specs = if key.provider_id.is_gemini() {
+          crate::protocol_gemini::normalize_gemini_export_specs(specs)
+        } else {
+          specs
+        };
         specs
           .into_iter()
           .filter(|c| !c.name.trim().is_empty())
@@ -662,7 +844,26 @@ impl SessionManager {
           urls,
         )
         .await
-        .map(|specs| {
+      .map(|specs| {
+          // Gemini Android double-scope copies collapse newest-wins.
+          let specs: Vec<platform::ImportedCookieSpec> = specs
+            .into_iter()
+            .map(|c| platform::ImportedCookieSpec {
+              name: c.name,
+              value: c.value,
+              domain: c.domain,
+              path: c.path,
+              secure: c.secure,
+              http_only: c.http_only,
+              same_site: c.same_site,
+              max_age_secs: c.max_age_secs,
+            })
+            .collect();
+          let specs = if key.provider_id.is_gemini() {
+            crate::protocol_gemini::normalize_gemini_export_specs(specs)
+          } else {
+            specs
+          };
           specs
             .into_iter()
             .filter(|c| !c.name.trim().is_empty())
@@ -812,9 +1013,9 @@ impl SessionManager {
     key: &AccountKey,
     specs: &[platform::ImportedCookieSpec],
     verified: bool,
-  ) {
+  ) -> bool {
     if specs.is_empty() {
-      return;
+      return false;
     }
     let deletions = specs
       .iter()
@@ -828,13 +1029,13 @@ impl SessionManager {
         .iter()
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
       else {
-        return;
+        return false;
       };
       let Some(spec) = resolve_provider(&key.provider_id) else {
-        return;
+        return false;
       };
       let Ok(url) = Url::parse(&spec.info.entry_url) else {
-        return;
+        return false;
       };
       let proxy_raw = Self::resolve_account_effective_proxy(&locked.store, acc)
         .ok()
@@ -894,6 +1095,7 @@ impl SessionManager {
             u8::from(verified)
           ),
         );
+        true
       }
       Err(err) => {
         super::keepalive::append_auth_event_log(
@@ -903,6 +1105,7 @@ impl SessionManager {
           "protocol_set_cookie_writeback_failed",
           &format!("count={} error={err}", specs.len()),
         );
+        false
       }
     }
   }
@@ -1119,7 +1322,7 @@ impl SessionManager {
         crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
       }
     } else if key.provider_id.is_gemini() {
-      match crate::protocol_gemini::resolve_session_info_with_identity(
+      let outcome = crate::protocol_gemini::resolve_session_info_with_identity(
         &profile_dir,
         &key.uuid,
         proxy_url.as_ref(),
@@ -1128,8 +1331,9 @@ impl SessionManager {
         bound_identity_email.as_deref(),
         bound_auth_user,
       )
-      .await
-      {
+      .await;
+      self.apply_gemini_pending_set_cookies(app, &key).await;
+      match outcome {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
           // Record the verified slot (Some(0) included) so opening
           // the web page and future scans go straight to the target.
@@ -1219,6 +1423,16 @@ impl SessionManager {
           // failure: keep the original login state, never mark
           // logged out, never advance auth timestamp or push sync.
           let is_mismatch = crate::protocol_gemini::is_gemini_identity_mismatch_msg(&err);
+          if crate::protocol_gemini::is_gemini_blocked_msg(&err) {
+            // 403-blocked verification falls back to web pending
+            // confirmation, same as NeedsAuth; 429/network do not.
+            if self
+              .apply_gemini_protocol_fallback_to_web(app, &key, "verify_blocked_403")
+              .await
+            {
+              return Ok(self.get_snapshot().await);
+            }
+          }
           let mut locked = self.inner.lock().await;
           if is_mismatch {
             if let Some(target) = locked
@@ -3071,6 +3285,16 @@ impl SessionManager {
             }
             crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
               mgr.invalidate_windows_protocol_cookie_cache(&base_account_key(&target_key));
+              if target_key.provider_id.is_gemini() {
+                mgr.apply_gemini_pending_set_cookies(&app_handle, &target_key)
+                  .await;
+                mgr.apply_gemini_protocol_fallback_to_web(
+                  &app_handle,
+                  &target_key,
+                  "brain_needs_auth",
+                )
+                .await;
+              }
               mgr
                 .update_direct_reply(
                   &app_handle,
@@ -3114,10 +3338,22 @@ impl SessionManager {
                 .await;
             }
             crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
-              if target_key.provider_id.is_gemini()
-                && crate::protocol_gemini::is_gemini_identity_mismatch_msg(&msg)
-              {
-                mgr.flag_gemini_identity_mismatch(&target_key).await;
+              if target_key.provider_id.is_gemini() {
+                mgr.apply_gemini_pending_set_cookies(&app_handle, &target_key)
+                  .await;
+                if crate::protocol_gemini::is_gemini_identity_mismatch_msg(&msg) {
+                  mgr.flag_gemini_identity_mismatch(&target_key).await;
+                } else if crate::protocol_gemini::is_gemini_blocked_msg(&msg) {
+                  // 403 blocked: same web fallback as NeedsAuth.
+                  // 429/network fallbacks carry no blocked marker
+                  // and do not fall back.
+                  mgr.apply_gemini_protocol_fallback_to_web(
+                    &app_handle,
+                    &target_key,
+                    "brain_blocked_403",
+                  )
+                  .await;
+                }
               }
               mgr
                 .update_direct_reply(
@@ -3565,6 +3801,10 @@ impl SessionManager {
 
       match outcome_opt.unwrap() {
         crate::protocol_client::ProtocolOutcome::Ok(mut reply) => {
+          if key.provider_id.is_gemini() {
+            mgr.apply_gemini_pending_set_cookies(&app_handle, &key)
+              .await;
+          }
           let (clean_text, cached_media) = mgr
             .process_reply_text_and_media(
               std::mem::take(&mut reply.text),
@@ -3716,6 +3956,16 @@ impl SessionManager {
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
           mgr.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
+          if key.provider_id.is_gemini() {
+            mgr.apply_gemini_pending_set_cookies(&app_handle, &key)
+              .await;
+            mgr.apply_gemini_protocol_fallback_to_web(
+              &app_handle,
+              &key,
+              "direct_needs_auth",
+            )
+            .await;
+          }
           if key.provider_id.is_cue() {
             mgr.stop_cue_realtime_listener(&key.uuid);
           }
@@ -3762,10 +4012,19 @@ impl SessionManager {
             .await;
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
-          if key.provider_id.is_gemini()
-            && crate::protocol_gemini::is_gemini_identity_mismatch_msg(&msg)
-          {
-            mgr.flag_gemini_identity_mismatch(&key).await;
+          if key.provider_id.is_gemini() {
+            mgr.apply_gemini_pending_set_cookies(&app_handle, &key)
+              .await;
+            if crate::protocol_gemini::is_gemini_identity_mismatch_msg(&msg) {
+              mgr.flag_gemini_identity_mismatch(&key).await;
+            } else if crate::protocol_gemini::is_gemini_blocked_msg(&msg) {
+              mgr.apply_gemini_protocol_fallback_to_web(
+                &app_handle,
+                &key,
+                "direct_blocked_403",
+              )
+              .await;
+            }
           }
           mgr
             .update_direct_reply(
