@@ -1612,12 +1612,14 @@ impl SessionManager {
               (captcha || allowed.some(domain => domain === '*' || matches(host, domain)))) return;
           event.preventDefault();
           event.stopImmediatePropagation();
-          const loginDomains = ['qq.com', 'tencent.com', 'alipay.com', 'taobao.com', 'accounts.google.com', 'appleid.apple.com', 'github.com', 'auth.alipay.com', 'open.weixin.qq.com', 'weixin.qq.com'];
+          const loginDomains = ['qq.com', 'tencent.com', 'alipay.com', 'taobao.com', 'accounts.google.com', 'appleid.apple.com', 'idmsa.apple.com', 'github.com', 'auth.alipay.com', 'open.weixin.qq.com', 'weixin.qq.com'];
           if (loginDomains.some(domain => matches(host, domain))) {{
             window.open(url.href, '_blank');
-          }} else {{
-            window.open(url.href, '_blank', 'noopener,noreferrer');
           }}
+          // Non-whitelisted links inside an agent page stay put
+          // (same as mobile): entering an agent page must never jump
+          // to the system browser. Downloads keep the internal
+          // pipeline via the download attribute / on_download.
         }}
         window.addEventListener('click', openExternal, true);
         window.addEventListener('auxclick', openExternal, true);
@@ -1636,7 +1638,7 @@ impl SessionManager {
     let pending_for_popup_dl = Arc::clone(&pending_downloads);
 
     let proto_capture_active = self.protocol_capture.load(Ordering::SeqCst);
-    let is_gemini_webview = key_for_load.provider_id.is_gemini();
+    let is_gemini_webview = google_login_is_internal(&provider_spec);
     let guard = |script: &str| guard_gemini_login_injection(script, is_gemini_webview);
     #[allow(unused_mut)]
     let mut builder = tauri::webview::WebviewBuilder::new(
@@ -1776,7 +1778,9 @@ impl SessionManager {
             return true;
           }
           if Self::is_probable_download_url(url) {
-            let _ = open::that_detached(url.as_str());
+            // Internal download pipeline (on_download), never the
+            // system browser.
+            return true;
           }
           false
         }
@@ -1804,7 +1808,7 @@ impl SessionManager {
         ) && !Self::has_explicit_download_hint(&unwrapped)
           && !is_login_related_url(&unwrapped)
         {
-          let _ = open::that_detached(unwrapped.as_str());
+          // Stay inside the agent page; no system-browser jump.
           return tauri::webview::NewWindowResponse::Deny;
         }
       }
@@ -1827,9 +1831,6 @@ impl SessionManager {
             // Fall through: create the auth popup inside the client so the
             // login session lands in the account profile.
           } else if !Self::has_explicit_download_hint(&url) {
-            if matches!(url.scheme(), "https" | "http") {
-              let _ = open::that_detached(url.as_str());
-            }
             return tauri::webview::NewWindowResponse::Deny;
           }
         }
@@ -1879,19 +1880,19 @@ impl SessionManager {
       .window_features(features)
       .initialization_script(guard_gemini_login_injection(
         &popup_auto_approve_js,
-        key_for_popup.provider_id.is_gemini(),
+        google_login_is_internal(&spec_for_popup),
       ))
       .initialization_script(guard_gemini_login_injection(
         &LOGIN_CAPTURE_INIT_JS.replace(
           "__MAAM_AUTO_APPROVE_WATCHER__",
           WEBVIEW_AUTO_APPROVE_WATCHER_JS,
         ),
-        key_for_popup.provider_id.is_gemini(),
+        google_login_is_internal(&spec_for_popup),
       ));
       let popup_builder = if let Some(ref tz_script) = popup_tz_js {
         popup_builder.initialization_script(guard_gemini_login_injection(
           tz_script,
-          key_for_popup.provider_id.is_gemini(),
+          google_login_is_internal(&spec_for_popup),
         ))
       } else {
         popup_builder
@@ -2012,12 +2013,8 @@ impl SessionManager {
             if Self::is_probable_download_url(&target) {
               return true;
             }
-            if matches!(target.scheme(), "https" | "http") {
-              let _ = open::that_detached(target.as_str());
-              if let Some(pw) = app_popup_nav.get_webview_window(&popup_label_for_close) {
-                let _ = pw.close();
-              }
-            }
+            // External target from an auth popup: stay put, keep the
+            // popup (and its profile session) alive.
             false
           }
         }
@@ -3447,6 +3444,7 @@ impl SessionManager {
         switch_seq,
         view_instance_id,
         identity,
+        auth_user,
         avatar_url,
         quota_text,
         quota_percent,
@@ -3462,13 +3460,22 @@ impl SessionManager {
         let parsed_detail = quota_detail_json
           .as_deref()
           .and_then(|s| serde_json::from_str::<QuotaDetail>(s).ok());
+        let detected_key = AccountKey {
+          provider_id: pid,
+          uuid: norm_uuid,
+        };
+        // Mobile Gemini probe slot (/u/N) write-back: only for an
+        // identity-consistent page; a mismatch must never move the
+        // bound slot onto another Google account.
+        if let Some(slot) = auth_user {
+          self
+            .record_mobile_gemini_auth_user(&detected_key, view_instance_id, &identity, slot)
+            .await;
+        }
         self
           .apply_detected_metadata(
             app,
-            AccountKey {
-              provider_id: pid,
-              uuid: norm_uuid,
-            },
+            detected_key,
             view_instance_id,
             if identity.is_empty() { None } else { Some(identity) },
             None,
@@ -3585,21 +3592,23 @@ impl SessionManager {
               .trigger_muse_external_google_oauth_mobile(&app_muse, ak, view_instance_id, oauth_url)
               .await;
           });
-        } else if url
-          .as_deref()
-          .and_then(|raw| Url::parse(raw).ok())
-          .is_some_and(|url| {
-            url.host_str().is_some_and(|host| crate::providers::host_matches(host, "accounts.google.com"))
-          })
-        {
-          self.open_account_login_in_browser(app, &ak, view_instance_id).await;
+        } else if ak.provider_id.is_dot() {
+          // Dedicated Dot browser OAuth (explicit login, localhost
+          // callback): Android Custom Tab / iOS system browser.
+          let mgr_dot = Arc::clone(self);
+          let app_dot = app.clone();
+          let dot_uuid = ak.uuid.clone();
+          tauri::async_runtime::spawn(async move {
+            let _ = mgr_dot.start_dot_browser_login(&app_dot, &dot_uuid).await;
+          });
         } else {
-          let snap = {
-            let mut locked = self.inner.lock().await;
-            locked.notice = Some(reason);
-            Self::snapshot_from_locked(&locked)
-          };
-          self.emit_snapshot(app, &snap);
+          // Gemini and every internal-Google-login provider (and all
+          // other agent pages): never open the entry page in the
+          // system browser / Google app. Reveal the in-app page and
+          // explain; the session cookie must land in this profile.
+          self
+            .notice_and_reveal_mobile(app, &ak, view_instance_id, reason)
+            .await;
         }
       }
       MobileSessionEvent::OAuthCallback { url } => {
@@ -3879,7 +3888,9 @@ impl SessionManager {
       let Some(spec) = resolve_provider(&key.provider_id) else {
         return;
       };
-      if classify_top_level_url(&spec, &committed_url, false) != NavigationDecision::AllowHttps {
+      if classify_top_level_url(&spec, &committed_url, false) != NavigationDecision::AllowHttps
+        && !is_login_related_url(&committed_url)
+      {
         return;
       }
       if !locked.conflicts.is_empty() || locked.store.pending_cleanup.contains(&key) {
@@ -3932,46 +3943,132 @@ impl SessionManager {
     }
   }
 
+  /// Reveal the mobile account page (title update doubles as the
+  /// committed/reveal signal on Android and iOS) and surface a notice,
+  /// without ever leaving the app.
+  #[cfg(mobile)]
+  pub(super) async fn notice_and_reveal_mobile(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+    view_instance_id: u64,
+    reason: String,
+  ) {
+    let (snap, reveal) = {
+      let mut locked = self.inner.lock().await;
+      let slot = locked.active_slot.as_ref().filter(|slot| {
+        &slot.account_key == key && slot.view_instance_id == view_instance_id
+      });
+      let Some(slot) = slot else {
+        return;
+      };
+      let switch_seq = slot.switch_seq;
+      if let Some(active) = &mut locked.active_slot {
+        active.committed = true;
+      }
+      let title = resolve_provider(&key.provider_id).map(|spec| {
+        let alias = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          .map(|a| a.alias.clone())
+          .unwrap_or_default();
+        format!("{} \u{b7} {}", spec.info.short_name, alias)
+      });
+      locked.notice = Some(reason);
+      (Self::snapshot_from_locked(&locked), title.map(|t| (switch_seq, t)))
+    };
+    if let Some((switch_seq, title)) = reveal {
+      let _ = crate::platform::mobile::update_account_title(app, switch_seq, &title).await;
+    }
+    self.emit_snapshot(app, &snap);
+  }
+
+  #[cfg(mobile)]
+  async fn record_mobile_gemini_auth_user(
+    &self,
+    key: &AccountKey,
+    view_instance_id: u64,
+    identity: &str,
+    slot: u32,
+  ) {
+    if !key.provider_id.is_gemini() || slot > 20 {
+      return;
+    }
+    let detected = crate::protocol_gemini::normalize_identity_email(Some(identity));
+    if detected.is_none() {
+      return;
+    }
+    let mut locked = self.inner.lock().await;
+    if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
+      return;
+    }
+    let Some(target) = locked
+      .store
+      .accounts
+      .iter_mut()
+      .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+    else {
+      return;
+    };
+    if target.identity_mismatch
+      || !Self::gemini_identity_gate_allows(
+        target.bound_identity_email.as_deref(),
+        detected.as_deref(),
+      )
+    {
+      return;
+    }
+    if target.bound_auth_user != Some(slot) {
+      target.bound_auth_user = Some(slot);
+      let _ = locked.persist_metadata();
+    }
+  }
+
+  /// Formerly opened the provider entry page in the system browser
+  /// when Google OAuth was intercepted. That jump (which Android
+  /// resolves to the Google app) loses the session cookie and left
+  /// the in-app page stuck verifying, so this is now notice-only on
+  /// every platform: internal Google login stays in the profile,
+  /// and only the dedicated Muse/Hark/Cue/Dot browser-OAuth flows
+  /// (explicit login + callback) may leave the WebView.
   pub(super) async fn open_account_login_in_browser(
     &self,
     app: &AppHandle,
     key: &AccountKey,
     view_instance_id: u64,
   ) {
-    let is_current = |locked: &InnerState| {
-      locked.active_slot.as_ref().is_some_and(|slot| {
-        &slot.account_key == key && slot.view_instance_id == view_instance_id
-      })
-    };
-    {
-      let locked = self.inner.lock().await;
-      if !is_current(&locked) {
-        return;
-      }
+    let internal_google = resolve_provider(&key.provider_id)
+      .is_some_and(|spec| google_login_is_internal(&spec));
+    let reason = if internal_google {
+      "Google 登录已保留在应用内完成；如页面提示无法登录，请刷新重试，或在账号设置中通过「导入 Cookie」载入登录态"
+    } else {
+      "Google OAuth 按政策禁止内嵌 WebView，请使用邮箱、手机号登录，或点击账号设置使用「导入 Cookie」载入系统浏览器登录态"
     }
-    let entry = resolve_provider(&key.provider_id).and_then(|spec| {
-      let url = Url::parse(&spec.info.entry_url).ok()?;
-      is_verified_callback_origin(&spec, &url).then_some(url)
-    });
-    let opened = match entry {
-      Some(url) => crate::updater::open_external_url(app, url.as_str()).await.is_ok(),
-      None => false,
-    };
-    let snap = {
-      let mut locked = self.inner.lock().await;
-      if !is_current(&locked) {
-        return;
-      }
-      locked.notice = Some(if opened {
-        "已在系统浏览器打开站点，登录后可在账号设置导入 Cookie"
-      } else {
-        "Google OAuth 按政策禁止内嵌 WebView，请使用邮箱、手机号登录，或点击账号设置使用「导入 Cookie」载入系统浏览器登录态"
-      }.to_string());
-      Self::snapshot_from_locked(&locked)
-    };
-    self.emit_snapshot(app, &snap);
+    .to_string();
+    #[cfg(mobile)]
+    {
+      self
+        .notice_and_reveal_mobile(app, key, view_instance_id, reason)
+        .await;
+    }
+    #[cfg(not(mobile))]
+    {
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        let is_current = locked.active_slot.as_ref().is_some_and(|slot| {
+          &slot.account_key == key && slot.view_instance_id == view_instance_id
+        });
+        if !is_current {
+          return;
+        }
+        locked.notice = Some(reason);
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+    }
   }
-
   #[cfg(desktop)]
   pub(super) async fn probe_meta_account_center_email(
     self: Arc<Self>,

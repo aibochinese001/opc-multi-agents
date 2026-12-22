@@ -726,6 +726,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "anthropic.com".to_string(),
         "accounts.google.com".to_string(),
         "appleid.apple.com".to_string(),
+        "idmsa.apple.com".to_string(),
       ],
     },
   ]
@@ -869,6 +870,7 @@ pub fn is_login_related_url(url: &Url) -> bool {
     "graph.qq.com",
     "auth.alipay.com",
     "appleid.apple.com",
+    "idmsa.apple.com",
     "login.microsoftonline.com",
     "login.live.com",
     "accounts.google.com",
@@ -892,6 +894,38 @@ pub fn is_login_related_url(url: &Url) -> bool {
     || query.contains("oauth")
 }
 
+/// Google sign-in support hosts that bounce around during an in-WebView
+/// Google login (consent, account chooser, token endpoints). They must
+/// stay inside the account profile for providers whose Google login is
+/// internal (Gemini and every provider listing accounts.google.com).
+pub fn is_google_auth_support_host(host: &str) -> bool {
+  const SUPPORT_HOSTS: &[&str] = &[
+    "accounts.google.com",
+    "accounts.youtube.com",
+    "myaccount.google.com",
+    "consent.google.com",
+    "oauth2.googleapis.com",
+    "gds.google.com",
+    "apis.google.com",
+    "ssl.gstatic.com",
+    "www.gstatic.com",
+  ];
+  SUPPORT_HOSTS.iter().any(|h| host_matches(host, h))
+}
+
+/// True when this provider's Google login belongs inside the account
+/// WebView: Gemini always, plus any provider (incl. custom "*") whose
+/// allowed_hosts already list accounts.google.com. Only the remaining
+/// providers (Muse/Hark/Cue/Dot dedicated browser OAuth, and sites with
+/// no Google login) may route Google OAuth out of the WebView.
+pub fn google_login_is_internal(spec: &ProviderSpec) -> bool {
+  spec.info.id.is_gemini()
+    || spec
+      .allowed_hosts
+      .iter()
+      .any(|h| h == "*" || host_matches("accounts.google.com", h))
+}
+
 pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool) -> NavigationDecision {
   let raw = url.as_str();
   if raw == "about:srcdoc"
@@ -909,11 +943,15 @@ pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool)
   let Some(host) = url.host_str() else {
     return NavigationDecision::Deny;
   };
-  if host_matches(host, "accounts.google.com") && !spec.info.id.is_gemini() {
+  if host_matches(host, "accounts.google.com") && !google_login_is_internal(spec) {
     return NavigationDecision::ExternalGoogleOAuth;
   }
-  // Gemini accounts sign in inside the WebView: accounts.google.com is
-  // in Gemini's allowed_hosts, so it falls through to AllowHttps.
+  // Internal Google login (Gemini, Grok, Manus, Qoder, Duet, custom):
+  // accounts.google.com is in allowed_hosts, so it falls through to
+  // AllowHttps; support hosts bounce inside the same profile too.
+  if is_google_auth_support_host(host) && google_login_is_internal(spec) {
+    return NavigationDecision::AllowHttps;
+  }
   if spec
     .allowed_hosts
     .iter()
@@ -926,6 +964,7 @@ pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool)
   }
 }
 
+#[allow(dead_code)] // retained for dedicated OAuth callback-origin checks
 pub fn is_verified_callback_origin(spec: &ProviderSpec, url: &Url) -> bool {
   if url.scheme() != "https" {
     return false;

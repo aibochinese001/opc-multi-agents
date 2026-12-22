@@ -156,6 +156,84 @@
   }
 
   #[test]
+  fn navigation_matrix_all_providers() {
+    // Hard rule: agent pages stay in-app. Google login is internal
+    // for Gemini + providers listing accounts.google.com; only the
+    // remaining providers route Google OAuth to their dedicated
+    // browser flow, and plain external links are denied everywhere.
+    let internal_google = ["gemini", "grok", "manus", "qoder", "duet"];
+    let google = Url::parse("https://accounts.google.com/v3/signin/identifier").unwrap();
+    let consent = Url::parse("https://consent.google.com/m").unwrap();
+    let external = Url::parse("https://example.com/article").unwrap();
+    let infos = all_provider_infos();
+    assert!(infos.len() >= 14, "expected all enabled providers");
+    for info in &infos {
+      let spec = resolve_provider(&info.id).unwrap();
+      let entry = Url::parse(&info.entry_url).unwrap();
+      assert_eq!(
+        classify_top_level_url(&spec, &entry, false),
+        NavigationDecision::AllowHttps,
+        "{} entry {} must stay internal",
+        info.id.as_str(),
+        info.entry_url
+      );
+      let expect_internal = internal_google.contains(&info.id.as_str());
+      assert_eq!(
+        google_login_is_internal(&spec),
+        expect_internal,
+        "{} google internal mismatch",
+        info.id.as_str()
+      );
+      assert_eq!(
+        classify_top_level_url(&spec, &google, false),
+        if expect_internal {
+          NavigationDecision::AllowHttps
+        } else {
+          NavigationDecision::ExternalGoogleOAuth
+        },
+        "{} google login",
+        info.id.as_str()
+      );
+      if expect_internal {
+        assert_eq!(
+          classify_top_level_url(&spec, &consent, false),
+          NavigationDecision::AllowHttps,
+          "{} google consent support host",
+          info.id.as_str()
+        );
+      }
+      assert_eq!(
+        classify_top_level_url(&spec, &external, false),
+        NavigationDecision::Deny,
+        "{} external link must not jump out",
+        info.id.as_str()
+      );
+    }
+    // Custom sites ("*") keep Google login internal too.
+    let mut custom = resolve_provider(&ProviderId::gemini()).unwrap();
+    custom.info.id = ProviderId::parse("custom-foo").unwrap();
+    custom.allowed_hosts = vec!["example.org".to_string(), "*".to_string()];
+    assert!(google_login_is_internal(&custom));
+    assert_eq!(
+      classify_top_level_url(&custom, &google, false),
+      NavigationDecision::AllowHttps
+    );
+    // Login-related IdPs stay internal on every platform.
+    for url in [
+      "https://open.weixin.qq.com/connect/qrconnect",
+      "https://graph.qq.com/oauth2.0/authorize",
+      "https://auth.alipay.com/login/index.htm",
+      "https://appleid.apple.com/auth/authorize",
+      "https://idmsa.apple.com/appleauth/auth/signin",
+      "https://github.com/login/oauth/authorize",
+      "https://login.microsoftonline.com/common/oauth2/authorize",
+    ] {
+      assert!(is_login_related_url(&Url::parse(url).unwrap()), "{url}");
+    }
+    assert!(!is_login_related_url(&external));
+  }
+
+  #[test]
   fn gemini_web_mode_uses_webview_stage() {
     // Regression: backend must agree with the frontend stage routing.
     // Web mode (lightweight off, the new-account default) needs a real

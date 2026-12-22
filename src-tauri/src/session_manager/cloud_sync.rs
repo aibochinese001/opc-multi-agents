@@ -1271,7 +1271,13 @@ impl SessionManager {
             if existing.bound_identity_email.is_none() {
               existing.bound_identity_email = incoming.bound_identity_email.clone();
             }
-            if existing.bound_auth_user.is_none() {
+            // Slot follows the freshest identity-consistent copy
+            // (including Some(0)): fill-only merging left receivers
+            // opening the wrong /u/N forever after a re-login moved
+            // the account to another Google slot.
+            if incoming.bound_auth_user.is_some()
+              && incoming.auth_updated_at_ms >= existing.auth_updated_at_ms
+            {
               existing.bound_auth_user = incoming.bound_auth_user;
             }
           }

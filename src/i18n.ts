@@ -210,6 +210,7 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "已在系统浏览器打开 Google 授权页；完成授权后本页连接器状态会自动同步（如回调页提示登录，请在系统浏览器登录同一 Muse 账号）": "Google sign-in opened in system browser. Sign in to the same Muse account to sync automatically.",
   "Google OAuth 按政策禁止内嵌 WebView，请使用邮箱、手机号登录，或点击账号设置使用「导入 Cookie」载入系统浏览器登录态": "Google OAuth blocks embedded WebViews. Sign in with email/phone or import cookies in Account Settings.",
   "已在系统浏览器打开站点，登录后可在账号设置导入 Cookie": "Opened the site in your browser. Sign in there, then import cookies in Account Settings.",
+  "Google 登录已保留在应用内完成；如页面提示无法登录，请刷新重试，或在账号设置中通过「导入 Cookie」载入登录态": "Google sign-in stays in-app. If the page says sign-in is unavailable, refresh to retry or import cookies in Account Settings.",
   "Google OAuth 按政策需使用系统浏览器，请使用邮箱/手机号登录，或在账号设置中通过「导入 Cookie」载入登录态": "Google OAuth requires the system browser. Sign in with email/phone or import cookies in Account Settings.",
   "OpenAI 浏览器授权等待超时（10 分钟），可重新点击登录": "OpenAI browser sign-in timed out (10 min). Try signing in again.",
   "该账号正在清理本地资料，请稍后重试或重新创建": "Account local data is still cleaning up. Retry shortly or recreate.",

@@ -804,7 +804,16 @@ impl SessionManager {
       self
         .trigger_muse_external_google_oauth(app, key, view_instance_id, oauth_url)
         .await;
+    } else if key.provider_id.is_cue() {
+      // Dedicated Cue browser OAuth with cuedev callback.
+      let _ = self.start_cue_browser_login(app, &key.uuid).await;
+    } else if key.provider_id.is_dot() {
+      // Dedicated Dot browser OAuth with localhost callback.
+      let _ = self.start_dot_browser_login(app, &key.uuid).await;
     } else {
+      // Internal-Google-login providers never reach here (classify
+      // allows them); everyone else gets a notice, not a jump to
+      // the system browser with the entry page.
       self.open_account_login_in_browser(app, &key, view_instance_id).await;
     }
   }
@@ -3029,8 +3038,17 @@ impl SessionManager {
         .await
         .map_err(|e| format!("拉起系统浏览器失败: {e}"))??;
     }
-    #[cfg(mobile)]
+    #[cfg(target_os = "android")]
     {
+      // Custom Tab keeps the Dot OAuth flow in-app chrome; the
+      // localhost callback listener still receives the redirect.
+      platform::mobile::open_auth_tab(app, &auth_url).await?;
+    }
+    #[cfg(target_os = "ios")]
+    {
+      // ASWebAuthenticationSession needs a custom callback scheme;
+      // Dot redirects to http://localhost, so iOS keeps the system
+      // browser for this dedicated explicit-login flow.
       if let Err(err) = platform::mobile::open_external_url(app, &auth_url).await {
         return Err(err);
       }

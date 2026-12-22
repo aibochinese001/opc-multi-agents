@@ -104,6 +104,8 @@ class AccountWebActivity : AppCompatActivity() {
     private var pendingWebPermissionAllowedResources: Array<String>? = null
     private val uiHandler = Handler(Looper.getMainLooper())
     private var identityProbeRunnable: Runnable? = null
+    private var verifyTimeoutRunnable: Runnable? = null
+    private var disallowedUserAgentReported: Boolean = false
     private var probeAwaitingConfirm: Boolean = false
     private val downloadExecutor = Executors.newSingleThreadExecutor()
     private val probeExecutor = Executors.newCachedThreadPool()
@@ -1643,6 +1645,8 @@ class AccountWebActivity : AppCompatActivity() {
         downloadDirBtn.text = AccountSessionLanguage.text("下载目录", "Downloads")
         headerTitleView.text = AccountSessionLanguage.text("正在核验会话…", "Verifying session…")
         loadingView.visibility = View.VISIBLE
+        disallowedUserAgentReported = false
+        scheduleVerifyTimeout(spec)
 
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             AccountSessionCoordinator.emitSessionFailed(
@@ -1700,8 +1704,10 @@ class AccountWebActivity : AppCompatActivity() {
                     if (view !== mainWebView || currentSpec !== spec) return
                     mainLoadFailed = false
                     committedAuthority = null
-                    spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
-                        view.evaluateJavascript(tzScript, null)
+                    if (!isGoogleLoginHost(url?.let(Uri::parse))) {
+                        spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
+                            view.evaluateJavascript(tzScript, null)
+                        }
                     }
                 }
 
@@ -1709,6 +1715,9 @@ class AccountWebActivity : AppCompatActivity() {
                     if (view === mainWebView && currentSpec === spec && request.isForMainFrame) {
                         mainLoadFailed = true
                         committedAuthority = null
+                        // Never sit on "Verifying session…" forever:
+                        // reveal the error page so Refresh is usable.
+                        if (!mainInputEnabled) revealVerifyFallback(spec)
                     }
                 }
 
@@ -1716,6 +1725,9 @@ class AccountWebActivity : AppCompatActivity() {
                     if (view === mainWebView && currentSpec === spec && request.isForMainFrame) {
                         mainLoadFailed = true
                         committedAuthority = null
+                        if (!mainInputEnabled && errorResponse.statusCode >= 400) {
+                            revealVerifyFallback(spec)
+                        }
                     }
                 }
 
@@ -1743,7 +1755,7 @@ class AccountWebActivity : AppCompatActivity() {
                     }
                     val uri = Uri.parse(url)
                     if (boundName != spec.uuid ||
-                        (!AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) && !isLoginRelatedUrl(uri))
+                        (!AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) && !isLoginRelatedUrl(uri) && !(googleLoginIsInternal(spec) && isGoogleAuthSupportHost(uri)))
                     ) {
                         AccountSessionCoordinator.emitSessionFailed(
                             spec.switchSeq,
@@ -1763,8 +1775,11 @@ class AccountWebActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!ownsMainView(view, spec)) return
-                    spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
-                        view.evaluateJavascript(bridgeJs, null)
+                    checkDisallowedUserAgent(view, spec, url)
+                    if (!isGoogleLoginHost(url?.let(Uri::parse))) {
+                        spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
+                            view.evaluateJavascript(bridgeJs, null)
+                        }
                     }
                     val runnable = identityProbeRunnable
                     if (runnable != null && mainInputEnabled &&
@@ -1891,11 +1906,13 @@ class AccountWebActivity : AppCompatActivity() {
                         created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                     }
                     created.onResume()
-                    spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
-                        created.evaluateJavascript(tzScript, null)
-                    }
-                    spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
-                        created.evaluateJavascript(bridgeJs, null)
+                    if (!isGoogleLoginHost(Uri.parse(restoredUrl))) {
+                        spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
+                            created.evaluateJavascript(tzScript, null)
+                        }
+                        spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
+                            created.evaluateJavascript(bridgeJs, null)
+                        }
                     }
                     committedAuthority = Uri.parse(restoredUrl).encodedAuthority
                     AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
@@ -1941,9 +1958,32 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
         val executor = java.util.concurrent.Executor { r -> uiHandler.post(r) }
+        var proxyCompleted = false
+        val proxyTimeout = Runnable {
+            if (!proxyCompleted && currentSpec === spec) {
+                proxyCompleted = true
+                AccountSessionCoordinator.emitSessionFailed(
+                    spec.switchSeq,
+                    spec.viewInstanceId,
+                    AccountSessionLanguage.text(
+                        "Android WebView 应用账号代理超时，请重试",
+                        "Timed out applying the account proxy. Please retry.",
+                    ),
+                )
+                closeAndFinishFromManager()
+            }
+        }
+        uiHandler.postDelayed(proxyTimeout, 10_000L)
+        val completeProxy = {
+            if (!proxyCompleted) {
+                proxyCompleted = true
+                uiHandler.removeCallbacks(proxyTimeout)
+                onReady()
+            }
+        }
         try {
             if (cleaned.isEmpty()) {
-                ProxyController.getInstance().clearProxyOverride(executor) { onReady() }
+                ProxyController.getInstance().clearProxyOverride(executor) { completeProxy() }
                 proxyOwner = null
             } else {
                 check(hasProxySupport && isSupportedAndroidProxyRule(cleaned))
@@ -1956,9 +1996,10 @@ class AccountWebActivity : AppCompatActivity() {
                     .addBypassRule("*.localhost")
                     .build()
                 proxyOwner = java.lang.ref.WeakReference(this)
-                ProxyController.getInstance().setProxyOverride(cfg, executor) { onReady() }
+                ProxyController.getInstance().setProxyOverride(cfg, executor) { completeProxy() }
             }
         } catch (_: Throwable) {
+            uiHandler.removeCallbacks(proxyTimeout)
             AccountSessionCoordinator.emitSessionFailed(
                 spec.switchSeq,
                 spec.viewInstanceId,
@@ -2037,9 +2078,18 @@ class AccountWebActivity : AppCompatActivity() {
                 if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
                     return
                 }
-                spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
-                    view.evaluateJavascript(tzScript, null)
+                if (!isGoogleLoginHost(url?.let(Uri::parse))) {
+                    spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
+                        view.evaluateJavascript(tzScript, null)
+                    }
                 }
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
+                    return
+                }
+                checkDisallowedUserAgent(view, spec, url)
             }
 
             override fun onPageCommitVisible(view: WebView, url: String) {
@@ -2056,7 +2106,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 val uri = Uri.parse(url)
                 if (boundName != spec.uuid ||
-                    (!AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) && !isLoginRelatedUrl(uri))
+                    (!AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) && !isLoginRelatedUrl(uri) && !(googleLoginIsInternal(spec) && isGoogleAuthSupportHost(uri)))
                 ) {
                     destroyPopupWebView()
                     return
@@ -2119,6 +2169,7 @@ class AccountWebActivity : AppCompatActivity() {
         if (spec.switchSeq != switchSeq || spec.viewInstanceId != viewInstanceId) {
             return
         }
+        cancelVerifyTimeout()
         val wv = mainWebView ?: return
         headerTitleView.text = AccountSessionLanguage.localizeTitle(title)
         loadingView.visibility = View.GONE
@@ -2144,6 +2195,7 @@ class AccountWebActivity : AppCompatActivity() {
         val quotaText: String,
         val quotaPct: Int?,
         val quotaDetailJson: String,
+        val authUser: Int?,
     )
 
     private fun buildProbeScript(spec: AndroidAccountSessionSpec): String {
@@ -2203,6 +2255,7 @@ class AccountWebActivity : AppCompatActivity() {
                                 parsed.quotaText.ifEmpty { null },
                                 parsed.quotaPct,
                                 parsed.quotaDetailJson.ifEmpty { null },
+                                parsed.authUser,
                             )
                         } else if (parsed.loggedOut) {
                             consecutiveLoggedOut += 1
@@ -2246,6 +2299,7 @@ class AccountWebActivity : AppCompatActivity() {
                 quotaText = obj.optString("quotaText", ""),
                 quotaPct = if (pctRaw in 0..100) pctRaw else null,
                 quotaDetailJson = obj.optString("quotaDetail", ""),
+                authUser = obj.optInt("authUser", -1).takeIf { it in 0..20 },
             )
         } catch (ignored: Throwable) {
             null
@@ -2319,6 +2373,7 @@ class AccountWebActivity : AppCompatActivity() {
         mainWebView = null
         currentSpec = null
         committedAuthority = null
+        cancelVerifyTimeout()
         stopIdentityProbeLoop()
         cancelPendingFileChooser()
         cancelPendingWebPermissionRequest()
@@ -2405,7 +2460,11 @@ class AccountWebActivity : AppCompatActivity() {
             }
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 runCatching {
-                    WebViewCompat.addDocumentStartJavaScript(wv, BLOB_DOWNLOAD_INIT_SCRIPT, setOf("*"))
+                    WebViewCompat.addDocumentStartJavaScript(
+                        wv,
+                        guardGoogleLoginScript(BLOB_DOWNLOAD_INIT_SCRIPT),
+                        setOf("*"),
+                    )
                 }
             }
             spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
@@ -2413,7 +2472,7 @@ class AccountWebActivity : AppCompatActivity() {
                     runCatching {
                         WebViewCompat.addDocumentStartJavaScript(
                             wv,
-                            tzScript,
+                            guardGoogleLoginScript(tzScript),
                             setOf("*"),
                         )
                     }
@@ -2473,6 +2532,113 @@ class AccountWebActivity : AppCompatActivity() {
         mediaPermissionLauncher.launch(missingPerms.toTypedArray())
     }
 
+    // Google login belongs inside the account profile for Gemini and
+    // every provider whose allowedHosts list accounts.google.com
+    // (Grok/Manus/Qoder/Duet/custom "*"). Only providers without that
+    // listing (dedicated Muse/Hark/Cue/Dot browser OAuth) may route
+    // Google OAuth out of the WebView.
+    private fun googleLoginIsInternal(spec: AndroidAccountSessionSpec): Boolean =
+        spec.providerId == "gemini" ||
+            spec.allowedHosts.any { it == "*" || it.equals("accounts.google.com", ignoreCase = true) }
+
+    private fun isGoogleLoginHost(uri: Uri?): Boolean {
+        val host = uri?.host?.lowercase() ?: return false
+        return host == "accounts.google.com" || host.endsWith(".accounts.google.com") ||
+            host == "consent.google.com" || host.endsWith(".consent.google.com")
+    }
+
+    private fun isGoogleAuthSupportHost(uri: Uri?): Boolean {
+        val host = uri?.host?.lowercase() ?: return false
+        val hosts = listOf(
+            "accounts.google.com", "accounts.youtube.com", "myaccount.google.com",
+            "consent.google.com", "oauth2.googleapis.com", "gds.google.com",
+            "apis.google.com", "ssl.gstatic.com", "www.gstatic.com",
+        )
+        return hosts.any { host == it || host.endsWith(".$it") }
+    }
+
+    // Zero injection on Google sign-in pages (risk-control surface).
+    private fun guardGoogleLoginScript(script: String): String =
+        "(() => { const h = (location.hostname || '').toLowerCase(); " +
+            "if (h === 'accounts.google.com' || h.endsWith('.accounts.google.com') || " +
+            "h === 'consent.google.com' || h.endsWith('.consent.google.com')) return;\n" +
+            script + "\n})();"
+
+    private fun scheduleVerifyTimeout(spec: AndroidAccountSessionSpec) {
+        cancelVerifyTimeout()
+        val runnable = Runnable {
+            if (currentSpec === spec && !mainInputEnabled &&
+                AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)
+            ) {
+                revealVerifyFallback(spec)
+            }
+        }
+        verifyTimeoutRunnable = runnable
+        uiHandler.postDelayed(runnable, 18_000L)
+    }
+
+    private fun cancelVerifyTimeout() {
+        verifyTimeoutRunnable?.let { uiHandler.removeCallbacks(it) }
+        verifyTimeoutRunnable = null
+    }
+
+    // Verification fallback: reveal whatever loaded (login page, error
+    // page, slow page) with a normal title instead of hanging on
+    // "Verifying session…" with input disabled.
+    private fun revealVerifyFallback(spec: AndroidAccountSessionSpec) {
+        if (currentSpec !== spec) return
+        val wv = mainWebView ?: return
+        cancelVerifyTimeout()
+        headerTitleView.text = AccountSessionLanguage.localizeTitle(
+            "${spec.providerName} \u00b7 ${spec.alias}",
+        )
+        loadingView.visibility = View.GONE
+        wv.visibility = View.VISIBLE
+        wv.isFocusable = true
+        wv.isFocusableInTouchMode = true
+        mainInputEnabled = true
+        val url = wv.url
+        val uri = url?.let(Uri::parse)
+        if (!url.isNullOrBlank() && uri != null &&
+            (AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) ||
+                isLoginRelatedUrl(uri) ||
+                (googleLoginIsInternal(spec) && isGoogleAuthSupportHost(uri)))
+        ) {
+            committedAuthority = uri.encodedAuthority
+            AccountSessionCoordinator.emitPageCommitVisible(spec, url)
+        }
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            startIdentityProbeLoop(spec)
+        }
+    }
+
+    // disallowed_useragent: notice only, never jump to an external
+    // browser/app (that loses the profile session).
+    private fun checkDisallowedUserAgent(view: WebView, spec: AndroidAccountSessionSpec, url: String?) {
+        if (disallowedUserAgentReported) return
+        if (!isGoogleLoginHost(url?.let(Uri::parse))) return
+        view.evaluateJavascript(
+            "(() => { const t = (document.body && document.body.innerText || '').toLowerCase(); " +
+                "return t.includes('disallowed_useragent'); })()",
+        ) { raw ->
+            if (raw != "true" || disallowedUserAgentReported) return@evaluateJavascript
+            if (!AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
+                return@evaluateJavascript
+            }
+            disallowedUserAgentReported = true
+            if (!mainInputEnabled && view === mainWebView) revealVerifyFallback(spec)
+            AccountSessionCoordinator.emitExternalAuthUnavailable(
+                spec.switchSeq,
+                spec.viewInstanceId,
+                AccountSessionLanguage.text(
+                    "Google 拒绝了内置页登录（disallowed_useragent），已保留在应用内；请刷新重试，或在账号设置中通过「导入 Cookie」载入登录态",
+                    "Google blocked embedded sign-in (disallowed_useragent). Staying in-app; refresh to retry or import cookies in Account Settings.",
+                ),
+                null,
+            )
+        }
+    }
+
     // Login-related navigation (IdP/OAuth/SSO/captcha) must stay inside the
     // account WebView; escaping to the system browser loses the session.
     private fun isLoginRelatedUrl(uri: android.net.Uri): Boolean {
@@ -2480,7 +2646,7 @@ class AccountWebActivity : AppCompatActivity() {
         val host = (uri.host ?: "").lowercase()
         val loginHosts = listOf(
             "open.weixin.qq.com", "graph.qq.com", "auth.alipay.com",
-            "appleid.apple.com", "login.microsoftonline.com", "login.live.com",
+            "appleid.apple.com", "idmsa.apple.com", "login.microsoftonline.com", "login.live.com",
             "accounts.google.com", "github.com",
         )
         if (loginHosts.any { host == it || host.endsWith(".$it") }) return true
@@ -2516,7 +2682,7 @@ class AccountWebActivity : AppCompatActivity() {
             }
             return true
         }
-        if (AccountSessionCoordinator.isGoogleOAuthHost(uri) && !spec.allowedHosts.any { it == "*" }) {
+        if (AccountSessionCoordinator.isGoogleOAuthHost(uri) && !googleLoginIsInternal(spec)) {
             if (isPopup) destroyPopupWebView()
             AccountSessionCoordinator.emitExternalAuthUnavailable(
                 spec.switchSeq,
@@ -2529,7 +2695,9 @@ class AccountWebActivity : AppCompatActivity() {
             )
             return true
         }
-        val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) || isLoginRelatedUrl(uri)
+        val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) ||
+            isLoginRelatedUrl(uri) ||
+            (googleLoginIsInternal(spec) && isGoogleAuthSupportHost(uri))
         val downloadHint = shouldInterceptUrlAsDownload(uri, checkExtension = request.isRedirect || !allowed)
         val sourceUrl = if (isPopup && popupOverlayRoot.visibility != View.VISIBLE) mainWebView?.url else view.url
         val probeAttachment = !allowed && !downloadHint && uri.scheme.equals("https", ignoreCase = true) &&
