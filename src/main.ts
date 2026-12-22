@@ -22709,50 +22709,6 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       });
     });
 
-    document.querySelector("#gemini-toggle-paste-btn")?.addEventListener("click", () => {
-      geminiShowCookiePaste = !geminiShowCookiePaste;
-      cueStageError = "";
-      rerenderPreservingScroll();
-    });
-
-    const geminiCookieInput = document.querySelector<HTMLTextAreaElement>("#gemini-cookie-input");
-    geminiCookieInput?.addEventListener("input", () => {
-      geminiCookieDraft = geminiCookieInput.value;
-      cueStageError = "";
-    });
-
-    document.querySelector("#gemini-import-cookie-btn")?.addEventListener("click", () => {
-      const raw = geminiCookieDraft.trim();
-      if (!raw) {
-        cueStageError = t("请先粘贴包含 __Secure-1PSID 的 Gemini Cookie");
-        rerenderPreservingScroll();
-        return;
-      }
-      void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("import_account_cookies", {
-          providerId: "gemini",
-          uuid: activeCueUuid,
-          rawCookies: raw,
-        });
-        geminiCookieDraft = "";
-        geminiShowCookiePaste = false;
-        if (modal.kind === "cue-auth") {
-          await setModal({ kind: "none" });
-        }
-      });
-    });
-
-    document.querySelector("#gemini-logout-btn")?.addEventListener("click", () => {
-      void runCueStageAction(async () => {
-        geminiCookieDraft = "";
-        geminiShowCookiePaste = false;
-        snapshot = await invoke<ManagerSnapshot>("clear_account_data", {
-          providerId: "gemini",
-          uuid: activeCueUuid,
-        });
-      });
-    });
-
     const cueDirectInput = document.querySelector<HTMLTextAreaElement>("#cue-direct-input");
     const submitCueDirect = async () => {
       if (cueDirectSending || document.querySelector("#cue-direct-stop-btn")) return;
@@ -22879,6 +22835,103 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         });
       });
     });
+  }
+
+  // Gemini cookie import / logout must also work in web mode: the
+  // detail drawer renders these buttons while activeDirectTarget is
+  // null (web stage), so bind them outside that block against the
+  // current Gemini account. querySelectorAll covers the drawer copy
+  // plus the native-stage/modal copy of the same ids.
+  const geminiAuthUuid =
+    cueAuthModal && (cueAuthModal.providerId ?? "cue") === "gemini"
+      ? cueAuthModal.uuid
+      : state.activeAccount?.providerId === "gemini"
+        ? state.activeAccount.uuid
+        : null;
+  if (geminiAuthUuid) {
+    const runGeminiStageAction = async (fn: () => Promise<void>) => {
+      if (cueStageBusy) return;
+      cueStageBusy = true;
+      cueStageError = "";
+      rerenderPreservingScroll();
+      try {
+        await fn();
+      } catch (err) {
+        cueStageError = String(err);
+      } finally {
+        cueStageBusy = false;
+        rerenderPreservingScroll();
+      }
+    };
+    const geminiInlinePaste =
+      Boolean(cueAuthModal && (cueAuthModal.providerId ?? "cue") === "gemini") ||
+      activeDirectTarget?.providerId === "gemini";
+    document
+      .querySelectorAll<HTMLButtonElement>("#gemini-toggle-paste-btn")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          cueStageError = "";
+          if (geminiInlinePaste) {
+            geminiShowCookiePaste = !geminiShowCookiePaste;
+            rerenderPreservingScroll();
+            return;
+          }
+          // Web-mode drawer: the paste box lives in the native stage
+          // card, so open that card as a modal with the box shown.
+          geminiShowCookiePaste = true;
+          void setModal({
+            kind: "cue-auth",
+            providerId: "gemini",
+            uuid: geminiAuthUuid,
+          });
+        });
+      });
+    document
+      .querySelectorAll<HTMLTextAreaElement>("#gemini-cookie-input")
+      .forEach((input) => {
+        input.addEventListener("input", () => {
+          geminiCookieDraft = input.value;
+          cueStageError = "";
+        });
+      });
+    document
+      .querySelectorAll<HTMLButtonElement>("#gemini-import-cookie-btn")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const raw = geminiCookieDraft.trim();
+          if (!raw) {
+            cueStageError = t("请先粘贴包含 __Secure-1PSID 的 Gemini Cookie");
+            rerenderPreservingScroll();
+            return;
+          }
+          void runGeminiStageAction(async () => {
+            snapshot = await invoke<ManagerSnapshot>("import_account_cookies", {
+              providerId: "gemini",
+              uuid: geminiAuthUuid,
+              rawCookies: raw,
+            });
+            geminiCookieDraft = "";
+            geminiShowCookiePaste = false;
+            if (modal.kind === "cue-auth") {
+              await setModal({ kind: "none" });
+            }
+          });
+        });
+      });
+    document
+      .querySelectorAll<HTMLButtonElement>("#gemini-logout-btn")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          void runGeminiStageAction(async () => {
+            geminiCookieDraft = "";
+            geminiShowCookiePaste = false;
+            snapshot = await invoke<ManagerSnapshot>("clear_account_data", {
+              providerId: "gemini",
+              uuid: geminiAuthUuid,
+            });
+          });
+        });
+      });
   }
 
   ensureXiaodouQrLifecycle(activeDirectTarget);

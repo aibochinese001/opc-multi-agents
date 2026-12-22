@@ -182,6 +182,157 @@
     }
   }
 
+  #[test]
+  fn gemini_protocol_direct_chat_entry_is_allowed() {
+    // Regression: Gemini protocol direct chat was fully implemented
+    // but the send/retry whitelist omitted it, surfacing
+    // "该服务暂不支持原生协议单聊" in protocol mode.
+    for pid in [
+      ProviderId::gemini(),
+      ProviderId::cue(),
+      ProviderId::hark(),
+      ProviderId::muse(),
+      ProviderId::xiaodou(),
+      ProviderId::dot(),
+      ProviderId::api(),
+      ProviderId::cli(),
+    ] {
+      assert!(
+        SessionManager::supports_native_direct_chat(&pid),
+        "{} should support native direct chat",
+        pid.as_str()
+      );
+    }
+    // Other providers keep the previous whitelist behaviour.
+    for raw in [
+      "grok",
+      "instinct",
+      "lightvela",
+      "lingguang",
+      "today",
+      "yuanbao",
+      "qianwen",
+      "manus",
+      "workbuddy",
+      "qoder",
+      "duet",
+      "custom-foo",
+    ] {
+      let pid = ProviderId::parse(raw).unwrap();
+      assert!(
+        !SessionManager::supports_native_direct_chat(&pid),
+        "{raw} should not support native direct chat"
+      );
+    }
+  }
+
+  #[test]
+  fn pending_open_url_never_carries_gemini_thread_state() {
+    let gemini = ProviderId::gemini();
+    // gemini:// thread state is protocol-internal: switching back to
+    // web mode opens the bound slot entry, never the thread state.
+    assert_eq!(
+      SessionManager::pending_open_url_for_web_mode(
+        &gemini,
+        Some("gemini://c_abc/r_def/rc_ghi"),
+        Some(2),
+      )
+      .as_deref(),
+      Some("https://gemini.google.com/u/2/app")
+    );
+    assert_eq!(
+      SessionManager::pending_open_url_for_web_mode(
+        &gemini,
+        Some("gemini://c_abc/r_def/rc_ghi"),
+        None,
+      )
+      .as_deref(),
+      Some("https://gemini.google.com/app")
+    );
+    assert_eq!(
+      SessionManager::pending_open_url_for_web_mode(&gemini, None, Some(0)).as_deref(),
+      Some("https://gemini.google.com/app")
+    );
+    // https thread URLs for other providers still ride pending.
+    assert_eq!(
+      SessionManager::pending_open_url_for_web_mode(
+        &ProviderId::muse(),
+        Some("https://muse.ai/chat/abc123"),
+        None,
+      )
+      .as_deref(),
+      Some("https://muse.ai/chat/abc123")
+    );
+    assert_eq!(
+      SessionManager::pending_open_url_for_web_mode(
+        &ProviderId::hark(),
+        Some("https://app.hark.com/chat/abc123"),
+        None,
+      )
+      .as_deref(),
+      Some("https://app.hark.com/chat/abc123")
+    );
+    // Non-https / non-thread values never enter pending_open_urls.
+    assert_eq!(
+      SessionManager::pending_open_url_for_web_mode(
+        &ProviderId::muse(),
+        Some("gemini://c_abc/r_def/rc_ghi"),
+        None,
+      ),
+      None
+    );
+    assert_eq!(
+      SessionManager::pending_open_url_for_web_mode(
+        &ProviderId::xiaodou(),
+        Some("http://www.doubao.com/chat/abc123"),
+        None,
+      ),
+      None
+    );
+    assert_eq!(
+      SessionManager::pending_open_url_for_web_mode(&ProviderId::muse(), None, None),
+      None
+    );
+  }
+
+  #[tokio::test]
+  async fn gemini_bound_identity_lookup_and_mismatch_flag() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-gemini-bind-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let uuid = "00000000-0000-4000-8000-0000000000bb";
+    let mut acc = make_test_account(ProviderId::gemini(), uuid, "gemini");
+    acc.auth_state = AuthState::Authenticated;
+    acc.lightweight_chat = true;
+    acc.bound_identity_email = Some("target@example.com".to_string());
+    acc.bound_auth_user = Some(2);
+    save_store_atomic(
+      &temp_dir.join("accounts.json"),
+      &make_test_store(vec![acc]),
+    )
+    .unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let key = AccountKey {
+      provider_id: ProviderId::gemini(),
+      uuid: uuid.to_string(),
+    };
+    assert_eq!(
+      mgr.gemini_bound_identity(&key).await,
+      (Some("target@example.com".to_string()), Some(2))
+    );
+    let unknown = AccountKey {
+      provider_id: ProviderId::gemini(),
+      uuid: "00000000-0000-4000-8000-0000000000cc".to_string(),
+    };
+    assert_eq!(mgr.gemini_bound_identity(&unknown).await, (None, None));
+    mgr.flag_gemini_identity_mismatch(&key).await;
+    let snap = mgr.get_snapshot().await;
+    let flagged = snap.accounts.iter().find(|a| a.uuid == uuid).unwrap();
+    assert!(flagged.identity_mismatch);
+    // Flagging must not mark the account logged out.
+    assert_eq!(flagged.auth_state, AuthState::Authenticated);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
   #[tokio::test]
   async fn group_chat_eligibility_and_member_validation() {
     let temp_dir = std::env::temp_dir().join(format!("maam-group-test-{}", Uuid::new_v4()));

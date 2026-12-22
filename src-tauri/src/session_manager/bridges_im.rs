@@ -96,7 +96,15 @@ impl SessionManager {
       uuid: uuid.clone(),
     };
 
-    let (proxy_url, timezone, external_agent, active_cue_agent, dot_profile_dir) = {
+    let (
+      proxy_url,
+      timezone,
+      external_agent,
+      active_cue_agent,
+      dot_profile_dir,
+      bound_identity_email,
+      bound_auth_user,
+    ) = {
       let locked = self.inner.lock().await;
       if provider_id.is_external() {
         let ext = locked
@@ -106,7 +114,7 @@ impl SessionManager {
           .find(|e| e.account_key() == key)
           .ok_or_else(|| "未找到对应的 API / CLI 成员配置".to_string())?
           .clone();
-        (None, None, Some(ext), None, locked.app_data_dir.clone())
+        (None, None, Some(ext), None, locked.app_data_dir.clone(), None, None)
       } else {
         let spec =
           resolve_provider(provider_id).ok_or_else(|| "未找到对应的服务配置".to_string())?;
@@ -142,7 +150,15 @@ impl SessionManager {
           None
         };
         let dot_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
-        (proxy_url, timezone, None, cue_prof, dot_dir)
+        (
+          proxy_url,
+          timezone,
+          None,
+          cue_prof,
+          dot_dir,
+          acc.bound_identity_email.clone(),
+          acc.bound_auth_user,
+        )
       }
     };
 
@@ -253,7 +269,7 @@ impl SessionManager {
           )
           .await
         } else if key.provider_id.is_gemini() {
-          crate::protocol_gemini::send_and_stream_reply(
+          crate::protocol_gemini::send_and_stream_reply_with_identity(
             &dot_profile_dir,
             &key.uuid,
             proxy_url.as_ref(),
@@ -262,6 +278,8 @@ impl SessionManager {
             attachments,
             None,
             progress_tx.clone(),
+            bound_identity_email.as_deref(),
+            bound_auth_user,
           )
           .await
         } else if key.provider_id.is_dot() {
