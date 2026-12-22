@@ -62,6 +62,8 @@ pub enum MobileSessionEvent {
     view_instance_id: u64,
     identity: String,
     #[serde(default)]
+    auth_user: Option<u32>,
+    #[serde(default)]
     avatar_url: Option<String>,
     #[serde(default)]
     quota_text: Option<String>,

@@ -77,14 +77,32 @@ impl SessionManager {
                       .find(|p| p.agent_uid == aid)
                       .map(|p| format!("https://cue.im/chat/{}", p.session_uid))
                   });
-                Ok((true, proxy, acc.timezone.clone(), spec.info.entry_url, bound, group_name))
+                Ok((
+                  true,
+                  proxy,
+                  acc.timezone.clone(),
+                  spec.info.entry_url,
+                  bound,
+                  group_name,
+                  acc.bound_identity_email.clone(),
+                  acc.bound_auth_user,
+                ))
               }
             }
           }
         }
       }
     };
-    let (enabled, proxy_url, timezone, entry_url, bound_thread_url, group_name) = match setup {
+    let (
+      enabled,
+      proxy_url,
+      timezone,
+      entry_url,
+      bound_thread_url,
+      group_name,
+      bound_identity_email,
+      bound_auth_user,
+    ) = match setup {
       Ok(val) => val,
       Err(SetupAbort::Fallback) => return None,
       Err(SetupAbort::MobileError(msg)) => {
@@ -475,7 +493,7 @@ impl SessionManager {
       )
       .await
     } else if member_key.provider_id.is_gemini() {
-      crate::protocol_gemini::send_and_stream_reply(
+      crate::protocol_gemini::send_and_stream_reply_with_identity(
         &dot_profile_dir,
         &base_key.uuid,
         proxy_url.as_ref(),
@@ -484,6 +502,8 @@ impl SessionManager {
         &user_uploads,
         bound_thread_url.as_deref(),
         Some(prog_tx.clone()),
+        bound_identity_email.as_deref(),
+        bound_auth_user,
       )
       .await
     } else if member_key.provider_id.is_dot() {
@@ -762,6 +782,11 @@ impl SessionManager {
           "[protocol] {:?} {} -> FallbackWebView: {}",
           member_key.provider_id, member_key.uuid, reason
         );
+        if member_key.provider_id.is_gemini()
+          && crate::protocol_gemini::is_gemini_identity_mismatch_msg(&reason)
+        {
+          self.flag_gemini_identity_mismatch(&base_key).await;
+        }
         let (mut submission_unconfirmed, dot_receipt_has_id) = {
           let locked = self.inner.lock().await;
           locked.store.group_chats.iter().find(|group| group.id == group_id)

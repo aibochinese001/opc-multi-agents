@@ -9,6 +9,8 @@ enum TranslateCandidate {
     provider_label: &'static str,
     proxy: Option<Url>,
     timezone: Option<String>,
+    bound_identity_email: Option<String>,
+    bound_auth_user: Option<u32>,
   },
   ExternalAgent(crate::storage::ExternalAgentRecord),
 }
@@ -3581,6 +3583,8 @@ impl SessionManager {
           provider_label,
           proxy,
           timezone,
+          bound_identity_email,
+          bound_auth_user,
         } => {
           let thread_cache_key = translate_thread_cache_key(&key.provider_id, &key.uuid);
           let cached_thread = translate_thread_urls_map()
@@ -3676,7 +3680,7 @@ impl SessionManager {
               .await
             } else if key.provider_id.is_gemini() {
               let gemini_profile_dir = app_data_dir.join("profiles").join(&key.uuid);
-              crate::protocol_gemini::send_and_stream_reply(
+              crate::protocol_gemini::send_and_stream_reply_with_identity(
                 &gemini_profile_dir,
                 &key.uuid,
                 proxy.as_ref(),
@@ -3685,6 +3689,8 @@ impl SessionManager {
                 &[],
                 cached_thread.as_deref(),
                 None,
+                bound_identity_email.as_deref(),
+                *bound_auth_user,
               )
               .await
             } else {
@@ -3826,6 +3832,8 @@ impl SessionManager {
           provider_label,
           proxy,
           timezone: a.timezone.clone(),
+          bound_identity_email: a.bound_identity_email.clone(),
+          bound_auth_user: a.bound_auth_user,
         }
       };
 

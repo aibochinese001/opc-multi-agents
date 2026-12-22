@@ -66,7 +66,16 @@ internal object RecentAccountPages : ComponentCallbacks2 {
 
     private fun isReusable(view: WebView, spec: AndroidAccountSessionSpec): Boolean {
         val uri = view.url?.let(Uri::parse) ?: return false
-        val entryHost = Uri.parse(spec.entryUrl).host ?: return false
+        val entryUri = Uri.parse(spec.entryUrl)
+        val entryHost = entryUri.host ?: return false
+        // Gemini slot guard: a parked page on /u/N must never bypass a
+        // fresh entry for a different bound slot (sync may have moved
+        // the account while the page was parked).
+        if (entryHost.equals("gemini.google.com", ignoreCase = true)) {
+            fun slotOf(u: Uri): Int =
+                Regex("^/u/(\\d+)(?:/|$)").find(u.path ?: "")?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            if (slotOf(uri) != slotOf(entryUri)) return false
+        }
         return AccountSessionCoordinator.hostMatchesAllowed(uri, listOf(entryHost)) &&
             AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) &&
             runCatching { WebViewCompat.getProfile(view).name == spec.uuid }.getOrDefault(false)

@@ -242,7 +242,9 @@ impl SessionManager {
       )
       .await
     } else if target_key.provider_id.is_gemini() {
-      crate::protocol_gemini::send_and_stream_reply(
+      let (bound_identity_email, bound_auth_user) =
+        self.gemini_bound_identity(target_key).await;
+      crate::protocol_gemini::send_and_stream_reply_with_identity(
         &dot_profile_dir,
         &target_key.uuid,
         proxy_url.as_ref(),
@@ -251,6 +253,8 @@ impl SessionManager {
         attachments,
         None,
         progress_tx.clone(),
+        bound_identity_email.as_deref(),
+        bound_auth_user,
       )
       .await
     } else if target_key.provider_id.is_dot() {
@@ -315,6 +319,73 @@ impl SessionManager {
       || (acc.auth_state == AuthState::Authenticated
         && (acc.provider_id.is_hark() || acc.provider_id.is_muse())
         && acc.lightweight_chat)
+  }
+
+  /// Providers whose native-protocol direct chat is implemented.
+  /// Gemini belongs here: protocol_gemini already serves group chat,
+  /// IM bridge, translation and the gateway; omitting it from the
+  /// direct send/retry guards was the "暂不支持原生协议单聊" bug.
+  pub(super) fn supports_native_direct_chat(provider_id: &ProviderId) -> bool {
+    provider_id.is_cue()
+      || provider_id.is_hark()
+      || provider_id.is_muse()
+      || provider_id.is_xiaodou()
+      || provider_id.is_dot()
+      || provider_id.is_gemini()
+      || provider_id.is_external()
+  }
+
+  /// URL to open when switching back to web mode. Only https thread
+  /// URLs may ride pending_open_urls into the WebView; a Gemini
+  /// thread state (gemini://cid/rid/rcid) is protocol-internal and
+  /// must never be navigated to — Gemini falls back to its bound
+  /// slot entry URL instead.
+  pub(super) fn pending_open_url_for_web_mode(
+    provider_id: &ProviderId,
+    thread_url: Option<&str>,
+    bound_auth_user: Option<u32>,
+  ) -> Option<String> {
+    if provider_id.is_gemini() {
+      return Some(crate::protocol_gemini::gemini_entry_url(bound_auth_user));
+    }
+    thread_url
+      .map(str::trim)
+      .filter(|tu| tu.starts_with("https://") && Self::is_direct_thread_url(provider_id, tu))
+      .map(str::to_string)
+  }
+
+  /// The account's bound Google identity, read fresh at send time so
+  /// every Gemini protocol send (direct/group/IM/translation/gateway)
+  /// resolves its session against the same binding.
+  pub(super) async fn gemini_bound_identity(
+    &self,
+    key: &AccountKey,
+  ) -> (Option<String>, Option<u32>) {
+    let locked = self.inner.lock().await;
+    locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      .map(|a| (a.bound_identity_email.clone(), a.bound_auth_user))
+      .unwrap_or((None, None))
+  }
+
+  /// Flag a Gemini identity mismatch on the account record (keeps the
+  /// original login state; never marks logged out).
+  pub(super) async fn flag_gemini_identity_mismatch(&self, key: &AccountKey) {
+    let mut locked = self.inner.lock().await;
+    if let Some(target) = locked
+      .store
+      .accounts
+      .iter_mut()
+      .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+    {
+      if !target.identity_mismatch {
+        target.identity_mismatch = true;
+        let _ = locked.persist_metadata();
+      }
+    }
   }
 
   pub(crate) async fn read_protocol_cookie_header_for_key(
@@ -1156,7 +1227,7 @@ impl SessionManager {
           locked.dot_browser_waiting_uuid = None;
           locked.dot_oauth_authorize_url = None;
         }
-        if let Some(thread_url) = locked
+        let thread_url = locked
           .store
           .cue_direct_chats
           .iter()
@@ -1164,10 +1235,14 @@ impl SessionManager {
             c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id
               && c.account_uuid == uuid
           })
-          .and_then(|c| c.thread_url.clone())
-          .filter(|tu| Self::is_direct_thread_url(&provider_id, tu))
-        {
-          locked.pending_open_urls.insert(key.clone(), thread_url);
+          .and_then(|c| c.thread_url.clone());
+        let bound_auth_user = locked.store.accounts[idx].bound_auth_user;
+        if let Some(open_url) = Self::pending_open_url_for_web_mode(
+          &provider_id,
+          thread_url.as_deref(),
+          bound_auth_user,
+        ) {
+          locked.pending_open_urls.insert(key.clone(), open_url);
         }
         if changed {
           locked.notice = Some(format!("已将「{}」切换回网页端模式", alias));
@@ -1260,7 +1335,7 @@ impl SessionManager {
             provider_id: provider_id.clone(),
             uuid: uuid.clone(),
           };
-          if let Some(thread_url) = locked
+          let thread_url = locked
             .store
             .cue_direct_chats
             .iter()
@@ -1268,10 +1343,11 @@ impl SessionManager {
               c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == provider_id
                 && c.account_uuid == *uuid
             })
-            .and_then(|c| c.thread_url.clone())
-            .filter(|tu| Self::is_direct_thread_url(provider_id, tu))
+            .and_then(|c| c.thread_url.clone());
+          if let Some(open_url) =
+            Self::pending_open_url_for_web_mode(provider_id, thread_url.as_deref(), None)
           {
-            locked.pending_open_urls.insert(key, thread_url);
+            locked.pending_open_urls.insert(key, open_url);
           }
         }
       }
@@ -1568,13 +1644,7 @@ impl SessionManager {
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
-    if !provider_id.is_cue()
-      && !provider_id.is_hark()
-      && !provider_id.is_muse()
-      && !provider_id.is_xiaodou()
-      && !provider_id.is_dot()
-      && !provider_id.is_external()
-    {
+    if !Self::supports_native_direct_chat(&provider_id) {
       return Err("该服务暂不支持原生协议单聊".to_string());
     }
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
@@ -2343,7 +2413,9 @@ impl SessionManager {
       )
       .await
     } else if target_key.provider_id.is_gemini() {
-      crate::protocol_gemini::send_and_stream_reply(
+      let (bound_identity_email, bound_auth_user) =
+        mgr.gemini_bound_identity(target_key).await;
+      crate::protocol_gemini::send_and_stream_reply_with_identity(
         &dot_profile_dir,
         &target_key.uuid,
         proxy_url.as_ref(),
@@ -2352,6 +2424,8 @@ impl SessionManager {
         attachments,
         bound_thread_url.as_deref(),
         Some(prog_tx.clone()),
+        bound_identity_email.as_deref(),
+        bound_auth_user,
       )
       .await
     } else if target_key.provider_id.is_dot() {
@@ -2819,6 +2893,11 @@ impl SessionManager {
                 .await;
             }
             crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
+              if target_key.provider_id.is_gemini()
+                && crate::protocol_gemini::is_gemini_identity_mismatch_msg(&msg)
+              {
+                mgr.flag_gemini_identity_mismatch(&target_key).await;
+              }
               mgr
                 .update_direct_reply(
                   &app_handle,
@@ -3154,7 +3233,9 @@ impl SessionManager {
             .await
           } else if key.provider_id.is_gemini() {
             let g_prompt = context_prompt.as_deref().unwrap_or(&content);
-            crate::protocol_gemini::send_and_stream_reply(
+            let (bound_identity_email, bound_auth_user) =
+              mgr.gemini_bound_identity(&key).await;
+            crate::protocol_gemini::send_and_stream_reply_with_identity(
               &dot_profile_dir,
               &key.uuid,
               proxy_url.as_ref(),
@@ -3163,6 +3244,8 @@ impl SessionManager {
               &attachments,
               bound_thread_url.as_deref(),
               Some(prog_tx.clone()),
+              bound_identity_email.as_deref(),
+              bound_auth_user,
             )
             .await
           } else if key.provider_id.is_dot() {
@@ -3458,6 +3541,11 @@ impl SessionManager {
             .await;
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
+          if key.provider_id.is_gemini()
+            && crate::protocol_gemini::is_gemini_identity_mismatch_msg(&msg)
+          {
+            mgr.flag_gemini_identity_mismatch(&key).await;
+          }
           mgr
             .update_direct_reply(
               &app_handle,
@@ -3611,13 +3699,7 @@ impl SessionManager {
     msg_id: &str,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
-    if !provider_id.is_cue()
-      && !provider_id.is_hark()
-      && !provider_id.is_muse()
-      && !provider_id.is_xiaodou()
-      && !provider_id.is_dot()
-      && !provider_id.is_external()
-    {
+    if !Self::supports_native_direct_chat(&provider_id) {
       return Err("该服务暂不支持原生协议单聊".to_string());
     }
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;

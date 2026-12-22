@@ -241,6 +241,7 @@ object AccountSessionCoordinator {
         quotaText: String?,
         quotaPercent: Int?,
         quotaDetailJson: String?,
+        authUser: Int? = null,
     ) {
         val ch = synchronized(lock) {
             if (!isCurrent(spec.switchSeq, spec.viewInstanceId)) return
@@ -258,6 +259,7 @@ object AccountSessionCoordinator {
             put("switchSeq", spec.switchSeq)
             put("viewInstanceId", spec.viewInstanceId)
             put("identity", identity)
+            if (authUser != null) put("authUser", authUser)
             if (!avatarUrl.isNullOrEmpty()) put("avatarUrl", avatarUrl)
             if (!quotaText.isNullOrEmpty()) put("quotaText", quotaText)
             if (quotaPercent != null) put("quotaPercent", quotaPercent)

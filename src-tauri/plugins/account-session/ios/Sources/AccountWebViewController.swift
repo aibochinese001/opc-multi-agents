@@ -371,7 +371,8 @@ final class AccountSessionCoordinator {
     avatarUrl: String?,
     quotaText: String?,
     quotaPercent: Int?,
-    quotaDetailJson: String?
+    quotaDetailJson: String?,
+    authUser: Int? = nil
   ) {
     var payload: JsonObject = [
       "kind": "identityDetected",
@@ -381,6 +382,7 @@ final class AccountSessionCoordinator {
       "viewInstanceId": spec.viewInstanceId,
       "identity": identity,
     ]
+    if let authUser = authUser { payload["authUser"] = authUser }
     if let avatarUrl = avatarUrl, !avatarUrl.isEmpty { payload["avatarUrl"] = avatarUrl }
     if let quotaText = quotaText, !quotaText.isEmpty { payload["quotaText"] = quotaText }
     if let quotaPercent = quotaPercent { payload["quotaPercent"] = quotaPercent }
@@ -468,6 +470,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   private var consecutiveLoggedOutCount = 0
   private var capturedTypedIdentity: String = ""
   private var probeTimer: Timer?
+  private var verifyTimeoutWork: DispatchWorkItem?
+  private var initialLoadWork: DispatchWorkItem?
+  private var initialLoadStarted = false
+  private var disallowedUserAgentReported = false
   private var staleResetDone = false
   private var hasConfirmedAuth = false
 
@@ -669,6 +675,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
     currentSpec = spec
     committedSent = false
+    initialLoadStarted = false
+    disallowedUserAgentReported = false
+    verifyTimeoutWork?.cancel()
+    initialLoadWork?.cancel()
     consecutiveLoggedOutCount = 0
     capturedTypedIdentity = ""
     staleResetDone = false
@@ -739,12 +749,12 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     )
     if let tzScript = spec.timezoneInitScript, !tzScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       config.userContentController.addUserScript(
-        WKUserScript(source: tzScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        WKUserScript(source: Self.guardedGoogleLoginScript(tzScript), injectionTime: .atDocumentStart, forMainFrameOnly: false)
       )
     }
     if let bridgeScript = spec.desktopBridgeScript, !bridgeScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       config.userContentController.addUserScript(
-        WKUserScript(source: bridgeScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+        WKUserScript(source: Self.guardedGoogleLoginScript(bridgeScript), injectionTime: .atDocumentEnd, forMainFrameOnly: true)
       )
     }
 
@@ -775,7 +785,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
             guard AccountSessionCoordinator.shared.isCurrent(switchSeq, viewInstanceId) else { return }
             let savedCookies = existing.isEmpty ? LegacyCookieVault.shared.loadCookies(uuid: uuid) : []
             if savedCookies.isEmpty {
-              wv.load(URLRequest(url: entryUrl))
+              self.loadInitialEntry(wv, entryUrl)
             } else {
               let group = DispatchGroup()
               for cookie in savedCookies {
@@ -787,7 +797,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
               group.notify(queue: .main) { [weak self, weak wv] in
                 guard let self = self, let wv = wv, self.mainWebView === wv else { return }
                 guard AccountSessionCoordinator.shared.isCurrent(switchSeq, viewInstanceId) else { return }
-                wv.load(URLRequest(url: entryUrl))
+                self.loadInitialEntry(wv, entryUrl)
               }
             }
           }
@@ -795,7 +805,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       } else {
         let savedCookies = LegacyCookieVault.shared.loadCookies(uuid: spec.uuid)
         if savedCookies.isEmpty {
-          wv.load(URLRequest(url: entryUrl))
+          self.loadInitialEntry(wv, entryUrl)
         } else {
           let group = DispatchGroup()
           for cookie in savedCookies {
@@ -807,7 +817,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
           group.notify(queue: .main) { [weak self, weak wv] in
             guard let self = self, let wv = wv, self.mainWebView === wv else { return }
             guard AccountSessionCoordinator.shared.isCurrent(spec.switchSeq, spec.viewInstanceId) else { return }
-            wv.load(URLRequest(url: entryUrl))
+            self.loadInitialEntry(wv, entryUrl)
           }
         }
       }
@@ -815,6 +825,109 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
 
     probeTimer = Timer.scheduledTimer(withTimeInterval: 1.1, repeats: true) { [weak self] _ in
       self?.runProbeTick()
+    }
+    scheduleVerifyTimeout(spec: spec)
+    if let entryUrl = URL(string: spec.entryUrl) {
+      scheduleInitialLoadTimeout(spec: spec, entryUrl: entryUrl)
+    }
+  }
+
+  // Internal Google login: Gemini plus providers listing
+  // accounts.google.com (Grok/Manus/Qoder/Duet/custom "*").
+  private func googleLoginIsInternal() -> Bool {
+    currentSpec.providerId == "gemini"
+      || currentSpec.allowedHosts.contains("*")
+      || currentSpec.allowedHosts.contains { $0.lowercased() == "accounts.google.com" }
+  }
+
+  private func isGoogleLoginHost(_ url: URL?) -> Bool {
+    guard let host = url?.host?.lowercased() else { return false }
+    return host == "accounts.google.com" || host.hasSuffix(".accounts.google.com")
+      || host == "consent.google.com" || host.hasSuffix(".consent.google.com")
+  }
+
+  // Login-related navigation (IdP/OAuth/SSO/captcha) stays inside the
+  // account WebView; escaping loses the session cookie. Mirrors the
+  // Rust/Android is_login_related_url.
+  private func isLoginRelatedUrl(_ url: URL?) -> Bool {
+    guard let url = url, url.scheme?.lowercased() == "https",
+          let host = url.host?.lowercased() else { return false }
+    let loginHosts = [
+      "open.weixin.qq.com", "graph.qq.com", "auth.alipay.com",
+      "appleid.apple.com", "idmsa.apple.com", "login.microsoftonline.com",
+      "login.live.com", "accounts.google.com", "github.com",
+    ]
+    if loginHosts.contains(where: { host == $0 || host.hasSuffix(".\($0)") }) {
+      return true
+    }
+    let hostKeys = ["login", "auth", "sso", "passport", "accounts", "oauth", "signin", "captcha", "verify"]
+    if host.split(separator: ".").contains(where: { label in
+      hostKeys.contains(where: { label.contains($0) })
+    }) {
+      return true
+    }
+    let path = url.path.lowercased()
+    let query = (url.query ?? "").lowercased()
+    let pathKeys = ["/login", "/signin", "/sign-in", "/oauth", "/authorize", "/auth/", "/sso", "/passport", "/callback", "/verify", "/captcha"]
+    return pathKeys.contains(where: { path.contains($0) })
+      || query.contains("redirect_uri=") || query.contains("oauth")
+  }
+
+  private static func guardedGoogleLoginScript(_ script: String) -> String {
+    "(() => { const h = (location.hostname || '').toLowerCase(); "
+      + "if (h === 'accounts.google.com' || h.endsWith('.accounts.google.com') || "
+      + "h === 'consent.google.com' || h.endsWith('.consent.google.com')) return;\n"
+      + script + "\n})();"
+  }
+
+  private func loadInitialEntry(_ wv: WKWebView, _ url: URL) {
+    initialLoadStarted = true
+    initialLoadWork?.cancel()
+    wv.load(URLRequest(url: url))
+  }
+
+  private func scheduleInitialLoadTimeout(spec: MobileAccountSessionSpec, entryUrl: URL) {
+    initialLoadWork?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      guard let self = self, !self.initialLoadStarted,
+            self.currentSpec.switchSeq == spec.switchSeq,
+            let wv = self.mainWebView else { return }
+      // Cookie-store callback never returned: load directly instead
+      // of hanging on the spinner forever.
+      self.loadInitialEntry(wv, entryUrl)
+    }
+    initialLoadWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: work)
+  }
+
+  private func scheduleVerifyTimeout(spec: MobileAccountSessionSpec) {
+    verifyTimeoutWork?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      guard let self = self, !self.committedSent,
+            self.currentSpec.switchSeq == spec.switchSeq,
+            AccountSessionCoordinator.shared.isCurrent(spec.switchSeq, spec.viewInstanceId)
+      else { return }
+      self.revealVerifyFallback()
+    }
+    verifyTimeoutWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 18, execute: work)
+  }
+
+  // Verification fallback: stop the spinner, restore a normal title
+  // and commit whatever login/allowed page is showing so the user
+  // can interact or refresh instead of hanging.
+  private func revealVerifyFallback() {
+    spinner.stopAnimating()
+    titleLabel.text = AccountSessionLanguage.localizeTitle(
+      "\(currentSpec.providerName) \u{00b7} \(currentSpec.alias)"
+    )
+    guard !committedSent, let url = mainWebView?.url,
+          url.absoluteString != "about:blank" else { return }
+    if AccountSessionCoordinator.shared.hostMatchesAllowed(url, allowedHosts: currentSpec.allowedHosts)
+      || isLoginRelatedUrl(url)
+      || (googleLoginIsInternal() && AccountSessionCoordinator.shared.isGoogleAuthSupportHost(url)) {
+      committedSent = true
+      AccountSessionCoordinator.shared.emitPageCommitVisible(spec: currentSpec, url: url.absoluteString)
     }
   }
 
@@ -834,11 +947,15 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     guard currentSpec.switchSeq == switchSeq, currentSpec.viewInstanceId == viewInstanceId else {
       return
     }
+    verifyTimeoutWork?.cancel()
+    spinner.stopAnimating()
     titleLabel.text = AccountSessionLanguage.localizeTitle(title)
   }
 
   func closeFromManager() {
     persistLegacyCookiesIfNeeded()
+    verifyTimeoutWork?.cancel()
+    initialLoadWork?.cancel()
     probeTimer?.invalidate()
     probeTimer = nil
     closePopupWebView()
@@ -1072,7 +1189,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       decisionHandler(.cancel)
       return
     }
-    if AccountSessionCoordinator.shared.isGoogleOAuthHost(url) && !currentSpec.allowedHosts.contains("*") {
+    if AccountSessionCoordinator.shared.isGoogleOAuthHost(url) && !googleLoginIsInternal() {
       if currentSpec.providerId != "muse" {
         if webView === popupWebView {
           closePopupWebView()
@@ -1090,19 +1207,18 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       }
     }
     if targetIsAllowed
-      || (currentSpec.providerId == "muse" && AccountSessionCoordinator.shared.isGoogleAuthSupportHost(url)) {
+      || isLoginRelatedUrl(url)
+      || ((currentSpec.providerId == "muse" || googleLoginIsInternal())
+        && AccountSessionCoordinator.shared.isGoogleAuthSupportHost(url)) {
       if webView === popupWebView, let host = url.host {
         popupDomainLabel.text = "🔒 \(host)"
       }
       decisionHandler(.allow)
       return
     }
-    if navigationAction.request.httpMethod == "GET",
-       (navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .other),
-       resolveSourceIsAllowed() {
-      decisionHandler(.allow)
-      return
-    }
+    // Non-whitelisted links inside an agent page stay put (downloads
+    // were handled above); never jump to Safari/another app.
+    _ = resolveSourceIsAllowed
     if webView === popupWebView && !popupCommitted {
       closePopupWebView()
     }
@@ -1126,10 +1242,12 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       webView.url, allowedHosts: currentSpec.allowedHosts
     )
     let isGoogleAuthSupport =
-      currentSpec.providerId == "muse" && AccountSessionCoordinator.shared.isGoogleAuthSupportHost(response.url)
+      (currentSpec.providerId == "muse" || googleLoginIsInternal())
+        && AccountSessionCoordinator.shared.isGoogleAuthSupportHost(response.url)
+    let isLoginRelated = isLoginRelatedUrl(response.url)
     let mime = response.mimeType?.lowercased() ?? ""
     let isHtmlMime = mime == "text/html" || mime == "application/xhtml+xml"
-    let externalNonHtml = navigationResponse.isForMainFrame && !targetIsAllowed && !isGoogleAuthSupport && !mime.isEmpty && !isHtmlMime
+    let externalNonHtml = navigationResponse.isForMainFrame && !targetIsAllowed && !isGoogleAuthSupport && !isLoginRelated && !mime.isEmpty && !isHtmlMime
     let isDownload = navigationResponse.isForMainFrame
       ? (isAttachment || !navigationResponse.canShowMIMEType || externalNonHtml)
       : (isAttachment && (targetIsAllowed || pageIsAllowed))
@@ -1139,7 +1257,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       decisionHandler(.download)
     } else if navigationResponse.isForMainFrame, scheme == "https",
               !targetIsAllowed,
-              !isGoogleAuthSupport {
+              !isGoogleAuthSupport,
+              !isLoginRelated {
       if webView === popupWebView && !popupCommitted {
         closePopupWebView()
       }
@@ -1157,8 +1276,12 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
     guard webView === mainWebView else { return }
     guard let url = webView.url, url.absoluteString != "about:blank" else { return }
-    if !committedSent && AccountSessionCoordinator.shared.hostMatchesAllowed(url, allowedHosts: currentSpec.allowedHosts) {
+    if !committedSent
+      && (AccountSessionCoordinator.shared.hostMatchesAllowed(url, allowedHosts: currentSpec.allowedHosts)
+        || isLoginRelatedUrl(url)
+        || (googleLoginIsInternal() && AccountSessionCoordinator.shared.isGoogleAuthSupportHost(url))) {
       committedSent = true
+      verifyTimeoutWork?.cancel()
       AccountSessionCoordinator.shared.emitPageCommitVisible(spec: currentSpec, url: url.absoluteString)
     }
   }
@@ -1169,20 +1292,33 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       persistLegacyCookiesIfNeeded()
       runProbeTick()
     }
-    if currentSpec.providerId == "muse", AccountSessionCoordinator.shared.isGoogleOAuthHost(webView.url) {
+    if (currentSpec.providerId == "muse" || googleLoginIsInternal()),
+       isGoogleLoginHost(webView.url), !disallowedUserAgentReported {
       let checkJs = "(() => { const t = (document.body?.innerText || '').toLowerCase(); return t.includes('disallowed_useragent') || t.includes('403. that’s an error') || t.includes(\"403. that's an error\"); })()"
       webView.evaluateJavaScript(checkJs) { [weak self] result, _ in
-        guard let self = self, (result as? Bool) == true else { return }
+        guard let self = self, (result as? Bool) == true,
+              !self.disallowedUserAgentReported else { return }
         DispatchQueue.main.async {
+          self.disallowedUserAgentReported = true
           if webView === self.popupWebView {
             self.closePopupWebView()
           }
+          if self.currentSpec.providerId != "muse" {
+            // Internal Google login: notice + reveal only, never an
+            // external jump that would lose the profile session.
+            self.revealVerifyFallback()
+          }
           AccountSessionCoordinator.shared.emitExternalAuthUnavailable(
             spec: self.currentSpec,
-            reason: AccountSessionLanguage.text(
-              "Google 安全策略禁止内置页授权，请改用邮箱/验证码登录，或在电脑端登录后同步登录态",
-              "Google blocks embedded WebView sign-in. Use email/code login or sync your session from desktop."
-            ),
+            reason: self.currentSpec.providerId == "muse"
+              ? AccountSessionLanguage.text(
+                "Google 安全策略禁止内置页授权，请改用邮箱/验证码登录，或在电脑端登录后同步登录态",
+                "Google blocks embedded WebView sign-in. Use email/code login or sync your session from desktop."
+              )
+              : AccountSessionLanguage.text(
+                "Google 拒绝了内置页登录（disallowed_useragent），已保留在应用内；请刷新重试，或在账号设置中通过「导入 Cookie」载入登录态",
+                "Google blocked embedded sign-in (disallowed_useragent). Staying in-app; refresh to retry or import cookies in Account Settings."
+              ),
             url: nil
           )
         }
@@ -1221,14 +1357,11 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       return
     }
     if !committedSent {
-      AccountSessionCoordinator.shared.emitSessionFailed(
-        spec: currentSpec,
-        reason: AccountSessionLanguage.text(
-          "页面加载失败: \(nsErr.localizedDescription)",
-          "Page load failed: \(nsErr.localizedDescription)"
-        )
-      )
+      // Reveal the error page with Refresh usable instead of hanging
+      // on the spinner or kicking the user out of the agent page.
+      revealVerifyFallback()
     }
+    _ = nsErr
   }
 
   private func showDownloadMessage(title: String, message: String) {
@@ -1253,7 +1386,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   ) -> WKWebView? {
     if let target = navigationAction.request.url,
        AccountSessionCoordinator.shared.isGoogleOAuthHost(target),
-       !currentSpec.allowedHosts.contains("*"),
+       !googleLoginIsInternal(),
        currentSpec.providerId != "muse" {
       AccountSessionCoordinator.shared.emitExternalAuthUnavailable(
         spec: currentSpec,
@@ -1271,7 +1404,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     )
     if let tzScript = currentSpec.timezoneInitScript, !tzScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       configuration.userContentController.addUserScript(
-        WKUserScript(source: tzScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        WKUserScript(source: Self.guardedGoogleLoginScript(tzScript), injectionTime: .atDocumentStart, forMainFrameOnly: false)
       )
     }
     let popup = WKWebView(frame: .zero, configuration: configuration)
@@ -1364,6 +1497,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         let avatar = dict["avatar"] as? String
         let quotaText = dict["quotaText"] as? String
         let quotaPct = (dict["quotaPct"] as? NSNumber)?.intValue
+        let authUserRaw = (dict["authUser"] as? NSNumber)?.intValue
+        let authUser = authUserRaw.flatMap { (0...20).contains($0) ? $0 : nil }
         var detailJson: String? = nil
         if let detailObj = dict["quotaDetail"], !(detailObj is NSNull),
            let detailData = try? JSONSerialization.data(withJSONObject: detailObj),
@@ -1376,7 +1511,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
           avatarUrl: avatar,
           quotaText: quotaText,
           quotaPercent: quotaPct,
-          quotaDetailJson: detailJson
+          quotaDetailJson: detailJson,
+          authUser: authUser
         )
       } else if loggedOut {
         self.consecutiveLoggedOutCount += 1
@@ -1420,6 +1556,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   private static let hookInitScript = #"""
 (() => {
   try {
+    const __maamHost = (location.hostname || '').toLowerCase();
+    if (__maamHost === 'accounts.google.com' || __maamHost.endsWith('.accounts.google.com') || __maamHost === 'consent.google.com' || __maamHost.endsWith('.consent.google.com')) return;
     if (location.protocol !== 'https:') return;
     if (window !== window.top) return;
     if (window.__maamNetHooked) return;

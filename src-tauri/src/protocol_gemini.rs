@@ -797,6 +797,7 @@ pub async fn keepalive_rotate_once(
   outcome
 }
 
+#[allow(dead_code)]
 pub async fn resolve_session_info(
   profile_dir: &Path,
   account_uuid: &str,
@@ -893,12 +894,20 @@ pub async fn resolve_session_info_with_identity(
         }
       }
     }
-    if classify_gemini_slot_identity(bound_email.as_deref(), entry.info.email.as_deref())
-      == GeminiSlotIdentity::Mismatch
-    {
-      return ProtocolOutcome::FallbackWebView(format!(
-        "{GEMINI_IDENTITY_MISMATCH_PREFIX}当前登录的是其他 Google 账号，与该账号绑定的目标账号不同；已保留原登录态，未标记登出，请切换到目标账号或重新导入目标账号 Cookie"
-      ));
+    match classify_gemini_slot_identity(bound_email.as_deref(), entry.info.email.as_deref()) {
+      GeminiSlotIdentity::Match => {}
+      GeminiSlotIdentity::Mismatch => {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "{GEMINI_IDENTITY_MISMATCH_PREFIX}当前登录的是其他 Google 账号，与该账号绑定的目标账号不同；已保留原登录态，未标记登出，请切换到目标账号或重新导入目标账号 Cookie"
+        ));
+      }
+      GeminiSlotIdentity::Unconfirmed => {
+        // A bound identity exists but the cached session carries no
+        // readable identity: never send on an unconfirmed slot.
+        return ProtocolOutcome::FallbackWebView(
+          "Gemini 页面可用但未能确认账号身份，已保留原登录态，请在应用内打开 Gemini 页面确认".to_string(),
+        );
+      }
     }
     entry.info.cookie_header = effective_cookie;
     return ProtocolOutcome::Ok(entry.info);
@@ -1436,6 +1445,7 @@ pub fn parse_stream_generate_frames(raw: &str) -> GeminiParsedFrame {
   parsed
 }
 
+#[allow(dead_code)]
 pub async fn send_and_stream_reply(
   profile_dir: &Path,
   account_uuid: &str,
@@ -1446,7 +1456,49 @@ pub async fn send_and_stream_reply(
   bound_thread_url: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> ProtocolOutcome<ProtocolReply> {
-  let session = match resolve_session_info(profile_dir, account_uuid, proxy_url, cookie_header, false).await {
+  send_and_stream_reply_with_identity(
+    profile_dir,
+    account_uuid,
+    proxy_url,
+    cookie_header,
+    prompt,
+    attachments,
+    bound_thread_url,
+    progress_tx,
+    None,
+    None,
+  )
+  .await
+}
+
+/// Send with the account's bound Google identity threaded through
+/// session resolution: a usable session for a different account (or
+/// an unconfirmable one) fails safe instead of sending as the wrong
+/// account. Callers that know the account record must use this.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_and_stream_reply_with_identity(
+  profile_dir: &Path,
+  account_uuid: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  bound_thread_url: Option<&str>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  bound_identity_email: Option<&str>,
+  bound_auth_user: Option<u32>,
+) -> ProtocolOutcome<ProtocolReply> {
+  let session = match resolve_session_info_with_identity(
+    profile_dir,
+    account_uuid,
+    proxy_url,
+    cookie_header,
+    false,
+    bound_identity_email,
+    bound_auth_user,
+  )
+  .await
+  {
     ProtocolOutcome::Ok(s) => s,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -1888,5 +1940,123 @@ mod tests {
     assert_eq!(gemini_entry_url(Some(0)), "https://gemini.google.com/app");
     assert_eq!(gemini_entry_url(Some(2)), "https://gemini.google.com/u/2/app");
     assert_eq!(gemini_entry_url(None), "https://gemini.google.com/app");
+  }
+
+  fn seed_cached_gemini_session(account_uuid: &str, cookie_header: &str, email: Option<&str>) {
+    let info = GeminiSessionInfo {
+      snlm0e: "token".to_string(),
+      bl: GEMINI_DEFAULT_BL.to_string(),
+      fsid: String::new(),
+      email: email.map(str::to_string),
+      display_name: None,
+      avatar_url: None,
+      cookie_header: cookie_header.to_string(),
+      auth_user: None,
+    };
+    sessions_map().lock().unwrap().insert(
+      account_uuid.to_string(),
+      CachedGeminiSession {
+        cookie_fingerprint: cookie_fingerprint(cookie_header),
+        proxy_key: String::new(),
+        auth_user: None,
+        info,
+        rotated_1psidts: None,
+        last_rotate_ms: now_ms_u64(),
+        fetched_at: Instant::now(),
+      },
+    );
+  }
+
+  #[tokio::test]
+  async fn identity_bound_send_session_rejects_mismatch_and_unconfirmed() {
+    let dir = std::env::temp_dir().join(format!("gemini_identity_test_{}", Uuid::new_v4().simple()));
+    let cookie = "__Secure-1PSID=fake-psid; __Secure-1PSIDTS=fake-ts";
+
+    // Cached session belongs to a different Google account than the
+    // binding: fail safe, never send as the wrong account.
+    let mismatch_uuid = format!("acc-{}", Uuid::new_v4().simple());
+    seed_cached_gemini_session(&mismatch_uuid, cookie, Some("other@example.com"));
+    match resolve_session_info_with_identity(
+      &dir,
+      &mismatch_uuid,
+      None,
+      cookie,
+      false,
+      Some("target@example.com"),
+      Some(2),
+    )
+    .await
+    {
+      ProtocolOutcome::FallbackWebView(msg) => {
+        assert!(is_gemini_identity_mismatch_msg(&msg), "{msg}");
+      }
+      _ => panic!("mismatched identity must not resolve a send session"),
+    }
+    // The identity-bound send entry surfaces the same safe error.
+    match send_and_stream_reply_with_identity(
+      &dir,
+      &mismatch_uuid,
+      None,
+      cookie,
+      "hello",
+      &[],
+      None,
+      None,
+      Some("target@example.com"),
+      Some(2),
+    )
+    .await
+    {
+      ProtocolOutcome::FallbackWebView(msg) => {
+        assert!(is_gemini_identity_mismatch_msg(&msg), "{msg}");
+      }
+      _ => panic!("mismatched identity must not send"),
+    }
+
+    // Bound identity but cached session identity unreadable:
+    // unconfirmed slots must not send either.
+    let unconfirmed_uuid = format!("acc-{}", Uuid::new_v4().simple());
+    seed_cached_gemini_session(&unconfirmed_uuid, cookie, None);
+    match resolve_session_info_with_identity(
+      &dir,
+      &unconfirmed_uuid,
+      None,
+      cookie,
+      false,
+      Some("target@example.com"),
+      Some(2),
+    )
+    .await
+    {
+      ProtocolOutcome::FallbackWebView(msg) => {
+        assert!(msg.contains("未能确认账号身份"), "{msg}");
+      }
+      _ => panic!("unconfirmed identity must not resolve a send session"),
+    }
+
+    // Matching identity resolves normally.
+    let match_uuid = format!("acc-{}", Uuid::new_v4().simple());
+    seed_cached_gemini_session(&match_uuid, cookie, Some("Target@Example.com"));
+    match resolve_session_info_with_identity(
+      &dir,
+      &match_uuid,
+      None,
+      cookie,
+      false,
+      Some("target@example.com"),
+      Some(2),
+    )
+    .await
+    {
+      ProtocolOutcome::Ok(info) => {
+        assert_eq!(info.email.as_deref(), Some("Target@Example.com"));
+      }
+      _ => panic!("matching identity should resolve"),
+    }
+
+    for uuid in [&mismatch_uuid, &unconfirmed_uuid, &match_uuid] {
+      sessions_map().lock().unwrap().remove(uuid);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }
