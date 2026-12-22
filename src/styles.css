@@ -1587,6 +1587,10 @@ body,
   line-height: 1.45;
 }
 
+.cookie-import-hint {
+  overflow-wrap: anywhere;
+}
+
 .modal-footer {
   display: flex;
   justify-content: flex-end;

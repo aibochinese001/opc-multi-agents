@@ -3467,7 +3467,11 @@ impl SessionManager {
       let account = Self::find_group_member_account_locked(&locked, key)
         .ok_or_else(|| "账号不存在或已被移除".to_string())?;
       if account.auth_state == AuthState::LoggedOut {
-        return Err("该账号当前处于未登录状态，请先前往登录".to_string());
+        return Err(if key.provider_id.is_gemini() {
+          "Gemini 未登录，请先导入 Cookie 登录".to_string()
+        } else {
+          "该账号当前处于未登录状态，请先前往登录".to_string()
+        });
       }
       let pending_view = locked.warm_pool.get(key).map(|entry| {
         (entry.view_instance_id, entry.readiness.subscribe())
@@ -3494,7 +3498,11 @@ impl SessionManager {
     if Self::find_group_member_account_locked(&locked, key)
       .is_some_and(|account| account.auth_state == AuthState::LoggedOut)
     {
-      return Err("该账号未登录或会话已失效，请前往原生页面重新登录".to_string());
+      return Err(if key.provider_id.is_gemini() {
+        "Gemini 登录已失效，请重新导入 Cookie 登录".to_string()
+      } else {
+        "该账号未登录或会话已失效，请前往原生页面重新登录".to_string()
+      });
     }
     let entry = locked.warm_pool.get_mut(key)
       .filter(|entry| entry.view_instance_id == view_id)

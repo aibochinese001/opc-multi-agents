@@ -819,6 +819,11 @@ pub enum NavigationDecision {
   AllowBlank,
   AllowHttps,
   ExternalGoogleOAuth,
+  /// Gemini is cookie-only: the exact accounts.google.com sign-in
+  /// host must never render in-app (and never escape externally).
+  /// Callers close/hide the WebView, mark the account logged out
+  /// and route the user to the Cookie import card instead.
+  BlockGeminiCookieOnly,
   Deny,
 }
 
@@ -914,10 +919,14 @@ pub fn is_google_auth_support_host(host: &str) -> bool {
 }
 
 /// True when this provider's Google login belongs inside the account
-/// WebView: Gemini always, plus any provider (incl. custom "*") whose
-/// allowed_hosts already list accounts.google.com. Only the remaining
-/// providers (Muse/Hark/Cue/Dot dedicated browser OAuth, and sites with
-/// no Google login) may route Google OAuth out of the WebView.
+/// WebView: every provider (incl. custom "*") whose allowed_hosts
+/// already list accounts.google.com. Gemini stays in this set only
+/// for the support hosts (consent etc.) and the zero-injection guard:
+/// the exact accounts.google.com sign-in host is blocked earlier in
+/// classify_top_level_url because Gemini sign-in is cookie-only.
+/// Only the remaining providers (Muse/Hark/Cue/Dot dedicated browser
+/// OAuth, and sites with no Google login) may route Google OAuth out
+/// of the WebView.
 pub fn google_login_is_internal(spec: &ProviderSpec) -> bool {
   spec.info.id.is_gemini()
     || spec
@@ -943,12 +952,22 @@ pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool)
   let Some(host) = url.host_str() else {
     return NavigationDecision::Deny;
   };
+  // Gemini cookie-only gate, first condition is the provider: the
+  // exact sign-in host is blocked in-app and must not fall through
+  // to ExternalGoogleOAuth either. allowed_hosts keeps
+  // accounts.google.com (cookie-import validation and the support
+  // hosts below depend on it); this explicit check overrides it.
+  // Grok/Manus/Qoder/Duet/custom keep their internal Google login.
+  if spec.info.id.is_gemini() && host.eq_ignore_ascii_case("accounts.google.com") {
+    return NavigationDecision::BlockGeminiCookieOnly;
+  }
   if host_matches(host, "accounts.google.com") && !google_login_is_internal(spec) {
     return NavigationDecision::ExternalGoogleOAuth;
   }
-  // Internal Google login (Gemini, Grok, Manus, Qoder, Duet, custom):
+  // Internal Google login (Grok, Manus, Qoder, Duet, custom):
   // accounts.google.com is in allowed_hosts, so it falls through to
-  // AllowHttps; support hosts bounce inside the same profile too.
+  // AllowHttps; support hosts (consent etc., also for Gemini) bounce
+  // inside the same profile too.
   if is_google_auth_support_host(host) && google_login_is_internal(spec) {
     return NavigationDecision::AllowHttps;
   }

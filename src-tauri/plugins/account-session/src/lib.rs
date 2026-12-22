@@ -122,6 +122,16 @@ pub enum MobileSessionEvent {
     switch_seq: u64,
     view_instance_id: u64,
   },
+  /// Gemini cookie-only: the WebView hit the exact
+  /// accounts.google.com sign-in host and was closed natively;
+  /// Rust marks the account logged out and signals the Cookie card.
+  #[serde(rename_all = "camelCase")]
+  GeminiCookieOnlyBlocked {
+    provider_id: String,
+    uuid: String,
+    switch_seq: u64,
+    view_instance_id: u64,
+  },
   #[serde(rename_all = "camelCase")]
   DesktopActionRequested {
     switch_seq: u64,

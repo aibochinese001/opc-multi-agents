@@ -317,6 +317,21 @@ object AccountSessionCoordinator {
         ch.send(obj)
     }
 
+    fun emitGeminiCookieOnlyBlocked(spec: AndroidAccountSessionSpec) {
+        val ch = synchronized(lock) {
+            if (!isCurrent(spec.switchSeq, spec.viewInstanceId)) return
+            eventChannel
+        } ?: return
+        val obj = JSObject().apply {
+            put("kind", "geminiCookieOnlyBlocked")
+            put("providerId", spec.providerId)
+            put("uuid", spec.uuid)
+            put("switchSeq", spec.switchSeq)
+            put("viewInstanceId", spec.viewInstanceId)
+        }
+        ch.send(obj)
+    }
+
     fun emitOAuthCallback(context: Context, url: String) {
         if (url.isBlank()) return
         val ch = synchronized(lock) {

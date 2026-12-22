@@ -433,6 +433,16 @@ final class AccountSessionCoordinator {
     sendEvent(switchSeq: spec.switchSeq, viewInstanceId: spec.viewInstanceId, payload)
   }
 
+  func emitGeminiCookieOnlyBlocked(spec: MobileAccountSessionSpec) {
+    sendEvent(switchSeq: spec.switchSeq, viewInstanceId: spec.viewInstanceId, [
+      "kind": "geminiCookieOnlyBlocked",
+      "providerId": spec.providerId,
+      "uuid": spec.uuid,
+      "switchSeq": spec.switchSeq,
+      "viewInstanceId": spec.viewInstanceId,
+    ])
+  }
+
   func emitActivityClosed(spec: MobileAccountSessionSpec) {
     lock.lock()
     if latestSwitchSeq == spec.switchSeq && activeSpec?.viewInstanceId == spec.viewInstanceId {
@@ -474,6 +484,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   private var initialLoadWork: DispatchWorkItem?
   private var initialLoadStarted = false
   private var disallowedUserAgentReported = false
+  private var geminiCookieOnlyBlockedVid: UInt64 = 0
   private var staleResetDone = false
   private var hasConfirmedAuth = false
 
@@ -840,6 +851,26 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       || currentSpec.allowedHosts.contains { $0.lowercased() == "accounts.google.com" }
   }
 
+  // Gemini is cookie-only: the exact accounts.google.com sign-in
+  // host must never render in-app (and never escape externally).
+  // Other providers sharing the internal-Google-login logic
+  // (Grok/Manus/Qoder/Duet/custom) are untouched: providerId is
+  // the first condition. Support hosts (consent etc.) stay allowed.
+  private func isGeminiAccountsHost(_ url: URL?) -> Bool {
+    currentSpec.providerId == "gemini"
+      && url?.host?.lowercased() == "accounts.google.com"
+  }
+
+  private func blockGeminiCookieOnly() {
+    if geminiCookieOnlyBlockedVid == currentSpec.viewInstanceId { return }
+    geminiCookieOnlyBlockedVid = currentSpec.viewInstanceId
+    AccountSessionCoordinator.shared.emitGeminiCookieOnlyBlocked(spec: currentSpec)
+    // Close popup + main WebView back to the manager, where Rust
+    // has marked the account logged out and signals the
+    // Cookie-import card. No external jump, no entry bounce.
+    closeFromManager()
+  }
+
   private func isGoogleLoginHost(_ url: URL?) -> Bool {
     guard let host = url?.host?.lowercased() else { return false }
     return host == "accounts.google.com" || host.hasSuffix(".accounts.google.com")
@@ -917,6 +948,12 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   // and commit whatever login/allowed page is showing so the user
   // can interact or refresh instead of hanging.
   private func revealVerifyFallback() {
+    // Never reveal the Google sign-in page for Gemini (the 18s
+    // fallback dead end): route to Cookie import instead.
+    if isGeminiAccountsHost(mainWebView?.url) {
+      blockGeminiCookieOnly()
+      return
+    }
     spinner.stopAnimating()
     titleLabel.text = AccountSessionLanguage.localizeTitle(
       "\(currentSpec.providerName) \u{00b7} \(currentSpec.alias)"
@@ -1189,6 +1226,11 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       decisionHandler(.cancel)
       return
     }
+    if isGeminiAccountsHost(url) {
+      blockGeminiCookieOnly()
+      decisionHandler(.cancel)
+      return
+    }
     if AccountSessionCoordinator.shared.isGoogleOAuthHost(url) && !googleLoginIsInternal() {
       if currentSpec.providerId != "muse" {
         if webView === popupWebView {
@@ -1231,6 +1273,13 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
   ) {
     let response = navigationResponse.response
+    // Server redirects (302 to sign-in) surface here even when the
+    // navigation-action policy never saw the accounts host.
+    if navigationResponse.isForMainFrame, isGeminiAccountsHost(response.url) {
+      blockGeminiCookieOnly()
+      decisionHandler(.cancel)
+      return
+    }
     let http = response as? HTTPURLResponse
     let disposition = http?.value(forHTTPHeaderField: "Content-Disposition")?
       .split(separator: ";", maxSplits: 1).first?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1269,6 +1318,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+    if isGeminiAccountsHost(webView.url) {
+      blockGeminiCookieOnly()
+      return
+    }
     if webView === popupWebView {
       popupCommitted = true
       popupContainer.isHidden = false
@@ -1287,6 +1340,11 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    if isGeminiAccountsHost(webView.url) {
+      // Zero injection on the sign-in page; block instead.
+      blockGeminiCookieOnly()
+      return
+    }
     if webView === mainWebView {
       spinner.stopAnimating()
       persistLegacyCookiesIfNeeded()
@@ -1384,6 +1442,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     for navigationAction: WKNavigationAction,
     windowFeatures: WKWindowFeatures
   ) -> WKWebView? {
+    if isGeminiAccountsHost(navigationAction.request.url) {
+      blockGeminiCookieOnly()
+      return nil
+    }
     if let target = navigationAction.request.url,
        AccountSessionCoordinator.shared.isGoogleOAuthHost(target),
        !googleLoginIsInternal(),

@@ -41,7 +41,7 @@ test("terminology fixes", () => {
   assert.equal(enValue("偏低"), "Quota low");
   assert.equal(enValue("已限额"), "Rate limited");
   assert.equal(enValue("限"), "!");
-  assert.equal(enValue("在应用内网页登录"), "Sign in in the in-app browser");
+  assert.equal(enValue("导入 Gemini Cookie"), "Import Gemini Cookie");
   assert.equal(enValue("灵光 · 蚂蚁集团"), "Lingguang · Ant Group");
   assert.ok(!enSource.includes("native protocol"));
   assert.ok(!enSource.includes("keep-alive"));

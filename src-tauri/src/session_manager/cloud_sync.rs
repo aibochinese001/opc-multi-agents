@@ -152,10 +152,10 @@ impl SessionManager {
     match auth_state {
       AuthState::Authenticated => None,
       AuthState::Unknown => Some(
-        "已同步 Gemini 登录态，验证暂被 Google 拦截或无法确认（未判定登出）；可点账号在应用内网页打开，或稍后重试，仍无法登录再重新导入 Cookie",
+        "已同步 Gemini 登录态，验证暂被 Google 拦截或无法确认（未判定登出）；请稍后重试，仍无法登录再重新导入 Cookie",
       ),
       AuthState::LoggedOut => Some(
-        "已同步 Gemini 账号，但登录态确已失效，请在应用内网页重新登录或重新导入 Cookie",
+        "已同步 Gemini 账号，但登录态确已失效，请重新导入 Cookie 登录",
       ),
     }
   }
@@ -2205,6 +2205,15 @@ impl SessionManager {
         .await
       {
         Ok(_) => {
+          if key.provider_id.is_gemini() {
+            // The synced cookie just replaced the profile cookie:
+            // any locally rotated-TS shadow now belongs to the old
+            // login and would poison protocol mode. Clear it plus
+            // the protocol session cache and the Windows snapshot.
+            crate::protocol_gemini::clear_rotated_cookie_file(&profile_dir);
+            crate::protocol_gemini::invalidate_account_caches(&key.uuid);
+            self.invalidate_windows_protocol_cookie_cache(&key);
+          }
           cookie_ok_keys.insert(key.clone());
           if !refreshed_keys.contains(&key) {
             refreshed_keys.push(key);

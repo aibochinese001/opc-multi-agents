@@ -2317,7 +2317,7 @@ impl SessionManager {
     };
 
     let cookie_hosts = spec.cookie_hosts();
-    let specs = platform::parse_imported_cookies(
+    let mut specs = platform::parse_imported_cookies(
       raw_cookies,
       &default_host,
       &cookie_hosts,
@@ -2359,9 +2359,27 @@ impl SessionManager {
       )
       .await;
       let _ = std::fs::remove_dir_all(&check_dir);
+      // The pre-check session cache is keyed by the throwaway
+      // "{uuid}-identity-check" id; never leave it behind.
+      crate::protocol_gemini::invalidate_account_caches(&format!(
+        "{uuid}-identity-check"
+      ));
       match outcome {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
           verified_slot = st.auth_user;
+          // The pre-check may have rotated __Secure-1PSIDTS; the
+          // pasted specs still carry the pre-rotation value, which
+          // Google may already have invalidated. Merge the rotated
+          // TS back into the specs about to be written.
+          if let Some(new_ts) = crate::protocol_gemini::extract_cookie_value(
+            &st.cookie_header,
+            "__Secure-1PSIDTS",
+          ) {
+            crate::protocol_gemini::merge_rotated_ts_value_into_specs(
+              &mut specs,
+              &new_ts,
+            );
+          }
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(err)
           if crate::protocol_gemini::is_gemini_identity_mismatch_msg(&err) =>

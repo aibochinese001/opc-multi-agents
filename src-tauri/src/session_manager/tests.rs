@@ -2,6 +2,7 @@
   use crate::storage::save_store_atomic;
   // DirectApprovalOption is imported in mod.rs only on desktop; tests use it on all targets.
   use crate::storage::DirectApprovalOption;
+  use super::webview_lifecycle::gemini_web_probe_may_clear_shadow;
 
   fn make_test_account(provider_id: ProviderId, uuid: &str, alias: &str) -> AccountRecord {
     AccountRecord {
@@ -158,7 +159,9 @@
   #[test]
   fn navigation_matrix_all_providers() {
     // Hard rule: agent pages stay in-app. Google login is internal
-    // for Gemini + providers listing accounts.google.com; only the
+    // for providers listing accounts.google.com, except Gemini,
+    // which is cookie-only: the exact sign-in host is blocked (no
+    // external jump) while support hosts stay allowed. Only the
     // remaining providers route Google OAuth to their dedicated
     // browser flow, and plain external links are denied everywhere.
     let internal_google = ["gemini", "grok", "manus", "qoder", "duet"];
@@ -186,7 +189,9 @@
       );
       assert_eq!(
         classify_top_level_url(&spec, &google, false),
-        if expect_internal {
+        if info.id.is_gemini() {
+          NavigationDecision::BlockGeminiCookieOnly
+        } else if expect_internal {
           NavigationDecision::AllowHttps
         } else {
           NavigationDecision::ExternalGoogleOAuth
@@ -235,29 +240,68 @@
 
   #[test]
   fn gemini_web_mode_uses_webview_stage() {
-    // Regression: backend must agree with the frontend stage routing.
-    // Web mode (lightweight off, the new-account default) needs a real
-    // WebView; protocol mode (lightweight on) uses the native stage.
+    // Backend must agree with the frontend stage routing. Unknown
+    // (just imported/synced) and Authenticated web mode need a real
+    // WebView; protocol mode uses the native stage; LoggedOut is
+    // cookie-only and always lands on the native Cookie card.
     let mut acc = make_test_account(
       ProviderId::gemini(),
       "00000000-0000-4000-8000-0000000000aa",
       "gemini",
     );
+    assert_eq!(acc.auth_state, AuthState::Unknown);
     assert!(!SessionManager::uses_native_direct_stage(&acc));
+    acc.auth_state = AuthState::Authenticated;
+    assert!(!SessionManager::uses_native_direct_stage(&acc));
+    acc.auth_state = AuthState::LoggedOut;
+    assert!(SessionManager::uses_native_direct_stage(&acc));
     acc.lightweight_chat = true;
     assert!(SessionManager::uses_native_direct_stage(&acc));
-    // Gemini sign-in stays inside the WebView.
+    // Other providers are unaffected by the Gemini gate.
+    let mut grok = make_test_account(
+      ProviderId::parse("grok").unwrap(),
+      "00000000-0000-4000-8000-0000000000ab",
+      "grok",
+    );
+    grok.auth_state = AuthState::LoggedOut;
+    assert!(!SessionManager::uses_native_direct_stage(&grok));
+    // Gemini app page stays internal; the exact sign-in host is
+    // blocked, support hosts stay allowed.
     let gemini = resolve_provider(&ProviderId::gemini()).unwrap();
-    for url in [
-      "https://gemini.google.com/app",
-      "https://accounts.google.com/v3/signin/identifier",
-    ] {
-      assert_eq!(
-        classify_top_level_url(&gemini, &Url::parse(url).unwrap(), false),
-        NavigationDecision::AllowHttps,
-        "{url}"
-      );
-    }
+    assert_eq!(
+      classify_top_level_url(
+        &gemini,
+        &Url::parse("https://gemini.google.com/app").unwrap(),
+        false
+      ),
+      NavigationDecision::AllowHttps
+    );
+    assert_eq!(
+      classify_top_level_url(
+        &gemini,
+        &Url::parse("https://accounts.google.com/v3/signin/identifier").unwrap(),
+        false
+      ),
+      NavigationDecision::BlockGeminiCookieOnly
+    );
+    assert_eq!(
+      classify_top_level_url(
+        &gemini,
+        &Url::parse("https://consent.google.com/m").unwrap(),
+        false
+      ),
+      NavigationDecision::AllowHttps
+    );
+  }
+
+  #[test]
+  fn gemini_shadow_cleared_only_by_real_web_probe() {
+    // P1-1: protocol refresh (vid == 0) must not clear the rotated
+    // shadow; only a real web probe may.
+    assert!(!gemini_web_probe_may_clear_shadow(true, 0));
+    assert!(gemini_web_probe_may_clear_shadow(true, 7));
+    assert!(!gemini_web_probe_may_clear_shadow(false, 7));
+    assert!(!gemini_web_probe_may_clear_shadow(false, 0));
   }
 
   #[test]

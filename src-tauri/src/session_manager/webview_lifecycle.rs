@@ -1,5 +1,13 @@
 use super::*;
 
+/// P1-1: only a real web probe (view_instance_id != 0) may clear
+/// the rotated-cookie shadow/caches. Protocol refresh reports
+/// through apply_detected_metadata with vid == 0 and must never
+/// delete the just-rotated TS.
+pub(crate) fn gemini_web_probe_may_clear_shadow(is_gemini: bool, view_instance_id: u64) -> bool {
+  is_gemini && view_instance_id != 0
+}
+
 impl SessionManager {
   #[cfg(desktop)]
   #[cfg_attr(not(has_local_extensions), allow(dead_code))]
@@ -1768,6 +1776,20 @@ impl SessionManager {
           });
           false
         }
+        NavigationDecision::BlockGeminiCookieOnly => {
+          // Gemini cookie-only: refuse the sign-in navigation, close
+          // the WebView and route to the Cookie card. No external
+          // jump, no bounce back to the entry page (loop).
+          let mgr_blk = Arc::clone(&mgr_for_nav);
+          let app_blk = app_for_nav.clone();
+          let key_blk = key_for_nav.clone();
+          tauri::async_runtime::spawn(async move {
+            mgr_blk
+              .handle_gemini_cookie_only_block(&app_blk, key_blk, view_instance_id)
+              .await;
+          });
+          false
+        }
         NavigationDecision::Deny => {
           if Self::has_explicit_download_hint(url) {
             return true;
@@ -1804,7 +1826,7 @@ impl SessionManager {
       if let Some(unwrapped) = Self::unwrap_link_shim_url(&url) {
         if matches!(
           classify_top_level_url(&spec_for_popup, &unwrapped, false),
-          NavigationDecision::Deny
+          NavigationDecision::Deny | NavigationDecision::BlockGeminiCookieOnly
         ) && !Self::has_explicit_download_hint(&unwrapped)
           && !is_login_related_url(&unwrapped)
         {
@@ -1826,6 +1848,19 @@ impl SessionManager {
           });
           return tauri::webview::NewWindowResponse::Deny;
         }
+        NavigationDecision::BlockGeminiCookieOnly => {
+          // Popup target is the Google sign-in host for Gemini:
+          // deny the popup and route the account to Cookie import.
+          let mgr_blk = Arc::clone(&mgr_for_popup);
+          let app_blk = app_for_popup.clone();
+          let key_blk = key_for_popup.clone();
+          tauri::async_runtime::spawn(async move {
+            mgr_blk
+              .handle_gemini_cookie_only_block(&app_blk, key_blk, view_instance_id)
+              .await;
+          });
+          return tauri::webview::NewWindowResponse::Deny;
+        }
         NavigationDecision::Deny => {
           if is_login_related_url(&url) {
             // Fall through: create the auth popup inside the client so the
@@ -1843,6 +1878,7 @@ impl SessionManager {
       let popup_label_for_slot = popup_label.clone();
       let popup_label_for_dl = popup_label.clone();
       let popup_label_for_load = popup_label.clone();
+      let key_popup_load = key_for_popup.clone();
       let popup_downloaded = Arc::new(AtomicBool::new(false));
       let popup_downloaded_dl = Arc::clone(&popup_downloaded);
 
@@ -1936,6 +1972,29 @@ impl SessionManager {
         ok
       })
       .on_page_load(move |_pw, payload| {
+        if let tauri::webview::PageLoadEvent::Started = payload.event() {
+          // Initial popup load / server redirect may not pass the
+          // navigation callback: check the host here too.
+          if key_popup_load.provider_id.is_gemini()
+            && payload
+              .url()
+              .host_str()
+              .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"))
+          {
+            if let Some(pw) = app_popup_load.get_webview_window(&popup_label_for_load) {
+              let _ = pw.close();
+            }
+            let mgr_blk = Arc::clone(&mgr_popup_load);
+            let app_blk = app_popup_load.clone();
+            let key_blk = key_popup_load.clone();
+            tauri::async_runtime::spawn(async move {
+              mgr_blk
+                .handle_gemini_cookie_only_block(&app_blk, key_blk, view_instance_id)
+                .await;
+            });
+          }
+          return;
+        }
         if let tauri::webview::PageLoadEvent::Finished = payload.event() {
           if payload
             .url()
@@ -2005,6 +2064,20 @@ impl SessionManager {
             });
             false
           }
+          NavigationDecision::BlockGeminiCookieOnly => {
+            if let Some(pw) = app_popup_nav.get_webview_window(&popup_label_for_close) {
+              let _ = pw.close();
+            }
+            let mgr_blk = Arc::clone(&mgr_popup_nav);
+            let app_blk = app_popup_nav.clone();
+            let key_blk = key_popup_nav.clone();
+            tauri::async_runtime::spawn(async move {
+              mgr_blk
+                .handle_gemini_cookie_only_block(&app_blk, key_blk, view_instance_id)
+                .await;
+            });
+            false
+          }
           NavigationDecision::Deny => {
             let target = Self::unwrap_link_shim_url(nav_url).unwrap_or_else(|| nav_url.clone());
             if is_login_related_url(&target) {
@@ -2052,8 +2125,44 @@ impl SessionManager {
       match payload.event() {
         tauri::webview::PageLoadEvent::Started => {
           load_gen_for_load.fetch_add(1, Ordering::SeqCst);
+          // Initial loadUrl / 302 redirects do not guarantee a
+          // navigation callback: enforce the Gemini cookie-only
+          // host block here as well (one-shot latch dedupes).
+          if key_for_load.provider_id.is_gemini()
+            && payload
+              .url()
+              .host_str()
+              .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"))
+          {
+            let mgr_blk = Arc::clone(&mgr_for_load);
+            let app_blk = app_for_load.clone();
+            let key_blk = key_for_load.clone();
+            tauri::async_runtime::spawn(async move {
+              mgr_blk
+                .handle_gemini_cookie_only_block(&app_blk, key_blk, view_instance_id)
+                .await;
+            });
+          }
         }
         tauri::webview::PageLoadEvent::Finished => {
+          if key_for_load.provider_id.is_gemini()
+            && payload
+              .url()
+              .host_str()
+              .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"))
+          {
+            // Never paint/finalize the Google sign-in page for
+            // Gemini, and never inject into it.
+            let mgr_blk = Arc::clone(&mgr_for_load);
+            let app_blk = app_for_load.clone();
+            let key_blk = key_for_load.clone();
+            tauri::async_runtime::spawn(async move {
+              mgr_blk
+                .handle_gemini_cookie_only_block(&app_blk, key_blk, view_instance_id)
+                .await;
+            });
+            return;
+          }
           if payload.url().host_str().is_some_and(is_google_login_host) {
             // Zero injection on Google sign-in pages; paint/finalize
             // still runs below so the login page itself renders.
@@ -3251,7 +3360,7 @@ impl SessionManager {
       }
     };
 
-    let _ = crate::platform::mobile::close_active_session(app, switch_seq).await;
+    let _ = crate::platform::mobile::close_active_session(app, _switch_seq).await;
 
     #[cfg(target_os = "ios")]
     {
@@ -3716,6 +3825,32 @@ impl SessionManager {
           )
           .await;
       }
+      MobileSessionEvent::GeminiCookieOnlyBlocked {
+        provider_id,
+        uuid,
+        switch_seq: _,
+        view_instance_id,
+      } => {
+        let Some(pid) = ProviderId::parse(&provider_id) else {
+          return;
+        };
+        if !pid.is_gemini() {
+          return;
+        }
+        let Some(norm_uuid) = normalize_uuid(&uuid) else {
+          return;
+        };
+        self
+          .handle_gemini_cookie_only_block(
+            app,
+            AccountKey {
+              provider_id: pid,
+              uuid: norm_uuid,
+            },
+            view_instance_id,
+          )
+          .await;
+      }
       MobileSessionEvent::DesktopActionRequested {
         switch_seq,
         view_instance_id: _,
@@ -3869,7 +4004,7 @@ impl SessionManager {
 
   #[cfg(mobile)]
   pub(super) async fn commit_mobile_session(
-    &self,
+    self: &Arc<Self>,
     app: &AppHandle,
     key: AccountKey,
     view_instance_id: u64,
@@ -3888,7 +4023,22 @@ impl SessionManager {
       let Some(spec) = resolve_provider(&key.provider_id) else {
         return;
       };
-      if classify_top_level_url(&spec, &committed_url, false) != NavigationDecision::AllowHttps
+      let commit_decision = classify_top_level_url(&spec, &committed_url, false);
+      if commit_decision == NavigationDecision::BlockGeminiCookieOnly {
+        // Gemini cookie-only: never commit/reveal the sign-in page
+        // (is_login_related_url would otherwise let it through).
+        drop(locked);
+        let mgr_blk = Arc::clone(self);
+        let app_blk = app.clone();
+        let key_blk = key.clone();
+        tauri::async_runtime::spawn(async move {
+          mgr_blk
+            .handle_gemini_cookie_only_block(&app_blk, key_blk, view_instance_id)
+            .await;
+        });
+        return;
+      }
+      if commit_decision != NavigationDecision::AllowHttps
         && !is_login_related_url(&committed_url)
       {
         return;
@@ -4960,6 +5110,107 @@ impl SessionManager {
     }
   }
 
+  /// Gemini cookie-only navigation block: a Gemini WebView tried to
+  /// reach the exact accounts.google.com sign-in host. Never render
+  /// it, never escape to the system browser, never bounce back to
+  /// the entry page (that would loop). Mark the account logged out,
+  /// close/hide the WebView, and signal the frontend to open the
+  /// Cookie-import card (cue-auth modal, geminiShowCookiePaste).
+  /// One-shot per view_instance_id: navigation, popup and page-load
+  /// callbacks for the same instance cannot re-fire this.
+  pub(super) async fn handle_gemini_cookie_only_block(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+    view_instance_id: u64,
+  ) {
+    if !key.provider_id.is_gemini() {
+      return;
+    }
+    let (is_active, _switch_seq) = {
+      let mut locked = self.inner.lock().await;
+      if view_instance_id != 0
+        && !locked
+          .gemini_cookie_only_blocked_vids
+          .insert(view_instance_id)
+      {
+        return;
+      }
+      if locked.gemini_cookie_only_blocked_vids.len() > 512 {
+        let floor = view_instance_id.saturating_sub(256);
+        locked
+          .gemini_cookie_only_blocked_vids
+          .retain(|vid| *vid >= floor);
+      }
+      let slot = locked
+        .active_slot
+        .as_ref()
+        .filter(|s| s.account_key == key);
+      (
+        slot.is_some(),
+        slot.map(|s| s.switch_seq).unwrap_or(0),
+      )
+    };
+    // Mark logged out before closing anything: the validity check
+    // needs the warm entry (desktop) / active slot (mobile) intact.
+    // "webview_probe" is the conclusive in-page source, so the
+    // Gemini downgrade guard lets it through immediately.
+    self
+      .apply_logged_out_state_with_context(
+        app,
+        key.clone(),
+        view_instance_id,
+        "webview_probe",
+        None,
+      )
+      .await;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      #[cfg(desktop)]
+      {
+        let close_entry = locked
+          .warm_pool
+          .get(&key)
+          .is_some_and(|e| e.view_instance_id == view_instance_id);
+        if close_entry {
+          if let Some(entry) = locked.warm_pool.remove(&key) {
+            Self::close_warm_entry(app, entry);
+          }
+        }
+      }
+      if is_active {
+        // Stay on this account: the logged-out gate renders the
+        // native Cookie card in place of the WebView.
+        locked.selected_provider_id = key.provider_id.clone();
+        if let Some(slot) = &mut locked.active_slot {
+          if slot.account_key == key {
+            slot.committed = true;
+          }
+        }
+        locked.notice = Some(
+          "Gemini 登录已失效，请按说明导入 Cookie 登录".to_string(),
+        );
+      }
+      #[cfg(desktop)]
+      Self::apply_desktop_layout_locked(app, &locked);
+      Self::snapshot_from_locked(&locked)
+    };
+    #[cfg(mobile)]
+    if is_active && _switch_seq != 0 {
+      let _ = crate::platform::mobile::close_active_session(app, switch_seq).await;
+    }
+    self.emit_snapshot(app, &snap);
+    let _ = app.emit(
+      "gemini-cookie-only-blocked",
+      serde_json::json!({
+        "providerId": "gemini",
+        "uuid": key.uuid,
+        "viewInstanceId": view_instance_id,
+        "isActive": is_active,
+      }),
+    );
+  }
+
   #[cfg(desktop)]
   #[allow(dead_code)]
   pub(super) async fn apply_cookie_expiry_summary(
@@ -5184,7 +5435,7 @@ impl SessionManager {
             target.identity_mismatch = true;
           }
           locked.notice = Some(
-            "身份不一致：当前页面登录的是其他 Google 账号，与该账号绑定的目标账号不同；已保留原登录态，未标记登出，请切换到目标账号或重新导入目标账号 Cookie"
+            "身份不一致：当前页面登录的是其他 Google 账号，与该账号绑定的目标账号不同；已保留原登录态，未标记登出，请重新导入目标账号 Cookie"
               .to_string(),
           );
           let _ = locked.persist_metadata();
@@ -5451,7 +5702,13 @@ impl SessionManager {
     if became_authenticated {
       self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
     }
-    if key.provider_id.is_gemini() && snap_opt.is_some() {
+    // Only a real web probe (view_instance_id != 0) may clear the
+    // rotated-TS shadow: protocol refreshes report through this same
+    // function with vid == 0, and clearing there would delete the
+    // TS the protocol path just rotated (plus its caches).
+    if gemini_web_probe_may_clear_shadow(key.provider_id.is_gemini(), view_instance_id)
+      && snap_opt.is_some()
+    {
       // Web probe proved the profile cookie signed in (transition,
       // or a probe carrying a readable identity for the bound
       // account): the persisted rotated TS may be older than the

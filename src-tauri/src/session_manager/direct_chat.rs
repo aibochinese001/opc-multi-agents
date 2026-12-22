@@ -314,7 +314,14 @@ impl SessionManager {
   pub(super) fn uses_native_direct_stage(acc: &AccountRecord) -> bool {
     acc.provider_id.is_cue()
       || acc.provider_id.is_dot()
-      || (acc.provider_id.is_gemini() && acc.lightweight_chat)
+      // Gemini is cookie-only: a logged-out Gemini account always
+      // lands on the native Cookie-import card and never opens a
+      // WebView (which would bounce to the Google sign-in page),
+      // whatever the persisted protocol/web mode flag says. Unknown
+      // (just imported/synced, pending verification) and
+      // Authenticated accounts keep opening the web page as before.
+      || (acc.provider_id.is_gemini()
+        && (acc.lightweight_chat || acc.auth_state == AuthState::LoggedOut))
       || (acc.provider_id.is_xiaodou() && (!cfg!(desktop) || acc.lightweight_chat))
       || (acc.auth_state == AuthState::Authenticated
         && (acc.provider_id.is_hark() || acc.provider_id.is_muse())
@@ -1155,6 +1162,26 @@ impl SessionManager {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
+    if provider_id.is_gemini() && !enabled {
+      // Cookie-only gate (defense in depth behind the UI): switching
+      // a logged-out Gemini account to web mode would open the
+      // Google sign-in page. Refuse without touching the persisted
+      // mode flag; Unknown/Authenticated switch as before.
+      let logged_out = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == provider_id && a.uuid == uuid)
+          .is_some_and(|a| a.auth_state == AuthState::LoggedOut)
+      };
+      if logged_out {
+        return Err(
+          "Gemini 未登录时仅支持导入 Cookie 登录，请先导入 Cookie".to_string(),
+        );
+      }
+    }
     let (is_active, is_authed, mode_changed, snap) = {
       let mut locked = self.inner.lock().await;
       let idx = locked
@@ -1263,7 +1290,11 @@ impl SessionManager {
       // and the Gemini session cache may predate the latest web
       // login/rotation. Drop both so the first protocol send
       // re-reads the profile cookie instead of eating a stale
-      // snapshot.
+      // snapshot. The rotated-TS shadow file is intentionally
+      // retained: it may hold the newest TS (protocol rotation
+      // persists only there), and the stale-TS raw-cookie fallback
+      // in resolve_session_info_with_identity reconciles it if the
+      // WebView cookie turns out to be fresher.
       self.invalidate_windows_protocol_cookie_cache(&key);
       crate::protocol_gemini::invalidate_account_caches(&uuid);
     }

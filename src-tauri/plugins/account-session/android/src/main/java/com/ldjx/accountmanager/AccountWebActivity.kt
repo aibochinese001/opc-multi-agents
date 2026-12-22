@@ -106,6 +106,7 @@ class AccountWebActivity : AppCompatActivity() {
     private var identityProbeRunnable: Runnable? = null
     private var verifyTimeoutRunnable: Runnable? = null
     private var disallowedUserAgentReported: Boolean = false
+    private var geminiCookieOnlyBlockedVid: Long = -1L
     private var probeAwaitingConfirm: Boolean = false
     private val downloadExecutor = Executors.newSingleThreadExecutor()
     private val probeExecutor = Executors.newCachedThreadPool()
@@ -1702,6 +1703,11 @@ class AccountWebActivity : AppCompatActivity() {
             created.webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                     if (view !== mainWebView || currentSpec !== spec) return
+                    // Initial load / 302 may skip shouldOverrideUrlLoading.
+                    if (isGeminiAccountsHost(spec, url?.let(Uri::parse))) {
+                        blockGeminiCookieOnly(spec)
+                        return
+                    }
                     mainLoadFailed = false
                     committedAuthority = null
                     if (!isGoogleLoginHost(url?.let(Uri::parse))) {
@@ -1748,6 +1754,10 @@ class AccountWebActivity : AppCompatActivity() {
 
                 override fun onPageCommitVisible(view: WebView, url: String) {
                     if (!ownsMainView(view, spec)) return
+                    if (isGeminiAccountsHost(spec, Uri.parse(url))) {
+                        blockGeminiCookieOnly(spec)
+                        return
+                    }
                     val boundName = try {
                         WebViewCompat.getProfile(view).name
                     } catch (ignored: Throwable) {
@@ -2078,6 +2088,10 @@ class AccountWebActivity : AppCompatActivity() {
                 if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
                     return
                 }
+                if (isGeminiAccountsHost(spec, url?.let(Uri::parse))) {
+                    blockGeminiCookieOnly(spec)
+                    return
+                }
                 if (!isGoogleLoginHost(url?.let(Uri::parse))) {
                     spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
                         view.evaluateJavascript(tzScript, null)
@@ -2094,6 +2108,10 @@ class AccountWebActivity : AppCompatActivity() {
 
             override fun onPageCommitVisible(view: WebView, url: String) {
                 if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
+                    return
+                }
+                if (isGeminiAccountsHost(spec, Uri.parse(url))) {
+                    blockGeminiCookieOnly(spec)
                     return
                 }
                 if (url == "about:blank") {
@@ -2541,6 +2559,25 @@ class AccountWebActivity : AppCompatActivity() {
         spec.providerId == "gemini" ||
             spec.allowedHosts.any { it == "*" || it.equals("accounts.google.com", ignoreCase = true) }
 
+    // Gemini is cookie-only: the exact accounts.google.com sign-in
+    // host must never render in-app (and never escape externally).
+    // Other providers sharing the internal-Google-login logic
+    // (Grok/Manus/Qoder/Duet/custom) are untouched: providerId is
+    // the first condition. Support hosts (consent etc.) stay allowed.
+    private fun isGeminiAccountsHost(spec: AndroidAccountSessionSpec, uri: Uri?): Boolean =
+        spec.providerId == "gemini" &&
+            uri?.host?.lowercase() == "accounts.google.com"
+
+    private fun blockGeminiCookieOnly(spec: AndroidAccountSessionSpec) {
+        if (geminiCookieOnlyBlockedVid == spec.viewInstanceId) return
+        geminiCookieOnlyBlockedVid = spec.viewInstanceId
+        AccountSessionCoordinator.emitGeminiCookieOnlyBlocked(spec)
+        // Close popup + main WebView and finish back to the manager,
+        // where Rust has marked the account logged out and signals
+        // the Cookie-import card. No external jump, no entry bounce.
+        closeAndFinishFromManager()
+    }
+
     private fun isGoogleLoginHost(uri: Uri?): Boolean {
         val host = uri?.host?.lowercase() ?: return false
         return host == "accounts.google.com" || host.endsWith(".accounts.google.com") ||
@@ -2587,6 +2624,12 @@ class AccountWebActivity : AppCompatActivity() {
     // "Verifying session…" with input disabled.
     private fun revealVerifyFallback(spec: AndroidAccountSessionSpec) {
         if (currentSpec !== spec) return
+        // Never reveal the Google sign-in page for Gemini (the 18s
+        // fallback dead end): route to Cookie import instead.
+        if (isGeminiAccountsHost(spec, mainWebView?.url?.let(Uri::parse))) {
+            blockGeminiCookieOnly(spec)
+            return
+        }
         val wv = mainWebView ?: return
         cancelVerifyTimeout()
         headerTitleView.text = AccountSessionLanguage.localizeTitle(
@@ -2680,6 +2723,10 @@ class AccountWebActivity : AppCompatActivity() {
             } else if (isPopup) {
                 destroyPopupWebView()
             }
+            return true
+        }
+        if (isGeminiAccountsHost(spec, uri)) {
+            blockGeminiCookieOnly(spec)
             return true
         }
         if (AccountSessionCoordinator.isGoogleOAuthHost(uri) && !googleLoginIsInternal(spec)) {

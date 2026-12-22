@@ -586,6 +586,11 @@ pub(crate) struct InnerState {
   /// Consecutive conclusive logged-out verdicts for Gemini from
   /// bypass paths (protocol/group/silent sync); two required.
   gemini_logged_out_streak: HashMap<AccountKey, u8>,
+  /// view_instance_ids whose Gemini accounts.google.com navigation
+  /// was already blocked once (one-shot latch per WebView instance
+  /// so nav + page-load + popup callbacks cannot re-fire the
+  /// logged-out marking / Cookie-card signal repeatedly).
+  gemini_cookie_only_blocked_vids: HashSet<u64>,
   cue_browser_waiting_uuid: Option<String>,
   hark_browser_waiting_uuid: Option<String>,
   dot_browser_waiting_uuid: Option<String>,
@@ -1672,6 +1677,7 @@ impl SessionManager {
         cookie_identity_hints: HashMap::new(),
         recent_synced_cookie_keys: HashMap::new(),
         gemini_logged_out_streak: HashMap::new(),
+        gemini_cookie_only_blocked_vids: HashSet::new(),
         cue_browser_waiting_uuid: None,
         hark_browser_waiting_uuid: None,
         dot_browser_waiting_uuid: None,
