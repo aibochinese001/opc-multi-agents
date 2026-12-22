@@ -2730,7 +2730,33 @@ impl SessionManager {
     Ok(snap)
   }
 
-  pub(super) fn format_dot_oauth_callback_html(ok: bool, title: &str, detail: &str) -> String {
+  pub(super) fn format_dot_oauth_callback_html_lang(
+    ok: bool,
+    title: &str,
+    detail: &str,
+    english: bool,
+  ) -> String {
+    let (title, detail) = if english {
+      let title_en = match title {
+        "授权成功，可关闭此标签页" => "Authorization succeeded. You can close this tab.",
+        "授权校验失败" => "Authorization verification failed",
+        "OpenAI 授权未完成" => "OpenAI authorization not completed",
+        "换取登录凭据失败" => "Failed to exchange sign-in credentials",
+        other => other,
+      };
+      let detail_en = match detail {
+        "回调缺少授权码或 state 不匹配，请返回「智能组织引擎」重新发起登录。" => {
+          "Callback is missing the authorization code or state does not match. Return to Smart Organization Engine and sign in again."
+        }
+        "已完成 ChatGPT Dot 凭据同步，请返回「智能组织引擎」继续对话。" => {
+          "ChatGPT Dot credentials synced. Return to Smart Organization Engine to continue."
+        }
+        other => other,
+      };
+      (title_en, detail_en)
+    } else {
+      (title, detail)
+    };
     let accent = if ok { "#10a37f" } else { "#ef4444" };
     let safe_title = title
       .replace('&', "&amp;")
@@ -2740,8 +2766,9 @@ impl SessionManager {
       .replace('&', "&amp;")
       .replace('<', "&lt;")
       .replace('>', "&gt;");
+    let lang = if english { "en" } else { "zh-CN" };
     format!(
-      "<!doctype html><html><head><meta charset=\"utf-8\"><title>{safe_title}</title><style>body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}}.card{{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:24px 28px;max-width:420px;box-shadow:0 10px 30px rgba(15,23,42,.08);text-align:center}}.dot{{width:12px;height:12px;border-radius:999px;background:{accent};display:inline-block;margin-bottom:10px}}h1{{font-size:18px;margin:0 0 8px}}p{{font-size:13.5px;color:#475569;line-height:1.5;margin:0}}</style></head><body><div class=\"card\"><span class=\"dot\"></span><h1>{safe_title}</h1><p>{safe_detail}</p></div></body></html>"
+      "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\"><title>{safe_title}</title><style>body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}}.card{{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:24px 28px;max-width:420px;box-shadow:0 10px 30px rgba(15,23,42,.08);text-align:center}}.dot{{width:12px;height:12px;border-radius:999px;background:{accent};display:inline-block;margin-bottom:10px}}h1{{font-size:18px;margin:0 0 8px}}p{{font-size:13.5px;color:#475569;line-height:1.5;margin:0}}</style></head><body><div class=\"card\"><span class=\"dot\"></span><h1>{safe_title}</h1><p>{safe_detail}</p></div></body></html>"
     )
   }
 
@@ -2885,10 +2912,11 @@ impl SessionManager {
         }
 
         if let Some(err_msg) = err_opt {
-          let html = Self::format_dot_oauth_callback_html(
+          let html = Self::format_dot_oauth_callback_html_lang(
             false,
             "OpenAI 授权未完成",
             &err_msg,
+            mgr_task.ui_english.load(Ordering::Relaxed),
           );
           let resp = format!(
             "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2911,10 +2939,11 @@ impl SessionManager {
 
         let state_ok = state_opt.as_deref() == Some(expected_state.as_str());
         let Some(code) = code_opt.filter(|_| state_ok) else {
-          let html = Self::format_dot_oauth_callback_html(
+          let html = Self::format_dot_oauth_callback_html_lang(
             false,
             "授权校验失败",
             "回调缺少授权码或 state 不匹配，请返回「智能组织引擎」重新发起登录。",
+            mgr_task.ui_english.load(Ordering::Relaxed),
           );
           let resp = format!(
             "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2935,10 +2964,11 @@ impl SessionManager {
         .await;
         match exchange_res {
           Ok(creds) => {
-            let html = Self::format_dot_oauth_callback_html(
+            let html = Self::format_dot_oauth_callback_html_lang(
               true,
               "授权成功，可关闭此标签页",
               "已完成 ChatGPT Dot 凭据同步，请返回「智能组织引擎」继续对话。",
+              mgr_task.ui_english.load(Ordering::Relaxed),
             );
             let resp = format!(
               "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2964,10 +2994,11 @@ impl SessionManager {
             break;
           }
           Err(err) => {
-            let html = Self::format_dot_oauth_callback_html(
+            let html = Self::format_dot_oauth_callback_html_lang(
               false,
               "换取登录凭据失败",
               &err,
+              mgr_task.ui_english.load(Ordering::Relaxed),
             );
             let resp = format!(
               "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

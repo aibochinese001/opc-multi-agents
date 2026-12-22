@@ -17830,3 +17830,99 @@ body.wx-split-dragging {
 .mobile-shell .mob-drag-handle {
   width: 28px;
 }
+
+/* Mobile account/settings modal: keep the footer (Save) pinned to
+   the bottom of the scrolling card so it is visible on the first
+   screen instead of below the fold. Solid background matches the
+   opaque modal-card audit above; negative bottom margin fills the
+   card's bottom padding strip while stuck. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card > .modal-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  flex-shrink: 0;
+  margin-inline: -13px;
+  margin-bottom: -13px;
+  padding: 10px 13px 13px;
+  border-top: 1px solid var(--border);
+  background: #ffffff;
+}
+:root[data-theme="dark"] .wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card > .modal-footer {
+  background: #171d2e;
+}
+
+/* i18n layout guards (2026-12-22): English labels are wider than the
+   Chinese source strings they replace. Shortened translations are the
+   first line of defence; these rules are the CSS backstop so long
+   labels ellipsize instead of overflowing or squeezing siblings. */
+/* Presence pip: single glyph only ("!" in English, 限 in Chinese). */
+.wx-presence-dot.limited {
+  overflow: hidden;
+  text-overflow: clip;
+}
+/* Mobile settings tabs: equal columns, ellipsize long labels
+   (e.g. "Notifications") instead of overflowing the tab bar. */
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .settings-tab-btn {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-inline: 4px;
+}
+.settings-tab-btn {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* OAuth buttons: busy caption ("Waiting for authorization…") must
+   ellipsize inside the flex column instead of widening the button. */
+.account-oauth-btn {
+  overflow: hidden;
+}
+.account-oauth-caption {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* PC header 961-1150px: English topbar links are wider; tighten
+   spacing/font and hide the center title earlier so the right-hand
+   links + account pill never collide. */
+@media (max-width: 1150px) {
+  .yunzhi-topbar-link {
+    padding: 4px 3px;
+    font-size: 12px;
+  }
+  .glass-topbar-center {
+    display: none;
+  }
+  .glass-topbar {
+    grid-template-columns: 1fr auto;
+  }
+}
+/* Group-chat status badges / provider tags: cap width, ellipsize. */
+.group-status-pill,
+.group-provider-tag,
+.cue-proto-pill,
+.auth-status-badge,
+.wx-stage-quota-pill {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Account-row badges: never squeeze the alias to zero; badges
+   ellipsize and the relogin action stays on one line. */
+.proxy-badge {
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.inline-relogin-btn {
+  white-space: nowrap;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wx-limit-switch-btn {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

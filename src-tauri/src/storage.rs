@@ -1124,6 +1124,14 @@ pub struct AccountRecord {
   pub bound_auth_user: Option<u32>,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub identity_mismatch: bool,
+  /// Last manual profile edit (alias / timezone / custom avatar /
+  /// keepalive pin), for last-writer-wins sync merge of that group.
+  /// 0 = never manually edited (old stores / old clients); skipped
+  /// when zero so old clients see no new field. Auto-alias probe
+  /// updates deliberately do NOT stamp this: a detected identity
+  /// must never outrank a manual rename made on another device.
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub profile_updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2439,6 +2447,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("keepalive_pinned"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+      let profile_updated_at_ms = item_obj
+        .get("profileUpdatedAtMs")
+        .or_else(|| item_obj.get("profile_updated_at_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
       let last_egress_ip = item_obj
         .get("lastEgressIp")
         .or_else(|| item_obj.get("last_egress_ip"))
@@ -2491,6 +2504,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
           .or_else(|| item_obj.get("identity_mismatch"))
           .and_then(|v| v.as_bool())
           .unwrap_or(false),
+        profile_updated_at_ms,
       });
     }
   }
@@ -4003,6 +4017,42 @@ mod tests {
     );
     assert_eq!(store.accounts[1].custom_avatar_url, None);
     assert_eq!(store.accounts[2].custom_avatar_url, None);
+  }
+
+  #[test]
+  fn migrate_profile_updated_at_ms_and_skip_zero_on_serialize() {
+    let raw = json!({
+      "version": 2,
+      "accounts": [
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000021",
+          "alias": "camel",
+          "profileUpdatedAtMs": 123
+        },
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000022",
+          "alias": "snake",
+          "profile_updated_at_ms": 456
+        },
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000023",
+          "alias": "legacy_no_field"
+        }
+      ]
+    });
+    let (store, _) = migrate_from_value(raw).expect("migrate ok");
+    assert_eq!(store.accounts[0].profile_updated_at_ms, 123);
+    assert_eq!(store.accounts[1].profile_updated_at_ms, 456);
+    assert_eq!(store.accounts[2].profile_updated_at_ms, 0);
+    // Zero is omitted so old clients/bundles see no new field;
+    // a real stamp round-trips.
+    let stamped = serde_json::to_value(&store.accounts[0]).unwrap();
+    assert_eq!(stamped["profileUpdatedAtMs"], json!(123));
+    let unstamped = serde_json::to_value(&store.accounts[2]).unwrap();
+    assert!(unstamped.get("profileUpdatedAtMs").is_none());
   }
 
   #[test]

@@ -5146,6 +5146,13 @@ impl SessionManager {
       }
     }
 
+    // Auto-alias probe updates never stamp profile_updated_at_ms
+    // and never touch a manual name (auto_alias == false): a
+    // detected identity must not outrank a manual rename/profile
+    // edit made on another device in the sync LWW merge. Peers with
+    // an equal stamp keep their local alias and converge via their
+    // own probe; both-zero records keep the legacy incoming-wins
+    // merge, so the detected name still propagates there.
     if target.auto_alias {
       if let Some(raw_id) = identity_opt {
         let cleaned = raw_id.trim();

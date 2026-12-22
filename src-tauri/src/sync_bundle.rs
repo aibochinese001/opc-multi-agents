@@ -1895,6 +1895,10 @@ pub async fn upload_cloud_sync_bundle(
   app: &tauri::AppHandle,
   cfg: &CloudSyncRequestConfig,
   encrypted_json: String,
+  // Self-hosted optimistic lock: revision observed on the
+  // immediately preceding GET. None = unconditional (manual push
+  // and non-self-hosted providers, which have no revision).
+  expected_revision: Option<u64>,
 ) -> Result<(String, Option<String>), String> {
   match cfg.provider {
     CloudSyncProvider::Webdav => {
@@ -2002,7 +2006,7 @@ pub async fn upload_cloud_sync_bundle(
         &cfg.url,
         &cfg.auth_token,
         &encrypted_json,
-        None,
+        expected_revision,
       )
       .await?;
       Ok((format!("{clean_base}/v1/snapshot"), None))
@@ -2052,12 +2056,14 @@ pub fn validate_github_gist_raw_url(raw_url: &str) -> Result<String, String> {
   Ok(parsed.as_str().to_string())
 }
 
+/// Returns (encrypted bundle, self-hosted snapshot revision if the
+/// provider reports one).
 pub async fn download_cloud_sync_bundle(
   app: &tauri::AppHandle,
   cfg: &CloudSyncRequestConfig,
-) -> Result<String, String> {
+) -> Result<(String, Option<u64>), String> {
   match cfg.provider {
-    CloudSyncProvider::Webdav => {
+    CloudSyncProvider::Webdav => Ok((
       download_webdav_bundle(
         app,
         &cfg.url,
@@ -2065,8 +2071,9 @@ pub async fn download_cloud_sync_bundle(
         &cfg.password,
         cfg.filename.as_deref(),
       )
-      .await
-    }
+      .await?,
+      None,
+    )),
     CloudSyncProvider::Http => {
       let clean_url = normalize_http_sync_url(&cfg.url, "HTTP 同步端点")?;
       let mut headers = HashMap::new();
@@ -2083,7 +2090,7 @@ pub async fn download_cloud_sync_bundle(
           if trimmed.len() > MAX_SYNC_BODY_BYTES {
             return Err("远端 HTTP 备份体积超出限制".to_string());
           }
-          Ok(trimmed)
+          Ok((trimmed, None))
         }
         401 | 403 => Err("HTTP 端点认证失败（401/403）".to_string()),
         404 => Err("远端尚无备份文件（404）".to_string()),
@@ -2105,7 +2112,7 @@ pub async fn download_cloud_sync_bundle(
           if trimmed.len() > MAX_SYNC_BODY_BYTES {
             return Err("Cloudflare 槽位体积超出限制".to_string());
           }
-          Ok(trimmed)
+          Ok((trimmed, None))
         }
         401 | 403 => Err("Cloudflare 槽位访问口令不匹配（401/403）".to_string()),
         404 => Err("Cloudflare 槽位尚无备份文件（404）".to_string()),
@@ -2150,7 +2157,7 @@ pub async fn download_cloud_sync_bundle(
           if text.len() > MAX_SYNC_BODY_BYTES {
             return Err("GitHub Gist 备份体积超出限制".to_string());
           }
-          Ok(text)
+          Ok((text, None))
         }
         401 | 403 => Err("GitHub Token 无效或无权读取该 Gist（401/403）".to_string()),
         404 => Err("找不到指定的 GitHub Gist（404）".to_string()),
@@ -2513,6 +2520,7 @@ mod tests {
         bound_identity_email: None,
         bound_auth_user: None,
         identity_mismatch: false,
+        profile_updated_at_ms: 0,
       }],
       account_cookies: cookies,
       dot_oauth_credentials: BTreeMap::new(),

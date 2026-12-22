@@ -43,6 +43,69 @@ impl SessionManager {
     }
   }
 
+  /// Manual profile group merge (alias/auto_alias, timezone, custom
+  /// avatar, keepalive pin) by `profile_updated_at_ms`,
+  /// last-writer-wins as a whole group:
+  /// - incoming strictly newer: apply the whole group, including
+  ///   None/false, so clearing timezone/avatar or unpinning
+  ///   propagates instead of being resurrected by the peer;
+  /// - incoming older or equal (and not both zero): keep local, so
+  ///   a stale snapshot pulled after a rename cannot restore the
+  ///   old name;
+  /// - both zero (pre-stamp stores / old clients): keep the legacy
+  ///   behaviour exactly (non-empty incoming wins, clears never
+  ///   propagate, pin OR-merges) so existing data does not change
+  ///   meaning on upgrade.
+  /// Invalid incoming timezone/custom-avatar values never clear a
+  /// valid local one; an empty incoming alias never blanks the name.
+  pub(super) fn merge_account_profile(existing: &mut AccountRecord, incoming: &AccountRecord) {
+    let both_zero =
+      existing.profile_updated_at_ms == 0 && incoming.profile_updated_at_ms == 0;
+    if !both_zero && incoming.profile_updated_at_ms <= existing.profile_updated_at_ms {
+      return;
+    }
+    if !incoming.alias.trim().is_empty() {
+      existing.alias = incoming.alias.clone();
+      existing.auto_alias = incoming.auto_alias;
+    }
+    if both_zero {
+      if let Some(tz) = incoming
+        .timezone
+        .as_deref()
+        .and_then(|t| platform::parse_account_timezone(t).ok().flatten())
+      {
+        existing.timezone = Some(tz);
+      }
+      if let Some(custom) = incoming
+        .custom_avatar_url
+        .as_deref()
+        .and_then(|s| validate_custom_avatar_url(s).ok())
+      {
+        existing.custom_avatar_url = Some(custom);
+      }
+      existing.keepalive_pinned = existing.keepalive_pinned || incoming.keepalive_pinned;
+      return;
+    }
+    match incoming.timezone.as_deref() {
+      None => existing.timezone = None,
+      Some(raw) => {
+        if let Ok(tz) = platform::parse_account_timezone(raw) {
+          existing.timezone = tz;
+        }
+      }
+    }
+    match incoming.custom_avatar_url.as_deref() {
+      None => existing.custom_avatar_url = None,
+      Some(raw) => {
+        if let Ok(custom) = validate_custom_avatar_url(raw) {
+          existing.custom_avatar_url = Some(custom);
+        }
+      }
+    }
+    existing.keepalive_pinned = incoming.keepalive_pinned;
+    existing.profile_updated_at_ms = incoming.profile_updated_at_ms;
+  }
+
   pub(super) fn account_expects_synced_cookie(
     auth_state: &AuthState,
     auth_updated_at_ms: u64,
@@ -1239,10 +1302,7 @@ impl SessionManager {
               incoming.auth_state.clone(),
             );
           }
-          if !incoming.alias.trim().is_empty() {
-            existing.alias = incoming.alias.clone();
-            existing.auto_alias = incoming.auto_alias;
-          }
+          Self::merge_account_profile(existing, &incoming);
           if incoming.created_at_ms > 0
             && (existing.created_at_ms == 0 || incoming.created_at_ms < existing.created_at_ms)
           {
@@ -1282,30 +1342,18 @@ impl SessionManager {
               });
             }
           }
-          if tz_valid.is_some() {
-            existing.timezone = tz_valid;
-          }
           if existing.avatar_url.is_none() && incoming.avatar_url.is_some() {
             existing.avatar_url = incoming.avatar_url;
           }
-          // 自定义头像：传入非空且校验通过才覆盖，空值不清除本机已有自定义头像。
-          if let Some(custom) = incoming
-            .custom_avatar_url
-            .as_deref()
-            .and_then(|s| validate_custom_avatar_url(s).ok())
-          {
-            existing.custom_avatar_url = Some(custom);
-          }
           // Keepalive health fields: last verified takes the max (with
-          // its event label), pinned is OR-merged so a pin set on either
-          // device survives, egress IP stays local-first.
+          // its event label), egress IP stays local-first. The pin
+          // itself is part of the profile group merged above.
           if incoming.last_session_verified_at_ms > existing.last_session_verified_at_ms {
             existing.last_session_verified_at_ms = incoming.last_session_verified_at_ms;
             if !incoming.last_auth_event.is_empty() {
               existing.last_auth_event = incoming.last_auth_event.clone();
             }
           }
-          existing.keepalive_pinned = existing.keepalive_pinned || incoming.keepalive_pinned;
           if existing.last_egress_ip.is_empty() && !incoming.last_egress_ip.is_empty() {
             existing.last_egress_ip = incoming.last_egress_ip.clone();
           }
@@ -2760,7 +2808,7 @@ impl SessionManager {
     let encrypted = crate::sync_bundle::encrypt_sync_bundle(&payload, &passphrase)?;
     let size_bytes = encrypted.len();
     let (remote_url, resolved_gist_id) =
-      crate::sync_bundle::upload_cloud_sync_bundle(app, &cfg, encrypted).await?;
+      crate::sync_bundle::upload_cloud_sync_bundle(app, &cfg, encrypted, None).await?;
     self
       .last_pushed_mutation_version
       .store(ver, Ordering::SeqCst);
@@ -2794,7 +2842,8 @@ impl SessionManager {
     crate::sync_bundle::validate_cloud_sync_request_config(&cfg, true)?;
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
     let _guard = self.webdav_sync_lock.lock().await;
-    let encrypted = crate::sync_bundle::download_cloud_sync_bundle(app, &cfg).await?;
+    let (encrypted, _remote_revision) =
+      crate::sync_bundle::download_cloud_sync_bundle(app, &cfg).await?;
     let payload = crate::sync_bundle::decrypt_sync_bundle(&encrypted, &passphrase)?;
     let exported_at = payload.exported_at_ms;
     let _ = self
@@ -3270,7 +3319,7 @@ impl SessionManager {
     let prefix = if is_startup { "启动" } else { "恢复" };
     let _guard = self.webdav_sync_lock.lock().await;
     let encrypted = match crate::sync_bundle::download_cloud_sync_bundle(app, &req_cfg).await {
-      Ok(data) => data,
+      Ok((data, _remote_revision)) => data,
       Err(err) => {
         if err.contains("404") || err.contains("尚无") || err.contains("不存在") {
           self
@@ -3390,6 +3439,12 @@ impl SessionManager {
 
     let _guard = self.webdav_sync_lock.lock().await;
     let mut remote_ts_seen = cfg.last_remote_exported_at_ms;
+    // Optimistic lock for the PUT below: revision from the
+    // pre-merge GET, so a snapshot another device writes between
+    // our GET and PUT yields 409 instead of being overwritten.
+    // On 409 the dirty marker is retained and the next auto-push
+    // pre-merges the newer remote before retrying.
+    let mut expected_revision: Option<u64> = None;
     // Pre-merge guard: before overwriting the remote bundle, pull and merge
     // any newer remote state. ANY failure here (download, decrypt, merge)
     // aborts this upload — pushing the local bundle anyway would silently
@@ -3418,7 +3473,8 @@ impl SessionManager {
     };
     if let Some(download_result) = premerge_download {
       match download_result {
-        Ok(encrypted_remote) if !encrypted_remote.trim().is_empty() => {
+        Ok((encrypted_remote, remote_revision)) if !encrypted_remote.trim().is_empty() => {
+          expected_revision = remote_revision;
           match crate::sync_bundle::decrypt_sync_bundle(
             &encrypted_remote,
             &cfg.sync_passphrase,
@@ -3489,7 +3545,12 @@ impl SessionManager {
           return;
         }
         Err(err) if Self::is_remote_sync_absent_error(&err) => {
-          // Explicitly no remote backup yet: first upload may proceed.
+          // Explicitly no remote backup yet: first upload may
+          // proceed, still guarded (absent snapshot = revision 0)
+          // against another device creating it in the meantime.
+          if cfg.provider == CloudSyncProvider::SelfHosted {
+            expected_revision = Some(0);
+          }
         }
         Err(err) => {
           let msg = format!("自动同步已暂停（拉取云端备份失败，防覆盖）：{err}");
@@ -3556,7 +3617,9 @@ impl SessionManager {
         return;
       }
     };
-    match crate::sync_bundle::upload_cloud_sync_bundle(app, &req_cfg, encrypted).await {
+    match crate::sync_bundle::upload_cloud_sync_bundle(app, &req_cfg, encrypted, expected_revision)
+      .await
+    {
       Ok((_, resolved_gist_id)) => {
         // Incomplete cookie reads: upload the rest, but keep the
         // dirty marker so the next push retries the missing login

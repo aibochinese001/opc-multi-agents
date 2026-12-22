@@ -122,6 +122,48 @@ impl SessionManager {
       .any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid && a.keepalive_pinned)
   }
 
+  /// Locked core: toggle + profile stamp + persist + mark dirty.
+  /// Returns whether anything changed. Split out for tests.
+  pub(super) fn apply_keepalive_pinned_locked(
+    &self,
+    locked: &mut InnerState,
+    provider_id: &ProviderId,
+    uuid: &str,
+    enabled: bool,
+  ) -> Result<bool, String> {
+    let idx = locked
+      .store
+      .accounts
+      .iter()
+      .position(|a| &a.provider_id == provider_id && a.uuid == uuid)
+      .ok_or_else(|| "未找到对应的账号记录".to_string())?;
+    if locked.store.accounts[idx].keepalive_pinned == enabled {
+      return Ok(false);
+    }
+    let prev_pinned = locked.store.accounts[idx].keepalive_pinned;
+    let prev_profile_ts = locked.store.accounts[idx].profile_updated_at_ms;
+    locked.store.accounts[idx].keepalive_pinned = enabled;
+    // Keepalive pin is part of the manual profile group: stamp
+    // it (strictly newer than the stamp it replaces) so unpin
+    // propagates instead of OR-merging back on sync.
+    locked.store.accounts[idx].profile_updated_at_ms =
+      now_ms().max(prev_profile_ts.saturating_add(1));
+    if let Err(err) = locked.persist_metadata() {
+      locked.store.accounts[idx].keepalive_pinned = prev_pinned;
+      locked.store.accounts[idx].profile_updated_at_ms = prev_profile_ts;
+      return Err(err);
+    }
+    self.mark_store_dirty();
+    append_auth_event_log(
+      &locked.app_data_dir,
+      provider_id.as_str(),
+      uuid,
+      if enabled { "keepalive_pinned" } else { "keepalive_unpinned" },
+      "user_toggle",
+    );
+    Ok(true)
+  }
+
   pub async fn set_account_keepalive_pinned(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -133,23 +175,7 @@ impl SessionManager {
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let snap = {
       let mut locked = self.inner.lock().await;
-      let idx = locked
-        .store
-        .accounts
-        .iter()
-        .position(|a| a.provider_id == provider_id && a.uuid == uuid)
-        .ok_or_else(|| "未找到对应的账号记录".to_string())?;
-      if locked.store.accounts[idx].keepalive_pinned != enabled {
-        locked.store.accounts[idx].keepalive_pinned = enabled;
-        locked.persist_metadata()?;
-        append_auth_event_log(
-          &locked.app_data_dir,
-          provider_id.as_str(),
-          &uuid,
-          if enabled { "keepalive_pinned" } else { "keepalive_unpinned" },
-          "user_toggle",
-        );
-      }
+      self.apply_keepalive_pinned_locked(&mut locked, &provider_id, &uuid, enabled)?;
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
