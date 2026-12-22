@@ -2521,6 +2521,7 @@ mod tests {
         bound_auth_user: None,
         identity_mismatch: false,
         profile_updated_at_ms: 0,
+        mode_updated_at_ms: 0,
       }],
       account_cookies: cookies,
       dot_oauth_credentials: BTreeMap::new(),

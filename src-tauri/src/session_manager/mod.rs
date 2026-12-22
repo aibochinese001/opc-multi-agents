@@ -1334,6 +1334,7 @@ pub struct SessionManager {
   store_mutation_version: AtomicU64,
   last_pushed_mutation_version: AtomicU64,
   auth_sync_push_seq: AtomicU64,
+  incomplete_retry_attempt: AtomicU64,
   last_resume_pull_ms: AtomicU64,
   webdav_sync_lock: tokio::sync::Mutex<()>,
   #[cfg(desktop)]
@@ -1605,6 +1606,7 @@ impl SessionManager {
       store_mutation_version: AtomicU64::new(0),
       last_pushed_mutation_version: AtomicU64::new(0),
       auth_sync_push_seq: AtomicU64::new(0),
+      incomplete_retry_attempt: AtomicU64::new(0),
       last_resume_pull_ms: AtomicU64::new(0),
       webdav_sync_lock: tokio::sync::Mutex::new(()),
       #[cfg(desktop)]

@@ -19,10 +19,12 @@ impl SessionManager {
   }
 
   /// Lightweight (protocol) mode merge. Gemini merges newer-wins by
-  /// auth timestamp in both directions, so switching back to web
-  /// mode (true -> false) propagates instead of sticking a receiving
-  /// device in protocol mode forever. Dot/Xiaodou keep their local
-  /// mode; other providers keep the sticky-true merge.
+  /// the dedicated mode timestamp (`mode_updated_at_ms`, never the
+  /// probe-refreshed auth timestamp) in both directions, so
+  /// switching back to web mode (true -> false) propagates instead
+  /// of sticking a receiving device in protocol mode forever.
+  /// Dot/Xiaodou keep their local mode; other providers keep the
+  /// sticky-true merge.
   pub(super) fn merged_lightweight_chat(
     provider_id: &ProviderId,
     existing: bool,
@@ -145,6 +147,74 @@ impl SessionManager {
     incomplete_count == 0
   }
 
+  /// A withheld Gemini cookie counts as incomplete (dirty kept,
+  /// delayed retry) whenever the account is expected to have a
+  /// login to sync; LoggedOut / never-logged-in accounts do not.
+  /// Auto-sync metadata retain rule: a Gemini account whose cookie
+  /// is gated (Unknown / mismatch) is withheld entirely so metadata
+  /// never outruns the cookie; LoggedOut and exportable accounts
+  /// are retained.
+  pub(super) fn gemini_metadata_retained_in_auto_sync(
+    auth_state: &AuthState,
+    bound_identity_email: Option<&str>,
+    identity_mismatch: bool,
+  ) -> bool {
+    *auth_state == AuthState::LoggedOut
+      || Self::gemini_sync_cookie_export_allowed(
+        auth_state,
+        bound_identity_email,
+        identity_mismatch,
+      )
+  }
+
+  /// Manual sync aborts only on real cookie read failures, never
+  /// solely because an unverified Gemini cookie was withheld.
+  pub(super) fn manual_sync_aborts_on_incomplete(
+    incomplete: &[String],
+    withheld: &[String],
+  ) -> bool {
+    incomplete.iter().any(|k| !withheld.contains(k))
+  }
+
+  /// Delayed-retry backoff for withheld/incomplete auto-push:
+  /// 60s doubling to a 30min cap, at most 8 scheduled retries
+  /// (dirty marker remains; next mutation/periodic push retries).
+  pub(super) fn incomplete_retry_delay_secs(attempt: u64) -> Option<u64> {
+    if attempt >= 8 {
+      return None;
+    }
+    Some((60u64 << attempt.min(5)).min(1800))
+  }
+
+  /// Cookie landing may force web mode only when the sender's mode
+  /// decision is not older than this device's (mode clock). Legacy
+  /// unstamped devices (both 0) force web: that is the sticky
+  /// protocol repair, and no explicit local decision exists yet.
+  pub(super) fn gemini_cookie_landing_forces_web(
+    incoming_lightweight: bool,
+    incoming_mode_ts: u64,
+    local_mode_ts: u64,
+  ) -> bool {
+    !incoming_lightweight && incoming_mode_ts >= local_mode_ts
+  }
+
+  /// Same-hash skip-write decision: only a non-empty stored hash
+  /// equal to the incoming content hash skips the rewrite (state
+  /// repair still runs on that path).
+  pub(super) fn synced_cookie_unchanged(stored_hash: &str, content_hash: &str) -> bool {
+    !stored_hash.is_empty() && stored_hash == content_hash
+  }
+
+  pub(super) fn gemini_withheld_counts_incomplete(
+    export_blocked: bool,
+    auth_state: &AuthState,
+    auth_updated_at_ms: u64,
+  ) -> bool {
+    export_blocked
+      && *auth_state != AuthState::LoggedOut
+      && Self::account_expects_synced_cookie(auth_state, auth_updated_at_ms)
+  }
+
   /// Notice after a synced Gemini cookie was verified on this
   /// device. Fallback (Unknown) means verification was blocked, not
   /// logged out; only NeedsAuth (LoggedOut) asks for re-import.
@@ -160,18 +230,21 @@ impl SessionManager {
     }
   }
 
-  /// Gemini cookies may only leave this device when the account is
-  /// verified, identity-bound, and not in mismatch: exporting an
-  /// unbound or wrong-account session would sync the wrong login
-  /// to every other device.
+  /// Gemini cookies may leave this device when the account is
+  /// verified usable (Authenticated: web page works / protocol
+  /// verified) and not in identity mismatch. A missing bound email
+  /// must not withhold the cookie: the web page can be fully usable
+  /// while the email is unreadable, and gating on it made green
+  /// accounts silently never sync. Identity safety boundary is the
+  /// mismatch flag: a conclusively wrong-account session (串号)
+  /// never exports. Binding backfill still fills the email later.
   pub(super) fn gemini_sync_cookie_export_allowed(
     auth_state: &AuthState,
     bound_identity_email: Option<&str>,
     identity_mismatch: bool,
   ) -> bool {
-    *auth_state == AuthState::Authenticated
-      && crate::protocol_gemini::normalize_identity_email(bound_identity_email).is_some()
-      && !identity_mismatch
+    let _ = bound_identity_email;
+    *auth_state == AuthState::Authenticated && !identity_mismatch
   }
 
   /// Auth state after a synced cookie write lands. A Gemini account
@@ -269,12 +342,13 @@ impl SessionManager {
       crate::sync_bundle::SyncBundlePayload,
       usize,
       Vec<String>,
+      Vec<String>,
     ),
     String,
   > {
     let effective_include_proxy = include_proxy || include_full_config;
     let (
-      accounts,
+      mut accounts,
       group_chats,
       deleted_group_chats,
       deleted_accounts,
@@ -473,6 +547,7 @@ impl SessionManager {
     > = std::collections::BTreeMap::new();
     let mut cookie_account_count = 0usize;
     let mut incomplete_cookie_accounts: Vec<String> = Vec::new();
+    let mut withheld_cookie_accounts: Vec<String> = Vec::new();
     let profiles_root = {
       let locked = self.inner.lock().await;
       locked.app_data_dir.join("profiles")
@@ -600,13 +675,23 @@ impl SessionManager {
       if has_account_auth {
         cookie_account_count += 1;
       }
-      let incomplete = cookie_read_supported
-        && !gemini_export_blocked
-        && Self::sync_cookie_snapshot_incomplete(
-          Self::account_expects_synced_cookie(&acc.auth_state, acc.auth_updated_at_ms),
-          read_failed,
-          has_key_cookie || (acc.provider_id.is_dot() && has_account_auth),
-        );
+      // A withheld Gemini cookie (unverified / unbound / mismatch)
+      // is incomplete too: it must keep the dirty marker and retry
+      // instead of silently consuming it, or the login never syncs
+      // even after binding later succeeds.
+      let gemini_withheld_incomplete = Self::gemini_withheld_counts_incomplete(
+        gemini_export_blocked,
+        &acc.auth_state,
+        acc.auth_updated_at_ms,
+      );
+      let incomplete = gemini_withheld_incomplete
+        || (cookie_read_supported
+          && !gemini_export_blocked
+          && Self::sync_cookie_snapshot_incomplete(
+            Self::account_expects_synced_cookie(&acc.auth_state, acc.auth_updated_at_ms),
+            read_failed,
+            has_key_cookie || (acc.provider_id.is_dot() && has_account_auth),
+          ));
       if incomplete {
         eprintln!(
           "[sync-bundle] incomplete cookie snapshot {} {} read_failed={}",
@@ -614,10 +699,32 @@ impl SessionManager {
           acc.uuid,
           read_failed
         );
+        if gemini_withheld_incomplete {
+          withheld_cookie_accounts.push(key_str.clone());
+        }
         incomplete_cookie_accounts.push(key_str);
       }
     }
 
+    if account_keys.is_none() {
+      // Metadata must not outrun the cookie: a Gemini account whose
+      // cookie export is gated (Unknown / unbound / mismatch) is
+      // withheld from auto-sync entirely, otherwise receivers get a
+      // cookie-less account, click in, and get judged logged out
+      // before the verified snapshot (with cookie) arrives. Once
+      // verified+bound the next push carries metadata and cookie
+      // together. LoggedOut accounts still sync (no cookie is
+      // expected; receivers land on the Cookie-import card), and an
+      // explicit manual export (account_keys selected) is untouched.
+      accounts.retain(|a| {
+        !a.provider_id.is_gemini()
+          || Self::gemini_metadata_retained_in_auto_sync(
+            &a.auth_state,
+            a.bound_identity_email.as_deref(),
+            a.identity_mismatch,
+          )
+      });
+    }
     let payload = crate::sync_bundle::SyncBundlePayload {
       schema_version: 1,
       exported_at_ms: now_ms(),
@@ -637,7 +744,12 @@ impl SessionManager {
       provider_order,
       app_config,
     };
-    Ok((payload, cookie_account_count, incomplete_cookie_accounts))
+    Ok((
+      payload,
+      cookie_account_count,
+      incomplete_cookie_accounts,
+      withheld_cookie_accounts,
+    ))
   }
 
   /// Terminal replies outrank in-flight ones when the same message id is
@@ -883,6 +995,7 @@ impl SessionManager {
     let mut tombstoned_removed_keys: Vec<AccountKey> = Vec::new();
     let mut accepted_cookie_hash: HashMap<(ProviderId, String), String> = HashMap::new();
     let mut accepted_incoming_auth: HashMap<(ProviderId, String), AuthState> = HashMap::new();
+    let mut accepted_incoming_mode: HashMap<(ProviderId, String), (bool, u64)> = HashMap::new();
     let mut unchanged_cookie_keys: Vec<AccountKey> = Vec::new();
 
     {
@@ -1194,6 +1307,30 @@ impl SessionManager {
         }
       }
 
+      // Which incoming accounts actually carry a usable key cookie
+      // in this bundle. A Gemini record without one is metadata-only
+      // (sender gated the cookie export, or the read failed): it
+      // must not green, flip mode, or open a cookie-less web page on
+      // this device.
+      let incoming_cookie_keys: HashSet<(ProviderId, String)> = payload
+        .account_cookies
+        .iter()
+        .filter(|(key_str, specs)| {
+          let Some((pid_raw, uuid_raw)) = key_str.split_once(':') else {
+            return false;
+          };
+          let Some(pid) = ProviderId::parse(pid_raw) else {
+            return false;
+          };
+          let _ = uuid_raw;
+          Self::sync_specs_have_key_cookie(&pid, specs)
+        })
+        .filter_map(|(key_str, _)| {
+          let (pid_raw, uuid_raw) = key_str.split_once(':')?;
+          Some((ProviderId::parse(pid_raw)?, normalize_uuid(uuid_raw)?))
+        })
+        .collect();
+
       for mut incoming in payload.accounts {
         let Some(norm_uuid) = normalize_uuid(&incoming.uuid) else {
           continue;
@@ -1250,6 +1387,14 @@ impl SessionManager {
           .as_deref()
           .and_then(|t| platform::parse_account_timezone(t).ok().flatten());
 
+        // Metadata-only Gemini record (no key cookie in this
+        // bundle, sender not logged out): the cookie was gated or
+        // unreadable on the sender. It must not green this device,
+        // flip its mode, or replace a working local login.
+        let gemini_metadata_only = incoming.provider_id.is_gemini()
+          && incoming.auth_state != AuthState::LoggedOut
+          && !incoming_cookie_keys
+            .contains(&(incoming.provider_id.clone(), incoming.uuid.clone()));
         if let Some(existing) = locked.store.accounts.iter_mut().find(|a| {
           a.provider_id == incoming.provider_id && a.uuid == incoming.uuid
         }) {
@@ -1289,6 +1434,7 @@ impl SessionManager {
             }
           }
           let accept_cookie = !bound_conflict
+            && !gemini_metadata_only
             && Self::should_accept_synced_cookie(
               &existing.auth_state,
               existing.auth_updated_at_ms,
@@ -1298,6 +1444,7 @@ impl SessionManager {
           // (not older than local) merges as Authenticated.
           if existing.provider_id.is_gemini()
             && !bound_conflict
+            && !gemini_metadata_only
             && !incoming.identity_mismatch
             && incoming.auth_state == AuthState::Authenticated
             && incoming.auth_updated_at_ms >= existing.auth_updated_at_ms
@@ -1329,6 +1476,10 @@ impl SessionManager {
             accepted_incoming_auth.insert(
               (incoming.provider_id.clone(), incoming.uuid.clone()),
               incoming.auth_state.clone(),
+            );
+            accepted_incoming_mode.insert(
+              (incoming.provider_id.clone(), incoming.uuid.clone()),
+              (incoming.lightweight_chat, incoming.mode_updated_at_ms),
             );
           }
           Self::merge_account_profile(existing, &incoming);
@@ -1386,13 +1537,28 @@ impl SessionManager {
           if existing.last_egress_ip.is_empty() && !incoming.last_egress_ip.is_empty() {
             existing.last_egress_ip = incoming.last_egress_ip.clone();
           }
-          existing.lightweight_chat = Self::merged_lightweight_chat(
-            &existing.provider_id.clone(),
-            existing.lightweight_chat,
-            incoming.lightweight_chat,
-            existing.auth_updated_at_ms,
-            incoming.auth_updated_at_ms,
-          );
+          if !gemini_metadata_only {
+            // Mode clock, not auth clock. Legacy records with no
+            // mode stamp on either side fall back to the auth
+            // stamps (pre-upgrade behaviour) until either device
+            // makes a stamped mode decision / cookie import.
+            let (existing_mode_ts, incoming_mode_ts) =
+              if existing.mode_updated_at_ms == 0 && incoming.mode_updated_at_ms == 0 {
+                (existing.auth_updated_at_ms, incoming.auth_updated_at_ms)
+              } else {
+                (existing.mode_updated_at_ms, incoming.mode_updated_at_ms)
+              };
+            existing.lightweight_chat = Self::merged_lightweight_chat(
+              &existing.provider_id.clone(),
+              existing.lightweight_chat,
+              incoming.lightweight_chat,
+              existing_mode_ts,
+              incoming_mode_ts,
+            );
+            if incoming.mode_updated_at_ms > existing.mode_updated_at_ms {
+              existing.mode_updated_at_ms = incoming.mode_updated_at_ms;
+            }
+          }
           if !incoming.cue_agents.is_empty() {
             for inc_agent in incoming.cue_agents {
               if !existing.cue_agents.iter().any(|a| a.agent_uid == inc_agent.agent_uid) {
@@ -1413,6 +1579,10 @@ impl SessionManager {
           accepted_incoming_auth.insert(
             (rec.provider_id.clone(), rec.uuid.clone()),
             rec.auth_state.clone(),
+          );
+          accepted_incoming_mode.insert(
+            (rec.provider_id.clone(), rec.uuid.clone()),
+            (rec.lightweight_chat, rec.mode_updated_at_ms),
           );
           if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
             if pool_id_valid.is_some() {
@@ -1438,11 +1608,29 @@ impl SessionManager {
             .custom_avatar_url
             .as_deref()
             .and_then(|s| validate_custom_avatar_url(s).ok());
-          rec.auth_state = if rec.provider_id.is_custom() {
+          // A sender-verified Gemini login arriving WITH its key
+          // cookie lands Authenticated (green) immediately; forcing
+          // Unknown left a window where the dot was grey and
+          // clicking in showed the not-logged-in card until a later
+          // merge repaired it. Metadata-only / unverified records
+          // stay Unknown and are parked on the native Cookie card
+          // (lightweight) instead of opening a cookie-less web page
+          // that would judge them logged out; the mode stamp stays
+          // the sender's, so the verified snapshot can still switch
+          // this device back to web mode.
+          rec.auth_state = if rec.provider_id.is_custom()
+            || (rec.provider_id.is_gemini()
+              && !gemini_metadata_only
+              && !rec.identity_mismatch
+              && rec.auth_state == AuthState::Authenticated)
+          {
             AuthState::Authenticated
           } else {
             AuthState::Unknown
           };
+          if gemini_metadata_only {
+            rec.lightweight_chat = true;
+          }
           rec.cookie_expires_at_ms = None;
           rec.cookie_session_only = false;
           // Device-local bookkeeping from the sender must not make this
@@ -2057,7 +2245,7 @@ impl SessionManager {
           }
         }
         let content_hash = Self::synced_cookie_content_hash(&merged_specs);
-        if !acc.synced_cookie_hash.is_empty() && acc.synced_cookie_hash == content_hash {
+        if Self::synced_cookie_unchanged(&acc.synced_cookie_hash, &content_hash) {
           // Identical to what this device already imported: rewriting
           // would reset auth_state to Unknown and ping-pong between
           // devices. Keep local session untouched; only the auth
@@ -2092,15 +2280,44 @@ impl SessionManager {
       }
 
       for key in &unchanged_cookie_keys {
-        if let Some(&ts) = accepted_cookie_ts.get(&(key.provider_id.clone(), key.uuid.clone())) {
-          if let Some(target) = locked
-            .store
-            .accounts
-            .iter_mut()
-            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        if let Some(target) = locked
+          .store
+          .accounts
+          .iter_mut()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        {
+          if let Some(&ts) =
+            accepted_cookie_ts.get(&(key.provider_id.clone(), key.uuid.clone()))
           {
             if ts > target.auth_updated_at_ms {
               target.auth_updated_at_ms = ts;
+            }
+          }
+          // Same-hash trap: skipping the rewrite must not skip the
+          // state repair. The identical cookie is already in this
+          // profile, so a sender-verified Gemini login repairs a
+          // local Unknown/LoggedOut back to green, and a sender in
+          // web mode switches this device to web mode too.
+          if key.provider_id.is_gemini() && !target.identity_mismatch {
+            if accepted_incoming_auth
+              .get(&(key.provider_id.clone(), key.uuid.clone()))
+              == Some(&AuthState::Authenticated)
+            {
+              target.auth_state = AuthState::Authenticated;
+            }
+            if let Some(&(incoming_lightweight, incoming_mode_ts)) =
+              accepted_incoming_mode.get(&(key.provider_id.clone(), key.uuid.clone()))
+            {
+              if Self::gemini_cookie_landing_forces_web(
+                incoming_lightweight,
+                incoming_mode_ts,
+                target.mode_updated_at_ms,
+              ) {
+                target.lightweight_chat = false;
+                if incoming_mode_ts > target.mode_updated_at_ms {
+                  target.mode_updated_at_ms = incoming_mode_ts;
+                }
+              }
             }
           }
         }
@@ -2297,6 +2514,26 @@ impl SessionManager {
           }
           target.cookie_expires_at_ms = None;
           target.cookie_session_only = false;
+          // Source in web mode: the synced cookie was verified on
+          // the web page, so land this device on the web stage too
+          // instead of leaving it in sticky protocol mode where a
+          // protocol replay can 403 a good login.
+          if key.provider_id.is_gemini() {
+            if let Some(&(incoming_lightweight, incoming_mode_ts)) =
+              accepted_incoming_mode.get(&(key.provider_id.clone(), key.uuid.clone()))
+            {
+              if Self::gemini_cookie_landing_forces_web(
+                incoming_lightweight,
+                incoming_mode_ts,
+                target.mode_updated_at_ms,
+              ) {
+                target.lightweight_chat = false;
+                if incoming_mode_ts > target.mode_updated_at_ms {
+                  target.mode_updated_at_ms = incoming_mode_ts;
+                }
+              }
+            }
+          }
         }
         // Ledger entry so a later logged_out can be correlated with a
         // sync import (auth-events.log). No cookie values, ever.
@@ -2483,7 +2720,8 @@ impl SessionManager {
     account_keys: Option<Vec<String>>,
     include_full_config: bool,
   ) -> Result<crate::sync_bundle::ExportSyncBundleResponse, String> {
-    let (payload, cookie_account_count, incomplete_cookie_accounts) = self
+    let (payload, cookie_account_count, incomplete_cookie_accounts, withheld_cookie_accounts) =
+      self
       .build_sync_bundle_payload(
         app,
         include_proxy,
@@ -2492,7 +2730,10 @@ impl SessionManager {
         include_full_config,
       )
       .await?;
-    if !incomplete_cookie_accounts.is_empty() {
+    if Self::manual_sync_aborts_on_incomplete(
+      &incomplete_cookie_accounts,
+      &withheld_cookie_accounts,
+    ) {
       return Err(format!(
         "同步打包未完成：{} 个账号登录态读取失败或缺少关键 Cookie（{}），已中止以免覆盖完整登录态，请打开对应账号确认登录后重试",
         incomplete_cookie_accounts.len(),
@@ -2578,7 +2819,8 @@ impl SessionManager {
       None => crate::sync_bundle::generate_lan_pin(),
     };
 
-    let (payload, cookie_account_count, incomplete_cookie_accounts) = self
+    let (payload, cookie_account_count, incomplete_cookie_accounts, withheld_cookie_accounts) =
+      self
       .build_sync_bundle_payload(
         app,
         include_proxy,
@@ -2587,7 +2829,10 @@ impl SessionManager {
         include_full_config,
       )
       .await?;
-    if !incomplete_cookie_accounts.is_empty() {
+    if Self::manual_sync_aborts_on_incomplete(
+      &incomplete_cookie_accounts,
+      &withheld_cookie_accounts,
+    ) {
       return Err(format!(
         "同步打包未完成：{} 个账号登录态读取失败或缺少关键 Cookie（{}），已中止以免覆盖完整登录态，请打开对应账号确认登录后重试",
         incomplete_cookie_accounts.len(),
@@ -2632,7 +2877,8 @@ impl SessionManager {
 
     let base_url =
       crate::sync_bundle::normalize_relay_base_url(relay_url.as_deref().unwrap_or(""))?;
-    let (payload, cookie_account_count, incomplete_cookie_accounts) = self
+    let (payload, cookie_account_count, incomplete_cookie_accounts, withheld_cookie_accounts) =
+      self
       .build_sync_bundle_payload(
         app,
         include_proxy,
@@ -2641,7 +2887,10 @@ impl SessionManager {
         include_full_config,
       )
       .await?;
-    if !incomplete_cookie_accounts.is_empty() {
+    if Self::manual_sync_aborts_on_incomplete(
+      &incomplete_cookie_accounts,
+      &withheld_cookie_accounts,
+    ) {
       return Err(format!(
         "同步打包未完成：{} 个账号登录态读取失败或缺少关键 Cookie（{}），已中止以免覆盖完整登录态，请打开对应账号确认登录后重试",
         incomplete_cookie_accounts.len(),
@@ -2830,7 +3079,8 @@ impl SessionManager {
         .await;
     }
     let ver = self.store_mutation_version.load(Ordering::SeqCst);
-    let (payload, cookie_account_count, incomplete_cookie_accounts) = self
+    let (payload, cookie_account_count, incomplete_cookie_accounts, withheld_cookie_accounts) =
+      self
       .build_sync_bundle_payload(
         app,
         include_proxy,
@@ -2839,7 +3089,10 @@ impl SessionManager {
         include_full_config,
       )
       .await?;
-    if !incomplete_cookie_accounts.is_empty() {
+    if Self::manual_sync_aborts_on_incomplete(
+      &incomplete_cookie_accounts,
+      &withheld_cookie_accounts,
+    ) {
       return Err(format!(
         "同步打包未完成：{} 个账号登录态读取失败或缺少关键 Cookie（{}），已中止以免覆盖完整登录态，请打开对应账号确认登录后重试",
         incomplete_cookie_accounts.len(),
@@ -3283,11 +3536,19 @@ impl SessionManager {
   }
 
   pub(crate) fn schedule_auth_cloud_push(self: &Arc<Self>, app: &AppHandle) {
+    self.schedule_auth_cloud_push_delayed(app, 3);
+  }
+
+  pub(crate) fn schedule_auth_cloud_push_delayed(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    delay_secs: u64,
+  ) {
     let seq = self.auth_sync_push_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let mgr = Arc::clone(self);
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-      tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+      tokio::time::sleep(tokio::time::Duration::from_secs(delay_secs)).await;
       if mgr.auth_sync_push_seq.load(Ordering::SeqCst) != seq {
         return;
       }
@@ -3620,7 +3881,7 @@ impl SessionManager {
         .await;
     }
     let target_ver = self.store_mutation_version.load(Ordering::SeqCst);
-    let (payload, _, incomplete_cookie_accounts) = match self
+    let (payload, _, incomplete_cookie_accounts, _) = match self
       .build_sync_bundle_payload(
         app,
         cfg.auto_include_proxy,
@@ -3671,6 +3932,19 @@ impl SessionManager {
           self
             .last_pushed_mutation_version
             .store(target_ver, Ordering::SeqCst);
+          self
+            .incomplete_retry_attempt
+            .store(0, Ordering::SeqCst);
+        } else {
+          // Withheld/unreadable login state: delayed retry push
+          // with backoff + cap, so verification completing later
+          // syncs without an infinite 60s upload loop.
+          let attempt = self
+            .incomplete_retry_attempt
+            .fetch_add(1, Ordering::SeqCst);
+          if let Some(delay) = Self::incomplete_retry_delay_secs(attempt) {
+            self.schedule_auth_cloud_push_delayed(app, delay);
+          }
         }
         let status_label = if !incomplete_cookie_accounts.is_empty() {
           format!(

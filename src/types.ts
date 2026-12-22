@@ -444,6 +444,8 @@ export interface AccountRecord {
   cookieExpiresAtMs: number | null;
   cookieSessionOnly: boolean;
   lightweightChat?: boolean;
+  authUpdatedAtMs?: number;
+  modeUpdatedAtMs?: number;
   boundIdentityEmail?: string | null;
   boundAuthUser?: number | null;
   identityMismatch?: boolean;

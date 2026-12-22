@@ -5909,9 +5909,35 @@ impl SessionManager {
           }
         });
       }
-      if should_push_auth {
+      // Gemini push waits for verification + identity binding:
+      // pushing earlier syncs metadata whose cookie is gated.
+      let gemini_syncable = if key.provider_id.is_gemini() {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          .is_some_and(|a| {
+            Self::gemini_sync_cookie_export_allowed(
+              &a.auth_state,
+              a.bound_identity_email.as_deref(),
+              a.identity_mismatch,
+            )
+          })
+      } else {
+        true
+      };
+      if should_push_auth && gemini_syncable {
         self.mark_store_dirty();
         self.schedule_auth_cloud_push(app);
+      } else if key.provider_id.is_gemini() && became_authenticated && !gemini_syncable {
+        let mgr = Arc::clone(self);
+        let app_bg = app.clone();
+        let key_bg = key.clone();
+        tauri::async_runtime::spawn(async move {
+          let _ = mgr.backfill_gemini_identity_binding(&app_bg, &key_bg).await;
+        });
       }
       self.emit_snapshot(app, &snap);
       self.check_and_alert_account_health(app, &key).await;

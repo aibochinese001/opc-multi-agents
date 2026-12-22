@@ -38,6 +38,7 @@
       bound_auth_user: None,
       identity_mismatch: false,
       profile_updated_at_ms: 0,
+      mode_updated_at_ms: 0,
     }
   }
 
@@ -3220,10 +3221,31 @@
     assert!(!SessionManager::sync_cookie_snapshot_incomplete(false, true, false));
     assert!(SessionManager::sync_push_consumes_dirty(0));
     assert!(!SessionManager::sync_push_consumes_dirty(1));
+    // Withheld Gemini cookie = incomplete until verified+bound.
+    assert!(SessionManager::gemini_withheld_counts_incomplete(
+      true,
+      &AuthState::Authenticated,
+      1
+    ));
+    assert!(SessionManager::gemini_withheld_counts_incomplete(
+      true,
+      &AuthState::Unknown,
+      1
+    ));
+    assert!(!SessionManager::gemini_withheld_counts_incomplete(
+      true,
+      &AuthState::LoggedOut,
+      1
+    ));
+    assert!(!SessionManager::gemini_withheld_counts_incomplete(
+      false,
+      &AuthState::Authenticated,
+      1
+    ));
   }
 
   #[test]
-  fn gemini_lightweight_mode_syncs_newer_wins_both_directions() {
+  fn gemini_lightweight_mode_syncs_newer_mode_stamp_wins_both_directions() {
     let g = ProviderId::gemini();
     // true -> false (back to web mode) propagates when newer.
     assert!(!SessionManager::merged_lightweight_chat(&g, true, false, 100, 200));
@@ -3242,6 +3264,67 @@
     assert!(SessionManager::merged_lightweight_chat(
       &ProviderId::xiaodou(), true, false, 100, 200
     ));
+  }
+
+  #[test]
+  fn synced_green_gemini_protocol_needs_auth_falls_back_to_web() {
+    // Protocol NeedsAuth never conclusively judges Gemini logged
+    // out: Authenticated and Unknown (synced or local, hash or
+    // not) fall back to the web stage; LoggedOut stays.
+    assert!(SessionManager::gemini_protocol_needs_auth_falls_back_to_web(
+      &AuthState::Authenticated
+    ));
+    assert!(SessionManager::gemini_protocol_needs_auth_falls_back_to_web(
+      &AuthState::Unknown
+    ));
+    assert!(!SessionManager::gemini_protocol_needs_auth_falls_back_to_web(
+      &AuthState::LoggedOut
+    ));
+  }
+
+  #[test]
+  fn gemini_sync_retain_hash_manual_abort_and_retry_rules() {
+    // Retain: Unknown/mismatch metadata withheld, green and
+    // LoggedOut retained.
+    assert!(!SessionManager::gemini_metadata_retained_in_auto_sync(
+      &AuthState::Unknown, None, false
+    ));
+    assert!(!SessionManager::gemini_metadata_retained_in_auto_sync(
+      &AuthState::Authenticated, Some("a@example.com"), true
+    ));
+    assert!(SessionManager::gemini_metadata_retained_in_auto_sync(
+      &AuthState::Authenticated, None, false
+    ));
+    assert!(SessionManager::gemini_metadata_retained_in_auto_sync(
+      &AuthState::LoggedOut, None, false
+    ));
+    // Manual sync: withheld-only never aborts the whole bundle;
+    // a real read failure does.
+    let withheld = vec!["gemini:u1".to_string()];
+    assert!(!SessionManager::manual_sync_aborts_on_incomplete(
+      &withheld, &withheld
+    ));
+    assert!(SessionManager::manual_sync_aborts_on_incomplete(
+      &["gemini:u1".to_string(), "muse:u2".to_string()],
+      &withheld
+    ));
+    assert!(!SessionManager::manual_sync_aborts_on_incomplete(&[], &[]));
+    // Retry backoff: 60s doubling, 30min cap, stops after 8.
+    assert_eq!(SessionManager::incomplete_retry_delay_secs(0), Some(60));
+    assert_eq!(SessionManager::incomplete_retry_delay_secs(1), Some(120));
+    assert_eq!(SessionManager::incomplete_retry_delay_secs(5), Some(1800));
+    assert_eq!(SessionManager::incomplete_retry_delay_secs(7), Some(1800));
+    assert_eq!(SessionManager::incomplete_retry_delay_secs(8), None);
+    // Cookie landing force-web respects the mode clock; legacy
+    // unstamped (0/0) still repairs sticky protocol.
+    assert!(SessionManager::gemini_cookie_landing_forces_web(false, 0, 0));
+    assert!(SessionManager::gemini_cookie_landing_forces_web(false, 200, 100));
+    assert!(!SessionManager::gemini_cookie_landing_forces_web(false, 100, 200));
+    assert!(!SessionManager::gemini_cookie_landing_forces_web(true, 200, 100));
+    // Same-hash skip-write: empty stored hash never skips.
+    assert!(SessionManager::synced_cookie_unchanged("abc", "abc"));
+    assert!(!SessionManager::synced_cookie_unchanged("", ""));
+    assert!(!SessionManager::synced_cookie_unchanged("abc", "def"));
   }
 
   #[test]
@@ -3300,20 +3383,32 @@
       None
     ));
 
-    // Sync export: only verified + bound + non-mismatch.
+    // Full chain regression: web page usable -> Authenticated
+    // (green) -> cookie exportable, even when the identity email
+    // was never readable. Gating on the bound email withheld the
+    // cookie from green accounts forever.
+    let green = SessionManager::synced_auth_state_after_cookie_write(
+      &ProviderId::gemini(),
+      &AuthState::Authenticated,
+    );
+    assert_eq!(green, AuthState::Authenticated);
+    assert!(SessionManager::gemini_sync_cookie_export_allowed(
+      &green, None, false
+    ));
     assert!(SessionManager::gemini_sync_cookie_export_allowed(
       &AuthState::Authenticated,
       Some("target@example.com"),
       false
     ));
-    assert!(!SessionManager::gemini_sync_cookie_export_allowed(
-      &AuthState::Authenticated,
-      None,
-      false
-    ));
+    // Identity safety boundary: conclusive mismatch （串号） never exports.
     assert!(!SessionManager::gemini_sync_cookie_export_allowed(
       &AuthState::Authenticated,
       Some("target@example.com"),
+      true
+    ));
+    assert!(!SessionManager::gemini_sync_cookie_export_allowed(
+      &AuthState::Authenticated,
+      None,
       true
     ));
     assert!(!SessionManager::gemini_sync_cookie_export_allowed(

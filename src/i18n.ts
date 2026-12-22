@@ -633,6 +633,8 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "已导入 Cookie 并打开 Gemini 页面验证登录态": "Cookie imported; opened Gemini to verify the session",
   "已验证 Gemini 登录 Cookie 并同步账号状态": "Gemini sign-in cookie verified and account status synced",
   "已同步 Gemini 账号，但登录态确已失效，请重新导入 Cookie 登录": "Gemini account synced, but the session has expired. Re-import the cookie to sign in.",
+  "已导入 Cookie 并打开 Gemini 页面验证登录态，验证通过并绑定身份后自动同步": "Cookie imported. Opening Gemini to verify; it will sync automatically once verification and identity binding succeed",
+  "Gemini 协议校验未通过，已回退网页模式待确认（未判定登出）；请打开账号网页确认，仍无法登录再重新导入 Cookie": "Gemini protocol verification failed, so the account fell back to web mode for confirmation (not marked signed out). Open the account page to confirm, and re-import the cookie only if sign-in still fails.",
   "已同步 Gemini 登录态，验证暂被 Google 拦截或无法确认（未判定登出）；请稍后重试，仍无法登录再重新导入 Cookie": "Gemini session synced, but verification was blocked by Google or could not be confirmed (not marked signed out). Retry later, and re-import the cookie if sign-in still fails.",
   "Gemini 未登录，请先导入 Cookie 登录": "Gemini is signed out. Import a cookie to sign in first.",
   "Gemini 登录已失效，请重新导入 Cookie 登录": "Gemini session expired. Re-import the cookie to sign in.",

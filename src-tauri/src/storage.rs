@@ -1132,6 +1132,15 @@ pub struct AccountRecord {
   /// must never outrank a manual rename made on another device.
   #[serde(default, skip_serializing_if = "is_zero_u64")]
   pub profile_updated_at_ms: u64,
+  /// Last explicit Gemini web/protocol mode decision, for
+  /// last-writer-wins sync merge of `lightweight_chat` only.
+  /// Deliberately separate from `auth_updated_at_ms`: verification
+  /// probes refresh the auth stamp constantly, and using it for the
+  /// mode merge let a receiving device's local probe outrank the
+  /// sender's web-mode switch, sticking it in protocol mode.
+  /// 0 = never stamped (old stores / old clients).
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub mode_updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2452,6 +2461,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("profile_updated_at_ms"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+      let mode_updated_at_ms = item_obj
+        .get("modeUpdatedAtMs")
+        .or_else(|| item_obj.get("mode_updated_at_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
       let last_egress_ip = item_obj
         .get("lastEgressIp")
         .or_else(|| item_obj.get("last_egress_ip"))
@@ -2505,6 +2519,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
           .and_then(|v| v.as_bool())
           .unwrap_or(false),
         profile_updated_at_ms,
+        mode_updated_at_ms,
       });
     }
   }
@@ -4028,13 +4043,15 @@ mod tests {
           "providerId": "muse",
           "uuid": "00000000-0000-4000-8000-000000000021",
           "alias": "camel",
-          "profileUpdatedAtMs": 123
+          "profileUpdatedAtMs": 123,
+          "modeUpdatedAtMs": 789
         },
         {
           "providerId": "muse",
           "uuid": "00000000-0000-4000-8000-000000000022",
           "alias": "snake",
-          "profile_updated_at_ms": 456
+          "profile_updated_at_ms": 456,
+          "mode_updated_at_ms": 654
         },
         {
           "providerId": "muse",
@@ -4047,6 +4064,9 @@ mod tests {
     assert_eq!(store.accounts[0].profile_updated_at_ms, 123);
     assert_eq!(store.accounts[1].profile_updated_at_ms, 456);
     assert_eq!(store.accounts[2].profile_updated_at_ms, 0);
+    assert_eq!(store.accounts[0].mode_updated_at_ms, 789);
+    assert_eq!(store.accounts[1].mode_updated_at_ms, 654);
+    assert_eq!(store.accounts[2].mode_updated_at_ms, 0);
     // Zero is omitted so old clients/bundles see no new field;
     // a real stamp round-trips.
     let stamped = serde_json::to_value(&store.accounts[0]).unwrap();

@@ -68,6 +68,33 @@ function isGeminiLoggedOut(
   return acc?.providerId === "gemini" && acc.authState === "logged_out";
 }
 
+// Gemini verification / syncability status, shown explicitly so a
+// green dot never silently means "cookie withheld from sync":
+// verified+bound = syncable; green but unbound = binding pending;
+// Unknown = verifying (recent) or not verified yet, with retry.
+function geminiSyncStatus(acc: AccountRecord): { label: string; ok: boolean } {
+  if (acc.identityMismatch) return { label: t("身份不一致，暂不可同步"), ok: false };
+  if (acc.authState === "authenticated") {
+    return acc.boundIdentityEmail
+      ? { label: t("已验证 · 可同步"), ok: true }
+      : { label: t("已登录 · 可同步（身份绑定中）"), ok: true };
+  }
+  if (acc.authState === "logged_out") return { label: t("未登录"), ok: false };
+  const ageMs = Date.now() - (acc.authUpdatedAtMs ?? 0);
+  return ageMs >= 0 && ageMs < 120_000
+    ? { label: t("验证中…"), ok: false }
+    : { label: t("验证未通过，请重试或重新导入 Cookie"), ok: false };
+}
+
+// Opening a Gemini account: paste box only when not authenticated.
+function syncGeminiPasteVisibilityForOpen(
+  acc: Pick<AccountRecord, "providerId" | "authState"> | null | undefined
+): void {
+  if (acc?.providerId === "gemini") {
+    geminiShowCookiePaste = acc.authState !== "authenticated";
+  }
+}
+
 function renderCueTokenPasteBox(closeButtonId: string | null): string {
   return `
         <div class="cue-token-box">
@@ -1545,7 +1572,12 @@ let cueDirectSending = false;
 let dotCallbackDraft = "";
 let dotShowManualPaste = false;
 let geminiCookieDraft = "";
-let geminiShowCookiePaste = true;
+// Default closed: a synced, already-authenticated Gemini account
+// must open straight into chat (desktop drawer / mobile direct
+// modal), never with the Cookie paste box expanded. Only opening a
+// not-authenticated Gemini account, an explicit import/update
+// action, logout, or the cookie-only block expands it.
+let geminiShowCookiePaste = false;
 type XiaodouQrState = {
   uuid: string;
   token: string;
@@ -3351,6 +3383,7 @@ function restoreMobileUiState(state: ManagerSnapshot): void {
         const refreshed = snapshot?.accounts.find(
           (a) => a.providerId === target.providerId && a.uuid === target.uuid
         );
+        syncGeminiPasteVisibilityForOpen(refreshed);
         const ext = snapshot ? findDirectExternalAgentById(snapshot, target.uuid) : null;
         if (
           snapshot &&
@@ -6571,6 +6604,7 @@ function renderDesktopDetailDrawer(
           <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "dot" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
           <div class="wx-drawer-kv"><span>${tHtml("账号状态")}</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}" title="${escapeHtml(`${presence.label}${presence.resetText ? ` (${presence.resetText})` : ""}`)}">${escapeHtml(presence.label)}${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}</strong></div>
           ${cookieExp ? `<div class="wx-drawer-kv"><span>Cookie</span><strong class="${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "text-warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">${escapeHtml(cookieExp.shortText)}</strong></div>` : ""}
+          ${acc.providerId === "gemini" ? `<div class="wx-drawer-kv"><span>${tHtml("同步状态")}</span><strong class="${geminiSyncStatus(acc).ok ? "" : "text-warn"}">${escapeHtml(geminiSyncStatus(acc).label)}</strong></div>` : ""}
           <div class="wx-drawer-kv"><span>${tHtml("上次验证")}</span><strong>${escapeHtml(acc.lastSessionVerifiedAtMs && acc.lastSessionVerifiedAtMs > 0 ? formatLocalDateTime(acc.lastSessionVerifiedAtMs) : t("未验证"))}</strong></div>
           <div class="wx-drawer-kv"><span>${tHtml("最近事件")}</span><strong>${escapeHtml(authEventLabel(acc.lastAuthEvent))}</strong></div>
           ${acc.lastEgressIp ? `<div class="wx-drawer-kv"><span>${tHtml("出口 IP")}</span><strong>${escapeHtml(acc.lastEgressIp)}</strong></div>` : ""}
@@ -9484,10 +9518,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ).join("")}
           </div>
           <div class="modal-hint">${platform === "windows" ? t("通过 WebView2 原生接口按账号独立生效，留空则使用系统时区。") : t("文档加载前注入该账号独立页面，支持夏令时，留空则使用系统时区。")}</div>
-          ${!creating && (currentAcc?.providerId === "hark" || currentAcc?.providerId === "muse") ? `
+          ${!creating && (currentAcc?.providerId === "hark" || currentAcc?.providerId === "muse" || (currentAcc?.providerId === "gemini" && currentAcc.authState !== "logged_out")) ? `
             <label class="modal-check-row">
               <input id="modal-lightweight-toggle" class="setting-checkbox" type="checkbox" ${modal.lightweightChat ? "checked" : ""} ${saving ? "disabled" : ""} />
-              <span>${tHtml("原生轻量单聊模式（直接用协议卡片对话并释放右侧 WebView 内存；遇到授权确认或复杂网页操作时可随时切回网页端）")}</span>
+              <span>${tHtml(isMobilePlatform(state.platform) ? "原生轻量单聊模式（直接用协议卡片对话；遇到授权确认或复杂网页操作时可随时切回网页端）" : "原生轻量单聊模式（直接用协议卡片对话并释放右侧 WebView 内存；遇到授权确认或复杂网页操作时可随时切回网页端）")}</span>
             </label>
           ` : ""}
           ${!creating && currentAcc ? `
@@ -11231,10 +11265,11 @@ function renderAccountRowHtml(
           <div class="account-alias-row">
             <span class="account-alias" title="${escapeHtml(accountDisplayName(state, acc))}">${escapeHtml(accountDisplayName(state, acc))}</span>
             ${proxyBadgeHtml}
-            ${(acc.providerId === "hark" || acc.providerId === "muse") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="${tHtml("已开启原生轻量单聊")}">${tHtml("轻量")}</span>` : ""}
+            ${((acc.providerId === "hark" || acc.providerId === "muse") && acc.lightweightChat) || (acc.providerId === "gemini" && acc.lightweightChat && acc.authState !== "logged_out") ? `<span class="proxy-badge lightweight-pill" title="${tHtml("已开启原生轻量单聊")}">${tHtml("轻量")}</span>` : ""}
             ${shortcutHint}
             ${timezoneBadgeHtml}
             ${alertBadgeHtml}
+            ${acc.providerId === "gemini" && !geminiSyncStatus(acc).ok ? `<span class="proxy-badge" title="${escapeHtml(geminiSyncStatus(acc).label)}">${escapeHtml(geminiSyncStatus(acc).label)}</span><button class="inline-rename-link" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("重试验证")}</button>` : ""}
             ${acc.keepalivePinned ? `<span class="proxy-badge keepalive-pill" title="${tHtml("已开启保活优先（不被空闲回收/冻结）")}">${tHtml("保活")}</span>` : ""}
             ${renderSessionExpiryBadgeHtml(acc)}
           </div>
@@ -11252,7 +11287,7 @@ function renderAccountRowHtml(
       ${!isMobile && !isGeminiLoggedOut(acc) ? `
             <button class="action-icon-btn ${switching ? "spinning" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("强制刷新页面")}" type="button" ${switching ? "disabled" : ""}>${ICON_REFRESH}</button>
           ` : ""}
-          ${(acc.providerId === "hark" || acc.providerId === "muse") && (acc.authState === "authenticated" || acc.lightweightChat) ? `
+          ${((acc.providerId === "hark" || acc.providerId === "muse") && (acc.authState === "authenticated" || acc.lightweightChat)) || (acc.providerId === "gemini" && acc.authState !== "logged_out") ? `
             <button class="action-icon-btn lightweight-toggle-btn ${acc.lightweightChat ? "active" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="${acc.lightweightChat ? "1" : "0"}" title="${acc.lightweightChat ? t("当前为原生轻量单聊，点击切回网页端") : t("开启原生轻量单聊（省内存防遮挡）")}" aria-label="${tHtml("切换原生轻量单聊")}" type="button">${ICON_BOLT}</button>
           ` : ""}
           ${supportsCookieCopy ? `
@@ -12716,9 +12751,11 @@ function renderNativeDirectStageCard(
 
   const authBadge = acc.identityMismatch
     ? `<span class="cue-proto-pill warn">${t("身份不一致")}</span>`
-    : isAuthed
-      ? `<span class="cue-proto-pill ok">${isPureNative ? t("协议通道已连接") : t("轻量协议模式")}</span>`
-      : `<span class="cue-proto-pill warn">${isGemini ? (acc.authState === "logged_out" ? t("未登录") : t("待验证")) : isXiaodou ? (xiaodouLoginTab === "qr" ? t("待扫码登录") : xiaodouLoginTab === "cookie" ? t("待导入 Cookie") : t("待验证登录")) : t("待授权登录")}</span>`;
+    : isGemini
+      ? `<span class="cue-proto-pill ${geminiSyncStatus(acc).ok ? "ok" : "warn"}">${escapeHtml(geminiSyncStatus(acc).label)}</span>`
+      : isAuthed
+        ? `<span class="cue-proto-pill ok">${isPureNative ? t("协议通道已连接") : t("轻量协议模式")}</span>`
+        : `<span class="cue-proto-pill warn">${isXiaodou ? (xiaodouLoginTab === "qr" ? t("待扫码登录") : xiaodouLoginTab === "cookie" ? t("待导入 Cookie") : t("待验证登录")) : t("待授权登录")}</span>`;
 
   const pasteSection =
     isCue && (!isAuthed || cueShowTokenPaste)
@@ -12995,9 +13032,12 @@ function renderNativeDirectStageCard(
           ${
             acc.identityMismatch
               ? t("身份不一致：当前登录的是其他 Google 账号，与该账号绑定的目标账号不同。原登录态已保留，未标记登出；请重新导入目标账号 Cookie。")
-              : t("Gemini 仅支持导入 Cookie 登录，请按下方三步操作。")
+              : acc.authState === "unknown"
+                ? `${geminiSyncStatus(acc).label}。${t("Gemini 仅支持导入 Cookie 登录，请按下方三步操作。")}`
+                : t("Gemini 仅支持导入 Cookie 登录，请按下方三步操作。")
           }
         </div>
+        ${acc.authState === "unknown" ? `<div class="cue-stage-actions"><button id="gemini-verify-retry-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("重试验证")}</button></div>` : ""}
         <div class="cue-meta-rows">
           ${effectiveProxy ? `<div class="modal-hint">${tHtml("协议代理：")}<code>${escapeHtml(effectiveProxy)}</code></div>` : ""}
         </div>
@@ -15722,13 +15762,9 @@ function bindGroupMessageRegionEvents(
       const rawUuid = btn.dataset.jumpUuid;
       if (!pid || !rawUuid) return;
       const uuid = pid === "cue" ? parseCueRoleUuid(rawUuid).baseUuid : rawUuid;
-      if (
-        isGeminiLoggedOut(
-          state.accounts.find((a) => a.providerId === pid && a.uuid === uuid)
-        )
-      ) {
-        geminiShowCookiePaste = true;
-      }
+      syncGeminiPasteVisibilityForOpen(
+        state.accounts.find((a) => a.providerId === pid && a.uuid === uuid)
+      );
       viewMode = "provider";
       const alreadyWarm = state.warmAccounts.some(
         (k) => k.providerId === pid && k.uuid === uuid
@@ -16214,9 +16250,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const targetAccount = state.accounts.find(
       (a) => a.providerId === targetPid && a.uuid === uuid
     );
-    if (isGeminiLoggedOut(targetAccount)) {
-      geminiShowCookiePaste = true;
-    }
+    syncGeminiPasteVisibilityForOpen(targetAccount);
     const alreadyWarm = state.warmAccounts.some(
       (k) => k.providerId === targetPid && k.uuid === uuid
     );
@@ -18168,6 +18202,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const rawUuid = btn.dataset.jumpUuid;
       if (!pid || !rawUuid) return;
       const uuid = pid === "cue" ? parseCueRoleUuid(rawUuid).baseUuid : rawUuid;
+      syncGeminiPasteVisibilityForOpen(
+        state.accounts.find((a) => a.providerId === pid && a.uuid === uuid)
+      );
       viewMode = "provider";
       const alreadyWarm = state.warmAccounts.some(
         (k) => k.providerId === pid && k.uuid === uuid
@@ -22982,6 +23019,18 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         });
       });
     document
+      .querySelectorAll<HTMLButtonElement>("#gemini-verify-retry-btn")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          void runGeminiStageAction(async () => {
+            snapshot = await invoke<ManagerSnapshot>("reload_account", {
+              providerId: "gemini",
+              uuid: geminiAuthUuid,
+            });
+          });
+        });
+      });
+    document
       .querySelectorAll<HTMLButtonElement>("#gemini-logout-btn")
       .forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -24797,7 +24846,8 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
           currentModal.kind === "rename" &&
           (currentModal.account.providerId === "hark" ||
             currentModal.account.providerId === "muse" ||
-            currentModal.account.providerId === "dot") &&
+            currentModal.account.providerId === "dot" ||
+            currentModal.account.providerId === "gemini") &&
           Boolean(currentModal.lightweightChat) !== Boolean(currentModal.account.lightweightChat)
         ) {
           saved = await callCommand("set_account_lightweight_chat", {
@@ -25540,6 +25590,48 @@ async function bootstrap(): Promise<void> {
       }
     } else {
       nextSnapshot = event.payload as ManagerSnapshot;
+    }
+    // Any open path (search hit, notification, keyboard, smart
+    // switch) that changes the active account resets the Gemini
+    // paste box from the target account's auth state.
+    if (
+      prevSnapshot &&
+      (prevSnapshot.activeAccount?.providerId !==
+        nextSnapshot.activeAccount?.providerId ||
+        prevSnapshot.activeAccount?.uuid !== nextSnapshot.activeAccount?.uuid) &&
+      nextSnapshot.activeAccount?.providerId === "gemini"
+    ) {
+      syncGeminiPasteVisibilityForOpen(
+        nextSnapshot.accounts.find(
+          (a) =>
+            a.providerId === "gemini" &&
+            a.uuid === nextSnapshot.activeAccount?.uuid
+        )
+      );
+    }
+    // Sync turned the open Gemini account green: close any stale
+    // Cookie paste box so the stage/drawer shows chat, not import.
+    if (prevSnapshot && geminiShowCookiePaste) {
+      const openGeminiUuid =
+        modal.kind === "cue-auth" && (modal.providerId ?? "cue") === "gemini"
+          ? modal.uuid
+          : nextSnapshot.activeAccount?.providerId === "gemini"
+            ? nextSnapshot.activeAccount.uuid
+            : null;
+      if (openGeminiUuid) {
+        const prevAcc = prevSnapshot.accounts.find(
+          (a) => a.providerId === "gemini" && a.uuid === openGeminiUuid
+        );
+        const nextAcc = nextSnapshot.accounts.find(
+          (a) => a.providerId === "gemini" && a.uuid === openGeminiUuid
+        );
+        if (
+          prevAcc?.authState !== "authenticated" &&
+          nextAcc?.authState === "authenticated"
+        ) {
+          geminiShowCookiePaste = false;
+        }
+      }
     }
     if (imeComposing) {
       const ae = document.activeElement;

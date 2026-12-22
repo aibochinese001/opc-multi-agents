@@ -3853,6 +3853,7 @@ default            192.168.1.1        UGScIg                en0
       bound_auth_user: None,
       identity_mismatch: false,
       profile_updated_at_ms: 0,
+      mode_updated_at_ms: 0,
     };
     let picked = super::collect_active_pool_nodes_for_accounts(&pool, &[acc]);
     assert_eq!(picked.len(), 8);

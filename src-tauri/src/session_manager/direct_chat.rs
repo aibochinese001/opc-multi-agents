@@ -328,6 +328,25 @@ impl SessionManager {
         && acc.lightweight_chat)
   }
 
+  /// A synced-green Gemini account (sender verified the web page,
+  /// cookie imported via sync) must not be judged logged out by a
+  /// local protocol replay NeedsAuth: protocol replay can 403 a
+  /// login the web page accepts. Downgrade to Unknown and fall
+  /// back to the web stage; only the web probe / cookie-only block
+  /// may then conclusively mark it logged out.
+  pub(super) fn gemini_protocol_needs_auth_falls_back_to_web(
+    auth_state: &AuthState,
+  ) -> bool {
+    // Protocol replay NeedsAuth is never conclusive for Gemini:
+    // the web page may accept a login protocol replay 403s, in
+    // Authenticated and Unknown alike, synced or local. Only the
+    // web probe / cookie-only block may judge logged out. The
+    // fallback is a local repair, not a mode decision: it does
+    // not stamp mode_updated_at_ms, so it never propagates as a
+    // mode change to other devices.
+    *auth_state != AuthState::LoggedOut
+  }
+
   /// Providers whose native-protocol direct chat is implemented.
   /// Gemini belongs here: protocol_gemini already serves group chat,
   /// IM bridge, translation and the gateway; omitting it from the
@@ -376,6 +395,132 @@ impl SessionManager {
       .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
       .map(|a| (a.bound_identity_email.clone(), a.bound_auth_user))
       .unwrap_or((None, None))
+  }
+
+  /// Identity-binding backfill: a Gemini account can be green
+  /// locally while bound_identity_email was never read (web probe
+  /// could not see it), which silently withholds its cookie from
+  /// sync export forever. Probe the protocol session once to
+  /// backfill email+slot; failure never downgrades auth state.
+  /// On success the account becomes syncable and a push is
+  /// scheduled. Returns true when binding now holds.
+  pub(super) async fn backfill_gemini_identity_binding(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: &AccountKey,
+  ) -> bool {
+    if !key.provider_id.is_gemini() {
+      return false;
+    }
+    let (proxy_url, profile_dir, bound_email, bound_slot) = {
+      let locked = self.inner.lock().await;
+      let Some(acc) = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      else {
+        return false;
+      };
+      if acc.auth_state != AuthState::Authenticated || acc.identity_mismatch {
+        return false;
+      }
+      if crate::protocol_gemini::normalize_identity_email(
+        acc.bound_identity_email.as_deref(),
+      )
+      .is_some()
+        && acc.bound_auth_user.is_some()
+      {
+        return true;
+      }
+      let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else {
+        return false;
+      };
+      (
+        proxy,
+        locked.app_data_dir.join("profiles").join(&key.uuid),
+        acc.bound_identity_email.clone(),
+        acc.bound_auth_user,
+      )
+    };
+    let Ok(cookie_header) = self.read_protocol_cookie_header_for_key(app, key).await else {
+      return false;
+    };
+    let outcome = crate::protocol_gemini::resolve_session_info_with_identity(
+      &profile_dir,
+      &key.uuid,
+      proxy_url.as_ref(),
+      &cookie_header,
+      true,
+      bound_email.as_deref(),
+      bound_slot,
+    )
+    .await;
+    match outcome {
+      crate::protocol_client::ProtocolOutcome::Ok(st) => {
+        // Bind directly (apply_detected_metadata's future is not
+        // Send, so it cannot run in the spawned backfill task).
+        let email =
+          crate::protocol_gemini::normalize_identity_email(st.email.as_deref());
+        let snap_opt = {
+          let mut locked = self.inner.lock().await;
+          let mut changed = false;
+          if let Some(target) = locked
+            .store
+            .accounts
+            .iter_mut()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          {
+            if let Some(slot) = st.auth_user {
+              if target.bound_auth_user != Some(slot) {
+                target.bound_auth_user = Some(slot);
+                changed = true;
+              }
+            }
+            if target.bound_identity_email.is_none() && email.is_some() {
+              target.bound_identity_email = email;
+              changed = true;
+            }
+          }
+          if changed {
+            let _ = locked.persist_metadata();
+            Some(Self::snapshot_from_locked(&locked))
+          } else {
+            None
+          }
+        };
+        if let Some(snap) = snap_opt {
+          self.emit_snapshot(app, &snap);
+        }
+        let syncable = {
+          let locked = self.inner.lock().await;
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+            .is_some_and(|a| {
+              Self::gemini_sync_cookie_export_allowed(
+                &a.auth_state,
+                a.bound_identity_email.as_deref(),
+                a.identity_mismatch,
+              )
+            })
+        };
+        if syncable {
+          self.mark_store_dirty();
+          self.schedule_auth_cloud_push(app);
+        }
+        syncable
+      }
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(err)
+        if crate::protocol_gemini::is_gemini_identity_mismatch_msg(&err) =>
+      {
+        self.flag_gemini_identity_mismatch(key).await;
+        false
+      }
+      _ => false,
+    }
   }
 
   /// Flag a Gemini identity mismatch on the account record (keeps the
@@ -1026,6 +1171,39 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
+          let falls_back_to_web = {
+            let mut locked = self.inner.lock().await;
+            let target = locked
+              .store
+              .accounts
+              .iter_mut()
+              .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid);
+            match target {
+              Some(target)
+                if Self::gemini_protocol_needs_auth_falls_back_to_web(
+                  &target.auth_state,
+                ) =>
+              {
+                target.auth_state = AuthState::Unknown;
+                target.lightweight_chat = false;
+                // No mode stamp: local repair, not a mode decision.
+                let _ = locked.persist_metadata();
+                true
+              }
+              _ => false,
+            }
+          };
+          if falls_back_to_web {
+            let mut locked = self.inner.lock().await;
+            locked.notice = Some(
+              "Gemini 协议校验未通过，已回退网页模式待确认（未判定登出）；请打开账号网页确认，仍无法登录再重新导入 Cookie"
+                .to_string(),
+            );
+            let snap = Self::snapshot_from_locked(&locked);
+            drop(locked);
+            self.emit_snapshot(app, &snap);
+            return Ok(snap);
+          }
           self.apply_logged_out_state_with_context(app, key, 0, "protocol_status", None).await;
           let mut locked = self.inner.lock().await;
           if emit_notice {
@@ -1195,9 +1373,11 @@ impl SessionManager {
       if changed {
         locked.store.accounts[idx].lightweight_chat = enabled;
         if provider_id.is_gemini() {
-          // Mode merges newer-wins by auth timestamp on receivers;
-          // stamp the switch so true->false can actually propagate.
-          locked.store.accounts[idx].auth_updated_at_ms = now_ms();
+          // Mode merges newer-wins by its own mode timestamp on
+          // receivers; stamp the switch so true->false can actually
+          // propagate. Never stamp auth_updated_at_ms here: that
+          // clock gates cookie overwrite and is refreshed by probes.
+          locked.store.accounts[idx].mode_updated_at_ms = now_ms();
         }
         store_dirty = true;
       }

@@ -345,10 +345,11 @@ impl SessionManager {
       // Gemini web mode: session lives in the WebView profile and is
       // judged by the page probe / cookie presence, never by protocol
       // replay (which can 403 and would mark a good web login out).
+      // Exception: identity-binding backfill for a green-but-unbound
+      // account, whose cookie would otherwise never sync.
+      let _ = self.backfill_gemini_identity_binding(app, &key).await;
       #[cfg(desktop)]
       self.refresh_account_cookie_expiry(app, key.clone(), false).await;
-      #[cfg(not(desktop))]
-      let _ = app;
     } else if pid.is_hark() || pid.is_muse() || pid.is_xiaodou() || pid.is_dot() || pid.is_gemini() {
       // These branches are pure protocol status checks; they do not depend
       // on the lightweight_chat toggle (that only gates UI/direct-chat

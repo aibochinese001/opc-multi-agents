@@ -318,6 +318,7 @@ impl SessionManager {
         bound_auth_user: None,
         identity_mismatch: false,
         profile_updated_at_ms,
+        mode_updated_at_ms: now_ms(),
       };
       if new_record.proxy_pool_id.is_some() {
         if let Ok(Some(eff)) = Self::resolve_account_effective_proxy(&locked.store, &new_record) {
@@ -430,7 +431,10 @@ impl SessionManager {
       };
 
       if switch_and_sync {
-        self.schedule_auth_cloud_push(app);
+        // Gemini: push only after verification + identity binding.
+        if !created_key.provider_id.is_gemini() {
+          self.schedule_auth_cloud_push(app);
+        }
         let _ = self.switch_account_internal(app, created_key.clone(), false).await?;
         let snap = {
           let mut locked = self.inner.lock().await;
@@ -2336,7 +2340,13 @@ impl SessionManager {
     // result (403/no token/network) proceeds to web-first import
     // where the page probe gate applies.
     let mut verified_slot: Option<u32> = None;
-    if provider_id.is_gemini() && bound_identity_email.is_some() {
+    let mut verified_email: Option<String> = None;
+    // Always probe Gemini imports, bound or not: an unbound account
+    // whose identity email is never read stays green locally but
+    // its cookie is forever withheld from sync export. A conclusive
+    // Ok backfills email+slot; inconclusive results still proceed
+    // to web-first import (only a bound mismatch aborts).
+    if provider_id.is_gemini() {
       let header = specs
         .iter()
         .map(|c| format!("{}={}", c.name, c.value))
@@ -2367,6 +2377,8 @@ impl SessionManager {
       match outcome {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
           verified_slot = st.auth_user;
+          verified_email =
+            crate::protocol_gemini::normalize_identity_email(st.email.as_deref());
           // The pre-check may have rotated __Secure-1PSIDTS; the
           // pasted specs still carry the pre-rotation value, which
           // Google may already have invalidated. Merge the rotated
@@ -2432,10 +2444,17 @@ impl SessionManager {
             .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
           {
             target.lightweight_chat = false;
+            // Import is an explicit web-mode decision: stamp the
+            // mode clock so receivers follow it even if their local
+            // auth stamp was refreshed more recently by probes.
+            target.mode_updated_at_ms = now_ms();
             target.auth_state = AuthState::Unknown;
             target.identity_mismatch = false;
             if let Some(slot) = verified_slot {
               target.bound_auth_user = Some(slot);
+            }
+            if target.bound_identity_email.is_none() {
+              target.bound_identity_email = verified_email.clone();
             }
             target.auth_updated_at_ms = now_ms();
             target.cookie_expires_at_ms = None;
@@ -2494,9 +2513,11 @@ impl SessionManager {
       }
       #[cfg(not(desktop))]
       let _ = win_cold_summary;
-      self.schedule_auth_cloud_push(app);
+      // No push yet: metadata/cookie sync only after the web probe
+      // verifies and identity binding holds (apply_detected /
+      // binding backfill schedule the push then).
       let notice = match self.switch_account_internal(app, key.clone(), false).await {
-        Ok(_) => "已导入 Cookie 并打开 Gemini 页面验证登录态".to_string(),
+        Ok(_) => "已导入 Cookie 并打开 Gemini 页面验证登录态，验证通过并绑定身份后自动同步".to_string(),
         Err(err) => format!("已导入 Cookie，但打开 Gemini 页面失败：{err}，请点击账号重试"),
       };
       let snap = {
