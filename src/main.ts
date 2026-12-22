@@ -12795,9 +12795,12 @@ function renderNativeDirectStageCard(
     const cueAgentsExpanded = cueAgentBarExpandedFor === acc.uuid;
     const cueAgentBarHtml = isCue
       ? `
-        <div class="cue-agent-bar ${cueAgentsExpanded ? "expanded" : "collapsed"}">
-          <div class="cue-agent-pills">
+        <div class="cue-agent-bar ${cueAgentsExpanded ? "expanded" : "collapsed"}${isMobilePlatform(state.platform) ? " is-mobile" : ""}">
+          <div class="cue-agent-bar-head">
             <span class="cue-agent-bar-label">${tHtml("角色")}</span>
+            <button id="cue-toggle-agents-btn" class="mini-link-btn cue-agent-toggle-btn" data-cue-account-uuid="${escapeHtml(acc.uuid)}" type="button" aria-expanded="${cueAgentsExpanded ? "true" : "false"}" title="${tHtml(cueAgentsExpanded ? "收起角色" : "展开全部角色")}">${cueAgentsExpanded ? "▴" : "▾"}</button>
+          </div>
+          <div class="cue-agent-pills">
             ${
               cueAgents.length === 0
                 ? `<span class="cue-agent-empty">${tHtml("未拉取 Agent，点右侧同步或直接发送自动创建")}</span>`
@@ -12822,11 +12825,10 @@ function renderNativeDirectStageCard(
                     })
                     .join("")
             }
-          </div>
-          <div class="cue-agent-bar-ops">
-            <button id="cue-toggle-agents-btn" class="mini-link-btn cue-agent-toggle-btn" data-cue-account-uuid="${escapeHtml(acc.uuid)}" type="button" aria-expanded="${cueAgentsExpanded ? "true" : "false"}" title="${tHtml(cueAgentsExpanded ? "收起角色" : "展开全部角色")}">${cueAgentsExpanded ? "▴" : "▾"}</button>
-            <button id="cue-sync-agents-btn" class="mini-link-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("同步 Agent")}</button>
-            <button id="cue-toggle-role-form-btn" class="mini-link-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueRoleComposerOpen ? t("收起") : t("+ 角色")}</button>
+            <div class="cue-agent-ops-flow">
+              <button id="cue-sync-agents-btn" class="mini-link-btn cue-agent-op-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("同步 Agent")}</button>
+              <button id="cue-toggle-role-form-btn" class="mini-link-btn cue-agent-op-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueRoleComposerOpen ? t("收起") : t("+ 角色")}</button>
+            </div>
           </div>
         </div>
         ${

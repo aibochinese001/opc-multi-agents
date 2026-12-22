@@ -3894,6 +3894,7 @@ body,
 
 .group-messages {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 18px 20px;
   background: var(--stage-bg);
@@ -6664,51 +6665,83 @@ body,
   color: var(--primary);
 }
 
+/* Role chips + the sync / add-role actions share one grid flow: the two
+   action buttons are appended after the last chip instead of living in a
+   separate right-hand column (which squeezed the chips into two narrow
+   columns and left the buttons floating mid-height on mobile). The
+   "角色" label gets its own compact head row (with the expand toggle) so
+   the chip columns stay aligned. Desktop columns adapt to the available
+   width via auto-fit; mobile is locked to three columns. */
 .cue-agent-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
   padding: 6px 14px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-soft);
-  flex-wrap: wrap;
+}
+
+.cue-agent-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 18px;
+  margin-bottom: 4px;
 }
 
 .cue-agent-pills {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
   gap: 6px;
+  align-items: stretch;
   min-width: 0;
-  flex: 1;
 }
 
+.cue-agent-bar.is-mobile .cue-agent-pills {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media (max-width: 640px) {
+  .cue-agent-pills {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+/* Many roles: cap the area and scroll inside it so the message list below
+   keeps its height; the head-row toggle expands to the full list. */
 .cue-agent-bar.collapsed .cue-agent-pills {
-  max-height: 33vh;
-  overflow: hidden;
+  max-height: min(20vh, 118px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding-right: 2px;
 }
 
 .cue-agent-bar.expanded .cue-agent-pills {
-  max-height: none;
-  overflow: visible;
+  max-height: min(50vh, 420px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding-right: 2px;
 }
 
 .cue-agent-bar-label {
   font-size: 11.5px;
   font-weight: 600;
+  line-height: 1.2;
   color: var(--text-sub);
 }
 
 .cue-agent-empty {
+  grid-column: 1 / -1;
+  align-self: center;
   font-size: 11.5px;
   color: var(--text-sub);
 }
 
 .cue-agent-pill-wrap {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  max-width: min(46%, 240px);
+  min-width: 0;
+  min-height: 30px;
   border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--bg-card);
@@ -6724,8 +6757,8 @@ body,
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: 1;
   min-width: 0;
-  max-width: 100%;
   border: none;
   background: transparent;
   padding: 3px 8px;
@@ -6735,15 +6768,22 @@ body,
 }
 
 .cue-agent-name {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
+  text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.cue-agent-toggle-btn {
+.cue-agent-bar-head .cue-agent-toggle-btn {
+  padding: 0 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-sub);
   font-size: 13px;
   line-height: 1;
+  cursor: pointer;
 }
 
 .cue-agent-pill-btn.active {
@@ -6760,6 +6800,10 @@ body,
   color: var(--text-sub);
 }
 
+.cue-agent-pill-wrap.active .cue-agent-tag {
+  color: var(--primary);
+}
+
 .cue-agent-del-btn {
   flex-shrink: 0;
   border: none;
@@ -6774,16 +6818,35 @@ body,
   color: var(--danger);
 }
 
-.cue-agent-bar-ops {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
+/* Desktop: the wrapper dissolves so both buttons are ordinary grid items
+   in the adaptive columns. Mobile / narrow: it spans two of the three
+   columns, which keeps "同步 Agent" and "+ 角色" side by side on the last
+   row for every chip count instead of splitting across two rows. */
+.cue-agent-ops-flow {
+  display: contents;
 }
 
-.cue-agent-bar-ops .mini-link-btn {
-  padding: 3px 9px;
-  border-radius: 6px;
+.cue-agent-bar.is-mobile .cue-agent-ops-flow {
+  display: grid;
+  grid-column: span 2;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 6px;
+}
+
+@media (max-width: 640px) {
+  .cue-agent-ops-flow {
+    display: grid;
+    grid-column: span 2;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 6px;
+  }
+}
+
+.cue-agent-pills .cue-agent-op-btn {
+  min-width: 0;
+  min-height: 30px;
+  padding: 3px 8px;
+  border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--bg-panel);
   color: var(--text-main);
@@ -6791,12 +6854,62 @@ body,
   font-weight: 550;
   line-height: 1.3;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
   transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
 }
 
-.cue-agent-bar-ops .mini-link-btn:hover:not(:disabled) {
+.cue-agent-pills .cue-agent-op-btn:hover:not(:disabled) {
   border-color: var(--primary);
   color: var(--primary);
+}
+
+/* Three columns on a phone leave ~110px per chip: tighten padding and
+   shrink/weaken the kind tag (Agent / Manus / 自定义) so the role name
+   itself keeps the most room before ellipsis. The tag text is unchanged. */
+.cue-agent-bar.is-mobile .cue-agent-pill-btn {
+  gap: 3px;
+  padding: 3px 5px;
+  font-size: 11px;
+}
+
+.cue-agent-bar.is-mobile .cue-agent-tag {
+  padding: 0 3px;
+  font-size: 9px;
+  opacity: 0.85;
+}
+
+.cue-agent-bar.is-mobile .cue-agent-del-btn {
+  padding: 2px 4px 2px 0;
+}
+
+.cue-agent-bar.is-mobile .cue-agent-pills .cue-agent-op-btn {
+  padding: 3px 4px;
+  font-size: 11px;
+}
+
+@media (max-width: 640px) {
+  .cue-agent-pill-btn {
+    gap: 3px;
+    padding: 3px 5px;
+    font-size: 11px;
+  }
+
+  .cue-agent-tag {
+    padding: 0 3px;
+    font-size: 9px;
+    opacity: 0.85;
+  }
+
+  .cue-agent-del-btn {
+    padding: 2px 4px 2px 0;
+  }
+
+  .cue-agent-pills .cue-agent-op-btn {
+    padding: 3px 4px;
+    font-size: 11px;
+  }
 }
 
 #cue-toggle-role-form-btn {
