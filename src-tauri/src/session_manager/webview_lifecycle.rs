@@ -3360,7 +3360,7 @@ impl SessionManager {
       }
     };
 
-    let _ = crate::platform::mobile::close_active_session(app, _switch_seq).await;
+    let _ = crate::platform::mobile::close_active_session(app, switch_seq).await;
 
     #[cfg(target_os = "ios")]
     {
@@ -5127,7 +5127,7 @@ impl SessionManager {
     if !key.provider_id.is_gemini() {
       return;
     }
-    let (is_active, _switch_seq) = {
+    let (is_active, switch_seq) = {
       let mut locked = self.inner.lock().await;
       if view_instance_id != 0
         && !locked
@@ -5196,9 +5196,11 @@ impl SessionManager {
       Self::snapshot_from_locked(&locked)
     };
     #[cfg(mobile)]
-    if is_active && _switch_seq != 0 {
+    if is_active && switch_seq != 0 {
       let _ = crate::platform::mobile::close_active_session(app, switch_seq).await;
     }
+    #[cfg(not(mobile))]
+    let _ = switch_seq;
     self.emit_snapshot(app, &snap);
     let _ = app.emit(
       "gemini-cookie-only-blocked",
