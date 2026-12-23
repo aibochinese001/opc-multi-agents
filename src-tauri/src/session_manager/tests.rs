@@ -1837,6 +1837,67 @@
   }
 
   #[test]
+  fn gemini_rotation_stamp_lets_equal_stamp_green_receiver_accept() {
+    // Sender and receiver both green at stamp 2_000_000; the
+    // sender rotates TS/OSID and write-back advances its stamp
+    // strictly past the previous one even within the same ms.
+    let stamp = SessionManager::gemini_rotation_sync_stamp(
+      &AuthState::Authenticated,
+      false,
+      true,
+      2_000_000,
+      2_000_000,
+    )
+    .unwrap();
+    assert_eq!(stamp, 2_000_001);
+    assert!(SessionManager::should_accept_synced_cookie(
+      &AuthState::Authenticated,
+      2_000_000,
+      stamp
+    ));
+    // The pre-rotation (old) cookie at the equal/older stamp
+    // still never overwrites the receiver's newer login.
+    assert!(!SessionManager::should_accept_synced_cookie(
+      &AuthState::Authenticated,
+      stamp,
+      2_000_000
+    ));
+    assert!(!SessionManager::should_accept_synced_cookie(
+      &AuthState::Authenticated,
+      stamp,
+      stamp
+    ));
+    // Write-back never greens/downgrades: only an already-green,
+    // non-mismatch account with a live rotation advances.
+    for state in [AuthState::Unknown, AuthState::LoggedOut] {
+      assert_eq!(
+        SessionManager::gemini_rotation_sync_stamp(&state, false, true, 1, 2),
+        None
+      );
+    }
+    assert_eq!(
+      SessionManager::gemini_rotation_sync_stamp(
+        &AuthState::Authenticated,
+        true,
+        true,
+        1,
+        2
+      ),
+      None
+    );
+    assert_eq!(
+      SessionManager::gemini_rotation_sync_stamp(
+        &AuthState::Authenticated,
+        false,
+        false,
+        1,
+        2
+      ),
+      None
+    );
+  }
+
+  #[test]
   fn synced_cookie_hash_dedupes_identical_content() {
     let spec = |name: &str, value: &str| platform::ImportedCookieSpec {
       name: name.to_string(),

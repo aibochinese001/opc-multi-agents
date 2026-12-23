@@ -438,12 +438,12 @@ impl SessionManager {
   /// requests (rotate / /app / stream) into the profile and mark
   /// the store dirty so they sync. The queue is validated
   /// against the current profile cookie's PSID fingerprint, so
-  /// rotations from a replaced login are discarded. Auth
-  /// timestamp is not advanced: write-back alone is not a
-  /// verification verdict, and advancing it could propagate an
-  /// Unknown state over a green one; the dirty push carries the
-  /// rotated cookie, and the next verification advances the
-  /// timestamp if a receiver rejects an equal-timestamp update.
+  /// rotations from a replaced login are discarded. After a
+  /// successful write-back an already-Authenticated account
+  /// advances its sync stamp (see gemini_rotation_sync_stamp):
+  /// write-back alone never greens or downgrades an account,
+  /// but a green receiver at the previous equal stamp must
+  /// accept the rotated TS/OSID rather than reject it.
   pub(super) async fn apply_gemini_pending_set_cookies(
     self: &std::sync::Arc<Self>,
     app: &AppHandle,
@@ -463,37 +463,40 @@ impl SessionManager {
     if specs.is_empty() {
       return;
     }
-    // Collapse same-name scopes newest-wins, unify auth domains
-    // to .google.com (host-scoped OSID/LSID keep their domain),
-    // and expire same-name copies in other google scopes so no
-    // stale copy survives in the profile.
-    let specs = crate::protocol_gemini::normalize_gemini_export_specs(specs);
-    let mut expanded = specs.clone();
-    for spec in &specs {
-      if spec.name.starts_with("__Host-")
-        || crate::protocol_gemini::is_host_scoped_gemini_cookie(&spec.name)
-        || !crate::protocol_gemini::is_gemini_auth_cookie_name(&spec.name)
-      {
-        continue;
-      }
-      for domain in [
-        ".gemini.google.com",
-        "gemini.google.com",
-        ".accounts.google.com",
-        "accounts.google.com",
-        "google.com",
-      ] {
-        let mut deletion = spec.clone();
-        deletion.value = String::new();
-        deletion.domain = domain.to_string();
-        deletion.max_age_secs = Some(0);
-        expanded.push(deletion);
-      }
-    }
+    let has_live_rotation = specs.iter().any(|c| {
+      crate::protocol_gemini::is_gemini_auth_cookie_name(&c.name)
+        && !c.value.trim().is_empty()
+        && !c.max_age_secs.is_some_and(|n| n <= 0)
+    });
+    // Collapse same-name scopes by domain rank, unify auth
+    // domains to .google.com (host-scoped OSID/LSID keep their
+    // winner domain), and expire same-name copies in every
+    // other google scope/path, OSID/LSID included.
+    let expanded = crate::protocol_gemini::expand_gemini_rotation_writeback(specs);
     let written = self
       .apply_protocol_set_cookies(app, key, &expanded, false)
       .await;
     if written {
+      {
+        let mut locked = self.inner.lock().await;
+        if let Some(target) = locked
+          .store
+          .accounts
+          .iter_mut()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        {
+          if let Some(stamp) = Self::gemini_rotation_sync_stamp(
+            &target.auth_state,
+            target.identity_mismatch,
+            has_live_rotation,
+            target.auth_updated_at_ms,
+            now_ms(),
+          ) {
+            target.auth_updated_at_ms = stamp;
+            let _ = locked.persist_metadata();
+          }
+        }
+      }
       self.mark_store_dirty();
     }
   }
@@ -3225,6 +3228,14 @@ impl SessionManager {
             ..
           } => match outcome {
             crate::protocol_client::ProtocolOutcome::Ok(mut reply) => {
+              // Brain-target success also rotates TS/OSID: drain
+              // the queue like NeedsAuth/Fallback do, or the
+              // rotation is stranded until some other path runs.
+              if target_key.provider_id.is_gemini() {
+                mgr
+                  .apply_gemini_pending_set_cookies(&app_handle, &target_key)
+                  .await;
+              }
               let (clean_text, cached_media) = mgr
                 .process_reply_text_and_media(
                   std::mem::take(&mut reply.text),

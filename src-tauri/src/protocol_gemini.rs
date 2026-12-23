@@ -943,12 +943,18 @@ pub fn normalize_gemini_cookie_specs(
   normalize_gemini_specs_inner(specs, false)
 }
 
-/// Export normalization: Android export order is scope
-/// enumeration, not recency, so an accounts-scope copy listed
+/// Export/read normalization: profile enumeration order is scope
+/// order, not recency, so an old accounts/gemini-scope copy listed
 /// last must not win. Domain rank decides (.google.com >
 /// google.com > subdomain), later copy wins at equal rank.
 /// Auth domains unify to .google.com except __Host-* and
-/// host-scoped OSID/LSID, whose domains are kept as exported.
+/// host-scoped OSID/LSID, whose winner domain is kept as read.
+/// OSID/LSID also collapse to the single rank winner here: a
+/// header/sync snapshot can carry only one value per name, and
+/// Android visibility across google hosts otherwise rebuilds
+/// the same cookie under three fabricated scopes. (Import
+/// normalization keeps OSID/LSID per domain; the read path then
+/// picks this same deterministic winner.)
 pub fn normalize_gemini_export_specs(
   specs: Vec<crate::platform::ImportedCookieSpec>,
 ) -> Vec<crate::platform::ImportedCookieSpec> {
@@ -966,6 +972,80 @@ pub fn normalize_gemini_export_specs(
   out
 }
 
+/// Build a Cookie header from profile specs. Gemini specs are
+/// export-normalized first (domain-rank winner per auth name,
+/// OSID/LSID included), so a stale scope copy enumerated after
+/// the .google.com copy can never win by position. Every read
+/// path (protocol send, keepalive, status verification) funnels
+/// through here via read_multi_host_cookie_header /
+/// read_protocol_cookie_header_for_key.
+pub fn cookie_header_from_specs(
+  specs: Vec<crate::platform::ImportedCookieSpec>,
+  gemini: bool,
+) -> String {
+  let specs = if gemini {
+    normalize_gemini_export_specs(specs)
+  } else {
+    specs
+  };
+  specs
+    .into_iter()
+    .filter(|c| !c.name.trim().is_empty() && (!gemini || !c.value.is_empty()))
+    .map(|c| format!("{}={}", c.name.trim(), c.value))
+    .collect::<Vec<_>>()
+    .join("; ")
+}
+
+/// Expand captured Set-Cookie rotations for profile write-back:
+/// normalize (rank winner, auth unified to .google.com except
+/// __Host-*/OSID/LSID) and expire same-name copies in every
+/// other google scope and common path, OSID/LSID included, so
+/// no stale scope copy survives to be read back later. A
+/// deletion never targets the live winner's exact
+/// (name, domain, path).
+pub fn expand_gemini_rotation_writeback(
+  specs: Vec<crate::platform::ImportedCookieSpec>,
+) -> Vec<crate::platform::ImportedCookieSpec> {
+  let specs = normalize_gemini_export_specs(specs);
+  let mut expanded = specs.clone();
+  for spec in &specs {
+    if spec.name.starts_with("__Host-")
+      || !is_gemini_auth_cookie_name(&spec.name)
+      || spec.value.trim().is_empty()
+      || spec.max_age_secs.is_some_and(|n| n <= 0)
+    {
+      continue;
+    }
+    let mut paths: Vec<&str> = vec!["/", "/app", "/accounts"];
+    if !paths.contains(&spec.path.as_str()) {
+      paths.push(spec.path.as_str());
+    }
+    for domain in [
+      ".google.com",
+      "google.com",
+      ".gemini.google.com",
+      "gemini.google.com",
+      ".accounts.google.com",
+      "accounts.google.com",
+      ".www.google.com",
+      "www.google.com",
+    ] {
+      for path in &paths {
+        if domain.eq_ignore_ascii_case(&spec.domain) && *path == spec.path {
+          continue;
+        }
+        let mut deletion = spec.clone();
+        deletion.value = String::new();
+        deletion.domain = domain.to_string();
+        deletion.path = path.to_string();
+        deletion.max_age_secs = Some(0);
+        expanded.push(deletion);
+      }
+    }
+  }
+  expanded
+}
+
 fn normalize_gemini_specs_inner(
   specs: Vec<crate::platform::ImportedCookieSpec>,
   domain_rank_decides: bool,
@@ -980,7 +1060,7 @@ fn normalize_gemini_specs_inner(
     spec.name = name;
     let is_auth = is_gemini_auth_cookie_name(&spec.name);
     let per_domain = spec.name.starts_with("__Host-")
-      || is_host_scoped_gemini_cookie(&spec.name);
+      || (is_host_scoped_gemini_cookie(&spec.name) && !domain_rank_decides);
     let existing = out.iter().position(|c: &crate::platform::ImportedCookieSpec| {
       if is_auth && !per_domain {
         c.name == spec.name
@@ -4000,15 +4080,24 @@ mod tests {
       spec("SID", "root", ".google.com"),
     ]);
     assert_eq!(out[0].value, "root");
-    // Host-scoped OSID kept per domain, never widened.
+    // OSID collapses to the domain-rank winner on export/read
+    // (never widened: winner domain kept), LSID likewise.
     let out = normalize_gemini_export_specs(vec![
       spec("OSID", "a", "accounts.google.com"),
       spec("OSID", "b", ".google.com"),
       spec("LSID", "l", "accounts.google.com"),
     ]);
-    assert_eq!(out.len(), 3);
-    assert!(out.iter().any(|c| c.name == "OSID" && c.domain == "accounts.google.com"));
+    assert_eq!(out.len(), 2);
+    let osid = out.iter().find(|c| c.name == "OSID").unwrap();
+    assert_eq!(osid.value, "b");
+    assert_eq!(osid.domain, ".google.com");
     assert!(out.iter().any(|c| c.name == "LSID" && c.domain == "accounts.google.com"));
+    // Import normalization still keeps OSID per domain.
+    let out = normalize_gemini_cookie_specs(vec![
+      spec("OSID", "a", "accounts.google.com"),
+      spec("OSID", "b", ".google.com"),
+    ]);
+    assert_eq!(out.len(), 2);
     // __Host-* kept per domain.
     let out = normalize_gemini_cookie_specs(vec![
       spec("__Host-GAPS", "a", "accounts.google.com"),
@@ -4035,6 +4124,78 @@ mod tests {
     assert_eq!(osid.domain, ".gemini.google.com");
     let host = out.iter().find(|c| c.name == "__Host-1PLSID").unwrap();
     assert_eq!(host.domain, "gemini.google.com");
+  }
+
+  #[test]
+  fn desktop_header_old_scope_enumerated_last_does_not_win() {
+    // Desktop profile enumeration can list the .google.com copy
+    // first and stale gemini/accounts copies after it; the
+    // header must carry the domain-rank winner, not the last.
+    let header = cookie_header_from_specs(
+      vec![
+        spec("__Secure-1PSIDTS", "new-ts", ".google.com"),
+        spec("__Secure-1PSIDTS", "old-ts", ".accounts.google.com"),
+        spec("__Secure-1PSIDTS", "older-ts", ".gemini.google.com"),
+        spec("OSID", "osid-new", ".google.com"),
+        spec("OSID", "osid-old", ".accounts.google.com"),
+        spec("OSID", "osid-older", ".gemini.google.com"),
+        spec("LSID", "lsid", "accounts.google.com"),
+      ],
+      true,
+    );
+    assert!(header.contains("__Secure-1PSIDTS=new-ts"), "{header}");
+    assert!(!header.contains("old-ts"), "{header}");
+    assert_eq!(header.matches("OSID=").count(), 1, "{header}");
+    assert!(header.contains("OSID=osid-new"), "{header}");
+    assert!(header.contains("LSID=lsid"), "{header}");
+    // Non-Gemini headers keep spec order/duplicates untouched.
+    let header = cookie_header_from_specs(
+      vec![spec("a", "1", ".example.com"), spec("a", "2", ".sub.example.com")],
+      false,
+    );
+    assert_eq!(header, "a=1; a=2");
+  }
+
+  #[test]
+  fn rotation_writeback_expires_osid_lsid_other_scopes() {
+    let out = expand_gemini_rotation_writeback(vec![
+      spec("__Secure-1PSIDTS", "new-ts", ".google.com"),
+      spec("OSID", "osid-new", "accounts.google.com"),
+      spec("LSID", "lsid-new", "accounts.google.com"),
+    ]);
+    let live: Vec<_> = out
+      .iter()
+      .filter(|c| !c.value.is_empty())
+      .map(|c| (c.name.as_str(), c.domain.as_str()))
+      .collect();
+    assert!(live.contains(&("__Secure-1PSIDTS", ".google.com")));
+    assert!(live.contains(&("OSID", "accounts.google.com")));
+    assert!(live.contains(&("LSID", "accounts.google.com")));
+    for name in ["__Secure-1PSIDTS", "OSID", "LSID"] {
+      for domain in [".gemini.google.com", "gemini.google.com", ".www.google.com"] {
+        assert!(
+          out.iter().any(|c| c.name == name
+            && c.domain == domain
+            && c.value.is_empty()
+            && c.max_age_secs == Some(0)),
+          "missing deletion {name} {domain}"
+        );
+      }
+    }
+    // OSID winner scope itself is never expired at its own path,
+    // but the .google.com / .accounts copies are.
+    assert!(!out.iter().any(|c| c.name == "OSID"
+      && c.domain == "accounts.google.com"
+      && c.path == "/"
+      && c.value.is_empty()));
+    assert!(out.iter().any(|c| c.name == "OSID"
+      && c.domain == ".google.com"
+      && c.value.is_empty()
+      && c.max_age_secs == Some(0)));
+    assert!(out.iter().any(|c| c.name == "LSID"
+      && c.domain == ".accounts.google.com"
+      && c.path == "/accounts"
+      && c.value.is_empty()));
   }
 
   #[test]

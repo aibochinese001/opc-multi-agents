@@ -11,13 +11,14 @@ impl SessionManager {
     {
       let parsed_uuid = Uuid::parse_str(&key.uuid).map_err(|_| "无效的账号 UUID".to_string())?;
       let _guard = self.protocol_cookie_read_lock.lock().await;
-      let format_specs = |specs: Vec<platform::ImportedCookieSpec>| {
-        specs
-          .into_iter()
-          .filter(|c| !c.name.trim().is_empty())
-          .map(|c| format!("{}={}", c.name.trim(), c.value))
-          .collect::<Vec<_>>()
-          .join("; ")
+      // Gemini: normalize specs (domain-rank winner) before
+      // building/caching the header; enumeration order is scope
+      // order, so a stale copy listed last must not win. This is
+      // the shared read path for protocol send, keepalive and
+      // status verification.
+      let gemini = key.provider_id.is_gemini();
+      let format_specs = move |specs: Vec<platform::ImportedCookieSpec>| {
+        crate::protocol_gemini::cookie_header_from_specs(specs, gemini)
       };
       let mut res = platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, hosts.clone())
         .await
@@ -52,14 +53,11 @@ impl SessionManager {
       let specs = self
         .read_windows_cookie_specs_for_hosts(app, key, hosts)
         .await?;
-      return Ok(
-        specs
-          .into_iter()
-          .filter(|c| !c.name.trim().is_empty())
-          .map(|c| format!("{}={}", c.name.trim(), c.value))
-          .collect::<Vec<_>>()
-          .join("; "),
-      );
+      // Gemini: domain-rank normalize before header (see macOS).
+      return Ok(crate::protocol_gemini::cookie_header_from_specs(
+        specs,
+        key.provider_id.is_gemini(),
+      ));
     }
     #[cfg(mobile)]
     {
@@ -70,43 +68,24 @@ impl SessionManager {
         .map(|u| u.to_string())
         .collect::<Vec<_>>();
       let specs = platform::mobile::export_profile_cookies(app, &key.uuid, spec.cookie_hosts(), urls).await?;
-      if key.provider_id.is_gemini() {
-        // Android export emits auth cookies under both
-        // .gemini.google.com and .google.com; collapse to one
-        // .google.com copy per name (newest wins) before the
-        // header is built, so no stale scope copy is replayed.
-        let converted: Vec<platform::ImportedCookieSpec> = specs
-          .into_iter()
-          .map(|c| platform::ImportedCookieSpec {
-            name: c.name,
-            value: c.value,
-            domain: c.domain,
-            path: c.path,
-            secure: c.secure,
-            http_only: c.http_only,
-            same_site: c.same_site,
-            max_age_secs: c.max_age_secs,
-          })
-          .collect();
-        let normalized =
-          crate::protocol_gemini::normalize_gemini_export_specs(converted);
-        return Ok(
-          normalized
-            .into_iter()
-            .filter(|c| !c.name.trim().is_empty())
-            .map(|c| format!("{}={}", c.name.trim(), c.value))
-            .collect::<Vec<_>>()
-            .join("; "),
-        );
-      }
-      return Ok(
-        specs
-          .into_iter()
-          .filter(|c| !c.name.trim().is_empty())
-          .map(|c| format!("{}={}", c.name.trim(), c.value))
-          .collect::<Vec<_>>()
-          .join("; "),
-      );
+      let converted: Vec<platform::ImportedCookieSpec> = specs
+        .into_iter()
+        .map(|c| platform::ImportedCookieSpec {
+          name: c.name,
+          value: c.value,
+          domain: c.domain,
+          path: c.path,
+          secure: c.secure,
+          http_only: c.http_only,
+          same_site: c.same_site,
+          max_age_secs: c.max_age_secs,
+        })
+        .collect();
+      // Gemini: domain-rank normalize before header (see macOS).
+      return Ok(crate::protocol_gemini::cookie_header_from_specs(
+        converted,
+        key.provider_id.is_gemini(),
+      ));
     }
     #[cfg(not(any(target_os = "macos", windows, mobile)))]
     {

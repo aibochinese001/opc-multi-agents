@@ -515,10 +515,26 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 // clear-host URL (other paths/scopes). Expire
                 // every imported name at every clear host, host
                 // and domain variants, before writing the new set.
-                val clearHostSet = (args.clearHosts.map { it.trim().trimStart('.').lowercase() } + "accounts.google.com").toSet()
-                if (clearHostSet.contains("gemini.google.com") && clearHostSet.contains("google.com")) {
-                    val importedNames = args.cookieSpecs.map { it.name.trim() }.filter { it.isNotEmpty() }.toSet()
-                    val importedPaths = args.cookieSpecs.map { it.path.ifBlank { "/" } }.toSet() + "/"
+                val requestedClearHosts = args.clearHosts.map { it.trim().trimStart('.').lowercase() }.toSet()
+                val isGeminiImport = requestedClearHosts.contains("gemini.google.com") &&
+                    requestedClearHosts.contains("google.com")
+                val clearHostSet = requestedClearHosts +
+                    listOf("google.com", "gemini.google.com", "accounts.google.com", "www.google.com")
+                if (isGeminiImport) {
+                    // Clear ALL Gemini auth names, not just imported
+                    // ones: a new export missing OSID/LSID must not
+                    // leave the previous login's copy behind.
+                    val geminiAuthNames = setOf(
+                        "__Secure-1PSID", "__Secure-1PSIDTS", "__Secure-1PSIDCC",
+                        "__Secure-3PSID", "__Secure-3PSIDTS", "__Secure-3PSIDCC",
+                        "__Secure-1PAPISID", "__Secure-3PAPISID", "__Secure-ENID",
+                        "SID", "HSID", "SSID", "APISID", "SAPISID", "SIDCC",
+                        "NID", "AEC", "OTZ", "LSID", "OSID", "__Secure-OSID",
+                        "__Host-GAPS", "__Host-1PLSID", "__Host-3PLSID",
+                        "CONSENT", "SOCS",
+                    )
+                    val importedNames = args.cookieSpecs.map { it.name.trim() }.filter { it.isNotEmpty() }.toSet() + geminiAuthNames
+                    val importedPaths = args.cookieSpecs.map { it.path.ifBlank { "/" } }.toSet() + setOf("/", "/app", "/accounts")
                     for (host in clearHostSet) {
                         if (host.isEmpty() || host.contains('/') || host.contains(' ')) continue
                         val hostUrl = "https://$host/"
@@ -621,7 +637,32 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     .toSet()
                 if (cookieManager != null) {
                     val seen = HashSet<String>()
-                    for (rawUrl in args.urls) {
+                    // Mirror of Rust GEMINI_AUTH_COOKIE_NAMES.
+                    val geminiAuthNames = setOf(
+                        "__Secure-1PSID", "__Secure-1PSIDTS", "__Secure-1PSIDCC",
+                        "__Secure-3PSID", "__Secure-3PSIDTS", "__Secure-3PSIDCC",
+                        "__Secure-1PAPISID", "__Secure-3PAPISID", "__Secure-ENID",
+                        "SID", "HSID", "SSID", "APISID", "SAPISID", "SIDCC",
+                        "NID", "AEC", "OTZ", "LSID", "OSID", "__Secure-OSID",
+                        "__Host-GAPS", "__Host-1PLSID", "__Host-3PLSID",
+                        "CONSENT", "SOCS",
+                    )
+                    val hostScopedNames = setOf("OSID", "__Secure-OSID", "LSID")
+                    // google.com first: a .google.com auth cookie is
+                    // visible there and exports once as .google.com;
+                    // an accounts host-only OSID/LSID is invisible
+                    // there and exports later as accounts-scoped.
+                    // Without this, visibility at gemini/accounts/
+                    // google rebuilds one cookie as three scopes.
+                    val sortedUrls = args.urls.sortedBy { raw ->
+                        when (try { Uri.parse(raw.trim()).host?.lowercase()?.trimStart('.') } catch (_: Exception) { null }) {
+                            "google.com" -> 0
+                            "gemini.google.com" -> 1
+                            "accounts.google.com" -> 2
+                            else -> 3
+                        }
+                    }
+                    for (rawUrl in sortedUrls) {
                         val u = rawUrl.trim()
                         if (u.isEmpty()) continue
                         val host = try {
@@ -638,12 +679,17 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                             val name = trimmed.substring(0, eqIdx).trim()
                             val value = trimmed.substring(eqIdx + 1).trim()
                             if (name.isEmpty()) continue
-                            val dedupKey = "$host|$name"
+                            val isGoogleAuth = (host == "google.com" || host.endsWith(".google.com")) &&
+                                geminiAuthNames.contains(name) && !name.startsWith("__Host-")
+                            val dedupKey = if (isGoogleAuth) "google.com|$name" else "$host|$name"
                             if (!seen.add(dedupKey)) continue
-                            val exportedDomain = if (!name.startsWith("__Host-") && allowedSet.contains(host)) {
-                                ".$host"
-                            } else {
-                                host
+                            val exportedDomain = when {
+                                name.startsWith("__Host-") -> host
+                                isGoogleAuth && hostScopedNames.contains(name) &&
+                                    host == "accounts.google.com" -> "accounts.google.com"
+                                isGoogleAuth -> ".google.com"
+                                allowedSet.contains(host) -> ".$host"
+                                else -> host
                             }
                             val item = JSObject().apply {
                                 put("name", name)

@@ -18,6 +18,30 @@ impl SessionManager {
     *existing_auth != AuthState::Authenticated || incoming_ts > existing_ts
   }
 
+  /// Sync stamp after a Gemini Set-Cookie rotation write-back.
+  /// Only an already-Authenticated, non-mismatch account
+  /// advances its (existing, old-client-understood)
+  /// auth_updated_at_ms, strictly past its previous stamp:
+  /// write-back alone never greens an Unknown/LoggedOut account
+  /// and never downgrades one, but a receiver that is green at
+  /// the sender's previous (equal) stamp now sees a strictly
+  /// newer stamp and accepts the rotated TS/OSID instead of
+  /// rejecting it as not-newer. No new field is needed, so old
+  /// receivers accept it too. Deletion-only rotations (no live
+  /// auth value) do not advance the stamp.
+  pub(super) fn gemini_rotation_sync_stamp(
+    auth_state: &AuthState,
+    identity_mismatch: bool,
+    has_live_rotation: bool,
+    prev_ts: u64,
+    now: u64,
+  ) -> Option<u64> {
+    if *auth_state != AuthState::Authenticated || identity_mismatch || !has_live_rotation {
+      return None;
+    }
+    Some(now.max(prev_ts.saturating_add(1)))
+  }
+
   /// Lightweight (protocol) mode merge. Gemini merges newer-wins by
   /// the dedicated mode timestamp (`mode_updated_at_ms`, never the
   /// probe-refreshed auth timestamp) in both directions, so
