@@ -5029,7 +5029,30 @@ pub struct ProxyTestResult {
   pub route_label: Option<String>,
 }
 
+/// Default ALPN offer: HTTP/2 preferred, HTTP/1.1 fallback.
+pub const REQWEST_ALPN_DEFAULT: &[&str] = &["h2", "http/1.1"];
+/// HTTP/1.1-only ALPN offer, for a true protocol downgrade retry.
+pub const REQWEST_ALPN_HTTP1_ONLY: &[&str] = &["http/1.1"];
+
 pub fn new_reqwest_client_builder() -> reqwest::ClientBuilder {
+  new_reqwest_client_builder_with_alpn(REQWEST_ALPN_DEFAULT)
+}
+
+/// Client builder with an explicit ALPN offer.
+///
+/// Android uses a preconfigured rustls config, and reqwest uses a
+/// preconfigured TLS backend as-is: `ClientBuilder::http1_only()`
+/// does NOT rewrite its `alpn_protocols`. A downgrade that only
+/// calls `http1_only()` therefore still negotiates h2 on Android
+/// (fake downgrade; the retry dies with the same HTTP/2 stream
+/// reset). The ALPN list must be baked in here. On other
+/// platforms reqwest manages TLS itself (native-tls on desktop,
+/// managed rustls on iOS) and honors `http1_only()`, so callers
+/// wanting HTTP/1.1 must do both: pass `REQWEST_ALPN_HTTP1_ONLY`
+/// here and call `.http1_only()` on the returned builder.
+pub fn new_reqwest_client_builder_with_alpn(
+  alpn_protocols: &[&str],
+) -> reqwest::ClientBuilder {
   #[cfg(target_os = "android")]
   {
     let mut root_store = rustls::RootCertStore::empty();
@@ -5041,11 +5064,16 @@ pub fn new_reqwest_client_builder() -> reqwest::ClientBuilder {
     .expect("valid default TLS versions")
     .with_root_certificates(root_store)
     .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    tls.alpn_protocols = alpn_protocols
+      .iter()
+      .map(|proto| proto.as_bytes().to_vec())
+      .collect();
     return reqwest::Client::builder().tls_backend_preconfigured(tls);
   }
   #[cfg(not(target_os = "android"))]
   {
+    // Managed TLS: ALPN follows http_version_pref (http1_only()).
+    let _ = alpn_protocols;
     reqwest::Client::builder()
   }
 }
@@ -5543,6 +5571,14 @@ pub use tauri_plugin_account_session as mobile;
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn reqwest_alpn_offers_are_exact() {
+    // The HTTP/1.1 downgrade offer must not contain h2 anywhere:
+    // on Android this list is the whole downgrade.
+    assert_eq!(REQWEST_ALPN_HTTP1_ONLY, ["http/1.1"]);
+    assert_eq!(REQWEST_ALPN_DEFAULT, ["h2", "http/1.1"]);
+  }
 
   #[test]
   fn parse_and_format_account_proxy_rules() {

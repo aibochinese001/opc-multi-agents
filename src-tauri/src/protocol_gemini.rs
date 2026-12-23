@@ -1,5 +1,6 @@
 use crate::protocol_client::{
-  build_fresh_protocol_http_client_http1, build_protocol_http_client, extract_markdown_media,
+  build_fresh_protocol_http_client_http1, build_fresh_protocol_http_client_http1_no_redirect,
+  build_protocol_http_client, build_protocol_http_client_no_redirect, extract_markdown_media,
   format_reqwest_error, DirectUploadAttachment, ProtocolOutcome, ProtocolReply,
 };
 use crate::storage::GroupMediaAttachment;
@@ -103,6 +104,71 @@ static GEMINI_PENDING_SET_COOKIES: OnceLock<
 static GEMINI_COOKIE_GENERATION: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 static GEMINI_ROTATE_INFLIGHT: OnceLock<Mutex<std::collections::HashSet<String>>> =
   OnceLock::new();
+/// Route-level HTTP/1.1 downgrade memory: proxy key ("" = direct)
+/// -> downgraded-until ms. Set only when an h2 transport failure
+/// was followed by a successful HTTP/1.1 retry on the same route,
+/// so every Gemini leg (rotate / /app probe / upload / stream)
+/// then goes straight over HTTP/1.1 instead of each re-proving
+/// the reset. TTL-bounded so a route change re-tests h2.
+static GEMINI_HTTP1_DOWNGRADE_UNTIL: OnceLock<Mutex<HashMap<String, u64>>> =
+  OnceLock::new();
+const GEMINI_HTTP1_DOWNGRADE_TTL_MS: u64 = 30 * 60 * 1000;
+/// One backoff before a single HTTP/1.1 transport retry, so a
+/// just-reset connection is not immediately re-hit.
+const GEMINI_TRANSPORT_RETRY_BACKOFF: Duration = Duration::from_millis(1000);
+
+fn gemini_route_key(proxy_url: Option<&url::Url>) -> String {
+  proxy_url.map(|u| u.as_str().to_string()).unwrap_or_default()
+}
+
+fn gemini_downgrade_active(until_ms: u64, now_ms: u64) -> bool {
+  now_ms < until_ms
+}
+
+fn gemini_http1_downgraded(proxy_url: Option<&url::Url>) -> bool {
+  let key = gemini_route_key(proxy_url);
+  GEMINI_HTTP1_DOWNGRADE_UNTIL
+    .get_or_init(|| Mutex::new(HashMap::new()))
+    .lock()
+    .ok()
+    .and_then(|g| g.get(&key).copied())
+    .is_some_and(|until| gemini_downgrade_active(until, now_ms_u64()))
+}
+
+fn mark_gemini_http1_downgraded(proxy_url: Option<&url::Url>) {
+  let key = gemini_route_key(proxy_url);
+  if let Ok(mut g) = GEMINI_HTTP1_DOWNGRADE_UNTIL
+    .get_or_init(|| Mutex::new(HashMap::new()))
+    .lock()
+  {
+    g.insert(
+      key,
+      now_ms_u64().saturating_add(GEMINI_HTTP1_DOWNGRADE_TTL_MS),
+    );
+  }
+}
+
+/// Gemini protocol client honoring the route downgrade memory:
+/// fresh true-HTTP/1.1 client while downgraded, otherwise the
+/// usual (cached) h2-capable client. Same proxy/DNS/timeouts
+/// either way; only ALPN differs.
+fn build_gemini_client(
+  proxy_url: Option<&url::Url>,
+  timeout_secs: u64,
+  no_redirect: bool,
+) -> Result<reqwest::Client, String> {
+  if gemini_http1_downgraded(proxy_url) {
+    if no_redirect {
+      build_fresh_protocol_http_client_http1_no_redirect(proxy_url, timeout_secs)
+    } else {
+      build_fresh_protocol_http_client_http1(proxy_url, timeout_secs)
+    }
+  } else if no_redirect {
+    build_protocol_http_client_no_redirect(proxy_url, timeout_secs)
+  } else {
+    build_protocol_http_client(proxy_url, timeout_secs)
+  }
+}
 
 fn gemini_cookie_generation(account_uuid: &str) -> u64 {
   GEMINI_COOKIE_GENERATION
@@ -1746,7 +1812,7 @@ async fn rotate_cookies_detailed_with_set_cookies(
   Vec<crate::platform::ImportedCookieSpec>,
   u16,
 ) {
-  let client = match build_protocol_http_client(proxy_url, 20) {
+  let client = match build_gemini_client(proxy_url, 20, false) {
     Ok(c) => c,
     Err(e) => return (GeminiRotateOutcome::TransientError(e), Vec::new(), 0),
   };
@@ -1759,20 +1825,49 @@ async fn rotate_cookies_detailed_with_set_cookies(
   h.insert("sec-fetch-dest", HeaderValue::from_static("empty"));
   h.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
   h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
-  let resp = match client
-    .post(GEMINI_ROTATE_URL)
-    .headers(h)
-    .body("[000,\"-0000000000000000000\"]")
-    .send()
-    .await
-  {
+  let send_rotate = |client: reqwest::Client, headers: HeaderMap| async move {
+    client
+      .post(GEMINI_ROTATE_URL)
+      .headers(headers)
+      .body("[000,\"-0000000000000000000\"]")
+      .send()
+      .await
+  };
+  let resp = match send_rotate(client, h.clone()).await {
     Ok(r) => r,
-    Err(err) => {
-      return (
-        GeminiRotateOutcome::TransientError(format_reqwest_error(&err)),
-        Vec::new(),
-        0,
-      )
+    Err(first_err) => {
+      // Transport failure: one backoff + one true-HTTP/1.1 retry
+      // on the same route/DNS, like every other Gemini leg.
+      tokio::time::sleep(GEMINI_TRANSPORT_RETRY_BACKOFF).await;
+      let fresh = match build_fresh_protocol_http_client_http1(proxy_url, 20) {
+        Ok(c) => c,
+        Err(build_err) => {
+          return (
+            GeminiRotateOutcome::TransientError(format!(
+              "RotateCookies 连接失败，HTTP/1.1 重试客户端构造失败: {build_err}；首发错误: {}",
+              format_reqwest_error(&first_err)
+            )),
+            Vec::new(),
+            0,
+          )
+        }
+      };
+      match send_rotate(fresh, h).await {
+        Ok(r) => {
+          mark_gemini_http1_downgraded(proxy_url);
+          r
+        }
+        Err(err) => {
+          return (
+            GeminiRotateOutcome::TransientError(format!(
+              "RotateCookies 连接失败（已用 HTTP/1.1 自动重试一次）: {}",
+              format_reqwest_error(&err)
+            )),
+            Vec::new(),
+            0,
+          )
+        }
+      }
     }
   };
   let status = resp.status().as_u16();
@@ -1958,6 +2053,11 @@ struct GeminiSlotProbe {
   saw_hard_fallback: bool,
   saw_blocked: bool,
   needs_auth_slots: usize,
+  /// Transport failure stopped the scan before every candidate
+  /// slot was checked. With no bound identity, a single found
+  /// identity must not be silently bound: an unscanned slot may
+  /// hold a second usable account (anti-串号).
+  scan_incomplete: bool,
   last_diag: String,
   last_status: u16,
   last_host: String,
@@ -2004,176 +2104,227 @@ async fn probe_gemini_slots(
   retried_with_raw: bool,
 ) -> GeminiSlotProbe {
   let mut probe = GeminiSlotProbe::default();
-  for &cand_slot in candidates {
+  // Once a transport failure has proven h2 unusable on this route
+  // and the HTTP/1.1 retry answered, remaining slots go straight
+  // over HTTP/1.1 instead of re-hitting the h2 reset (and the
+  // backoff) once per slot.
+  let mut downgraded_client: Option<reqwest::Client> = None;
+  'slots: for &cand_slot in candidates {
     let cand = Some(cand_slot);
     let app_url = gemini_app_url(cand);
-    let first_attempt = client
-      .get(&app_url)
-      .headers(base_headers(cookie_header, &app_url))
-      .send()
-      .await;
-    let resp = match first_attempt {
-      Ok(r) => r,
-      Err(first_err) => {
-        let retry = match build_fresh_protocol_http_client_http1(proxy_url, 25) {
-          Ok(fresh) => {
-            fresh
-              .get(&app_url)
-              .headers(base_headers(cookie_header, &app_url))
-              .send()
-              .await
+    let mut downgrade_retried = false;
+    'slot: loop {
+      let attempt_client = downgraded_client
+        .clone()
+        .unwrap_or_else(|| client.clone());
+      let resp = match attempt_client
+        .get(&app_url)
+        .headers(base_headers(cookie_header, &app_url))
+        .send()
+        .await
+      {
+        Ok(r) => {
+          if downgrade_retried {
+            mark_gemini_http1_downgraded(proxy_url);
           }
-          Err(_) => Err(first_err),
-        };
-        match retry {
-          Ok(r) => r,
-          Err(err) => {
-            let route = if proxy_url.is_some() {
-              "账号代理"
-            } else {
-              "直连（系统 VPN/TUN）"
-            };
-            probe.saw_hard_fallback = true;
-            probe.saw_fallback = Some(format!(
-              "连接 Gemini 失败（出口：{route}，已自动重试一次）: {}",
-              format_reqwest_error(&err)
-            ));
-            continue;
-          }
+          r
         }
-      }
-    };
-    let status = resp.status().as_u16();
-    let final_url = resp.url().to_string();
-    let final_host = resp
-      .url()
-      .host_str()
-      .map(|h| h.to_ascii_lowercase())
-      .unwrap_or_default();
-    let final_path = resp.url().path().to_string();
-    // Capture any auth-cookie rotation on the final /app response
-    // for profile write-back (newest wins in the queue).
-    queue_gemini_set_cookies(
-      account_uuid,
-      cookie_header,
-      parse_set_cookies(resp.headers(), &final_host),
-    );
-    probe.last_status = status;
-    probe.last_host = final_host.clone();
-    probe.last_slot = cand;
-    let app_class = classify_gemini_app_response(status, &final_host, &final_path);
-    log_gemini_diag(
-      profile_dir,
-      account_uuid,
-      "app",
-      match app_class {
-        GeminiAppResponseClass::NeedsAuth => "needs_auth",
-        GeminiAppResponseClass::FallbackBlocked => "blocked",
-        GeminiAppResponseClass::FallbackRateLimited => "rate_limited",
-        GeminiAppResponseClass::FallbackHttp => "fallback_http",
-        GeminiAppResponseClass::ProbeBody => "probe_body",
-      },
-      status,
-      &final_host,
-      &final_path,
-      cand,
-      retried_with_raw,
-      ts_source,
-      cookie_header,
-    );
-    match app_class {
-      GeminiAppResponseClass::NeedsAuth => {
-        // One slot 401/accounts redirect is not conclusive: the
-        // bound account may live in another /u/N slot. Keep scanning;
-        // NeedsAuth only when every slot is conclusively signed out.
-        probe.needs_auth_slots += 1;
-        continue;
-      }
-      GeminiAppResponseClass::FallbackBlocked => {
-        probe.saw_blocked = true;
-        probe.saw_fallback = Some(format!(
-          "{GEMINI_BLOCKED_PREFIX}，访问 /app 时被拦截（{final_host}），Cookie 已导入保留，请稍后重试校验，仍无法登录再重新导入 Cookie"
-        ));
-        continue;
-      }
-      GeminiAppResponseClass::FallbackRateLimited => {
-        probe.saw_hard_fallback = true;
-        probe.saw_fallback = Some(
-          "Gemini 当前触发频控 (HTTP 429)，已熔断请求，请稍后再试或检查固定代理 IP".to_string(),
-        );
-        continue;
-      }
-      GeminiAppResponseClass::FallbackHttp => {
-        probe.saw_hard_fallback = true;
-        probe.saw_fallback = Some(format!("访问 Gemini 页面失败 (HTTP {status})"));
-        continue;
-      }
-      GeminiAppResponseClass::ProbeBody => {}
-    }
-    let html = match resp.text().await {
-      Ok(t) => t,
-      Err(err) => {
-        probe.saw_hard_fallback = true;
-        probe.saw_fallback = Some(format!("读取 Gemini 页面响应失败: {err}"));
-        continue;
-      }
-    };
-    if classify_gemini_app_body(extract_str_token(&html, "SNlM0e").is_some())
-      == GeminiAppBodyClass::Found
-    {
-      let slot_email = extract_str_token(&html, "oPEP7c").filter(|e| e.contains('@'));
-      match classify_gemini_slot_identity(bound_email, slot_email.as_deref()) {
-        GeminiSlotIdentity::Match => {
-          if let Some(e) = normalize_identity_email(slot_email.as_deref()) {
-            if !probe.found_emails.contains(&e) {
-              probe.found_emails.push(e);
+        Err(first_err) => {
+          let route = if proxy_url.is_some() {
+            "账号代理"
+          } else {
+            "直连（系统 VPN/TUN）"
+          };
+          if downgrade_retried {
+            // Transport failure is a host/route property, not a
+            // slot property: stop instead of repeating doomed
+            // attempts against every remaining /u/N slot.
+            probe.saw_hard_fallback = true;
+            probe.scan_incomplete = true;
+            probe.saw_fallback = Some(format!(
+              "连接 Gemini 失败（出口：{route}，已用 HTTP/1.1 自动重试一次）: {}",
+              format_reqwest_error(&first_err)
+            ));
+            break 'slots;
+          }
+          // One backoff + one true-HTTP/1.1 retry of this slot,
+          // same DNS/proxy as the first attempt.
+          downgrade_retried = true;
+          tokio::time::sleep(GEMINI_TRANSPORT_RETRY_BACKOFF).await;
+          match build_fresh_protocol_http_client_http1(proxy_url, 25) {
+            Ok(fresh) => {
+              downgraded_client = Some(fresh);
+              continue 'slot;
+            }
+            Err(build_err) => {
+              probe.saw_hard_fallback = true;
+              probe.scan_incomplete = true;
+              probe.saw_fallback = Some(format!(
+                "连接 Gemini 失败（出口：{route}，HTTP/1.1 重试客户端构造失败）: {build_err}；首发错误: {}",
+                format_reqwest_error(&first_err)
+              ));
+              break 'slots;
             }
           }
-          if bound_email.is_some() {
-            probe.found = Some((html, cand));
-            break;
-          }
-          // No binding yet: keep scanning so a multi-account cookie
-          // with several usable identities is not silently bound to
-          // the default slot. Single identity binds below.
-          if probe.found.is_none() {
-            probe.found = Some((html, cand));
-          }
-          continue;
         }
-        GeminiSlotIdentity::Mismatch => {
-          probe.saw_mismatch = true;
-          continue;
+      };
+      let status = resp.status().as_u16();
+      let final_url = resp.url().to_string();
+      let final_host = resp
+        .url()
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+      let final_path = resp.url().path().to_string();
+      // Capture any auth-cookie rotation on the final /app response
+      // for profile write-back (newest wins in the queue).
+      queue_gemini_set_cookies(
+        account_uuid,
+        cookie_header,
+        parse_set_cookies(resp.headers(), &final_host),
+      );
+      probe.last_status = status;
+      probe.last_host = final_host.clone();
+      probe.last_slot = cand;
+      let app_class = classify_gemini_app_response(status, &final_host, &final_path);
+      log_gemini_diag(
+        profile_dir,
+        account_uuid,
+        "app",
+        match app_class {
+          GeminiAppResponseClass::NeedsAuth => "needs_auth",
+          GeminiAppResponseClass::FallbackBlocked => "blocked",
+          GeminiAppResponseClass::FallbackRateLimited => "rate_limited",
+          GeminiAppResponseClass::FallbackHttp => "fallback_http",
+          GeminiAppResponseClass::ProbeBody => "probe_body",
+        },
+        status,
+        &final_host,
+        &final_path,
+        cand,
+        retried_with_raw,
+        ts_source,
+        cookie_header,
+      );
+      match app_class {
+        GeminiAppResponseClass::NeedsAuth => {
+          // One slot 401/accounts redirect is not conclusive: the
+          // bound account may live in another /u/N slot. Keep scanning;
+          // NeedsAuth only when every slot is conclusively signed out.
+          probe.needs_auth_slots += 1;
+          continue 'slots;
         }
-        GeminiSlotIdentity::Unconfirmed => {
+        GeminiAppResponseClass::FallbackBlocked => {
+          probe.saw_blocked = true;
+          probe.saw_fallback = Some(format!(
+            "{GEMINI_BLOCKED_PREFIX}，访问 /app 时被拦截（{final_host}），Cookie 已导入保留，请稍后重试校验，仍无法登录再重新导入 Cookie"
+          ));
+          continue 'slots;
+        }
+        GeminiAppResponseClass::FallbackRateLimited => {
+          probe.saw_hard_fallback = true;
           probe.saw_fallback = Some(
-            "Gemini 页面可用但未能确认账号身份，已保留原登录态，请重新导入目标账号 Cookie 确认".to_string(),
+            "Gemini 当前触发频控 (HTTP 429)，已熔断请求，请稍后再试或检查固定代理 IP".to_string(),
           );
-          continue;
+          continue 'slots;
+        }
+        GeminiAppResponseClass::FallbackHttp => {
+          probe.saw_hard_fallback = true;
+          probe.saw_fallback = Some(format!("访问 Gemini 页面失败 (HTTP {status})"));
+          continue 'slots;
+        }
+        GeminiAppResponseClass::ProbeBody => {}
+      }
+      let html = match resp.text().await {
+        Ok(t) => t,
+        Err(err) => {
+          // Mid-body reset (h2 stream error after headers) gets the
+          // same single HTTP/1.1 downgrade retry of this slot; only
+          // a second transport failure stops the scan.
+          if downgrade_retried {
+            probe.saw_hard_fallback = true;
+            probe.scan_incomplete = true;
+            probe.saw_fallback = Some(format!(
+              "读取 Gemini 页面响应失败（已用 HTTP/1.1 自动重试一次）: {err}"
+            ));
+            break 'slots;
+          }
+          downgrade_retried = true;
+          tokio::time::sleep(GEMINI_TRANSPORT_RETRY_BACKOFF).await;
+          match build_fresh_protocol_http_client_http1(proxy_url, 25) {
+            Ok(fresh) => {
+              downgraded_client = Some(fresh);
+              continue 'slot;
+            }
+            Err(build_err) => {
+              probe.saw_hard_fallback = true;
+              probe.scan_incomplete = true;
+              probe.saw_fallback = Some(format!(
+                "读取 Gemini 页面响应失败，HTTP/1.1 重试客户端构造失败: {build_err}；首发错误: {err}"
+              ));
+              break 'slots;
+            }
+          }
+        }
+      };
+      if classify_gemini_app_body(extract_str_token(&html, "SNlM0e").is_some())
+        == GeminiAppBodyClass::Found
+      {
+        let slot_email = extract_str_token(&html, "oPEP7c").filter(|e| e.contains('@'));
+        match classify_gemini_slot_identity(bound_email, slot_email.as_deref()) {
+          GeminiSlotIdentity::Match => {
+            if let Some(e) = normalize_identity_email(slot_email.as_deref()) {
+              if !probe.found_emails.contains(&e) {
+                probe.found_emails.push(e);
+              }
+            }
+            if bound_email.is_some() {
+              probe.found = Some((html, cand));
+              break 'slots;
+            }
+            // No binding yet: keep scanning so a multi-account cookie
+            // with several usable identities is not silently bound to
+            // the default slot. Single identity binds below.
+            if probe.found.is_none() {
+              probe.found = Some((html, cand));
+            }
+            continue 'slots;
+          }
+          GeminiSlotIdentity::Mismatch => {
+            probe.saw_mismatch = true;
+            continue 'slots;
+          }
+          GeminiSlotIdentity::Unconfirmed => {
+            probe.saw_fallback = Some(
+              "Gemini 页面可用但未能确认账号身份，已保留原登录态，请重新导入目标账号 Cookie 确认".to_string(),
+            );
+            continue 'slots;
+          }
         }
       }
+      // Diagnostics only: final host/url path + page markers, never
+      // cookie values.
+      let markers = [
+        ("WIZ_global_data", html.contains("WIZ_global_data")),
+        ("consent", html.contains("consent.google.com")),
+        ("sorry", html.contains("sorry.google.com")),
+        ("signin", html.contains("accounts.google.com/ServiceLogin") || html.contains(">Sign in<")),
+        ("region", html.contains("not available in your country") || html.contains("isn't available") || html.contains("所在地区")),
+        ("oPEP7c", html.contains("oPEP7c")),
+      ]
+      .iter()
+      .filter(|(_, on)| *on)
+      .map(|(name, _)| *name)
+      .collect::<Vec<_>>()
+      .join(",");
+      let _ = &final_url;
+      probe.last_diag = format!(
+        "slot={cand:?} status={status} final={final_host}{final_path} html_len={} markers=[{markers}]",
+        html.len()
+      );
+      eprintln!("[gemini] /app 200 without SNlM0e: {}", probe.last_diag);
+      break 'slot;
     }
-    // Diagnostics only: final host/url path + page markers, never
-    // cookie values.
-    let markers = [
-      ("WIZ_global_data", html.contains("WIZ_global_data")),
-      ("consent", html.contains("consent.google.com")),
-      ("sorry", html.contains("sorry.google.com")),
-      ("signin", html.contains("accounts.google.com/ServiceLogin") || html.contains(">Sign in<")),
-      ("region", html.contains("not available in your country") || html.contains("isn't available") || html.contains("所在地区")),
-      ("oPEP7c", html.contains("oPEP7c")),
-    ]
-    .iter()
-    .filter(|(_, on)| *on)
-    .map(|(name, _)| *name)
-    .collect::<Vec<_>>()
-    .join(",");
-    let _ = &final_url;
-    probe.last_diag = format!(
-      "slot={cand:?} status={status} final={final_host}{final_path} html_len={} markers=[{markers}]",
-      html.len()
-    );
-    eprintln!("[gemini] /app 200 without SNlM0e: {}", probe.last_diag);
   }
   probe
 }
@@ -2395,7 +2546,7 @@ pub async fn resolve_session_info_with_options(
   )
   .await;
 
-  let client = match build_protocol_http_client(proxy_url, 25) {
+  let client = match build_gemini_client(proxy_url, 25, false) {
     Ok(c) => c,
     Err(err) => return ProtocolOutcome::FallbackWebView(err),
   };
@@ -2447,6 +2598,7 @@ pub async fn resolve_session_info_with_options(
     saw_hard_fallback: _,
     saw_blocked: _,
     needs_auth_slots,
+    scan_incomplete,
     last_diag,
     last_status,
     last_host,
@@ -2463,6 +2615,15 @@ pub async fn resolve_session_info_with_options(
     return ProtocolOutcome::FallbackWebView(format!(
       "{GEMINI_IDENTITY_MISMATCH_PREFIX}检测到多个可用的 Google 账号，尚未绑定目标账号；请只导入目标账号的 Cookie，避免串号"
     ));
+  }
+  if bound_email.is_none() && found.is_some() && scan_incomplete {
+    // A transport failure stopped the scan early: the one found
+    // identity is not proven to be the only usable account, and
+    // binding it silently could 串号. Keep the login, retry later.
+    return ProtocolOutcome::FallbackWebView(
+      "Gemini 连接中断，账号槽位未能全部校验，已保留原登录态，未绑定账号；请稍后重试校验，避免串号"
+        .to_string(),
+    );
   }
   let Some((html, probed_auth_user)) = found else {
     if saw_mismatch {
@@ -2605,6 +2766,7 @@ enum GeminiUploadError {
 
 async fn upload_attachment(
   client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   att: &DirectUploadAttachment,
 ) -> Result<(String, String), GeminiUploadError> {
@@ -2620,15 +2782,20 @@ async fn upload_attachment(
     att.mime_type.trim()
   };
 
-  let mut body = Vec::with_capacity(bytes.len() + 256);
-  body.extend_from_slice(
-    format!(
-      "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: {mime}\r\n\r\n"
-    )
-    .as_bytes(),
-  );
-  body.extend_from_slice(&bytes);
-  body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+  // Body is rebuilt per attempt so a transport retry does not
+  // need a second in-memory copy of a large attachment up front.
+  let make_body = || {
+    let mut body = Vec::with_capacity(bytes.len() + 256);
+    body.extend_from_slice(
+      format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: {mime}\r\n\r\n"
+      )
+      .as_bytes(),
+    );
+    body.extend_from_slice(&bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+  };
 
   let mut h = browser_headers(cookie_header, GEMINI_APP_URL, "*/*");
   h.insert(
@@ -2646,40 +2813,75 @@ async fn upload_attachment(
   h.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
   h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
 
-  let resp = client
-    .post(GEMINI_UPLOAD_URL)
-    .headers(h)
-    .body(body)
-    .send()
-    .await
-    .map_err(|e| {
-      GeminiUploadError::Other(format!(
-        "上传附件「{}」到 Gemini 失败: {}",
-        att.name,
-        format_reqwest_error(&e)
-      ))
-    })?;
-  let status = resp.status().as_u16();
-  let txt = resp
-    .text()
-    .await
-    .map_err(|e| GeminiUploadError::Other(format!("读取 Gemini 上传回执失败: {e}")))?;
-  if status == 401 {
-    return Err(GeminiUploadError::AuthExpired);
+  let mut attempt_client = client.clone();
+  let mut downgrade_retried = false;
+  loop {
+    // (is_body_error, message) on transport failure, so the
+    // downgrade retry covers send and receipt-body resets alike.
+    let outcome: Result<(u16, String), (bool, String)> = async {
+      let resp = attempt_client
+        .post(GEMINI_UPLOAD_URL)
+        .headers(h.clone())
+        .body(make_body())
+        .send()
+        .await
+        .map_err(|e| (false, format_reqwest_error(&e)))?;
+      let status = resp.status().as_u16();
+      let txt = resp
+        .text()
+        .await
+        .map_err(|e| (true, e.to_string()))?;
+      Ok((status, txt))
+    }
+    .await;
+    let (status, txt) = match outcome {
+      Ok(pair) => pair,
+      Err((is_body, err_msg)) => {
+        let label = if is_body {
+          "读取 Gemini 上传回执失败".to_string()
+        } else {
+          format!("上传附件「{}」到 Gemini 失败", att.name)
+        };
+        if downgrade_retried {
+          return Err(GeminiUploadError::Other(format!(
+            "{label}（已用 HTTP/1.1 自动重试一次）: {err_msg}"
+          )));
+        }
+        downgrade_retried = true;
+        tokio::time::sleep(GEMINI_TRANSPORT_RETRY_BACKOFF).await;
+        match build_fresh_protocol_http_client_http1(proxy_url, 150) {
+          Ok(fresh) => {
+            attempt_client = fresh;
+            continue;
+          }
+          Err(build_err) => {
+            return Err(GeminiUploadError::Other(format!(
+              "{label}，HTTP/1.1 重试客户端构造失败: {build_err}；首发错误: {err_msg}"
+            )))
+          }
+        }
+      }
+    };
+    if downgrade_retried {
+      mark_gemini_http1_downgraded(proxy_url);
+    }
+    if status == 401 {
+      return Err(GeminiUploadError::AuthExpired);
+    }
+    if !(200..300).contains(&status) {
+      return Err(GeminiUploadError::Other(format!(
+        "Gemini 附件上传失败 (HTTP {status})"
+      )));
+    }
+    let file_id = txt.trim().to_string();
+    if file_id.is_empty() {
+      return Err(GeminiUploadError::Other(format!(
+        "Gemini 未返回附件「{}」的文件凭证",
+        att.name
+      )));
+    }
+    return Ok((file_id, att.name.clone()));
   }
-  if !(200..300).contains(&status) {
-    return Err(GeminiUploadError::Other(format!(
-      "Gemini 附件上传失败 (HTTP {status})"
-    )));
-  }
-  let file_id = txt.trim().to_string();
-  if file_id.is_empty() {
-    return Err(GeminiUploadError::Other(format!(
-      "Gemini 未返回附件「{}」的文件凭证",
-      att.name
-    )));
-  }
-  Ok((file_id, att.name.clone()))
 }
 
 fn clean_gemini_reply_text(raw: &str) -> String {
@@ -2887,6 +3089,10 @@ enum GeminiStreamAttempt {
   /// Auth failure before any streamed content was received/emitted:
   /// safe to force-refresh the session and retry the send once.
   AuthFailedNoContent { status: u16, host: String },
+  /// Transport failure before any streamed content was emitted:
+  /// safe to retry the send once over true HTTP/1.1. After content,
+  /// a transport failure is final (never duplicate the send).
+  TransportFailedNoContent(String),
 }
 
 /// Run a StreamGenerate attempt; on an auth failure with no content
@@ -2909,6 +3115,11 @@ where
   let first_ts_source = initial.ts_source;
   match attempt(initial, false).await {
     GeminiStreamAttempt::Done(outcome) => outcome,
+    // The downgrade wrapper converts transport failures to Done;
+    // this arm is defensive exhaustiveness only.
+    GeminiStreamAttempt::TransportFailedNoContent(msg) => {
+      ProtocolOutcome::FallbackWebView(msg)
+    }
     GeminiStreamAttempt::AuthFailedNoContent { status, host } => {
       log_gemini_needs_auth("stream", status, &host, first_slot, false, first_ts_source);
       let refreshed = match refresh().await {
@@ -2931,6 +3142,9 @@ where
       let retry_ts_source = refreshed.ts_source;
       match attempt(refreshed, true).await {
         GeminiStreamAttempt::Done(outcome) => outcome,
+        GeminiStreamAttempt::TransportFailedNoContent(msg) => {
+          ProtocolOutcome::FallbackWebView(msg)
+        }
         GeminiStreamAttempt::AuthFailedNoContent { status, host } => {
           log_gemini_needs_auth("stream", status, &host, retry_slot, true, retry_ts_source);
           ProtocolOutcome::NeedsAuth(
@@ -2954,8 +3168,78 @@ pub fn redirect_host_path(location: &str, base: &url::Url) -> (String, String) {
   }
 }
 
+/// StreamGenerate with a single true-HTTP/1.1 downgrade retry on
+/// transport failure before any content was emitted (send reset
+/// or mid-stream reset with nothing shown yet). Same proxy/DNS/
+/// no-redirect classification as the first attempt.
 #[allow(clippy::too_many_arguments)]
 async fn attempt_stream_generate(
+  client: reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  profile_dir: &Path,
+  account_uuid: &str,
+  session: &GeminiSessionInfo,
+  inner_payload: &str,
+  cid: &str,
+  rid: &str,
+  rcid: &str,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  is_retry: bool,
+) -> GeminiStreamAttempt {
+  match attempt_stream_generate_once(
+    &client,
+    profile_dir,
+    account_uuid,
+    session,
+    inner_payload,
+    cid,
+    rid,
+    rcid,
+    progress_tx.clone(),
+    is_retry,
+  )
+  .await
+  {
+    GeminiStreamAttempt::TransportFailedNoContent(first_msg) => {
+      tokio::time::sleep(GEMINI_TRANSPORT_RETRY_BACKOFF).await;
+      match build_fresh_protocol_http_client_http1_no_redirect(proxy_url, 150) {
+        Ok(fresh) => {
+          match attempt_stream_generate_once(
+            &fresh,
+            profile_dir,
+            account_uuid,
+            session,
+            inner_payload,
+            cid,
+            rid,
+            rcid,
+            progress_tx,
+            is_retry,
+          )
+          .await
+          {
+            GeminiStreamAttempt::TransportFailedNoContent(msg) => {
+              GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(format!(
+                "{msg}（已用 HTTP/1.1 自动重试一次）"
+              )))
+            }
+            other => {
+              mark_gemini_http1_downgraded(proxy_url);
+              other
+            }
+          }
+        }
+        Err(build_err) => GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(
+          format!("{first_msg}；HTTP/1.1 重试客户端构造失败: {build_err}"),
+        )),
+      }
+    }
+    other => other,
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attempt_stream_generate_once(
   client: &reqwest::Client,
   profile_dir: &Path,
   account_uuid: &str,
@@ -2999,10 +3283,10 @@ async fn attempt_stream_generate(
   let mut resp = match client.post(url).headers(h).body(form_body).send().await {
     Ok(r) => r,
     Err(err) => {
-      return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(format!(
+      return GeminiStreamAttempt::TransportFailedNoContent(format!(
         "发送 Gemini 请求失败: {}",
         format_reqwest_error(&err)
-      )));
+      ));
     }
   };
 
@@ -3111,10 +3395,20 @@ async fn attempt_stream_generate(
       Ok(Some(c)) => c,
       Ok(None) => break,
       Err(err) => {
-        return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(format!(
+        let msg = format!(
           "接收 Gemini 流式响应中断: {}",
           format_reqwest_error(&err)
-        )));
+        );
+        // Nothing emitted yet: the wrapper may retry once over
+        // HTTP/1.1. With content already shown, never re-send.
+        let emitted_any = frame_has_emitted_content(
+          &parse_stream_generate_frames(&full_raw),
+          &last_emitted,
+        );
+        if emitted_any {
+          return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(msg));
+        }
+        return GeminiStreamAttempt::TransportFailedNoContent(msg);
       }
     };
     full_raw.push_str(&String::from_utf8_lossy(&chunk));
@@ -3268,11 +3562,11 @@ pub async fn send_and_stream_reply_with_identity(
     }
   };
 
-  let client = match build_protocol_http_client(proxy_url, 150) {
+  let client = match build_gemini_client(proxy_url, 150, false) {
     Ok(c) => c,
     Err(err) => return ProtocolOutcome::FallbackWebView(err),
   };
-  let stream_client = match crate::protocol_client::build_protocol_http_client_no_redirect(proxy_url, 150) {
+  let stream_client = match build_gemini_client(proxy_url, 150, true) {
     Ok(c) => c,
     Err(err) => return ProtocolOutcome::FallbackWebView(err),
   };
@@ -3287,7 +3581,7 @@ pub async fn send_and_stream_reply_with_identity(
         continue;
       }
     }
-    match upload_attachment(&client, &session.cookie_header, att).await {
+    match upload_attachment(&client, proxy_url, &session.cookie_header, att).await {
       Ok(pair) => uploaded_files.push(pair),
       Err(GeminiUploadError::Other(err)) => {
         return ProtocolOutcome::FallbackWebView(err)
@@ -3329,7 +3623,7 @@ pub async fn send_and_stream_reply_with_identity(
             };
           }
         };
-        match upload_attachment(&client, &session.cookie_header, att).await {
+        match upload_attachment(&client, proxy_url, &session.cookie_header, att).await {
           Ok(pair) => uploaded_files.push(pair),
           Err(GeminiUploadError::AuthExpired) => {
             invalidate_account_caches(account_uuid);
@@ -3368,7 +3662,8 @@ pub async fn send_and_stream_reply_with_identity(
   run_stream_with_auth_retry(
     session,
     |attempt_session: GeminiSessionInfo, is_retry: bool| {
-      let client = &stream_client;
+      let client = stream_client.clone();
+      let proxy_url = proxy_url;
       let inner_payload = &inner_payload;
       let cid = &cid;
       let rid = &rid;
@@ -3377,6 +3672,7 @@ pub async fn send_and_stream_reply_with_identity(
       async move {
         attempt_stream_generate(
           client,
+          proxy_url,
           profile_dir,
           account_uuid,
           &attempt_session,
@@ -3417,6 +3713,18 @@ pub async fn send_and_stream_reply_with_identity(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn http1_downgrade_memory_ttl_and_route_key() {
+    assert!(gemini_downgrade_active(1_000, 999));
+    assert!(!gemini_downgrade_active(1_000, 1_000));
+    assert!(!gemini_downgrade_active(0, 0));
+    assert_eq!(gemini_route_key(None), "");
+    let proxy = url::Url::parse("http://127.0.0.1:7890").unwrap();
+    assert_eq!(gemini_route_key(Some(&proxy)), "http://127.0.0.1:7890/");
+    // Transport-stopped scans are incomplete by default-off flag.
+    assert!(!GeminiSlotProbe::default().scan_incomplete);
+  }
 
   #[test]
   fn cookie_detection_and_rotation_merge_work() {

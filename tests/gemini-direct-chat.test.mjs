@@ -97,3 +97,65 @@ test("gemini is cookie-only in the frontend", () => {
   assert.ok(mainSource.includes('data-gemini-open-paste="1"'));
   assert.ok(mainSource.includes("切回网页端处理"));
 });
+
+test("gemini http1 retry is a true ALPN downgrade with same DNS path", () => {
+  // Android preconfigured rustls ignores reqwest http1_only():
+  // the downgrade must bake alpn_protocols=[http/1.1] into the
+  // preconfigured config, and the retry must not swap DNS.
+  const platform = readFileSync(
+    join(repoRoot, "src-tauri/src/platform.rs"),
+    "utf8"
+  );
+  const client = readFileSync(
+    join(repoRoot, "src-tauri/src/protocol_client.rs"),
+    "utf8"
+  );
+  const gemini = readFileSync(
+    join(repoRoot, "src-tauri/src/protocol_gemini.rs"),
+    "utf8"
+  );
+  assert.ok(platform.includes("new_reqwest_client_builder_with_alpn"));
+  assert.ok(
+    platform.includes('REQWEST_ALPN_HTTP1_ONLY: &[&str] = &["http/1.1"]')
+  );
+  assert.ok(platform.includes("tls.alpn_protocols = alpn_protocols"));
+  // Both halves: ALPN for Android, http1_only() for managed TLS.
+  assert.ok(client.includes("new_reqwest_client_builder_with_alpn"));
+  assert.ok(client.includes("builder.http1_only()"));
+  // Single variable: no DNS resolver swap on the retry leg.
+  const inner = client.slice(
+    client.indexOf("fn build_fresh_protocol_http_client_inner"),
+    client.indexOf("pub fn evict_protocol_http_client")
+  );
+  assert.ok(!inner.includes("dns_resolver"), "retry must keep first-attempt DNS");
+  assert.ok(!inner.includes("FakeIpAwareDnsResolver"));
+  // Transport failure: one backoff, one HTTP/1.1 retry, then break
+  // the slot scan instead of hammering every /u/N slot.
+  const probe = gemini.slice(
+    gemini.indexOf("async fn probe_gemini_slots"),
+    gemini.indexOf("async fn probe_with_stale_ts_fallback")
+  );
+  assert.ok(probe.includes("GEMINI_TRANSPORT_RETRY_BACKOFF"));
+  assert.ok(probe.includes("已用 HTTP/1.1 自动重试一次"));
+  assert.ok(
+    /已用 HTTP\/1\.1 自动重试一次[\s\S]{0,300}?break 'slots;/.test(probe),
+    "transport failure must break the slot scan"
+  );
+  // Body mid-reset also downgrade-retries; incomplete scan must
+  // not silently bind a single unbound identity.
+  assert.ok(probe.includes("scan_incomplete = true"));
+  assert.ok(gemini.includes("bound_email.is_none() && found.is_some() && scan_incomplete"));
+  // Every Gemini leg shares the downgrade: rotate / upload /
+  // stream build true-HTTP/1.1 retry clients, and a proven
+  // downgrade is remembered per route for all legs.
+  assert.ok(gemini.includes("build_gemini_client(proxy_url, 20, false)"));
+  assert.ok(gemini.includes("build_gemini_client(proxy_url, 25, false)"));
+  assert.ok(gemini.includes("build_gemini_client(proxy_url, 150, false)"));
+  assert.ok(gemini.includes("build_gemini_client(proxy_url, 150, true)"));
+  assert.ok(gemini.includes("build_fresh_protocol_http_client_http1(proxy_url, 150)"));
+  assert.ok(
+    gemini.includes("build_fresh_protocol_http_client_http1_no_redirect(proxy_url, 150)")
+  );
+  assert.ok(gemini.includes("mark_gemini_http1_downgraded(proxy_url)"));
+  assert.ok(gemini.includes("TransportFailedNoContent"));
+});

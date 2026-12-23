@@ -53,7 +53,7 @@ pub fn build_fresh_protocol_http_client(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
-  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, false, false, false)
+  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, false, false)
 }
 
 /// Same protocol client construction (proxy resolution, DNS,
@@ -63,39 +63,66 @@ pub fn build_protocol_http_client_no_redirect(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
-  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, false, false, true)
+  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, false, true)
 }
 
 /// Fresh client pinned to HTTP/1.1, for retrying a request whose HTTP/2
 /// connection was reset by the upstream (seen as a bare
-/// "error sending request" from reqwest).
+/// "error sending request" from reqwest). Identical to the first
+/// attempt in proxy, DNS resolution, timeouts and pool settings:
+/// ALPN/HTTP version is the single changed variable, so a retry
+/// result actually proves or disproves the HTTP/2-reset theory.
+/// (An earlier version also swapped in FakeIpAwareDnsResolver for
+/// the retry only, confounding the two variables.)
 pub fn build_fresh_protocol_http_client_http1(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
-  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, true, true, false)
+  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, true, false)
+}
+
+/// HTTP/1.1-pinned variant of the no-redirect client, for
+/// StreamGenerate downgrade retries (redirects stay classified
+/// by the caller, exactly as on the first attempt).
+pub fn build_fresh_protocol_http_client_http1_no_redirect(
+  proxy_url: Option<&url::Url>,
+  timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
+  build_fresh_protocol_http_client_inner(proxy_url, timeout_secs, true, true)
+}
+
+/// ALPN offer for a protocol client. Split out so the downgrade
+/// offer is unit-testable off Android, where the preconfigured
+/// rustls config that consumes it does not exist.
+fn protocol_client_alpn(http1_only: bool) -> &'static [&'static str] {
+  if http1_only {
+    crate::platform::REQWEST_ALPN_HTTP1_ONLY
+  } else {
+    crate::platform::REQWEST_ALPN_DEFAULT
+  }
 }
 
 fn build_fresh_protocol_http_client_inner(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
   http1_only: bool,
-  fake_ip_aware_dns: bool,
   no_redirect: bool,
 ) -> Result<reqwest::Client, String> {
   let is_dynamic = proxy_url.is_some_and(crate::proxy_bridge::is_dynamic_rotating_proxy);
-  let mut builder = crate::platform::new_reqwest_client_builder()
-    .user_agent(CHROME_UA)
-    .connect_timeout(Duration::from_secs(10))
-    .timeout(Duration::from_secs(timeout_secs));
+  // Both halves are required: the ALPN list is what Android's
+  // preconfigured rustls actually negotiates (http1_only() alone
+  // is a fake downgrade there), while http1_only() is what
+  // desktop native-tls / iOS managed rustls honor.
+  let mut builder =
+    crate::platform::new_reqwest_client_builder_with_alpn(protocol_client_alpn(http1_only))
+      .user_agent(CHROME_UA)
+      .connect_timeout(Duration::from_secs(10))
+      .timeout(Duration::from_secs(timeout_secs));
   if http1_only {
     builder = builder.http1_only();
   }
   if no_redirect {
     builder = builder.redirect(reqwest::redirect::Policy::none());
-  }
-  if fake_ip_aware_dns && proxy_url.is_none() {
-    builder = builder.dns_resolver(std::sync::Arc::new(FakeIpAwareDnsResolver));
   }
   if is_dynamic {
     builder = builder.pool_max_idle_per_host(0);
@@ -583,6 +610,14 @@ async fn resolve_media_fake_ip(
 /// addresses (198.18.0.0/15 or fc00::/16) that reqwest cannot reach
 /// directly, falls back to real addresses via DoH, mirroring the
 /// media-fetch handling.
+///
+/// Currently not wired into protocol clients: it was previously
+/// enabled for the HTTP/1.1 retry only, which changed DNS and ALPN
+/// at once and made the retry result uninterpretable (and DoH real
+/// IPs can bypass TUN domain routing / the fixed exit IP). If a
+/// future round wants this, enable it for the first attempt and
+/// the retry alike, never for one leg only.
+#[allow(dead_code)]
 pub struct FakeIpAwareDnsResolver;
 
 impl reqwest::dns::Resolve for FakeIpAwareDnsResolver {
@@ -803,6 +838,13 @@ pub async fn fetch_media_as_data_url(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn http1_downgrade_alpn_excludes_h2() {
+    assert_eq!(protocol_client_alpn(true), ["http/1.1"]);
+    assert!(!protocol_client_alpn(true).contains(&"h2"));
+    assert_eq!(protocol_client_alpn(false), ["h2", "http/1.1"]);
+  }
 
   #[test]
   fn extract_markdown_media_deduplicates_and_classifies() {
