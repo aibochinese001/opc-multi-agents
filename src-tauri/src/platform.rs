@@ -3708,6 +3708,12 @@ pub fn imported_cookie_to_tauri(
 /// stay distinct scopes (matching WebView2 cookie identity). When the
 /// read-back holds duplicate entries for one scope (e.g. partitioned
 /// cookies), any single matching entry passes that expected spec.
+/// Deletion specs (empty value or `max_age_secs <= 0`, e.g. the
+/// scope-cleanup entries a Gemini rotation write-back expands to)
+/// never appear in a read-back once applied -- the read-back filters
+/// expired cookies -- so they assert absence instead of presence:
+/// they pass when no live (non-empty) cookie remains at their exact
+/// scope and mismatch only when a stale value survives there.
 /// Returned descriptors carry only name/domain/path/attribute flags,
 /// never cookie values.
 pub fn windows_cookie_readback_mismatches(
@@ -3721,6 +3727,28 @@ pub fn windows_cookie_readback_mismatches(
   let mut mismatches = Vec::new();
   for spec in expected {
     let want = scope(spec);
+    let is_deletion = spec.value.trim().is_empty()
+      || spec.max_age_secs.is_some_and(|max_age| max_age <= 0);
+    if is_deletion {
+      // A deletion that landed is absent from the read-back (or
+      // present only as a cleared empty value); a surviving
+      // non-empty value at the exact scope means it did not land.
+      let stale = written
+        .iter()
+        .any(|cookie| scope(cookie) == want && !cookie.value.trim().is_empty());
+      if stale {
+        mismatches.push(format!(
+          "{}@{} path={} secure={} httpOnly={} sameSite={} expected=absent",
+          want.0,
+          want.1,
+          want.2,
+          spec.secure,
+          spec.http_only,
+          spec.same_site.as_deref().unwrap_or("-")
+        ));
+      }
+      continue;
+    }
     let matched = written.iter().any(|cookie| {
       scope(cookie) == want
         && cookie.value == spec.value
@@ -6087,5 +6115,66 @@ Set-Cookie: hostonly=2; Expires=Wed, 15-Nov-23 00:13:20 GMT; Path=/";
     assert_eq!(windows_cookie_readback_mismatches(&expected, &written).len(), 1);
     let written = vec![mk("__Secure-1PSID", "fake-a", ".GOOGLE.COM", Some("lax"))];
     assert!(windows_cookie_readback_mismatches(&expected, &written).is_empty());
+  }
+
+  #[test]
+  fn windows_cookie_readback_deletion_specs_assert_absence() {
+    let mk = |name: &str, value: &str, domain: &str, max_age_secs: Option<i64>| {
+      ImportedCookieSpec {
+        name: name.to_string(),
+        value: value.to_string(),
+        domain: domain.to_string(),
+        path: "/".to_string(),
+        secure: true,
+        http_only: true,
+        same_site: Some("lax".to_string()),
+        max_age_secs,
+      }
+    };
+    // Rotation write-back shape: one live winner plus scope-cleanup
+    // deletions in both forms (empty value, and max_age <= 0).
+    let expected = vec![
+      mk("OSID", "fake-live", ".google.com", Some(3600)),
+      mk("OSID", "", "google.com", Some(0)),
+      mk("__Secure-1PSID", "fake-expired", "accounts.google.com", Some(0)),
+      mk("__Secure-3PSID", "", ".accounts.google.com", None),
+    ];
+
+    // Deletions that landed are absent from the read-back: no mismatch.
+    let written = vec![mk("OSID", "fake-live", ".google.com", Some(3600))];
+    assert!(windows_cookie_readback_mismatches(&expected, &written).is_empty());
+
+    // A cleared-but-present empty value also counts as deleted.
+    let written = vec![
+      mk("OSID", "fake-live", ".google.com", Some(3600)),
+      mk("OSID", "", "google.com", Some(3600)),
+    ];
+    assert!(windows_cookie_readback_mismatches(&expected, &written).is_empty());
+
+    // A stale old value surviving at a deletion scope mismatches,
+    // without leaking the value.
+    let written = vec![
+      mk("OSID", "fake-live", ".google.com", Some(3600)),
+      mk("OSID", "fake-stale", "google.com", Some(3600)),
+    ];
+    let miss = windows_cookie_readback_mismatches(&expected, &written);
+    assert_eq!(miss.len(), 1, "{miss:?}");
+    assert!(miss[0].contains("OSID@google.com"), "{miss:?}");
+    assert!(miss[0].contains("expected=absent"), "{miss:?}");
+    assert!(!miss[0].contains("fake-stale"), "{miss:?}");
+
+    // Same for the max_age <= 0 form with a non-empty expected value.
+    let written = vec![
+      mk("OSID", "fake-live", ".google.com", Some(3600)),
+      mk(
+        "__Secure-1PSID",
+        "fake-stale",
+        "accounts.google.com",
+        Some(3600),
+      ),
+    ];
+    let miss = windows_cookie_readback_mismatches(&expected, &written);
+    assert_eq!(miss.len(), 1, "{miss:?}");
+    assert!(miss[0].contains("__Secure-1PSID@accounts.google.com"), "{miss:?}");
   }
 }
