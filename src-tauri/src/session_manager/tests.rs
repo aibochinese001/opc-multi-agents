@@ -1076,10 +1076,174 @@
       .unwrap();
     assert!(reset_snap.group_chats[0].thread_bindings.is_empty());
 
-    let del_snap = mgr.delete_external_agent(api_key.uuid).await.unwrap();
+    // Full record fetch for the editor: desktop snapshots slim the
+    // secret/config fields, so get_external_agent must return them.
+    let full = mgr.get_external_agent(api_key.uuid.clone()).await.unwrap();
+    assert_eq!(full.base_url, "https://api.deepseek.com/v1");
+    assert_eq!(full.api_key, "sk-demo");
+    assert_eq!(full.model, "deepseek-chat");
+
+    // Seed every kind of group/brain reference to the API member, then
+    // delete it: all references must be cleaned, history aside.
+    {
+      let mut locked = mgr.inner.lock().await;
+      let group = &mut locked.store.group_chats[0];
+      group.commander = Some(api_key.clone());
+      group.member_roles.push(GroupMemberRole {
+        member: api_key.clone(),
+        role: "评审".to_string(),
+        cue_agent_uid: None,
+        work_note: String::new(),
+        work_note_updated_at_ms: 0,
+      });
+      group.thread_bindings.push(GroupThreadBinding {
+        member: api_key.clone(),
+        thread_url: "https://example.com/thread".to_string(),
+        updated_at_ms: 1,
+      });
+      group.task_cards.push(GroupTaskCard {
+        id: "card-1".to_string(),
+        title: "任务".to_string(),
+        status: GroupTaskCardStatus::default(),
+        root_user_msg_id: None,
+        current_owner: Some(api_key.clone()),
+        current_owner_name: "DeepSeek-API".to_string(),
+        step_label: String::new(),
+        hop_count: 0,
+        template_id: None,
+        template_step_index: None,
+        deliverables: Vec::new(),
+        last_error: None,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        last_nudged_at_ms: None,
+        escalated_at_ms: None,
+      });
+      group.relay_templates.push(GroupRelayTemplate {
+        id: "tpl-1".to_string(),
+        name: "接力".to_string(),
+        description: String::new(),
+        steps: vec![
+          GroupRelayTemplateStep { member: api_key.clone(), stage_prompt: String::new(), expected_deliverable: String::new() },
+          GroupRelayTemplateStep { member: cli_key.clone(), stage_prompt: String::new(), expected_deliverable: String::new() },
+        ],
+        created_at_ms: 1,
+        updated_at_ms: 1,
+      });
+      locked.store.settings.computer_use.local_brain_agent_id = Some(api_key.uuid.clone());
+      locked.store.settings.computer_use.local_brain_agent_keys = vec![
+        format!("api:{}", api_key.uuid),
+        format!("cli:{}", cli_key.uuid),
+      ];
+    }
+
+    let del_snap = mgr.delete_external_agent(api_key.uuid.clone()).await.unwrap();
     assert_eq!(del_snap.external_agents.len(), 1);
     assert!(!del_snap.group_chats[0].members.iter().any(|m| m.provider_id.is_api()));
+    assert!(del_snap.group_chats[0].member_roles.is_empty());
+    assert!(del_snap.group_chats[0].thread_bindings.iter().all(|tb| tb.member != api_key));
+    // Commander falls back to a remaining member, never the deleted one.
+    assert_ne!(del_snap.group_chats[0].commander.as_ref(), Some(&api_key));
+    assert!(del_snap.group_chats[0].task_cards[0].current_owner.is_none());
+    assert_eq!(del_snap.group_chats[0].relay_templates[0].steps.len(), 1);
+    assert_eq!(del_snap.group_chats[0].relay_templates[0].steps[0].member, cli_key);
+    assert!(del_snap.settings.computer_use.local_brain_agent_id.is_none());
+    assert_eq!(
+      del_snap.settings.computer_use.local_brain_agent_keys,
+      vec![format!("cli:{}", cli_key.uuid)]
+    );
+    assert!(mgr.get_external_agent(api_key.uuid.clone()).await.is_err());
 
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn external_agent_kind_change_remaps_references_and_brain_delete_is_refused() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-ext-kind-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let snap = mgr
+      .upsert_external_agent(
+        None,
+        ExternalAgentKind::OpenaiApi,
+        "AIBoxe-GLM".to_string(),
+        "https://api.aibochinese.com/v1".to_string(),
+        "sk-demo".to_string(),
+        "glm-5.3-flash".to_string(),
+        String::new(),
+        vec![],
+        None,
+        None,
+        Some(true),
+        Some(false),
+      )
+      .await
+      .unwrap();
+    let api_key = snap.external_agents[0].account_key();
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.group_chats.push(GroupChatRecord {
+        id: "g-kind-1".to_string(),
+        name: "群".to_string(),
+        members: vec![api_key.clone()],
+        created_at_ms: 1,
+        messages: vec![],
+        shared_context: String::new(),
+        shared_skills: vec![],
+        member_roles: vec![],
+        workflow_mode: GroupWorkflowMode::Commander,
+        max_relay_hops: 2,
+        commander: Some(api_key.clone()),
+        thread_bindings: vec![],
+        cross_member_context: true,
+        allow_relay_return: true,
+        max_revisits_per_member: 3,
+        task_cards: Vec::new(),
+        relay_templates: Vec::new(),
+        automation: Default::default(),
+      });
+      locked.store.settings.computer_use.local_brain_agent_keys =
+        vec![format!("api:{}", api_key.uuid)];
+    }
+    // Edit the same member into a local CLI: group + brain references
+    // must follow the api -> cli provider change.
+    let snap = mgr
+      .upsert_external_agent(
+        Some(api_key.uuid.clone()),
+        ExternalAgentKind::LocalCli,
+        "AIBoxe-GLM".to_string(),
+        String::new(),
+        String::new(),
+        String::new(),
+        "glm-cli".to_string(),
+        vec!["-p".to_string()],
+        None,
+        None,
+        None,
+        None,
+      )
+      .await
+      .unwrap();
+    assert_eq!(snap.external_agents.len(), 1);
+    assert_eq!(snap.external_agents[0].kind, ExternalAgentKind::LocalCli);
+    assert_eq!(snap.group_chats[0].members[0].provider_id.as_str(), "cli");
+    assert_eq!(
+      snap.group_chats[0].commander.as_ref().map(|c| c.provider_id.as_str()),
+      Some("cli")
+    );
+    assert_eq!(
+      snap.settings.computer_use.local_brain_agent_keys,
+      vec![format!("cli:{}", api_key.uuid)]
+    );
+    // Reserved brain channels are refused by the generic delete path.
+    assert!(mgr
+      .delete_external_agent(crate::storage::BUILTIN_BRAIN_AGENT_ID.to_string())
+      .await
+      .is_err());
+    assert!(mgr
+      .delete_external_agent(crate::storage::MOBILE_BRAIN_AGENT_ID.to_string())
+      .await
+      .is_err());
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
 
