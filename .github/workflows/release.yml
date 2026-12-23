@@ -46,7 +46,7 @@ jobs:
           # first launch needs right-click > Open. sing-box sidecar is
           # fetched for both arches and lipo-merged by fetch-sing-box.mjs.
           - name: macOS
-            runner: macos-15
+            runner: macos-14
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             test_target: aarch64-apple-darwin
             build: --target universal-apple-darwin --bundles dmg
