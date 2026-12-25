@@ -2726,6 +2726,7 @@ impl SessionManager {
     msg_id: &str,
     receipt: Option<crate::protocol_dot::DotFollowupMeta>,
     muse_receipt: Option<crate::storage::MuseReceipt>,
+    cue_receipt: Option<crate::storage::CueReceipt>,
     unconfirmed: bool,
     submitted_prompt: Option<&str>,
   ) -> Result<(), String> {
@@ -2739,6 +2740,7 @@ impl SessionManager {
       .ok_or_else(|| "未找到原任务".to_string())?;
     if task.submission_unconfirmed == unconfirmed && task.dot_receipt == receipt
       && task.muse_receipt == muse_receipt
+      && task.cue_receipt == cue_receipt
       && task.submitted_prompt.as_deref() == submitted_prompt
     {
       return Ok(());
@@ -2747,6 +2749,7 @@ impl SessionManager {
       std::mem::replace(&mut task.submission_unconfirmed, unconfirmed),
       std::mem::replace(&mut task.dot_receipt, receipt),
       std::mem::replace(&mut task.muse_receipt, muse_receipt),
+      std::mem::replace(&mut task.cue_receipt, cue_receipt),
       std::mem::replace(&mut task.submitted_prompt, submitted_prompt.map(str::to_owned)),
     );
     if let Err(error) = locked.persist_message(msg_id) {
@@ -2755,6 +2758,7 @@ impl SessionManager {
           task.submission_unconfirmed,
           task.dot_receipt,
           task.muse_receipt,
+          task.cue_receipt,
           task.submitted_prompt,
         ) = previous;
       }
@@ -3021,6 +3025,11 @@ impl SessionManager {
     let Some((task, member, app_data_dir)) = recovery else {
       return Ok(None);
     };
+    if member.provider_id.is_cue() {
+      // Cue turns recover read-only via the persisted receipt;
+      // never fall through to the Dot-only error or a resend.
+      return self.sync_cue_group_message_reply(app, group_id, msg_id).await;
+    }
     let Some(receipt) = task.dot_receipt.as_ref() else {
       return Err("原请求可能已提交，请先在原会话确认执行结果".to_string());
     };
@@ -3477,6 +3486,216 @@ impl SessionManager {
     Ok(Some(self.get_snapshot().await))
   }
 
+  /// Read-only Cue reply sync via the persisted receipt
+  /// (session uid + client user_message id -> getSessionView).
+  /// Returns Ok(None) when the message is not a Cue reply, or a Cue
+  /// reply that is neither unconfirmed nor receipt-bearing (retry is
+  /// genuinely available then). A Cue reply that is unconfirmed but
+  /// has no receipt (submitted before receipts existed) gets a plain
+  /// error instead of falling through to a misleading retry hint.
+  /// Works on mobile: no WebView involved. Never resends.
+  ///
+  /// Error contract mirrors Muse: `sync_not_ready:` prefix = reply
+  /// not complete yet, frontend may auto-retry.
+  async fn sync_cue_group_message_reply(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+  ) -> Result<Option<ManagerSnapshot>, String> {
+    let (member, task, receipt, previous_status, hop_depth, member_lock, proxy) = {
+      let mut locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        return Err("存在 UUID 归属冲突，请先处理冲突后再同步".to_string());
+      }
+      let Some(group) = locked.store.group_chats.iter().find(|group| group.id == group_id)
+      else {
+        return Err("未找到可同步的回复消息".to_string());
+      };
+      let Some(message) = group
+        .messages
+        .iter()
+        .find(|message| message.id == msg_id && message.role == "assistant")
+      else {
+        return Err("未找到可同步的回复消息".to_string());
+      };
+      let Some(member) = message.sender.clone().filter(|m| m.provider_id.is_cue()) else {
+        return Ok(None);
+      };
+      let Some(task) = message.task.as_deref().cloned() else {
+        return Ok(None);
+      };
+      let receipt = task
+        .cue_receipt
+        .clone()
+        .filter(|r| !r.session_uid.trim().is_empty() && !r.user_msg_id.trim().is_empty());
+      let Some(receipt) = receipt else {
+        if task.submission_unconfirmed {
+          return Err(
+            "原请求缺少 Cue 同步回执，请先在原会话确认执行结果".to_string(),
+          );
+        }
+        return Ok(None);
+      };
+      if matches!(
+        message.status,
+        GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+      ) {
+        return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
+      }
+      if message.status == GroupReplyStatus::Done && !message.content.trim().is_empty() {
+        return Ok(Some(Self::snapshot_from_locked(&locked)));
+      }
+      let account = Self::find_group_member_account_locked(&locked, &member)
+        .filter(|acc| {
+          acc.auth_state != AuthState::LoggedOut
+            && resolve_provider(&acc.provider_id).is_some_and(|spec| spec.info.enabled)
+        })
+        .ok_or_else(|| "该成员当前未登录或配置不可用，请先检查成员状态".to_string())?;
+      let proxy = Self::resolve_account_effective_proxy(&locked.store, account)?;
+      let previous_status = message.status;
+      let hop_depth = message.hop_depth;
+      let member_lock = Arc::clone(
+        locked
+          .group_member_locks
+          .entry(base_account_key(&member))
+          .or_default(),
+      );
+      (member, task, receipt, previous_status, hop_depth, member_lock, proxy)
+    };
+
+    let _member_guard = member_lock
+      .try_lock()
+      .map_err(|_| "sync_not_ready:该成员正在处理其他任务，稍后自动同步".to_string())?;
+    let base_key = base_account_key(&member);
+    let cookie = self
+      .read_protocol_cookie_header_for_key(app, &base_key)
+      .await
+      .unwrap_or_default();
+    if cookie.trim().is_empty() {
+      return Err("该成员当前未登录，请先登录后再同步回复".to_string());
+    }
+
+    let reply = match crate::protocol_cue::sync_cue_reply_from_history(
+      proxy.as_ref(),
+      &cookie,
+      &receipt,
+    )
+    .await
+    {
+      crate::protocol_cue::CueHistorySyncOutcome::Completed(reply) => reply,
+      crate::protocol_cue::CueHistorySyncOutcome::NotReady(reason) => {
+        return Err(format!("sync_not_ready:{reason}"));
+      }
+      crate::protocol_cue::CueHistorySyncOutcome::Failed(reason) => {
+        return Err(reason);
+      }
+    };
+    if task.await_dispatch && !crate::group_orchestrator::has_complete_dispatch(&reply.text) {
+      return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
+    }
+    let (clean_text, cached_media) = self
+      .process_reply_text_and_media(
+        reply.text,
+        reply.media,
+        &member.provider_id,
+        proxy.as_ref(),
+        &cookie,
+      )
+      .await;
+    if clean_text.trim().is_empty() && cached_media.is_empty() {
+      return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
+    }
+
+    // Register every segment id (plus the user anchor) in the
+    // known-id set BEFORE the placeholder turns Done, mirroring the
+    // direct-chat dedup invariant: a later history/listener import
+    // of the same session must skip all segments, not just the one
+    // bound as remote_id.
+    let mut known_ids = reply.assistant_remote_ids.clone();
+    known_ids.push(receipt.user_msg_id.clone());
+    self.register_cue_known_remote_ids(&base_key.uuid, &known_ids);
+
+    {
+      let mut locked = self.inner.lock().await;
+      let message = locked
+        .store
+        .group_chats
+        .iter_mut()
+        .find(|group| group.id == group_id)
+        .and_then(|group| {
+          group
+            .messages
+            .iter_mut()
+            .find(|message| message.id == msg_id && message.role == "assistant")
+        })
+        .ok_or_else(|| "未找到可同步的回复消息".to_string())?;
+      if message.status == GroupReplyStatus::Done && !message.content.trim().is_empty() {
+        return Ok(Some(Self::snapshot_from_locked(&locked)));
+      }
+      if message.status != previous_status
+        || message.sender.as_ref() != Some(&member)
+        || message.task.as_deref() != Some(&task)
+      {
+        return Err("任务状态已更新，请刷新后再同步".to_string());
+      }
+      // Bind the last segment id only if unbound; never flush an
+      // existing binding (cloud-sync dedup relies on it).
+      if message.remote_id.is_none() {
+        message.remote_id = reply.assistant_remote_ids.last().cloned();
+      }
+      if previous_status != GroupReplyStatus::Done {
+        message.status = GroupReplyStatus::Streaming;
+      }
+    }
+    if !cached_media.is_empty() {
+      self
+        .update_group_message_media(app, group_id, msg_id, cached_media)
+        .await;
+    }
+    // Done clears submission_unconfirmed + cue_receipt and persists
+    // (with receipt rollback on persist failure).
+    let updated = self
+      .update_group_message_state(
+        app,
+        group_id,
+        msg_id,
+        GroupReplyStatus::Done,
+        Some(clean_text),
+        Some(None),
+        true,
+      )
+      .await;
+    if !updated {
+      return Err("同步回复落盘失败，请稍后重试同步".to_string());
+    }
+    // Watch for follow-up segments appended after this sync, with
+    // the full segment set as the watcher's initial ids so it does
+    // not re-push them as cue-grp- bubbles.
+    self.spawn_group_cue_followup_watcher(
+      app,
+      group_id.to_string(),
+      member.clone(),
+      base_key.uuid.clone(),
+      msg_id.to_string(),
+      Some(format!("https://cue.im/chat/{}", receipt.session_uid)),
+      reply.latest_event_id.clone(),
+      reply.assistant_remote_ids.clone(),
+      receipt.submitted_at_ms,
+      proxy.clone(),
+      cookie.clone(),
+      None,
+      hop_depth,
+    );
+    drop(_member_guard);
+    if previous_status != GroupReplyStatus::Done {
+      self
+        .resume_group_workflow_after_recovery(app, group_id, msg_id)
+        .await;
+    }
+    Ok(Some(self.get_snapshot().await))
+  }
+
   pub async fn sync_group_message_reply(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -3499,6 +3718,14 @@ impl SessionManager {
     // receipt-less legacy messages fall through to WebView sync.
     if let Some(snapshot) = self
       .sync_muse_group_message_reply(app, &group_id, &msg_id)
+      .await?
+    {
+      return Ok(snapshot);
+    }
+    // Cue replies with a persisted receipt sync read-only via
+    // getSessionView, on desktop and mobile alike.
+    if let Some(snapshot) = self
+      .sync_cue_group_message_reply(app, &group_id, &msg_id)
       .await?
     {
       return Ok(snapshot);
@@ -3546,7 +3773,7 @@ impl SessionManager {
           return Err("API/CLI 成员不支持从页面同步，请使用重试".to_string());
         }
         if member_key.provider_id.is_cue() {
-          return Err("Cue 使用原生协议通道，请直接点击「重试」".to_string());
+          return Err("Cue 使用原生协议通道，该回复没有可用的同步回执，请前往原会话查看".to_string());
         }
         let member_available = Self::find_group_member_account_locked(&locked, &member_key).is_some_and(|acc| {
           acc.auth_state != AuthState::LoggedOut
@@ -3741,6 +3968,7 @@ impl SessionManager {
           (
             task.dot_receipt.clone(),
             task.muse_receipt.clone(),
+            task.cue_receipt.clone(),
             task.submitted_prompt.clone(),
           )
         })
@@ -3752,6 +3980,7 @@ impl SessionManager {
           task.submission_unconfirmed = false;
           task.dot_receipt = None;
           task.muse_receipt = None;
+          task.cue_receipt = None;
           task.submitted_prompt = None;
           task.has_dispatch = has_dispatch;
         }
@@ -3804,9 +4033,10 @@ impl SessionManager {
           message.error = Some(error.clone());
           if let Some(task) = message.task.as_mut() {
             task.submission_unconfirmed |= status == GroupReplyStatus::Done;
-            if let Some((dot_receipt, muse_receipt, submitted_prompt)) = prev_receipts {
+            if let Some((dot_receipt, muse_receipt, cue_receipt, submitted_prompt)) = prev_receipts {
               task.dot_receipt = dot_receipt;
               task.muse_receipt = muse_receipt;
+              task.cue_receipt = cue_receipt;
               task.submitted_prompt = submitted_prompt;
             }
           }

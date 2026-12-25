@@ -708,6 +708,7 @@ export interface GroupChatMessage {
     submissionUnconfirmed?: boolean;
     dotReceipt?: object;
     museReceipt?: { sessionId: string; nodeId: string; submittedAtMs: number };
+    cueReceipt?: { sessionUid: string; userMsgId: string; submittedAtMs: number };
     awaitDispatch?: boolean;
     hasDispatch?: boolean;
   };

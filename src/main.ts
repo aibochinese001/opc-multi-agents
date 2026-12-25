@@ -8748,7 +8748,7 @@ async function callCommand(
 }
 
 
-// ---- Unconfirmed group reply sync (Muse / Dot) ----
+// ---- Unconfirmed group reply sync (Muse / Dot / Cue) ----
 // A reply whose submission could not be confirmed must never be resent
 // (the original may already be running server-side); the only safe move
 // is pulling the finished reply back via sync_group_message_reply.
@@ -8765,7 +8765,7 @@ function autoSyncKey(groupId: string, msgId: string): string {
 
 function isUnconfirmedAutoSyncEligible(msg: GroupChatMessage): boolean {
   const pid = msg.sender?.providerId;
-  if (pid !== "muse" && pid !== "dot") return false;
+  if (pid !== "muse" && pid !== "dot" && pid !== "cue") return false;
   if (!msg.task?.submissionUnconfirmed) return false;
   if (
     msg.status === "queued" ||
@@ -8775,10 +8775,11 @@ function isUnconfirmedAutoSyncEligible(msg: GroupChatMessage): boolean {
   ) {
     return false;
   }
-  // Dot can only pull back a reply it holds a receipt for (same rule as
-  // the manual button); Muse without a receipt still gets a bounded,
-  // silent try so older unconfirmed messages are not stranded.
+  // Dot/Cue can only pull back a reply they hold a receipt for (same
+  // rule as the manual button); Muse without a receipt still gets a
+  // bounded, silent try so older unconfirmed messages are not stranded.
   if (pid === "dot" && !msg.task?.dotReceipt) return false;
+  if (pid === "cue" && !msg.task?.cueReceipt) return false;
   return true;
 }
 
@@ -15024,11 +15025,13 @@ function renderGroupMessagesHtml(
                         : "";
 
             const isMuse = senderKey?.providerId === "muse";
+            const isCue = senderKey?.providerId === "cue";
             const canSyncReply = Boolean(
               senderKey &&
                 !meta?.isExternal &&
                 !isRunning(msg) && msg.status !== "waiting_approval" &&
                 (isDot ? msg.task?.dotReceipt && unconfirmed
+                  : isCue ? msg.task?.cueReceipt && unconfirmed
                   : isMuse && (unconfirmed || msg.task?.museReceipt)
                     ? true
                     : !isMobilePlatform(state.platform) && senderKey.providerId !== "cue")

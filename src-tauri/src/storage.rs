@@ -1595,6 +1595,22 @@ pub struct MuseReceipt {
   pub submitted_at_ms: u64,
 }
 
+/// Durable receipt for a Cue group-chat protocol submission: the
+/// server session and the client-generated user_message id.
+/// Persisted at the pre-send checkpoint together with
+/// `submission_unconfirmed`, so a reply lost to a stream timeout can
+/// later be recovered read-only from getSessionView by anchoring on
+/// the user message id (never by resending). Old records simply
+/// lack the field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueReceipt {
+  pub session_uid: String,
+  pub user_msg_id: String,
+  #[serde(default)]
+  pub submitted_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupReplyTask {
@@ -1612,6 +1628,8 @@ pub struct GroupReplyTask {
   pub dot_receipt: Option<crate::protocol_dot::DotFollowupMeta>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub muse_receipt: Option<MuseReceipt>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cue_receipt: Option<CueReceipt>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub submitted_prompt: Option<String>,
   #[serde(default)]
@@ -1639,6 +1657,7 @@ impl GroupReplyTask {
       attachment: None,
       dot_receipt: None,
       muse_receipt: None,
+      cue_receipt: None,
       submitted_prompt: None,
       submission_unconfirmed: false,
       await_dispatch: false,
