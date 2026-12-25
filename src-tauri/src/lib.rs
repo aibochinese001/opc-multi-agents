@@ -35,7 +35,7 @@ use session_manager::{
 };
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
-  AccountKey, BrowserBridgeStatus, ComputerUseSettings, ExternalAgentKind,
+  AccountKey, BrowserBridgeStatus, ComputerUseSettings, ExternalAgentKind, ExternalAgentRecord,
   GroupMemberRole, GroupSharedSkill, GroupWorkflowMode, ImChannelConfig, ImChannelRuntimeStatus,
   ImWechatQrPollResult, ImWechatQrStartResult, LocalMcpStatus, McpServerConfig, McpToolTestResult,
   SubscriptionNode,
@@ -3229,6 +3229,18 @@ async fn resolve_desktop_approval(
 }
 
 #[tauri::command]
+async fn get_external_agent(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<ExternalAgentRecord, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以读取 API / CLI 成员配置".to_string());
+  }
+  mgr.get_external_agent(id).await
+}
+
+#[tauri::command]
 async fn delete_external_agent(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3852,6 +3864,7 @@ pub fn run() {
       update_group_knowledge,
       append_group_shared_context,
       upsert_external_agent,
+      get_external_agent,
       delete_external_agent,
       fetch_openai_models,
       check_desktop_control_permissions,

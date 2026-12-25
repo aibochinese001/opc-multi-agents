@@ -1213,6 +1213,47 @@ impl SessionManager {
               tb.member = new_key.clone();
             }
           }
+          if group.commander.as_ref() == Some(&old_key) {
+            group.commander = Some(new_key.clone());
+          }
+          for card in &mut group.task_cards {
+            if card.current_owner.as_ref() == Some(&old_key) {
+              card.current_owner = Some(new_key.clone());
+            }
+          }
+          for template in &mut group.relay_templates {
+            for step in &mut template.steps {
+              if step.member == old_key {
+                step.member = new_key.clone();
+              }
+            }
+          }
+        }
+        // Direct-chat history and brain polling keys are keyed by
+        // provider (api/cli) + uuid, so a kind change must move them
+        // too or the member would lose its history / brain slot.
+        for chat in &mut locked.store.cue_direct_chats {
+          if chat.provider_id.as_ref() == Some(&old_key.provider_id)
+            && chat.account_uuid == old_key.uuid
+          {
+            chat.provider_id = Some(new_key.provider_id.clone());
+          }
+        }
+        let old_brain_key = format!("{}:{}", old_key.provider_id.as_str(), old_key.uuid);
+        let new_brain_key = format!("{}:{}", new_key.provider_id.as_str(), new_key.uuid);
+        for key in &mut locked.store.settings.computer_use.local_brain_agent_keys {
+          if *key == old_brain_key {
+            *key = new_brain_key.clone();
+          }
+        }
+        if locked
+          .active_slot
+          .as_ref()
+          .is_some_and(|slot| slot.account_key == old_key)
+        {
+          if let Some(slot) = locked.active_slot.as_mut() {
+            slot.account_key = new_key.clone();
+          }
         }
       }
     } else {
@@ -1229,8 +1270,32 @@ impl SessionManager {
     Ok(Self::snapshot_from_locked(&locked))
   }
 
+  /// Full record for the edit form. Desktop snapshots slim external
+  /// agents (base_url / api_key / model / command blanked), so the
+  /// contacts editor must fetch the real values or saving would wipe
+  /// them.
+  pub async fn get_external_agent(&self, id: String) -> Result<ExternalAgentRecord, String> {
+    let norm_id = normalize_uuid(&id).ok_or_else(|| "外部成员 ID 格式非法".to_string())?;
+    let locked = self.inner.lock().await;
+    locked
+      .store
+      .external_agents
+      .iter()
+      .find(|e| e.id == norm_id)
+      .cloned()
+      .ok_or_else(|| "未找到对应的外部成员".to_string())
+  }
+
   pub async fn delete_external_agent(&self, id: String) -> Result<ManagerSnapshot, String> {
     let norm_id = normalize_uuid(&id).ok_or_else(|| "外部成员 ID 格式非法".to_string())?;
+    // The reserved brain channels are managed from the built-in brain
+    // settings; deleting them here would silently drop the brain /
+    // polling configuration.
+    if norm_id == crate::storage::BUILTIN_BRAIN_AGENT_ID
+      || norm_id == crate::storage::MOBILE_BRAIN_AGENT_ID
+    {
+      return Err("内置大脑不能在此删除，请在内置大脑设置中修改".to_string());
+    }
     let mut locked = self.inner.lock().await;
     let pos = locked
       .store
@@ -1250,12 +1315,44 @@ impl SessionManager {
       group.members.retain(|m| m != &removed_key);
       group.member_roles.retain(|mr| mr.member != removed_key);
       group.thread_bindings.retain(|tb| tb.member != removed_key);
+      if group.commander.as_ref() == Some(&removed_key) {
+        group.commander = group.members.first().cloned();
+      }
+      for card in &mut group.task_cards {
+        if card.current_owner.as_ref() == Some(&removed_key) {
+          card.current_owner = None;
+          card.current_owner_name = String::new();
+        }
+      }
+      for template in &mut group.relay_templates {
+        template.steps.retain(|step| step.member != removed_key);
+      }
+      // Historical messages keep their sender/targets; rendering
+      // resolves a missing member to a placeholder instead of
+      // crashing, and the history stays readable.
     }
+    // Brain references must not keep pointing at a deleted member.
+    if locked.store.settings.computer_use.local_brain_agent_id.as_deref()
+      == Some(norm_id.as_str())
+    {
+      locked.store.settings.computer_use.local_brain_agent_id = None;
+    }
+    let removed_brain_keys = [
+      format!("api:{norm_id}"),
+      format!("cli:{norm_id}"),
+    ];
+    locked
+      .store
+      .settings
+      .computer_use
+      .local_brain_agent_keys
+      .retain(|k| !removed_brain_keys.contains(k));
 
     if let Err(err) = locked.persist_metadata() {
       locked.store = previous;
       return Err(err);
     }
+    self.mark_store_dirty();
     if locked.active_slot.as_ref().is_some_and(|s| s.account_key == removed_key) {
       locked.active_slot = None;
     }

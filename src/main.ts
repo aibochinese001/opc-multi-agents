@@ -518,6 +518,33 @@ type ModalMode =
       hiddenDraft: string[];
     }
   | { kind: "delete-group"; group: GroupChatRecord }
+  | {
+      kind: "external-agent";
+      agentId: string | null;
+      agentKind: ExternalAgentKind;
+      originalKind: ExternalAgentKind | null;
+      nameDraft: string;
+      baseUrlDraft: string;
+      apiKeyDraft: string;
+      modelDraft: string;
+      commandDraft: string;
+      argsDraft: string;
+      workdirDraft: string;
+      providerPresetDraft: string;
+      supportsVisionDraft: boolean;
+      enableComputerUseDraft: boolean;
+      fetchedModels: string[];
+      fetchingModels?: boolean;
+      baselineDraft?: string;
+      error?: string;
+      saving?: boolean;
+    }
+  | {
+      kind: "delete-external-agent";
+      agent: ExternalAgentRecord;
+      error?: string;
+      saving?: boolean;
+    }
   | { kind: "about" }
   | {
       kind: "feedback";
@@ -5654,6 +5681,10 @@ function renderDesktopQuickMenu(state: ManagerSnapshot): string {
         })
         .join("")}
       <div class="wx-plus-divider"></div>
+      <button class="wx-plus-item" data-add-ext-agent="1" type="button">
+        <span class="wx-plus-icon">${ICON_PLUS}</span>
+        <span>${tHtml("新建 API / CLI 成员")}</span>
+      </button>
       <button class="wx-plus-item" data-desktop-quick-action="custom-provider" type="button">
         <span class="wx-plus-icon">${ICON_PLUS}</span>
         <span>${tHtml("添加自定义 AI 站点")}</span>
@@ -6202,6 +6233,7 @@ function renderDesktopContactsTab(
         <span class="wx-group-icon-pill ext">AI</span>
         <span class="wx-group-title">${tHtml("内置大脑 · API / CLI")}</span>
         <span class="wx-group-count">${extAgents.length}</span>
+        <button class="wx-group-add-btn" data-add-ext-agent="1" title="${tHtml("新建 API / CLI 成员")}" aria-label="${tHtml("新建 API / CLI 成员")}" type="button">${ICON_PLUS}</button>
       </div>
       ${
         extCollapsed
@@ -6209,7 +6241,7 @@ function renderDesktopContactsTab(
           : `<div class="wx-contact-items">
               ${
                 extAgents.length === 0
-                  ? `<div class="wx-contact-empty">${tHtml("暂无成员")}</div>`
+                  ? `<div class="wx-contact-empty" data-add-ext-agent="1">${tHtml("暂无成员，点击添加 API / CLI 成员")}</div>`
                   : extAgents
                       .map((e) => {
                         const pid: ProviderId = e.kind === "openai_api" ? "api" : "cli";
@@ -6231,6 +6263,7 @@ function renderDesktopContactsTab(
                               </div>
                               <div class="wx-contact-sub">${escapeHtml(e.kind === "openai_api" ? e.model || e.baseUrl : [e.command, ...e.args].join(" "))}</div>
                             </div>
+                            ${renderExternalAgentRowOps(state, e, "desktop")}
                           </div>
                         `;
                       })
@@ -6568,6 +6601,8 @@ function renderDesktopDetailDrawer(
           <div class="wx-drawer-section-title">${tHtml("智能体操作")}</div>
           <div class="wx-drawer-actions">
             <button class="wx-drawer-btn" data-desktop-pin-id="${escapeHtml(pinId)}" type="button">${desktopPinnedIds.has(pinId) ? t("取消置顶") : t("置顶会话")}</button>
+            <button class="wx-drawer-btn" data-edit-ext-id="${escapeHtml(ext.id)}" type="button">${classifyExternalAgentRow(state, ext) === "local-brain" ? tHtml("在内置大脑设置中编辑") : tHtml("编辑直连配置")}</button>
+            ${classifyExternalAgentRow(state, ext) === "member" && !isRemoteHostedAgent(state, ext) ? `<button class="wx-drawer-btn danger" data-delete-ext-id="${escapeHtml(ext.id)}" type="button">${tHtml("删除该成员")}</button>` : ""}
               </div>
         </div>
       </aside>
@@ -7252,6 +7287,75 @@ function renderExternalAgentLocationBadges(
     return `<span class="ext-local-pill">${tHtml("本机")}</span>`;
   }
   return "";
+}
+
+
+type ExternalAgentRowRole = "local-brain" | "other-brain" | "member";
+
+// The built-in brain lives in the same API/CLI list, but it is managed
+// from the brain settings (polling keys + designated model), never
+// through the generic member editor, or saving here could overwrite
+// that configuration. The other device's brain channel is likewise
+// read-only here.
+function classifyExternalAgentRow(
+  state: ManagerSnapshot,
+  ext: ExternalAgentRecord
+): ExternalAgentRowRole {
+  const localChannelId = getLocalBrainChannelId(state);
+  if (ext.id === localChannelId) return "local-brain";
+  if (ext.id === BUILTIN_BRAIN_AGENT_ID || ext.id === MOBILE_BRAIN_AGENT_ID) {
+    return "other-brain";
+  }
+  // An ordinary member picked as the brain model stays generic-
+  // editable (its id and polling keys survive an edit); only the
+  // reserved brain channels above route to the brain settings.
+  // Deleting such a member clears the brain references server-side.
+  return "member";
+}
+
+function renderExternalAgentRowOps(
+  state: ManagerSnapshot,
+  ext: ExternalAgentRecord,
+  variant: "desktop" | "mobile"
+): string {
+  const role = classifyExternalAgentRow(state, ext);
+  const isMobile = isMobilePlatform(state.platform);
+  const btnCls = variant === "desktop" ? "wx-row-op-btn" : "action-icon-btn";
+  const wrapCls = variant === "desktop" ? "wx-row-ops row-ops" : "row-ops";
+  const remoteHosted = role === "member" && isRemoteHostedAgent(state, ext);
+  const editTitle =
+    role === "local-brain"
+      ? t("在内置大脑设置中编辑")
+      : role === "other-brain"
+        ? t("这是其他设备的大脑，请在对应设备上修改")
+        : remoteHosted
+          ? t("远程成员请在宿主设备上管理")
+          : t("编辑");
+  // Mobile has no local CLI runtime: CLI members are labelled and not
+  // editable there (API members stay fully editable; desktop keeps
+  // CLI create/edit).
+  const cliLockedOnMobile = isMobile && ext.kind === "local_cli" && role === "member";
+  const editBtn = cliLockedOnMobile
+    ? ""
+    : `<button class="${btnCls}" data-edit-ext-id="${escapeHtml(ext.id)}" title="${escapeHtml(editTitle)}" aria-label="${escapeHtml(editTitle)}" type="button">${ICON_EDIT}</button>`;
+  // Remote-hosted members are managed on their host device: editing
+  // or deleting them here would not flow back and sync would revive
+  // the host copy.
+  const deleteBtn =
+    role === "member" && !remoteHosted
+      ? `<button class="${btnCls} danger" data-delete-ext-id="${escapeHtml(ext.id)}" title="${tHtml("删除")}" aria-label="${tHtml("删除")}" type="button">${ICON_TRASH}</button>`
+      : "";
+  if (!editBtn && !deleteBtn) return "";
+  return `<div class="${wrapCls}">${editBtn}${deleteBtn}</div>`;
+}
+
+function renderMobileCliLockedPill(
+  state: ManagerSnapshot,
+  ext: ExternalAgentRecord
+): string {
+  if (!isMobilePlatform(state.platform) || ext.kind !== "local_cli") return "";
+  if (isRemoteHostedAgent(state, ext)) return "";
+  return `<span class="ext-remote-pill offline">${tHtml("移动端不可执行")}</span>`;
 }
 
 function findAccountRecord(state: ManagerSnapshot, key: AccountKey | null): AccountRecord | undefined {
@@ -8204,9 +8308,13 @@ function isModalCloseBlocked(m: ModalMode): boolean {
   if (
     m.kind === "group" ||
     m.kind === "group-knowledge" ||
-    m.kind === "custom-provider"
+    m.kind === "custom-provider" ||
+    m.kind === "delete-external-agent"
   ) {
     return Boolean(m.saving);
+  }
+  if (m.kind === "external-agent") {
+    return Boolean(m.saving || m.fetchingModels);
   }
   
   if (m.kind === "account") {
@@ -8349,6 +8457,9 @@ function modalHasUnsavedDraft(
   if (m.kind === "feedback") {
     return Boolean(m.contactDraft.trim() || m.contentDraft.trim());
   }
+  if (m.kind === "external-agent") {
+    return externalAgentDraftKey(m) !== (m.baselineDraft ?? "");
+  }
   if (m.kind === "brain") {
     return Boolean(
       m.mcpNameDraft.trim() ||
@@ -8418,7 +8529,8 @@ async function setModal(
       (modal.kind === "cue-auth" && next.kind === "media-preview") ||
       (modal.kind === "settings" &&
         (next.kind === "about" || next.kind === "feedback")) ||
-      (modal.kind === "account" && next.kind === "feedback");
+      (modal.kind === "account" && next.kind === "feedback") ||
+      (modal.kind === "group" && next.kind === "external-agent");
     if (isChildModal) {
       modalReturnStack.push(modal);
     } else if (next.kind === "none") {
@@ -8483,8 +8595,18 @@ async function setModal(
     }
     } else if (next.kind === "settings") {
     
-  } else if (next.kind === "remove" || next.kind === "delete-group") {
+  } else if (
+    next.kind === "remove" ||
+    next.kind === "delete-group" ||
+    next.kind === "delete-external-agent"
+  ) {
     document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
+  } else if (next.kind === "external-agent") {
+    const input = document.querySelector<HTMLInputElement>("#ext-name-input");
+    if (input) {
+      input.focus();
+      input.select();
+    }
   }
 }
 
@@ -8573,7 +8695,9 @@ async function callCommand(
       ((cmd === "create_group_chat" || cmd === "update_group_chat") && modal.kind === "group") ||
       (cmd === "update_group_knowledge" && modal.kind === "group-knowledge") ||
             ((cmd === "upsert_external_agent" || cmd === "delete_external_agent") &&
-        modal.kind === "brain") ||
+        (modal.kind === "brain" ||
+          modal.kind === "external-agent" ||
+          modal.kind === "delete-external-agent")) ||
       (cmd === "update_app_settings" && modal.kind === "settings")
     ) {
       modal.error = String(err);
@@ -9741,6 +9865,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <input id="modal-group-name-input" class="modal-input" maxlength="32" placeholder="${tHtml("群聊名称（如：产品头脑风暴）")}" aria-label="${tHtml("群聊名称")}" value="${escapeHtml(gModal.nameDraft)}" ${saving ? "disabled" : ""} />
           <div class="group-picker-head-row">
             <div class="modal-desc">${tHtml("选择参与群聊的网页账号或 API / CLI 成员")}</div>
+            <button class="mini-btn" data-add-ext-agent="1" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 管理 API/CLI")}</button>
             </div>
           <div class="group-member-picker">
             ${pickerContent || `<div class="group-picker-empty">${tHtml("当前没有可用成员，可登录网页或点击右上角添加 API / CLI")}</div>`}
@@ -10093,6 +10218,137 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
               <button id="brain-save-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : t("保存")}</button>
             </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "external-agent") {
+    const eModal = modal;
+    const saving = Boolean(eModal.saving);
+    const fetchingModels = Boolean(eModal.fetchingModels);
+    const isDesktop = !isMobilePlatform(state.platform);
+    const creating = !eModal.agentId;
+    const isApi = eModal.agentKind === "openai_api";
+    const kindSwitchWarn =
+      !creating && eModal.originalKind && eModal.originalKind !== eModal.agentKind
+        ? `<div class="brain-mobile-note">${tHtml("切换类型将清空另一类配置（API 的 Base URL / Key / 模型或 CLI 的命令 / 参数），保存后不可恢复。")}</div>`
+        : "";
+    const kindToggleHtml = isDesktop
+      ? `<div class="skill-presets-row">
+          <span class="skill-presets-label">${tHtml("成员类型：")}</span>
+          <button class="skill-preset-chip ${isApi ? "active" : ""}" data-ext-kind="openai_api" type="button" ${saving ? "disabled" : ""}>OpenAI API</button>
+          <button class="skill-preset-chip ${!isApi ? "active" : ""}" data-ext-kind="local_cli" type="button" ${saving ? "disabled" : ""}>${tHtml("本地 CLI")}</button>
+        </div>`
+      : `<div class="brain-mobile-note">${tHtml("移动端无本地 CLI，仅可新建 / 编辑 API 成员；本地 CLI 请在电脑端管理。")}</div>`;
+    const presetsHtml = isApi
+      ? `<div class="skill-presets-row">
+          <span class="skill-presets-label">${tHtml("快速填充：")}</span>
+          ${BRAIN_MODEL_PRESETS.filter((preset) => isDesktop || preset.presetId !== "magpie")
+            .map(
+              (preset) =>
+                `<button class="skill-preset-chip ${eModal.providerPresetDraft === preset.presetId ? "active" : ""}" data-ext-preset-id="${escapeHtml(preset.presetId)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(t(preset.label))}</button>`
+            )
+            .join("")}
+        </div>`
+      : "";
+    const modelOptionsHtml =
+      isApi && eModal.fetchedModels.length > 0
+        ? `<select id="ext-model-select" class="modal-input ext-model-select" ${saving || fetchingModels ? "disabled" : ""}>
+            <option value="">${tHtml("从拉取的 {0} 个模型中快速选择…", eModal.fetchedModels.length)}</option>
+            ${eModal.fetchedModels
+              .map(
+                (m) =>
+                  `<option value="${escapeHtml(m)}" ${eModal.modelDraft === m ? "selected" : ""}>${escapeHtml(m)}</option>`
+              )
+              .join("")}
+          </select>`
+        : "";
+    const apiFieldsHtml = `
+      <div class="setting-field">
+        <label class="modal-desc" for="ext-url-input">Base URL</label>
+        <input id="ext-url-input" class="modal-input" maxlength="260" placeholder="${tHtml("例如 http://127.0.0.1:3425/v1 或 https://api.openai.com/v1")}" value="${escapeHtml(eModal.baseUrlDraft)}" ${saving ? "disabled" : ""} />
+      </div>
+      <div class="setting-field">
+        <label class="modal-desc" for="ext-key-input">API Key</label>
+        <input id="ext-key-input" class="modal-input" maxlength="512" type="password" placeholder="${tHtml("API Key（本机 Ollama 可留空）")}" value="${escapeHtml(eModal.apiKeyDraft)}" ${saving ? "disabled" : ""} />
+      </div>
+      <div class="setting-field">
+        <label class="modal-desc" for="ext-model-input">${tHtml("模型名称")}</label>
+        <div class="ext-model-row">
+          <input id="ext-model-input" class="modal-input" maxlength="120" placeholder="${tHtml("例如 gpt-4o / claude-sonnet-4 / qwen2.5vl:7b")}" value="${escapeHtml(eModal.modelDraft)}" ${saving ? "disabled" : ""} />
+          <button id="ext-fetch-models-btn" class="mini-btn" type="button" ${saving || fetchingModels ? "disabled" : ""}>${fetchingModels ? t("拉取中...") : t("拉取模型")}</button>
+        </div>
+        ${modelOptionsHtml}
+      </div>
+      <label class="modal-check-row ext-cap-check">
+        <input id="ext-vision-checkbox" class="setting-checkbox" type="checkbox" ${eModal.supportsVisionDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+        <span>${tHtml("支持视觉识图 (Vision)")}</span>
+      </label>
+      ${
+        isDesktop
+          ? `<label class="modal-check-row ext-cap-check">
+              <input id="ext-cu-checkbox" class="setting-checkbox" type="checkbox" ${eModal.enableComputerUseDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+              <span>${tHtml("启用控制电脑 (Computer Use)")}</span>
+            </label>`
+          : ""
+      }
+    `;
+    const cliFieldsHtml = `
+      <div class="setting-field">
+        <label class="modal-desc" for="ext-command-input">${tHtml("命令")}</label>
+        <input id="ext-command-input" class="modal-input" maxlength="260" placeholder="${tHtml("CLI 命令（例如 claude / codex / gemini）")}" value="${escapeHtml(eModal.commandDraft)}" ${saving ? "disabled" : ""} />
+      </div>
+      <div class="setting-field">
+        <label class="modal-desc" for="ext-args-input">${tHtml("命令参数")}</label>
+        <textarea id="ext-args-input" class="modal-textarea" rows="3" placeholder="${tHtml("每行一个参数（例如 -p；无 {prompt} 时走 stdin）")}" ${saving ? "disabled" : ""}>${escapeHtml(eModal.argsDraft)}</textarea>
+      </div>
+      <div class="setting-field">
+        <label class="modal-desc" for="ext-workdir-input">${tHtml("工作目录")}</label>
+        <input id="ext-workdir-input" class="modal-input" maxlength="260" placeholder="${tHtml("工作目录（选填，例如 /Users/name/project）")}" value="${escapeHtml(eModal.workdirDraft)}" ${saving ? "disabled" : ""} />
+      </div>
+    `;
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card brain-modal-card">
+          <div class="modal-title">${creating ? tHtml("新增直连成员") : tHtml("编辑成员")}</div>
+          <div class="modal-desc">${tHtml("配置直连 OpenAI 兼容接口或本地 CLI（如 Claude Code / Codex），与网页端账号混编入同一个群聊。")}</div>
+          <div class="settings-tab-body" role="tabpanel">
+            ${kindToggleHtml}
+            ${kindSwitchWarn}
+            ${presetsHtml}
+            <div class="setting-field">
+              <label class="modal-desc" for="ext-name-input">${tHtml("显示名称")}</label>
+              <input id="ext-name-input" class="modal-input" maxlength="40" placeholder="${tHtml("群聊显示名称（如：GPT-4o / Claude-Code / DeepSeek）")}" value="${escapeHtml(eModal.nameDraft)}" ${saving ? "disabled" : ""} />
+            </div>
+            ${isApi ? apiFieldsHtml : cliFieldsHtml}
+          </div>
+          ${eModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(eModal.error))}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
+            <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : t("保存")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "delete-external-agent") {
+    const dModal = modal;
+    const saving = Boolean(dModal.saving);
+    const brainRef =
+      state.settings.computerUse?.localBrainAgentId === dModal.agent.id ||
+      (state.settings.computerUse?.localBrainAgentKeys ?? []).some(
+        (k) => k === `api:${dModal.agent.id}` || k === `cli:${dModal.agent.id}`
+      );
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card">
+          <div class="modal-title">${tHtml("删除 API / CLI 成员「{0}」", escapeHtml(dModal.agent.name))}</div>
+          <div class="modal-desc">${tHtml("将删除该成员配置，并从所有群聊中移除该成员。群聊历史消息保留。")}${brainRef ? ` ${tHtml("该成员正被内置大脑使用，删除后将同步清理大脑配置。")}` : ""}</div>
+          ${dModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(dModal.error))}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
+            <button id="modal-confirm-btn" class="btn danger" type="button" ${saving ? "disabled" : ""}>${saving ? t("删除中...") : t("确认删除")}</button>
           </div>
         </div>
       </div>
@@ -11344,6 +11600,7 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
         })
         .join("")}
       
+      <button class="mobile-quick-item" data-add-ext-agent="1" type="button">${ICON_PLUS}<span>${tHtml("新建 API 成员")}</span></button>
       <button class="mobile-quick-item" data-quick-action="sync" type="button">${ICON_SYNC}<span>${tHtml("多端加密同步")}</span></button>
     </div>
   `;
@@ -11837,6 +12094,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
             <span class="qq-section-icon">${ICON_USER_PLUS}</span>
             <span class="qq-section-title">${tHtml("API / CLI 成员")}</span>
             <span class="qq-section-count">${filteredExts.length}</span>
+            <button class="qq-head-add-btn" data-add-ext-agent="1" type="button" title="${tHtml("新建 API 成员")}" aria-label="${tHtml("新建 API 成员")}">${ICON_PLUS}</button>
             </div>
           ${
             extCollapsed
@@ -11844,7 +12102,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
               : `<div class="qq-section-body">
                   ${
                     filteredExts.length === 0
-                      ? `<div class="qq-empty-hint">${tHtml("暂无外部成员，可在「我 → 本机内置大脑」中添加")} <button class="qq-empty-action-btn" data-open-brain-mobile="1" type="button">${tHtml("去添加")}</button></div>`
+                      ? `<div class="qq-empty-hint">${tHtml("暂无外部成员，点击右侧 + 新建 API 成员")} <button class="qq-empty-action-btn" data-add-ext-agent="1" type="button">${tHtml("去添加")}</button></div>`
                       : filteredExts
                           .map(
                             (ext) => `
@@ -11855,9 +12113,11 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                                   <span class="im-chat-name">${escapeHtml(ext.name)}</span>
                                   <span class="group-count-pill">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
                                   ${renderExternalAgentLocationBadges(state, ext)}
+                                  ${renderMobileCliLockedPill(state, ext)}
                                 </div>
                                 <div class="im-chat-preview">${escapeHtml(ext.kind === "openai_api" ? `${ext.model} · ${ext.baseUrl}` : `${ext.command} ${ext.args.join(" ")}`.trim())}</div>
                               </div>
+                              ${renderExternalAgentRowOps(state, ext, "mobile")}
                             </div>
                           `
                           )
@@ -12708,9 +12968,9 @@ function renderExternalDirectStageCard(
     badgeHtml,
     subHtml: `<span>${escapeHtml(subLabel)}</span>`,
     limitBannerHtml,
-    extraHeaderActionsHtml: remoteSt.isRemote
+    extraHeaderActionsHtml: isModal
       ? ""
-      : ``,
+      : `<button class="${isMobilePlatform(state.platform) ? "wx-hdr-btn icon-only" : "btn"}" data-edit-ext-id="${escapeHtml(ext.id)}" type="button" title="${tHtml("编辑直连配置")}" aria-label="${tHtml("编辑直连配置")}">${ICON_EDIT}</button>`,
     emptyTitle: t("{0} 单聊已就绪", ext.name),
     emptyDesc: remoteSt.isRemote
       ? remoteSt.allowed
@@ -13455,6 +13715,124 @@ async function openGroupKnowledgeModal(
 }
 
 
+
+
+function externalAgentDraftKey(
+  m: Extract<ModalMode, { kind: "external-agent" }>
+): string {
+  return JSON.stringify([
+    m.agentKind,
+    m.nameDraft,
+    m.baseUrlDraft,
+    m.apiKeyDraft,
+    m.modelDraft,
+    m.commandDraft,
+    m.argsDraft,
+    m.workdirDraft,
+    m.providerPresetDraft,
+    m.supportsVisionDraft,
+    m.enableComputerUseDraft,
+  ]);
+}
+
+let externalAgentEditorOpening = false;
+
+async function openCreateExternalAgentModal(): Promise<void> {
+  if (modal.kind !== "none" && modal.kind !== "group") return;
+  const draft: Extract<ModalMode, { kind: "external-agent" }> = {
+    kind: "external-agent",
+    agentId: null,
+    agentKind: "openai_api",
+    originalKind: null,
+    nameDraft: "",
+    baseUrlDraft: "",
+    apiKeyDraft: "",
+    modelDraft: "",
+    commandDraft: "",
+    argsDraft: "",
+    workdirDraft: "",
+    providerPresetDraft: "",
+    supportsVisionDraft: true,
+    enableComputerUseDraft: false,
+    fetchedModels: [],
+  };
+  draft.baselineDraft = externalAgentDraftKey(draft);
+  await setModal(draft);
+}
+
+// Single routing point for every "edit this API/CLI row" entry
+// (contacts rows, desktop drawer, group member chips / sender avatar):
+// brain channels go to the brain settings, remote-hosted members are
+// managed on their host, mobile cannot edit local CLI members, and
+// ordinary members fetch their full record first (desktop snapshots
+// slim baseUrl/apiKey/model/command, so snapshot values would wipe
+// the saved configuration on save).
+async function openExternalAgentEditorById(id: string): Promise<void> {
+  if (!snapshot || externalAgentEditorOpening) return;
+  if (modal.kind !== "none") return;
+  const state = snapshot;
+  const ext = findDirectExternalAgentById(state, id);
+  if (!ext) {
+    showInlineNotice(t("未找到对应的 API / CLI 成员配置"));
+    return;
+  }
+  const role = classifyExternalAgentRow(state, ext);
+  if (role === "local-brain") {
+    await openBrainModal("model");
+    return;
+  }
+  if (role === "other-brain") {
+    showInlineNotice(t("这是其他设备的大脑，请在对应设备上修改"));
+    return;
+  }
+  if (isRemoteHostedAgent(state, ext)) {
+    showInlineNotice(t("远程成员请在宿主设备上管理"));
+    return;
+  }
+  if (isMobilePlatform(state.platform) && ext.kind === "local_cli") {
+    showInlineNotice(t("移动端无本地 CLI，仅可新建 / 编辑 API 成员；本地 CLI 请在电脑端管理。"));
+    return;
+  }
+  externalAgentEditorOpening = true;
+  try {
+    const full = await invoke<ExternalAgentRecord>("get_external_agent", { id: ext.id });
+    const draft: Extract<ModalMode, { kind: "external-agent" }> = {
+      kind: "external-agent",
+      agentId: full.id,
+      agentKind: full.kind,
+      originalKind: full.kind,
+      nameDraft: full.name,
+      baseUrlDraft: full.baseUrl ?? "",
+      apiKeyDraft: full.apiKey ?? "",
+      modelDraft: full.model ?? "",
+      commandDraft: full.command ?? "",
+      argsDraft: (full.args ?? []).join("\n"),
+      workdirDraft: full.workdir ?? "",
+      providerPresetDraft: full.providerPreset ?? "",
+      supportsVisionDraft: Boolean(full.supportsVision),
+      enableComputerUseDraft: Boolean(full.enableComputerUse),
+      fetchedModels: [],
+    };
+    draft.baselineDraft = externalAgentDraftKey(draft);
+    await setModal(draft);
+  } catch (err) {
+    showInlineNotice(tBackend(String(err)));
+  } finally {
+    externalAgentEditorOpening = false;
+  }
+}
+
+async function openDeleteExternalAgentModal(id: string): Promise<void> {
+  if (!snapshot || modal.kind !== "none") return;
+  const ext = findDirectExternalAgentById(snapshot, id);
+  if (!ext) return;
+  if (classifyExternalAgentRow(snapshot, ext) !== "member") return;
+  if (isRemoteHostedAgent(snapshot, ext)) {
+    showInlineNotice(t("远程成员请在宿主设备上管理"));
+    return;
+  }
+  await setModal({ kind: "delete-external-agent", agent: ext });
+}
 
 async function openBrainModal(_initialTab: "model" = "model"): Promise<void> {
   const cu = snapshot?.settings.computerUse;
@@ -15755,6 +16133,15 @@ function bindGroupMessageRegionEvents(
     });
   });
 
+  scopeRoot.querySelectorAll<HTMLElement>("[data-open-ext-agent-id]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (modal.kind !== "none") return;
+      const id = btn.dataset.openExtAgentId;
+      if (id) void openExternalAgentEditorById(id);
+    });
+  });
+
   scopeRoot.querySelectorAll<HTMLElement>("[data-jump-provider]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none") return;
@@ -16456,7 +16843,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLElement>("[data-mobile-ext-chat-id]").forEach((row) => {
     row.addEventListener("click", async (ev) => {
       if (
-        (ev.target as HTMLElement | null)?.closest(".mob-drag-handle, [data-desktop-pin-id]") ||
+        (ev.target as HTMLElement | null)?.closest(
+          ".mob-drag-handle, [data-desktop-pin-id], [data-edit-ext-id], [data-delete-ext-id]"
+        ) ||
         Date.now() < suppressMobileRowClickUntilMs
       ) {
         return;
@@ -17208,7 +17597,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelectorAll<HTMLElement>("[data-desktop-ext-id]").forEach((row) => {
-    row.addEventListener("click", async () => {
+    row.addEventListener("click", async (ev) => {
+      if (
+        (ev.target as HTMLElement | null)?.closest(
+          "[data-edit-ext-id], [data-delete-ext-id]"
+        )
+      ) {
+        return;
+      }
       if (modal.kind !== "none") return;
       const eid = row.dataset.desktopExtId;
       const ext = findDirectExternalAgentById(state, eid);
@@ -17613,6 +18009,35 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       void openBrainModal("model");
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-add-ext-agent]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      mobileQuickMenuOpen = false;
+      desktopQuickMenuOpen = false;
+      void openCreateExternalAgentModal();
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-edit-ext-id]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const id = btn.dataset.editExtId;
+      if (id) void openExternalAgentEditorById(id);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-delete-ext-id]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const id = btn.dataset.deleteExtId;
+      if (id) void openDeleteExternalAgentModal(id);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-open-ext-agent-id]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const id = btn.dataset.openExtAgentId;
+      if (id) void openExternalAgentEditorById(id);
     });
   });
   
@@ -24177,6 +24602,109 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
 
   
 
+
+  document.querySelectorAll<HTMLButtonElement>("[data-ext-kind]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "external-agent" || modal.saving) return;
+      const kind = btn.dataset.extKind;
+      if (kind !== "openai_api" && kind !== "local_cli") return;
+      if (isMobilePlatform(state.platform) && kind === "local_cli") return;
+      modal.agentKind = kind;
+      modal.error = undefined;
+      rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-ext-preset-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "external-agent" || modal.saving) return;
+      const preset = BRAIN_MODEL_PRESETS.find((x) => x.presetId === btn.dataset.extPresetId);
+      if (!preset) return;
+      if (!modal.nameDraft.trim()) modal.nameDraft = t(preset.label);
+      modal.baseUrlDraft = preset.baseUrl;
+      modal.modelDraft = preset.model;
+      modal.providerPresetDraft = preset.presetId;
+      modal.supportsVisionDraft = preset.supportsVision;
+      modal.fetchedModels = [];
+      modal.error = undefined;
+      rerenderPreservingScroll();
+    });
+  });
+
+  document
+    .querySelectorAll<HTMLInputElement>(
+      "#ext-name-input, #ext-url-input, #ext-key-input, #ext-model-input, #ext-command-input, #ext-workdir-input"
+    )
+    .forEach((input) => {
+      input.addEventListener("input", () => {
+        if (modal.kind !== "external-agent") return;
+        if (input.id === "ext-name-input") modal.nameDraft = input.value;
+        else if (input.id === "ext-url-input") modal.baseUrlDraft = input.value;
+        else if (input.id === "ext-key-input") modal.apiKeyDraft = input.value;
+        else if (input.id === "ext-model-input") modal.modelDraft = input.value;
+        else if (input.id === "ext-command-input") modal.commandDraft = input.value;
+        else if (input.id === "ext-workdir-input") modal.workdirDraft = input.value;
+        if (modal.error) {
+          modal.error = undefined;
+          document.querySelector("#modal-error-box")?.remove();
+        }
+      });
+    });
+
+  document.querySelector<HTMLTextAreaElement>("#ext-args-input")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "external-agent") return;
+    modal.argsDraft = (ev.currentTarget as HTMLTextAreaElement).value;
+    if (modal.error) {
+      modal.error = undefined;
+      document.querySelector("#modal-error-box")?.remove();
+    }
+  });
+
+  document.querySelector("#ext-fetch-models-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "external-agent" || cur.saving || cur.fetchingModels) return;
+    cur.fetchingModels = true;
+    cur.error = undefined;
+    rerenderPreservingScroll();
+    try {
+      const models = await invoke<string[]>("fetch_openai_models", {
+        baseUrl: cur.baseUrlDraft.trim(),
+        apiKey: cur.apiKeyDraft.trim(),
+      });
+      if (modal === cur) {
+        cur.fetchedModels = models;
+        if (!cur.modelDraft.trim() && models.length > 0) {
+          cur.modelDraft = models[0];
+        }
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      cur.fetchingModels = false;
+      if (modal === cur) rerenderPreservingScroll();
+    }
+  });
+
+  document.querySelector<HTMLSelectElement>("#ext-model-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "external-agent") return;
+    const picked = (ev.currentTarget as HTMLSelectElement).value.trim();
+    if (picked) {
+      modal.modelDraft = picked;
+      const inp = document.querySelector<HTMLInputElement>("#ext-model-input");
+      if (inp) inp.value = picked;
+    }
+  });
+
+  document.querySelector<HTMLInputElement>("#ext-vision-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "external-agent") return;
+    modal.supportsVisionDraft = (ev.currentTarget as HTMLInputElement).checked;
+  });
+
+  document.querySelector<HTMLInputElement>("#ext-cu-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "external-agent") return;
+    modal.enableComputerUseDraft = (ev.currentTarget as HTMLInputElement).checked;
+  });
+
   document.querySelector("#brain-save-btn")?.addEventListener("click", async () => {
     const cur = modal;
     if (cur.kind !== "brain" || cur.saving) return;
@@ -25046,6 +25574,103 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       }
       if (saved && modal === currentModal) {
         await setModal({ kind: "none" });
+      }
+    } else if (currentModal.kind === "external-agent") {
+      if (currentModal.saving) return;
+      const isMobile = isMobilePlatform(state.platform);
+      if (isMobile && currentModal.agentKind === "local_cli") {
+        currentModal.error = t("移动端无本地 CLI，仅可新建 / 编辑 API 成员；本地 CLI 请在电脑端管理。");
+        render();
+        return;
+      }
+      if (!currentModal.nameDraft.trim()) {
+        currentModal.error = t("请填写成员名称");
+        render();
+        return;
+      }
+      if (
+        currentModal.agentKind === "openai_api" &&
+        (!currentModal.baseUrlDraft.trim() || !currentModal.modelDraft.trim())
+      ) {
+        currentModal.error = t("请填写完整的 Base URL 和模型名称");
+        render();
+        return;
+      }
+      if (currentModal.agentKind === "local_cli" && !currentModal.commandDraft.trim()) {
+        currentModal.error = t("请填写 CLI 命令");
+        render();
+        return;
+      }
+      currentModal.error = undefined;
+      currentModal.saving = true;
+      render();
+      let saved = false;
+      try {
+        saved = await callCommand("upsert_external_agent", {
+          id: currentModal.agentId,
+          kind: currentModal.agentKind,
+          name: currentModal.nameDraft.trim(),
+          baseUrl: currentModal.agentKind === "openai_api" ? currentModal.baseUrlDraft.trim() : "",
+          apiKey: currentModal.agentKind === "openai_api" ? currentModal.apiKeyDraft.trim() : "",
+          model: currentModal.agentKind === "openai_api" ? currentModal.modelDraft.trim() : "",
+          command: currentModal.agentKind === "local_cli" ? currentModal.commandDraft.trim() : "",
+          args:
+            currentModal.agentKind === "local_cli"
+              ? currentModal.argsDraft
+                  .split(/\r?\n/)
+                  .map((a) => a.trim())
+                  .filter(Boolean)
+              : [],
+          workdir:
+            currentModal.agentKind === "local_cli"
+              ? currentModal.workdirDraft.trim() || null
+              : null,
+          providerPreset:
+            currentModal.agentKind === "openai_api"
+              ? currentModal.providerPresetDraft || null
+              : null,
+          supportsVision:
+            currentModal.agentKind === "openai_api" ? currentModal.supportsVisionDraft : false,
+          // Preserved as-is on mobile (no checkbox there) so editing
+          // an API member on the phone cannot silently drop the
+          // desktop Computer Use flag.
+          enableComputerUse:
+            currentModal.agentKind === "openai_api"
+              ? currentModal.enableComputerUseDraft
+              : false,
+        });
+      } finally {
+        currentModal.saving = false;
+        if (modal === currentModal && !saved) {
+          render();
+          document.querySelector("#modal-error-box")?.scrollIntoView({ block: "nearest" });
+        }
+      }
+      if (saved && modal === currentModal) {
+        // Returns to the group picker when opened from there.
+        await closeCurrentModal();
+        showInlineNotice(t("API / CLI 成员已保存"));
+      }
+    } else if (currentModal.kind === "delete-external-agent") {
+      if (currentModal.saving) return;
+      currentModal.error = undefined;
+      currentModal.saving = true;
+      render();
+      let deleted = false;
+      try {
+        deleted = await callCommand("delete_external_agent", {
+          id: currentModal.agent.id,
+        });
+      } finally {
+        currentModal.saving = false;
+        if (modal === currentModal && !deleted) {
+          render();
+          document.querySelector("#modal-error-box")?.scrollIntoView({ block: "nearest" });
+        }
+      }
+      if (deleted && modal === currentModal) {
+        await setModal({ kind: "none" });
+        showInlineNotice(t("API / CLI 成员已删除"));
       }
     } else if (currentModal.kind === "delete-group") {
       await setModal({ kind: "none" });
