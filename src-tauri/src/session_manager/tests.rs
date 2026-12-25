@@ -4723,6 +4723,40 @@
     assert_eq!(legacy.cue_agents.len(), 1);
     assert_eq!(legacy.active_cue_agent_uid.as_deref(), Some("r1"));
 
+    // Topic-switch selection stamps (switch_direct_chat_topic):
+    // even with a skewed local clock the stamp moves past the
+    // previous one, so a stale peer snapshot cannot revert it.
+    let mut switched = make_test_account(
+      ProviderId::cue(),
+      "00000000-0000-4000-8000-0000000000c1",
+      "cue",
+    );
+    switched.cue_agents = vec![cue_profile("base", "基础"), cue_profile("role2", "角色二")];
+    switched.active_cue_agent_uid = Some("base".to_string());
+    switched.cue_agents_updated_at_ms = 200;
+    let stale_peer = switched.clone();
+    assert!(SessionManager::apply_cue_topic_selection(
+      &mut switched,
+      "role2".to_string(),
+      150,
+    ));
+    assert_eq!(switched.active_cue_agent_uid.as_deref(), Some("role2"));
+    assert_eq!(switched.cue_agents_updated_at_ms, 201);
+    SessionManager::merge_cue_agents(&mut switched, &stale_peer);
+    assert_eq!(
+      switched.active_cue_agent_uid.as_deref(),
+      Some("role2"),
+      "stale snapshot must not revert topic-switch selection"
+    );
+    // Unknown role: no write, no stamp.
+    assert!(!SessionManager::apply_cue_topic_selection(
+      &mut switched,
+      "missing".to_string(),
+      999,
+    ));
+    assert_eq!(switched.active_cue_agent_uid.as_deref(), Some("role2"));
+    assert_eq!(switched.cue_agents_updated_at_ms, 201);
+
     // Prompt templates: whole-list clock carries deletion.
     let tpl = |id: &str, title: &str, ts: u64| PromptTemplate {
       id: id.to_string(),

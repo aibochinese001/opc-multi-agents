@@ -5791,9 +5791,9 @@ impl SessionManager {
             .iter_mut()
             .find(|a| a.provider_id.is_cue() && a.uuid == uuid)
           {
-            if acc.cue_agents.iter().any(|p| p.agent_uid == agent_uid) {
-              acc.active_cue_agent_uid = Some(agent_uid);
-            }
+            // Stamps the Cue LWW clock; persist_metadata +
+            // mark_store_dirty below schedule the push.
+            Self::apply_cue_topic_selection(acc, agent_uid, now_ms());
           }
         }
       }

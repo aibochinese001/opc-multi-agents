@@ -15,6 +15,11 @@ test("cue sync cookie swap stops old listener before write and restarts after re
   assert.match(src, /restart_cue_realtime_listener\(app, &key\.uuid\)/);
   const manual = read("src-tauri/src/session_manager/accounts_proxy.rs");
   assert.match(manual, /Old session listener must not survive the cookie swap/);
+  // Topic-switch role selection stamps the Cue LWW clock via
+  // the shared helper, never a bare active-uid write.
+  const direct = read("src-tauri/src/session_manager/direct_chat.rs");
+  assert.match(direct, /apply_cue_topic_selection\(acc, agent_uid, now_ms\(\)\)/);
+  assert.doesNotMatch(direct, /acc\.active_cue_agent_uid = Some\(agent_uid\)/);
 });
 
 test("hark normalize wired into protocol read, sync export/write, import and copy", () => {
@@ -45,6 +50,22 @@ test("ios live cookie read is authoritative over legacy vault fallback", () => {
     "src-tauri/plugins/account-session/ios/Sources/AccountWebViewController.swift",
   );
   assert.match(controller, /func replaceCookies\(uuid: String, cookies: \[HTTPCookie\]\)/);
+  // No merge-save path remains: live saves replace the vault
+  // whole, empty set included, so logout cannot resurrect.
+  assert.doesNotMatch(controller, /func saveCookies\(/);
+  assert.doesNotMatch(controller, /\.saveCookies\(/);
+  assert.match(controller, /replaceCookies\(uuid: uuid, cookies: cookies\)/);
+  // iOS17 open never seeds from the vault on an empty live
+  // store; it mirrors the live set (empty clears the vault).
+  assert.doesNotMatch(controller, /existing\.isEmpty \? LegacyCookieVault/);
+  assert.match(controller, /replaceCookies\(uuid: uuid, cookies: existing\)/);
+  // The only vault seed left is pre-iOS17, where the
+  // nonPersistent store makes the vault the persistence layer.
+  assert.equal((controller.match(/\.loadCookies\(/g) ?? []).length, 1);
+  assert.match(
+    controller,
+    /let savedCookies = LegacyCookieVault\.shared\.loadCookies\(uuid: spec\.uuid\)/,
+  );
 });
 
 test("subset export marks filtered group members end to end", () => {

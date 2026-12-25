@@ -207,6 +207,25 @@ impl SessionManager {
       Self::next_metadata_stamp(acc.cue_agents_updated_at_ms, now);
   }
 
+  /// Topic-switch role selection (`switch_direct_chat_topic`):
+  /// the active selection is part of the Cue LWW group, so
+  /// writing it must stamp like `select_cue_agent` does —
+  /// otherwise an older peer snapshot (higher stamp from an
+  /// unrelated role edit) reverts the switch. Unknown role =
+  /// no write, no stamp. Caller persists + marks dirty.
+  pub(super) fn apply_cue_topic_selection(
+    acc: &mut AccountRecord,
+    agent_uid: String,
+    now: u64,
+  ) -> bool {
+    if !acc.cue_agents.iter().any(|p| p.agent_uid == agent_uid) {
+      return false;
+    }
+    acc.active_cue_agent_uid = Some(agent_uid);
+    Self::stamp_cue_agents(acc, now);
+    true
+  }
+
   pub(super) fn merge_cue_agents(existing: &mut AccountRecord, incoming: &AccountRecord) {
     let local_ts = existing.cue_agents_updated_at_ms;
     let incoming_ts = incoming.cue_agents_updated_at_ms;
