@@ -326,6 +326,13 @@ async fn fetch_launch_bot_id(client: &reqwest::Client, cookie_header: &str) -> S
     .to_string()
 }
 
+/// Only 401 conclusively proves the Xiaodou login expired. A 403 is
+/// a block / permission / risk-control response and must never judge
+/// logout on any path (account info, recent conv, chat send).
+pub fn xiaodou_http_is_needs_auth(status: u16) -> bool {
+  status == 401
+}
+
 pub async fn fetch_account_status(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -349,8 +356,14 @@ pub async fn fetch_account_status(
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("小豆身份校验请求失败: {e}")),
   };
   let status = resp.status().as_u16();
-  if status == 401 || status == 403 {
+  if xiaodou_http_is_needs_auth(status) {
     return ProtocolOutcome::NeedsAuth(format!("小豆登录态已失效 (HTTP {status})"));
+  }
+  if !(200..300).contains(&status) {
+    // 403/blocked or any other non-2xx: not proof of logout.
+    return ProtocolOutcome::FallbackWebView(format!(
+      "小豆身份校验被拦截或无法确认（HTTP {status}），未判定登录过期"
+    ));
   }
   let info_val: Value = match resp.json().await {
     Ok(v) => v,
@@ -473,8 +486,13 @@ async fn pull_recent_conv(
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("拉取小豆会话失败: {e}")),
   };
   let status = resp.status().as_u16();
-  if status == 401 || status == 403 {
+  if xiaodou_http_is_needs_auth(status) {
     return ProtocolOutcome::NeedsAuth(format!("小豆会话已失效 (HTTP {status})"));
+  }
+  if status == 403 {
+    return ProtocolOutcome::FallbackWebView(
+      "小豆会话请求被拦截或无权限（HTTP 403），未判定登录过期".to_string(),
+    );
   }
   let val: Value = match resp.json().await {
     Ok(v) => v,
@@ -1249,8 +1267,13 @@ pub async fn send_and_stream_reply(
       }
     }
   }
-  if status == 401 || status == 403 {
+  if xiaodou_http_is_needs_auth(status) {
     return ProtocolOutcome::NeedsAuth(format!("小豆登录已过期 (HTTP {status})"));
+  }
+  if status == 403 {
+    return ProtocolOutcome::FallbackWebView(
+      "小豆对话请求被拦截或无权限（HTTP 403），未判定登录过期".to_string(),
+    );
   }
   if status >= 400 {
     let err_body = resp.text().await.unwrap_or_default();
@@ -2150,6 +2173,14 @@ pub async fn verify_sms_login(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn xiaodou_403_is_blocked_not_expired() {
+    assert!(xiaodou_http_is_needs_auth(401));
+    assert!(!xiaodou_http_is_needs_auth(403));
+    assert!(!xiaodou_http_is_needs_auth(429));
+    assert!(!xiaodou_http_is_needs_auth(500));
+  }
 
   #[test]
   fn extract_session_picks_valid_cookie() {

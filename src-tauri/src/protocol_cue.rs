@@ -1994,8 +1994,16 @@ pub async fn fetch_session_messages(
       }
     };
     let status = resp.status();
-    if status.as_u16() == 401 || status.as_u16() == 403 {
+    if classify_cue_rpc_http(status.as_u16(), "") == CueAuthClass::NeedsAuth {
       return ProtocolOutcome::NeedsAuth(format!("Cue 登录已失效 (HTTP {})", status.as_u16()));
+    }
+    if status.as_u16() == 403 {
+      // Blocked / permission, not logout: try the next layout, then
+      // surface Fallback (never NeedsAuth) if both are blocked.
+      last_err = Some(
+        "Cue getSessionView 被拦截或无权限（HTTP 403），未判定登录过期".to_string(),
+      );
+      continue;
     }
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {

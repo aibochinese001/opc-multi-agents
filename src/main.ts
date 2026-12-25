@@ -485,6 +485,9 @@ type ModalMode =
       cuAllowRemoteControlDraft: boolean;
       localBrainIdDraft: string;
       localBrainKeysDraft: string[];
+      brainPickSeq?: number;
+      brainPickLoading?: boolean;
+      brainLoadedIdDraft?: string;
       cuPerms?: DesktopPermissionStatus | null;
       localMcpEnabledDraft: boolean;
       localMcpPortDraft: number;
@@ -8330,7 +8333,9 @@ function isModalCloseBlocked(m: ModalMode): boolean {
     return Boolean(m.saving || m.proxyTesting || m.proxyRotating || m.cookieImporting);
   }
   if (m.kind === "brain") {
-    return Boolean(m.saving || m.fetchingModels || m.mcpTestingId || m.gwPoolTestingId);
+    return Boolean(
+      m.saving || m.brainPickLoading || m.fetchingModels || m.mcpTestingId || m.gwPoolTestingId
+    );
   }
   
   if (
@@ -10087,6 +10092,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   if (modal.kind === "brain") {
     const bModal = modal;
     const saving = Boolean(bModal.saving);
+    const brainPickLoading = Boolean(bModal.brainPickLoading);
     const fetchingModels = Boolean(bModal.fetchingModels);
     const isDesktop = !isMobilePlatform(state.platform);
     
@@ -10151,7 +10157,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     )
       .map(
         (p) =>
-          `<button class="skill-preset-chip ${bModal.providerPresetDraft === p.presetId ? "active" : ""}" data-brain-preset-id="${escapeHtml(p.presetId)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(t(p.label))}</button>`
+          `<button class="skill-preset-chip ${bModal.providerPresetDraft === p.presetId ? "active" : ""}" data-brain-preset-id="${escapeHtml(p.presetId)}" type="button" ${saving || brainPickLoading ? "disabled" : ""}>${escapeHtml(t(p.label))}</button>`
       )
       .join("");
     const selectableRemoteOrSharedBrains = localBrainCandidates.filter(
@@ -10177,7 +10183,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const modelOptionsHtml =
       bModal.fetchedModels.length > 0
         ? `
-          <select id="brain-model-select" class="modal-input ext-model-select" ${saving || fetchingModels ? "disabled" : ""}>
+          <select id="brain-model-select" class="modal-input ext-model-select" ${saving || brainPickLoading || fetchingModels ? "disabled" : ""}>
             <option value="">${tHtml("从拉取的 {0} 个模型中快速选择…", bModal.fetchedModels.length)}</option>
             ${bModal.fetchedModels
               .map(
@@ -10206,26 +10212,26 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
       <div class="setting-field">
         <label class="modal-desc" for="brain-name-input">${tHtml("显示名称")}</label>
-        <input id="brain-name-input" class="modal-input" maxlength="40" placeholder="${tHtml("例如：内置大脑")}" value="${escapeHtml(bModal.nameDraft)}" ${saving ? "disabled" : ""} />
+        <input id="brain-name-input" class="modal-input" maxlength="40" placeholder="${tHtml("例如：内置大脑")}" value="${escapeHtml(bModal.nameDraft)}" ${saving || brainPickLoading ? "disabled" : ""} />
       </div>
       <div class="setting-field">
         <label class="modal-desc" for="brain-url-input">Base URL</label>
-        <input id="brain-url-input" class="modal-input" maxlength="260" placeholder="${tHtml("例如 http://127.0.0.1:3425/v1 或 https://api.openai.com/v1")}" value="${escapeHtml(bModal.baseUrlDraft)}" ${saving ? "disabled" : ""} />
+        <input id="brain-url-input" class="modal-input" maxlength="260" placeholder="${tHtml("例如 http://127.0.0.1:3425/v1 或 https://api.openai.com/v1")}" value="${escapeHtml(bModal.baseUrlDraft)}" ${saving || brainPickLoading ? "disabled" : ""} />
       </div>
       <div class="setting-field">
         <label class="modal-desc" for="brain-key-input">API Key</label>
-        <input id="brain-key-input" class="modal-input" maxlength="512" type="password" placeholder="${tHtml("本机 Magpie / Ollama 无鉴权可留空")}" value="${escapeHtml(bModal.apiKeyDraft)}" ${saving ? "disabled" : ""} />
+        <input id="brain-key-input" class="modal-input" maxlength="512" type="password" placeholder="${tHtml("本机 Magpie / Ollama 无鉴权可留空")}" value="${escapeHtml(bModal.apiKeyDraft)}" ${saving || brainPickLoading ? "disabled" : ""} />
       </div>
       <div class="setting-field">
         <label class="modal-desc" for="brain-model-input">${tHtml("模型名称")}</label>
         <div class="ext-model-row">
-          <input id="brain-model-input" class="modal-input" maxlength="120" placeholder="${tHtml("例如 gpt-4o / claude-sonnet-4 / qwen2.5vl:7b")}" value="${escapeHtml(bModal.modelDraft)}" ${saving ? "disabled" : ""} />
-          <button id="brain-fetch-models-btn" class="mini-btn" type="button" ${saving || fetchingModels ? "disabled" : ""}>${fetchingModels ? t("拉取中...") : t("拉取模型")}</button>
+          <input id="brain-model-input" class="modal-input" maxlength="120" placeholder="${tHtml("例如 gpt-4o / claude-sonnet-4 / qwen2.5vl:7b")}" value="${escapeHtml(bModal.modelDraft)}" ${saving || brainPickLoading ? "disabled" : ""} />
+          <button id="brain-fetch-models-btn" class="mini-btn" type="button" ${saving || brainPickLoading || fetchingModels ? "disabled" : ""}>${fetchingModels ? t("拉取中...") : t("拉取模型")}</button>
         </div>
         ${modelOptionsHtml}
       </div>
       <label class="modal-check-row ext-cap-check">
-        <input id="brain-vision-checkbox" class="setting-checkbox" type="checkbox" ${bModal.supportsVisionDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+        <input id="brain-vision-checkbox" class="setting-checkbox" type="checkbox" ${bModal.supportsVisionDraft ? "checked" : ""} ${saving || brainPickLoading ? "disabled" : ""} />
         <span>${tHtml("支持视觉识图 (Vision)")}</span>
       </label>
     `;
@@ -10244,8 +10250,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               ${hasSavedBrain ? `<button id="brain-open-direct-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${tHtml("开始单聊")}</button>` : ""}
             </div>
             <div class="brain-footer-right">
-              <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
-              <button id="brain-save-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : t("保存")}</button>
+              <button id="modal-cancel-btn" class="btn" type="button" ${saving || brainPickLoading ? "disabled" : ""}>${tHtml("取消")}</button>
+              <button id="brain-save-btn" class="btn primary" type="button" ${saving || brainPickLoading ? "disabled" : ""}>${saving ? t("保存中...") : t("保存")}</button>
             </div>
           </div>
         </div>
@@ -13760,6 +13766,31 @@ function brainDraftKey(m: Extract<ModalMode, { kind: "brain" }>): string {
   ]);
 }
 
+// After switching the picked brain member, the loaded fields become
+// the new baseline (so reverting an edit is clean again) while the
+// originally saved localBrainId stays in the baseline: the selection
+// change itself remains an unsaved draft until Save.
+function updateBrainBaselineAfterPick(
+  m: Extract<ModalMode, { kind: "brain" }>
+): void {
+  try {
+    const base = JSON.parse(m.baselineDraft ?? "[]") as unknown[];
+    if (!Array.isArray(base) || base.length < 9) {
+      m.baselineDraft = brainDraftKey(m);
+      return;
+    }
+    base[0] = m.nameDraft;
+    base[1] = m.baseUrlDraft;
+    base[2] = m.apiKeyDraft;
+    base[3] = m.modelDraft;
+    base[4] = m.providerPresetDraft;
+    base[5] = m.supportsVisionDraft;
+    m.baselineDraft = JSON.stringify(base);
+  } catch {
+    m.baselineDraft = brainDraftKey(m);
+  }
+}
+
 function externalAgentDraftKey(
   m: Extract<ModalMode, { kind: "external-agent" }>
 ): string {
@@ -13919,6 +13950,7 @@ async function openBrainModal(_initialTab: "model" = "model"): Promise<void> {
     ]).join("\n"),
     cuAllowRemoteControlDraft: Boolean(cu?.allowRemoteControl),
     localBrainIdDraft: brain?.id ?? defaultBrainId,
+    brainLoadedIdDraft: brain?.id ?? defaultBrainId,
     localBrainKeysDraft: [...(cu?.localBrainAgentKeys ?? [])],
     cuPerms: null,
     localMcpEnabledDraft: Boolean(lm?.enabled),
@@ -24521,7 +24553,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
 
   document.querySelectorAll<HTMLButtonElement>("[data-brain-preset-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (modal.kind !== "brain" || modal.saving) return;
+      if (modal.kind !== "brain" || modal.saving || modal.brainPickLoading) return;
       const pid = btn.dataset.brainPresetId ?? "";
       const preset = BRAIN_MODEL_PRESETS.find((p) => p.presetId === pid);
       if (!preset) return;
@@ -24576,37 +24608,57 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   });
 
   document.querySelector<HTMLSelectElement>("#brain-local-pick-select")?.addEventListener("change", async (ev) => {
-    if (modal.kind !== "brain") return;
+    if (modal.kind !== "brain" || modal.saving) return;
     const cur = modal;
     const picked = (ev.currentTarget as HTMLSelectElement).value || MOBILE_BRAIN_AGENT_ID;
+    if (picked === cur.localBrainIdDraft && !cur.brainPickLoading) return;
+    // Sequence token: rapid A->B switching must never let A's late
+    // async readback overwrite B's drafts (that wrote A's API key
+    // into B on save). Only the latest pick may apply.
+    const seq = (cur.brainPickSeq ?? 0) + 1;
+    cur.brainPickSeq = seq;
+    // Rollback target is the member whose drafts are on screen
+    // (last successfully loaded), not an in-flight pick.
+    const prevId = cur.brainLoadedIdDraft ?? cur.localBrainIdDraft;
     cur.localBrainIdDraft = picked;
+    cur.brainPickLoading = true;
+    cur.error = undefined;
+    rerenderPreservingScroll();
     const slim = (snapshot?.externalAgents ?? []).find((a) => a.id === picked);
     // Full record, not the slim snapshot (empty url/key/model).
     const found = slim
       ? await invoke<ExternalAgentRecord>("get_external_agent", { id: slim.id }).catch(() => null)
       : null;
-    if (modal !== cur) return;
-    if (found) {
+    if (modal !== cur || cur.brainPickSeq !== seq) return;
+    cur.brainPickLoading = false;
+    if (found && found.id === picked) {
       cur.nameDraft = found.name;
       cur.baseUrlDraft = found.baseUrl ?? "";
       cur.apiKeyDraft = found.apiKey ?? "";
       cur.modelDraft = found.model ?? "";
       cur.providerPresetDraft = found.providerPreset ?? "";
       cur.supportsVisionDraft = Boolean(found.supportsVision);
-    } else if (slim) {
-      cur.error = t("未找到对应的 API / CLI 成员配置");
-      rerenderPreservingScroll();
-      return;
-    } else {
+    } else if (picked === MOBILE_BRAIN_AGENT_ID && !slim) {
       cur.nameDraft = t("本机内置大脑");
       cur.baseUrlDraft = "";
       cur.apiKeyDraft = "";
       cur.modelDraft = "";
       cur.providerPresetDraft = "";
       cur.supportsVisionDraft = true;
+    } else {
+      // Load failed / record gone / id mismatch: roll the selection
+      // back to the member whose drafts are still on screen, so a
+      // later save can never write those drafts (incl. the API key)
+      // into the picked member. Drafts and baseline stay untouched.
+      cur.localBrainIdDraft = prevId;
+      cur.error = t("未找到对应的 API / CLI 成员配置");
+      rerenderPreservingScroll();
+      return;
     }
     cur.fetchedModels = [];
     cur.error = undefined;
+    cur.brainLoadedIdDraft = picked;
+    updateBrainBaselineAfterPick(cur);
     rerenderPreservingScroll();
   });
 
@@ -24630,7 +24682,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
 
   document.querySelector("#brain-fetch-models-btn")?.addEventListener("click", async () => {
     const cur = modal;
-    if (cur.kind !== "brain" || cur.saving || cur.fetchingModels) return;
+    if (cur.kind !== "brain" || cur.saving || cur.brainPickLoading || cur.fetchingModels) return;
     cur.fetchingModels = true;
     cur.error = undefined;
     rerenderPreservingScroll();
@@ -24787,7 +24839,9 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
 
   document.querySelector("#brain-save-btn")?.addEventListener("click", async () => {
     const cur = modal;
-    if (cur.kind !== "brain" || cur.saving) return;
+    // Never save while a pick readback is in flight: the drafts on
+    // screen may still belong to the previous member.
+    if (cur.kind !== "brain" || cur.saving || cur.brainPickLoading) return;
     const brainNameInput = document.querySelector<HTMLInputElement>("#brain-name-input");
     if (brainNameInput) cur.nameDraft = brainNameInput.value;
     const hasModelInput = Boolean(cur.baseUrlDraft.trim() || cur.modelDraft.trim());

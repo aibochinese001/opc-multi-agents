@@ -835,6 +835,7 @@ const BACKEND_FRAGMENT_EN: ReadonlyArray<readonly [string, string]> = [
   ["会话检查被拦截或无法确认（HTTP", "session check was blocked or inconclusive (HTTP"],
   ["鉴权请求被拦截或无法确认（HTTP", "auth check was blocked or inconclusive (HTTP"],
   ["），未判定登录过期", "), not judged as expired"],
+  ["未判定登录过期", "not judged as expired"],
   ["（未判定登录失效）", "(not judged as signed out)"],
   ["仅智能组织引擎主界面可以", "Only the Smart Organization Engine main window can"],
   ["智能组织引擎", "Smart Organization Engine"],

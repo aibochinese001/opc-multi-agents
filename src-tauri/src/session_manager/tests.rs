@@ -4279,6 +4279,220 @@
   }
 
   #[test]
+  fn sync_external_agent_locally_hosted_rename_never_clears_key_or_command() {
+    // Regression: a non-host device holds a display copy with the
+    // key/command blanked. Renaming there stamps newer; syncing back
+    // to the host (existing.host == local, incoming.host == local)
+    // must merge name/model/CU only, never the blank key/command.
+    let mk = |name: &str, model: &str, key: &str, cmd: &str, cu: bool, stamp: u64| {
+      ExternalAgentRecord {
+        id: "00000000-0000-4000-8000-000000000002".to_string(),
+        kind: ExternalAgentKind::OpenaiApi,
+        name: name.to_string(),
+        base_url: "https://api.example.com".to_string(),
+        api_key: key.to_string(),
+        model: model.to_string(),
+        command: cmd.to_string(),
+        args: vec!["--flag".to_string()],
+        workdir: Some("/work".to_string()),
+        created_at_ms: 1,
+        provider_preset: "preset".to_string(),
+        supports_vision: true,
+        enable_computer_use: cu,
+        host_device_id: Some("dev-host".to_string()),
+        host_device_name: Some("Host".to_string()),
+        updated_at_ms: stamp,
+      }
+    };
+    let mut host = mk("旧名", "m1", "host-key", "host-cmd", false, 100);
+    // Display copy from the non-host device: blank key/command/args,
+    // newer stamp, renamed + model + CU toggled.
+    let mut display = mk("远程改名", "m2", "", "", true, 200);
+    display.args = Vec::new();
+    display.workdir = None;
+    display.base_url = String::new();
+    display.supports_vision = false;
+    assert!(SessionManager::merge_external_agent_record(
+      &mut host,
+      display,
+      "dev-host"
+    ));
+    assert_eq!(host.name, "远程改名");
+    assert_eq!(host.model, "m2");
+    assert!(host.enable_computer_use);
+    assert_eq!(host.api_key, "host-key", "host key must survive");
+    assert_eq!(host.command, "host-cmd", "host command must survive");
+    assert_eq!(host.args, vec!["--flag".to_string()]);
+    assert_eq!(host.base_url, "https://api.example.com");
+    assert_eq!(host.workdir.as_deref(), Some("/work"));
+    assert!(host.supports_vision);
+    assert_eq!(host.host_device_id.as_deref(), Some("dev-host"));
+    assert_eq!(host.updated_at_ms, 200);
+    // Even a full-looking newer copy cannot overwrite host secrets.
+    assert!(SessionManager::merge_external_agent_record(
+      &mut host,
+      mk("再改名", "m3", "evil-key", "evil-cmd", true, 300),
+      "dev-host"
+    ));
+    assert_eq!(host.name, "再改名");
+    assert_eq!(host.api_key, "host-key");
+    assert_eq!(host.command, "host-cmd");
+    // Older display copy never rolls the rename back.
+    assert!(!SessionManager::merge_external_agent_record(
+      &mut host,
+      mk("旧名", "m1", "", "", false, 100),
+      "dev-host"
+    ));
+    assert_eq!(host.name, "再改名");
+    assert_eq!(host.api_key, "host-key");
+  }
+
+  #[test]
+  fn sync_external_agent_equal_stamp_converges_deterministically() {
+    let mk = |name: &str, key: &str, host: Option<&str>, stamp: u64| ExternalAgentRecord {
+      id: "00000000-0000-4000-8000-000000000002".to_string(),
+      kind: ExternalAgentKind::OpenaiApi,
+      name: name.to_string(),
+      base_url: "https://api.example.com".to_string(),
+      api_key: key.to_string(),
+      model: "m1".to_string(),
+      command: String::new(),
+      args: Vec::new(),
+      workdir: None,
+      created_at_ms: 1,
+      provider_preset: String::new(),
+      supports_vision: false,
+      enable_computer_use: false,
+      host_device_id: host.map(ToString::to_string),
+      host_device_name: None,
+      updated_at_ms: stamp,
+    };
+    // Pure API, equal non-zero stamps: both directions converge.
+    let mut a = mk("Alpha", "k1", None, 500);
+    let mut b = mk("Beta", "k2", None, 500);
+    SessionManager::merge_external_agent_record(&mut a, b.clone(), "dev-local");
+    SessionManager::merge_external_agent_record(&mut b, a.clone(), "dev-local");
+    assert_eq!(a.name, b.name);
+    assert_eq!(a.api_key, b.api_key);
+    // Identical equal-stamp copy is a no-op (no flip-flop).
+    let mut c = mk("Alpha", "k1", None, 500);
+    assert!(!SessionManager::merge_external_agent_record(
+      &mut c,
+      mk("Alpha", "k1", None, 500),
+      "dev-local"
+    ));
+    // Locally hosted, equal stamps: display tie-break converges and
+    // the host key survives in both directions.
+    let mut h1 = mk("Alpha", "host-key", Some("dev-host"), 500);
+    let mut h2 = mk("Beta", "", Some("dev-host"), 500);
+    SessionManager::merge_external_agent_record(&mut h1, h2.clone(), "dev-host");
+    assert_eq!(h1.api_key, "host-key");
+    SessionManager::merge_external_agent_record(&mut h2, h1.clone(), "dev-host");
+    assert_eq!(h1.name, h2.name);
+    // Both unstamped (legacy): incoming rename still propagates.
+    let mut legacy = mk("旧名", "k1", None, 0);
+    assert!(SessionManager::merge_external_agent_record(
+      &mut legacy,
+      mk("旧端改名", "k1", None, 0),
+      "dev-local"
+    ));
+    assert_eq!(legacy.name, "旧端改名");
+  }
+
+  #[test]
+  fn bundle_group_filter_refills_missing_account_but_not_sender_deleted() {
+    let key = |n: u8| AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: format!("00000000-0000-4000-8000-00000000000{n}"),
+    };
+    let (keep, missing, deleted) = (key(1), key(2), key(3));
+    let role = |m: &AccountKey, r: &str| GroupMemberRole {
+      member: m.clone(),
+      role: r.to_string(),
+      cue_agent_uid: None,
+      work_note: String::new(),
+      work_note_updated_at_ms: 0,
+    };
+    let binding = |m: &AccountKey, url: &str| GroupThreadBinding {
+      member: m.clone(),
+      thread_url: url.to_string(),
+      updated_at_ms: 0,
+    };
+    // Existing local group: keep + missing (account gone here) +
+    // deleted (sender removed it). Missing is commander with a role
+    // and a thread binding.
+    let mut existing = make_group("g1", "旧名", 100);
+    existing.members = vec![keep.clone(), missing.clone(), deleted.clone()];
+    existing.member_roles = vec![role(&missing, "审查"), role(&deleted, "旧角色")];
+    existing.thread_bindings = vec![binding(&missing, "https://example.com/t/missing")];
+    existing.commander = Some(missing.clone());
+
+    // Incoming newer copy: sender deleted `deleted`, still has
+    // `missing`, but the sender-side account filter dropped
+    // missing's role/binding and reset the commander to the first
+    // member. `missing`'s account is absent on this device.
+    let mut incoming = make_group("g1", "新名", 200);
+    incoming.members = vec![keep.clone(), missing.clone()];
+    incoming.member_roles = vec![];
+    incoming.thread_bindings = vec![];
+    incoming.commander = Some(missing.clone());
+    SessionManager::reconcile_bundle_group_members(
+      &mut incoming,
+      Some(&existing),
+      |m| m != &missing,
+    );
+    assert_eq!(
+      incoming.members,
+      vec![keep.clone(), missing.clone()],
+      "filtered member refilled, sender-deleted member stays deleted"
+    );
+    assert_eq!(incoming.member_roles.len(), 1);
+    assert_eq!(incoming.member_roles[0].member, missing);
+    assert_eq!(incoming.member_roles[0].role, "审查");
+    assert_eq!(incoming.thread_bindings.len(), 1);
+    assert_eq!(incoming.thread_bindings[0].member, missing);
+    assert_eq!(incoming.commander, Some(missing.clone()));
+
+    // Whole-metadata LWW then applies the rename without losing the
+    // refilled member/role/binding/commander or resurrecting deleted.
+    let mut local = existing.clone();
+    assert!(SessionManager::merge_group_record(&mut local, incoming));
+    assert_eq!(local.name, "新名");
+    assert_eq!(local.members, vec![keep.clone(), missing.clone()]);
+    assert_eq!(local.member_roles.len(), 1);
+    assert_eq!(local.thread_bindings.len(), 1);
+    assert_eq!(local.commander, Some(missing.clone()));
+
+    // Incoming role/binding for a refilled member wins over the
+    // existing copy (sender edited them); commander pointing at a
+    // non-surviving member falls back to the existing commander.
+    let mut incoming2 = make_group("g1", "新名2", 300);
+    incoming2.members = vec![keep.clone(), missing.clone()];
+    incoming2.member_roles = vec![role(&missing, "新角色")];
+    incoming2.thread_bindings = vec![binding(&missing, "https://example.com/t/new")];
+    incoming2.commander = Some(deleted.clone());
+    SessionManager::reconcile_bundle_group_members(
+      &mut incoming2,
+      Some(&existing),
+      |m| m != &missing,
+    );
+    assert_eq!(incoming2.member_roles[0].role, "新角色");
+    assert_eq!(
+      incoming2.thread_bindings[0].thread_url,
+      "https://example.com/t/new"
+    );
+    assert_eq!(incoming2.commander, Some(missing.clone()));
+
+    // No existing group: filtered members are not invented.
+    let mut fresh = make_group("g2", "新群", 200);
+    fresh.members = vec![keep.clone(), missing.clone()];
+    fresh.commander = Some(missing.clone());
+    SessionManager::reconcile_bundle_group_members(&mut fresh, None, |m| m != &missing);
+    assert_eq!(fresh.members, vec![keep.clone()]);
+    assert_eq!(fresh.commander, Some(keep));
+  }
+
+  #[test]
   fn auth_needs_auth_recheck_and_recent_verified_protection() {
     let now = 10_000_000;
     // Recently verified Authenticated never drops to needs_auth.

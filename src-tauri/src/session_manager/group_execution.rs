@@ -808,41 +808,68 @@ impl SessionManager {
         if member_key.provider_id.is_dot() {
           let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
         }
-        // Reverify before needs_auth: drop caches, re-read the cookie
-        // fresh, and auth_check. 403/blocked or a recently verified
-        // Authenticated account never lands as needs_auth.
+        // Reverify before needs_auth for EVERY provider: drop
+        // caches, re-read the cookie fresh, and run that provider's
+        // real session check. No provider is conclusive on the send
+        // outcome alone; a provider without a recheck, a missing key
+        // cookie, or a 403/blocked recheck is inconclusive (Blocked)
+        // and never lands as needs_auth.
         self.invalidate_protocol_caches_for_key(&base_key);
-        let recheck = if member_key.provider_id.is_muse()
-          || member_key.provider_id.is_hark()
-          || member_key.provider_id.is_cue()
-        {
-          match self.read_protocol_cookie_header_for_key(app, &base_key).await {
-            Ok(fresh) if Self::header_has_key_cookie(&member_key.provider_id, &fresh) => {
-              macro_rules! classify {
-                ($outcome:expr) => {
-                  match $outcome {
-                    crate::protocol_client::ProtocolOutcome::Ok(_) => AuthRecheck::VerifiedOk,
-                    crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => {
-                      AuthRecheck::ConclusiveExpired
-                    }
-                    _ => AuthRecheck::Blocked,
+        let recheck = match self.read_protocol_cookie_header_for_key(app, &base_key).await {
+          Ok(fresh)
+            if Self::header_has_key_cookie(&member_key.provider_id, &fresh)
+              || (member_key.provider_id.is_dot()
+                && crate::protocol_dot::has_oauth_credentials(&dot_profile_dir)) =>
+          {
+            macro_rules! classify {
+              ($outcome:expr) => {
+                match $outcome {
+                  crate::protocol_client::ProtocolOutcome::Ok(_) => AuthRecheck::VerifiedOk,
+                  crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => {
+                    AuthRecheck::ConclusiveExpired
                   }
-                };
-              }
-              if member_key.provider_id.is_muse() {
-                classify!(crate::protocol_muse::auth_check(proxy_url.as_ref(), &fresh).await)
-              } else if member_key.provider_id.is_hark() {
-                classify!(crate::protocol_hark::check_session(proxy_url.as_ref(), &fresh).await)
-              } else {
-                classify!(crate::protocol_cue::check_session(proxy_url.as_ref(), &fresh).await)
-              }
+                  _ => AuthRecheck::Blocked,
+                }
+              };
             }
-            _ => AuthRecheck::Blocked,
+            if member_key.provider_id.is_muse() {
+              classify!(crate::protocol_muse::auth_check(proxy_url.as_ref(), &fresh).await)
+            } else if member_key.provider_id.is_hark() {
+              classify!(crate::protocol_hark::check_session(proxy_url.as_ref(), &fresh).await)
+            } else if member_key.provider_id.is_cue() {
+              classify!(crate::protocol_cue::check_session(proxy_url.as_ref(), &fresh).await)
+            } else if member_key.provider_id.is_dot() {
+              classify!(
+                crate::protocol_dot::check_session(&dot_profile_dir, proxy_url.as_ref(), &fresh)
+                  .await
+              )
+            } else if member_key.provider_id.is_xiaodou() {
+              classify!(
+                crate::protocol_xiaodou::fetch_account_status(proxy_url.as_ref(), &fresh).await
+              )
+            } else if member_key.provider_id.is_gemini() {
+              let outcome = crate::protocol_gemini::resolve_session_info_with_identity(
+                &dot_profile_dir,
+                &base_key.uuid,
+                proxy_url.as_ref(),
+                &fresh,
+                true,
+                bound_identity_email.as_deref(),
+                bound_auth_user,
+              )
+              .await;
+              self.apply_gemini_pending_set_cookies(app, &base_key).await;
+              if let crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) = &outcome {
+                if crate::protocol_gemini::is_gemini_identity_mismatch_msg(msg) {
+                  self.flag_gemini_identity_mismatch(&base_key).await;
+                }
+              }
+              classify!(outcome)
+            } else {
+              AuthRecheck::Blocked
+            }
           }
-        } else {
-          // Gemini/Xiaodou/Dot protocol NeedsAuth is already
-          // conclusive-gated upstream; recent-verified still protects.
-          AuthRecheck::ConclusiveExpired
+          _ => AuthRecheck::Blocked,
         };
         if !Self::needs_auth_is_conclusive(
           &member_auth_state,

@@ -936,10 +936,11 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
               cache: 'no-store',
               headers: { Accept: 'application/json' }
             });
-            if (r2 && (r2.status === 401 || r2.status === 403)) {
+            if (r2 && r2.status === 401) {
               markAuthInvalid('auth_check_' + r2.status);
               return;
             }
+            // 403 = blocked/permission, never proof of logout.
             if (r2 && r2.ok) {
               try { r2.clone().text().then(inspectText).catch(() => {}); } catch (_) {}
               markAuthOk();
@@ -993,10 +994,11 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
             },
             body: '{}'
           });
-          if (r && (r.status === 401 || r.status === 403)) {
+          if (r && r.status === 401) {
             markAuthInvalid('cue_userinfo_' + r.status);
             return;
           }
+          // 403 = blocked/permission, never proof of logout.
           if (r && r.ok) {
             const j = await r.json().catch(() => null);
             if (j && j.userId) {
@@ -1021,10 +1023,11 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
             cache: 'no-store',
             headers: { Accept: 'application/json' }
           });
-          if (r && (r.status === 401 || r.status === 403)) {
+          if (r && r.status === 401) {
             markAuthInvalid('doubao_' + r.status);
             return;
           }
+          // 403 = blocked/permission, never proof of logout.
           if (r && r.ok) {
             const j = await r.json().catch(() => null);
             const uid = j && j.data && j.data.user_id_str ? String(j.data.user_id_str).trim() : '';
@@ -1046,10 +1049,11 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
             cache: 'no-store',
             headers: { Accept: 'application/json' }
           });
-          if (r && (r.status === 401 || r.status === 403)) {
+          if (r && r.status === 401) {
             markAuthInvalid('dot_' + r.status);
             return;
           }
+          // 403 = blocked/permission, never proof of logout.
           if (r && r.ok) {
             const j = await r.json().catch(() => null);
             const tok = j && typeof j.accessToken === 'string' ? j.accessToken.trim() : '';
@@ -1189,7 +1193,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         }
       } catch (err) {
         const msg = String(err && (err.message || err));
-        if (/401|403|unauthenticated|unauthorized|authentication required|checkpoint/i.test(msg)) {
+        if (/\b401\b|unauthenticated|unauthorized|authentication required/i.test(msg)) {
           markAuthInvalid('muse_sub_auth');
         }
       } finally {
@@ -1480,12 +1484,14 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                     markAuthInvalid('http_401');
                   }
                 } else if (res.status === 403 && initHost.endsWith('muse.ai')) {
-                  if (reqPath === '/api/auth/check') {
-                    markAuthInvalid('auth_check_403');
-                  } else if (ct.includes('json') && !res.bodyUsed) {
+                  // Bare 403 (incl. /api/auth/check and
+                  // checkpointRequired) is a block, never logout.
+                  // Only an explicit invalidation /
+                  // authentication-required body is conclusive.
+                  if (reqPath !== '/api/auth/check' && ct.includes('json') && !res.bodyUsed) {
                     res.clone().text().then((body) => {
-                      if (/"type"\s*:\s*"checkpointRequired"|"error"\s*:\s*"Authentication required"|"invalidation"/i.test(body)) {
-                        markAuthInvalid('auth_403');
+                      if (/"error"\s*:\s*"Authentication required"|"invalidation"/i.test(body)) {
+                        markAuthInvalid('auth_403_explicit');
                       }
                     }).catch(() => {});
                   }
@@ -4911,8 +4917,10 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
     const fatalChatNet = [...relevantNet].reverse().find((e) => e.status === 401 || e.status === 403 || e.status === 429 || (e.method === 'POST' && e.status >= 400));
     if (!isGenerating && fatalChatNet && (now - (fatalChatNet.updatedAt || fatalChatNet.startedAt)) >= 2500) {
       cleanupJob();
-      const msg = (fatalChatNet.status === 401 || fatalChatNet.status === 403)
-        ? ('目标站点鉴权失效（HTTP ' + fatalChatNet.status + '），请前往该账号页面重新登录')
+      const msg = fatalChatNet.status === 401
+        ? '目标站点鉴权失效（HTTP 401），请前往该账号页面重新登录'
+        : fatalChatNet.status === 403
+        ? '目标站点请求被拦截或无权限（HTTP 403，未判定登录过期），请稍后重试或前往该账号页面确认'
         : fatalChatNet.status === 429
           ? '触发目标站点限流（HTTP 429），请稍后点击重试'
           : ('目标接口报错（HTTP ' + fatalChatNet.status + (fatalChatNet.errorSnippet ? '：' + fatalChatNet.errorSnippet : '') + '）');

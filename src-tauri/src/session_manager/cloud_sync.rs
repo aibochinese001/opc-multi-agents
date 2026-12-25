@@ -1063,9 +1063,16 @@ impl SessionManager {
   }
 
   /// External-agent LWW. Pure API members merge whole (rename/model/
-  /// key propagate); a remote-hosted copy only carries display fields
-  /// and an older remote copy never overwrites a newer local one.
-  /// Both unstamped = legacy, incoming applies.
+  /// key propagate) only when neither side is hosted on this device.
+  /// A copy hosted on THIS device (existing.host == local) is owned
+  /// here: a non-host device only ever holds a display copy with the
+  /// key/command blanked, so its newer rename stamp syncing back must
+  /// merge display fields only (name/model/computer-use) and never
+  /// overwrite the host key/command/base_url/args. The same
+  /// display-only rule applies to a remote-hosted incoming copy.
+  /// Equal non-zero stamps tie-break on a deterministic fingerprint
+  /// so two devices converge instead of flip-flopping; both unstamped
+  /// = legacy, incoming applies.
   pub(super) fn merge_external_agent_record(
     existing: &mut ExternalAgentRecord,
     incoming: ExternalAgentRecord,
@@ -1074,21 +1081,74 @@ impl SessionManager {
     if incoming.updated_at_ms < existing.updated_at_ms {
       return false;
     }
+    let local_id = local_device_id.trim();
+    let locally_hosted = !local_id.is_empty()
+      && existing
+        .host_device_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|hid| hid == local_id);
     let remote_hosted = incoming
       .host_device_id
       .as_deref()
       .map(str::trim)
       .filter(|s| !s.is_empty())
-      .is_some_and(|hid| hid != local_device_id);
+      .is_some_and(|hid| hid != local_id);
+    let display_only = locally_hosted || remote_hosted;
+    if incoming.updated_at_ms == existing.updated_at_ms && incoming.updated_at_ms > 0 {
+      // Deterministic tie-break. Display-only copies compare only the
+      // fields they may merge (an empty incoming model keeps the
+      // local one, so it compares as the local model); full copies
+      // compare every mutable field.
+      let fingerprint = |r: &ExternalAgentRecord, model: &str| {
+        if display_only {
+          format!(
+            "{:?}|{:?}|{}",
+            r.name, model, r.enable_computer_use
+          )
+        } else {
+          format!(
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}",
+            r.kind,
+            r.name,
+            r.base_url,
+            r.api_key,
+            r.model,
+            r.command,
+            r.args,
+            r.workdir,
+            r.provider_preset,
+            r.supports_vision,
+            r.enable_computer_use,
+            r.host_device_id,
+            r.host_device_name
+          )
+        }
+      };
+      let incoming_model = if incoming.model.is_empty() {
+        existing.model.as_str()
+      } else {
+        incoming.model.as_str()
+      };
+      if fingerprint(&incoming, incoming_model)
+        <= fingerprint(existing, existing.model.as_str())
+      {
+        return false;
+      }
+    }
     let before = existing.clone();
-    if remote_hosted {
-      existing.host_device_id = incoming.host_device_id.clone();
-      existing.host_device_name = incoming.host_device_name.clone();
+    if display_only {
       existing.name = incoming.name.clone();
       if !incoming.model.is_empty() {
         existing.model = incoming.model.clone();
       }
       existing.enable_computer_use = incoming.enable_computer_use;
+      if remote_hosted && !locally_hosted {
+        existing.host_device_id = incoming.host_device_id.clone();
+        existing.host_device_name = incoming.host_device_name.clone();
+      }
+      // Locally hosted: host identity, key, command, base_url, args,
+      // workdir and vision stay exactly as the host saved them.
     } else {
       existing.kind = incoming.kind;
       existing.name = incoming.name.clone();
@@ -1108,6 +1168,74 @@ impl SessionManager {
     }
     existing.updated_at_ms = existing.updated_at_ms.max(incoming.updated_at_ms);
     *existing != before
+  }
+
+  /// Reconcile an incoming bundle group against local account
+  /// availability before the whole-metadata LWW merge.
+  ///
+  /// Members the sender still has but whose account is missing on
+  /// this device (filtered) are refilled from the existing local
+  /// group, together with their role/thread-binding/commander, so a
+  /// filtered copy cannot swallow them. Members absent from the
+  /// incoming copy altogether were deleted by the sender: they are
+  /// never refilled, even when some other member was filtered.
+  /// Roles/bindings of members that survive are kept from the
+  /// incoming copy; for refilled (missing-account) members a role or
+  /// binding the incoming copy lacks (dropped by the sender-side
+  /// account filter) is restored from the existing group instead of
+  /// being lost. A commander pointing at a member that does not
+  /// survive falls back to the existing commander when it survives,
+  /// else the first surviving member.
+  pub(super) fn reconcile_bundle_group_members(
+    grp: &mut GroupChatRecord,
+    existing: Option<&GroupChatRecord>,
+    member_valid: impl Fn(&AccountKey) -> bool,
+  ) {
+    let incoming_members = grp.members.clone();
+    let mut final_members: Vec<AccountKey> = Vec::new();
+    let mut refilled: Vec<AccountKey> = Vec::new();
+    for m in &incoming_members {
+      if final_members.contains(m) {
+        continue;
+      }
+      if member_valid(m) {
+        final_members.push(m.clone());
+      } else if existing.is_some_and(|e| e.members.contains(m)) {
+        // Sender still has this member; only the account is missing
+        // here. Keep the member (in sender order) instead of letting
+        // whole-group LWW swallow it.
+        final_members.push(m.clone());
+        refilled.push(m.clone());
+      }
+    }
+    grp.members = final_members;
+    grp.member_roles.retain(|r| grp.members.contains(&r.member));
+    grp.thread_bindings
+      .retain(|tb| grp.members.contains(&tb.member));
+    if let Some(existing) = existing {
+      for m in &refilled {
+        if !grp.member_roles.iter().any(|r| &r.member == m) {
+          if let Some(role) = existing.member_roles.iter().find(|r| &r.member == m) {
+            grp.member_roles.push(role.clone());
+          }
+        }
+        if !grp.thread_bindings.iter().any(|tb| &tb.member == m) {
+          if let Some(tb) = existing.thread_bindings.iter().find(|tb| &tb.member == m) {
+            grp.thread_bindings.push(tb.clone());
+          }
+        }
+      }
+    }
+    if grp
+      .commander
+      .as_ref()
+      .is_some_and(|c| !grp.members.contains(c))
+    {
+      grp.commander = existing
+        .and_then(|e| e.commander.clone())
+        .filter(|c| grp.members.contains(c))
+        .or_else(|| grp.members.first().cloned());
+    }
   }
 
   fn merge_chat_messages(local: &mut Vec<GroupChatMessage>, incoming: Vec<GroupChatMessage>) {
@@ -2059,13 +2187,32 @@ impl SessionManager {
           .map(str::trim)
           .filter(|s| !s.is_empty())
           .is_some_and(|hid| hid != local_dev_id);
+        // A member hosted on THIS device: the incoming copy is a
+        // non-host display copy (key/command blanked, model possibly
+        // empty for CLI). It must merge display fields only, so it
+        // bypasses full-config normalization (which would reject the
+        // blank command/model) and never reaches the whole-record
+        // merge that would clear the host key.
+        let existing_locally_hosted = normalize_uuid(&ext.id).is_some_and(|norm_id| {
+          locked.store.external_agents.iter().any(|e| {
+            e.id == norm_id
+              && e.host_device_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|hid| hid == local_dev_id)
+          })
+        });
 
-        if ext.kind == ExternalAgentKind::LocalCli && !remote_hosted && !include_full_config {
+        if ext.kind == ExternalAgentKind::LocalCli
+          && !remote_hosted
+          && !include_full_config
+          && !existing_locally_hosted
+        {
           // 默认不同步本机 CLI 命令；仅在开启「全量备份 / 恢复」总开关时恢复
           continue;
         }
 
-        let validated = if remote_hosted {
+        let validated = if remote_hosted || existing_locally_hosted {
           let Some(norm_id) = normalize_uuid(&ext.id) else {
             continue;
           };
@@ -2141,21 +2288,16 @@ impl SessionManager {
           .iter_mut()
           .find(|e| e.id == validated.id)
         {
-          // A locally-hosted CLI/computer-use member is owned by this
-          // device: a remote copy must not rewrite its command/key.
-          let locally_hosted = existing
-            .host_device_id
-            .as_deref()
-            .is_some_and(|hid| hid == local_dev_id)
-            && validated
-              .host_device_id
-              .as_deref()
-              .is_some_and(|hid| hid != local_dev_id);
-          if !locally_hosted
-            && Self::merge_external_agent_record(existing, validated, &local_dev_id)
-          {
+          // merge_external_agent_record itself enforces display-only
+          // merging for a locally-hosted member, so a non-host rename
+          // propagates without ever clearing the host key/command.
+          if Self::merge_external_agent_record(existing, validated, &local_dev_id) {
             merged_external_agents += 1;
           }
+        } else if existing_locally_hosted {
+          // Display copy of a host member we no longer have: never
+          // resurrect it with a blank key/command.
+          continue;
         } else {
           locked.store.external_agents.push(validated);
           merged_external_agents += 1;
@@ -2223,25 +2365,16 @@ impl SessionManager {
               .any(|a| a.provider_id == base.provider_id && a.uuid == base.uuid)
           }
         };
-        let members_before_filter = grp.members.len();
-        grp.members.retain(&member_valid);
-        if grp.members.len() < members_before_filter {
-          // Some incoming members reference accounts not on this
-          // device yet: whole-group LWW must not swallow local
-          // members just because the sender copy was filtered.
-          if let Some(existing) = locked.store.group_chats.iter().find(|g| g.id == grp.id) {
-            for m in &existing.members {
-              if !grp.members.contains(m) {
-                grp.members.push(m.clone());
-              }
-            }
-          }
-        }
-        grp.member_roles.retain(|r| member_valid(&r.member));
-        grp.thread_bindings.retain(|tb| member_valid(&tb.member));
-        if grp.commander.as_ref().is_some_and(|c| !grp.members.contains(c)) {
-          grp.commander = grp.members.first().cloned();
-        }
+        // Distinguish sender-deleted members (absent incoming: stay
+        // deleted) from filtered members (present incoming, account
+        // missing here: refilled with role/binding/commander).
+        let existing_group = locked
+          .store
+          .group_chats
+          .iter()
+          .find(|g| g.id == grp.id)
+          .cloned();
+        Self::reconcile_bundle_group_members(&mut grp, existing_group.as_ref(), &member_valid);
         if let Some(existing) = locked.store.group_chats.iter_mut().find(|g| g.id == grp.id) {
           Self::merge_group_record(existing, grp);
         } else if !grp.members.is_empty() {

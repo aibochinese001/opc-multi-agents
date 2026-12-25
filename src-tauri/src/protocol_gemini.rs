@@ -208,6 +208,16 @@ pub enum GeminiRotateOutcome {
 
 /// RotateCookies is auxiliary: a 401/403 there is downgraded and must
 /// never veto a session the /app page (or web probe) would accept.
+/// RotateCookies rejection wording: 403 is a block, never a logout
+/// verdict; only the /app probe may conclude expiry.
+pub fn gemini_rotate_rejected_message(status: u16) -> String {
+  if status == 403 {
+    "Gemini RotateCookies 被拦截（HTTP 403），未判定登录过期".to_string()
+  } else {
+    "Gemini 登录态已失效，请按说明重新导入最新 Cookie 登录".to_string()
+  }
+}
+
 pub fn gemini_rotate_outcome_vetoes_session(outcome: &GeminiRotateOutcome) -> bool {
   let _ = outcome;
   false
@@ -1875,9 +1885,7 @@ async fn rotate_cookies_detailed_with_set_cookies(
   if status == 401 || status == 403 {
     eprintln!("[gemini] RotateCookies step rejected: HTTP {status} (auxiliary, downgraded; /app decides)");
     return (
-      GeminiRotateOutcome::AuthFailed(
-        "Gemini 登录态已失效，请按说明重新导入最新 Cookie 登录".to_string(),
-      ),
+      GeminiRotateOutcome::AuthFailed(gemini_rotate_rejected_message(status)),
       set_cookies,
       status,
     );
@@ -3870,6 +3878,7 @@ mod tests {
     // RotateCookies 403 (AuthFailed) is downgraded: never vetoes.
     let rotate_403 = GeminiRotateOutcome::AuthFailed("HTTP 403".to_string());
     assert!(!gemini_rotate_outcome_vetoes_session(&rotate_403));
+    assert!(gemini_rotate_rejected_message(403).contains("未判定登录过期"));
     assert!(!gemini_rotate_outcome_vetoes_session(&GeminiRotateOutcome::RateLimited));
 
     // /app classification.

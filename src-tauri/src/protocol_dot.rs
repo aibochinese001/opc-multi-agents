@@ -3093,6 +3093,52 @@ fn is_cloudflare_html(status: reqwest::StatusCode, content_type: &str, body: &st
     || lower.contains("challenge-platform")
 }
 
+/// Only 401 conclusively proves the ChatGPT login expired. A 403 is
+/// a block / permission / risk-control response and must never judge
+/// logout on any path (session, backend API, ASB RPC).
+pub fn dot_http_is_needs_auth(status: u16) -> bool {
+  status == 401
+}
+
+/// True session recheck for group-chat NeedsAuth: resolve the
+/// session (OAuth or cookie), then probe the backend with the
+/// access token. 401 is conclusive; 403/blocked is Fallback.
+pub async fn check_session(
+  profile_dir: &Path,
+  proxy_url: Option<&Url>,
+  cookie_header: &str,
+) -> ProtocolOutcome<bool> {
+  let session = match resolve_session_info(profile_dir, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(s) => s,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      return ProtocolOutcome::FallbackWebView("Dot 会话复核需要人工确认".to_string())
+    }
+  };
+  let client = match build_protocol_http_client(proxy_url, 20) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  match backend_api_json(
+    &client,
+    proxy_url,
+    &session,
+    reqwest::Method::GET,
+    "/tbo?limit=1&include_room_preview=false",
+    None,
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(_) => ProtocolOutcome::Ok(true),
+    ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      ProtocolOutcome::FallbackWebView("Dot 会话复核需要人工确认".to_string())
+    }
+  }
+}
+
 pub async fn fetch_session_info(
   proxy_url: Option<&Url>,
   cookie_header: &str,
@@ -3131,8 +3177,13 @@ pub async fn fetch_session_info(
       "ChatGPT 触发风控验证，请切回网页端窗口手动完成验证".to_string(),
     );
   }
-  if status.as_u16() == 401 || status.as_u16() == 403 {
+  if dot_http_is_needs_auth(status.as_u16()) {
     return ProtocolOutcome::NeedsAuth(format!("ChatGPT 登录已失效 (HTTP {})", status.as_u16()));
+  }
+  if status.as_u16() == 403 {
+    return ProtocolOutcome::FallbackWebView(
+      "ChatGPT 会话请求被拦截或无权限（HTTP 403），未判定登录过期".to_string(),
+    );
   }
   if !status.is_success() {
     return ProtocolOutcome::FallbackWebView(format!(
@@ -4116,6 +4167,23 @@ pub async fn send_and_stream_reply(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn dot_403_is_blocked_not_expired() {
+    assert!(dot_http_is_needs_auth(401));
+    assert!(!dot_http_is_needs_auth(403));
+    assert!(!dot_http_is_needs_auth(429));
+    assert!(!dot_http_is_needs_auth(500));
+    // Backend / ASB 403 already map to Fallback, never NeedsAuth.
+    assert!(matches!(
+      map_asb_error::<()>(403, &serde_json::json!({}), ""),
+      ProtocolOutcome::FallbackWebView(_)
+    ));
+    assert!(matches!(
+      map_asb_error::<()>(401, &serde_json::json!({}), ""),
+      ProtocolOutcome::NeedsAuth(_)
+    ));
+  }
 
   #[test]
   fn parses_jwt_chatgpt_claims_and_thread_urls() {
