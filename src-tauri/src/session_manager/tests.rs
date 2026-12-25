@@ -3306,25 +3306,197 @@
   }
 
   #[test]
-  fn gemini_lightweight_mode_syncs_newer_mode_stamp_wins_both_directions() {
-    let g = ProviderId::gemini();
-    // true -> false (back to web mode) propagates when newer.
-    assert!(!SessionManager::merged_lightweight_chat(&g, true, false, 100, 200));
-    // false -> true propagates when newer.
-    assert!(SessionManager::merged_lightweight_chat(&g, false, true, 100, 200));
-    // Older or equal incoming never flips local mode.
-    assert!(SessionManager::merged_lightweight_chat(&g, true, false, 200, 100));
-    assert!(SessionManager::merged_lightweight_chat(&g, true, false, 200, 200));
-    // Non-Gemini sticky-true preserved; Dot/Xiaodou keep local.
+  fn lightweight_mode_syncs_newer_mode_stamp_wins_both_directions() {
+    // Gemini/Muse/Hark all merge newer-wins: true -> false (back
+    // to web mode) propagates when newer, and so does false ->
+    // true. Older or equal incoming never flips local mode.
+    for provider in [
+      ProviderId::gemini(),
+      ProviderId::muse(),
+      ProviderId::hark(),
+    ] {
+      assert!(!SessionManager::merged_lightweight_chat(
+        &provider, true, false, 100, 200
+      ));
+      assert!(SessionManager::merged_lightweight_chat(
+        &provider, false, true, 100, 200
+      ));
+      assert!(SessionManager::merged_lightweight_chat(
+        &provider, true, false, 200, 100
+      ));
+      assert!(!SessionManager::merged_lightweight_chat(
+        &provider, false, true, 200, 100
+      ));
+      assert!(SessionManager::merged_lightweight_chat(
+        &provider, true, false, 200, 200
+      ));
+      assert!(!SessionManager::merged_lightweight_chat(
+        &provider, false, true, 200, 200
+      ));
+    }
+    // Muse/Hark double-zero (old clients, never stamped) keep the
+    // sticky-true OR transition.
+    for provider in [ProviderId::muse(), ProviderId::hark()] {
+      assert!(SessionManager::merged_lightweight_chat(
+        &provider, true, false, 0, 0
+      ));
+      assert!(SessionManager::merged_lightweight_chat(
+        &provider, false, true, 0, 0
+      ));
+      assert!(!SessionManager::merged_lightweight_chat(
+        &provider, false, false, 0, 0
+      ));
+      // A single stamped side wins over the unstamped sticky side
+      // in both directions: a stamped switch back to web beats an
+      // old client's protocol mode, and a stamped local mode is
+      // not flipped by an old client's unstamped record.
+      assert!(!SessionManager::merged_lightweight_chat(
+        &provider, true, false, 0, 200
+      ));
+      assert!(SessionManager::merged_lightweight_chat(
+        &provider, false, true, 0, 200
+      ));
+      assert!(!SessionManager::merged_lightweight_chat(
+        &provider, false, true, 200, 0
+      ));
+      assert!(SessionManager::merged_lightweight_chat(
+        &provider, true, false, 200, 0
+      ));
+    }
+    // Gemini double-zero keeps local here; the merge caller
+    // resolves it via the auth stamps instead.
     assert!(SessionManager::merged_lightweight_chat(
-      &ProviderId::muse(), true, false, 100, 200
+      &ProviderId::gemini(), true, false, 0, 0
     ));
     assert!(!SessionManager::merged_lightweight_chat(
-      &ProviderId::dot(), false, true, 100, 200
+      &ProviderId::gemini(), false, true, 0, 0
     ));
+    // Dot/Xiaodou keep their local mode even against a newer
+    // incoming stamp (Xiaodou is per-device independent).
+    for provider in [ProviderId::dot(), ProviderId::xiaodou()] {
+      assert!(!SessionManager::merged_lightweight_chat(
+        &provider, false, true, 100, 200
+      ));
+      assert!(SessionManager::merged_lightweight_chat(
+        &provider, true, false, 100, 200
+      ));
+    }
+    // Other providers keep the sticky-true merge.
     assert!(SessionManager::merged_lightweight_chat(
-      &ProviderId::xiaodou(), true, false, 100, 200
+      &ProviderId::cue(), true, false, 100, 200
     ));
+  }
+
+  #[test]
+  fn lightweight_mode_stamp_is_monotonic_and_reassert_stamps() {
+    // Stamp is max(now, prev + 1): same-ms and clock-skew switches
+    // still strictly outrank the previous decision.
+    assert_eq!(SessionManager::next_mode_stamp(100, 200), 200);
+    assert_eq!(SessionManager::next_mode_stamp(200, 200), 201);
+    assert_eq!(SessionManager::next_mode_stamp(200, 100), 201);
+    assert_eq!(SessionManager::next_mode_stamp(0, 0), 1);
+    // Every switchable provider stamps an actual change...
+    for provider in [
+      ProviderId::gemini(),
+      ProviderId::muse(),
+      ProviderId::hark(),
+      ProviderId::xiaodou(),
+      ProviderId::dot(),
+    ] {
+      let mut acc = make_test_account(provider, "u1", "a");
+      acc.lightweight_chat = true;
+      acc.mode_updated_at_ms = 200;
+      assert!(SessionManager::apply_lightweight_mode(&mut acc, false, 100));
+      assert!(!acc.lightweight_chat);
+      assert_eq!(acc.mode_updated_at_ms, 201);
+      // ...and an explicit no-op re-assertion stamps again: it is
+      // the heal for a peer stuck in the opposite mode at an equal
+      // stamp, which newer-wins alone never converges.
+      assert!(!SessionManager::apply_lightweight_mode(&mut acc, false, 300));
+      assert_eq!(acc.mode_updated_at_ms, 300);
+    }
+  }
+
+  #[test]
+  fn batch_lightweight_mode_stamps_all_muse_hark_targets() {
+    let mut muse_changed = make_test_account(ProviderId::muse(), "u1", "a");
+    muse_changed.lightweight_chat = true;
+    muse_changed.mode_updated_at_ms = 200;
+    let mut hark_changed = make_test_account(ProviderId::hark(), "u2", "b");
+    hark_changed.lightweight_chat = true;
+    let mut muse_noop = make_test_account(ProviderId::muse(), "u3", "c");
+    muse_noop.mode_updated_at_ms = 150;
+    let mut gemini = make_test_account(ProviderId::gemini(), "u4", "d");
+    gemini.lightweight_chat = true;
+    gemini.mode_updated_at_ms = 120;
+    let mut accounts = vec![muse_changed, hark_changed, muse_noop, gemini];
+    // Batch back to web mode at a skewed-earlier clock: every
+    // Muse/Hark target stamps monotonically (including the no-op
+    // Muse, whose re-assertion heals equal-stamp peers), and
+    // Gemini is not part of the batch.
+    let changed = SessionManager::batch_apply_lightweight_mode(&mut accounts, false, 100);
+    assert_eq!(changed, 2);
+    assert!(!accounts[0].lightweight_chat);
+    assert_eq!(accounts[0].mode_updated_at_ms, 201);
+    assert!(!accounts[1].lightweight_chat);
+    assert_eq!(accounts[1].mode_updated_at_ms, 100);
+    assert!(!accounts[2].lightweight_chat);
+    assert_eq!(accounts[2].mode_updated_at_ms, 151);
+    assert!(accounts[3].lightweight_chat);
+    assert_eq!(accounts[3].mode_updated_at_ms, 120);
+  }
+
+  #[test]
+  fn equal_stamp_divergence_converges_after_explicit_reassert() {
+    // Stock Muse/Hark accounts carry a creation stamp and
+    // pre-upgrade switches never stamped, so opposite modes at
+    // equal stamps are the common divergence: merging either way
+    // keeps local and never converges on its own.
+    for provider in [ProviderId::muse(), ProviderId::hark()] {
+      assert!(!SessionManager::merged_lightweight_chat(
+        &provider, false, true, 200, 200
+      ));
+      assert!(SessionManager::merged_lightweight_chat(
+        &provider, true, false, 200, 200
+      ));
+      // The user re-asserts web mode on the web-mode device (a
+      // no-op locally): it mints stamp 201 even under clock skew,
+      // and that record now flips the stuck protocol peer.
+      let mut web_device = make_test_account(provider.clone(), "u1", "a");
+      web_device.lightweight_chat = false;
+      web_device.mode_updated_at_ms = 200;
+      assert!(!SessionManager::apply_lightweight_mode(
+        &mut web_device,
+        false,
+        100
+      ));
+      assert_eq!(web_device.mode_updated_at_ms, 201);
+      assert!(!SessionManager::merged_lightweight_chat(
+        &provider,
+        true,
+        web_device.lightweight_chat,
+        200,
+        web_device.mode_updated_at_ms
+      ));
+    }
+  }
+
+  #[test]
+  fn premerge_stale_remote_mode_does_not_overwrite_newer_local() {
+    // Pre-merge before push: this device switched Muse back to
+    // web mode at stamp 200; the remote bundle still carries the
+    // older protocol decision at stamp 100. Merging it must keep
+    // web mode (and the max stamp), so the push that follows
+    // cannot resurrect protocol mode on other devices.
+    for provider in [ProviderId::muse(), ProviderId::hark()] {
+      let merged = SessionManager::merged_lightweight_chat(&provider, false, true, 200, 100);
+      assert!(!merged);
+      // Symmetric: a newer local protocol decision also survives a
+      // stale remote web-mode record.
+      assert!(SessionManager::merged_lightweight_chat(
+        &provider, true, false, 200, 100
+      ));
+    }
   }
 
   #[test]

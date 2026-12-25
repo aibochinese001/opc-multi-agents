@@ -42,13 +42,69 @@ impl SessionManager {
     Some(now.max(prev_ts.saturating_add(1)))
   }
 
-  /// Lightweight (protocol) mode merge. Gemini merges newer-wins by
-  /// the dedicated mode timestamp (`mode_updated_at_ms`, never the
-  /// probe-refreshed auth timestamp) in both directions, so
-  /// switching back to web mode (true -> false) propagates instead
-  /// of sticking a receiving device in protocol mode forever.
-  /// Dot/Xiaodou keep their local mode; other providers keep the
-  /// sticky-true merge.
+  /// Monotonic mode stamp: never at or before the previous stamp,
+  /// so a switch made in the same millisecond (or under clock skew)
+  /// still strictly outranks the decision it replaces.
+  pub(super) fn next_mode_stamp(prev_ts: u64, now: u64) -> u64 {
+    now.max(prev_ts.saturating_add(1))
+  }
+
+  /// Apply an explicit lightweight-mode decision to one account,
+  /// stamping `mode_updated_at_ms` monotonically. Re-asserting the
+  /// current mode stamps too: stock accounts carry a creation
+  /// stamp and pre-upgrade switches never stamped, so two devices
+  /// can hold opposite modes at equal stamps, which newer-wins
+  /// alone never converges. An explicit re-assertion (every
+  /// frontend call site is a user click; there is no programmatic
+  /// re-assert) mints a strictly newer stamp so the decision
+  /// propagates and heals a peer stuck in the opposite mode.
+  /// Returns whether the mode itself changed.
+  pub(super) fn apply_lightweight_mode(
+    acc: &mut AccountRecord,
+    enabled: bool,
+    now: u64,
+  ) -> bool {
+    let changed = acc.lightweight_chat != enabled;
+    acc.lightweight_chat = enabled;
+    acc.mode_updated_at_ms = Self::next_mode_stamp(acc.mode_updated_at_ms, now);
+    changed
+  }
+
+  /// Batch mode switch (Muse/Hark only, matching
+  /// `batch_set_lightweight_chat`): an explicit global decision,
+  /// so every target stamps, including accounts already in the
+  /// requested mode (their re-assertion is what heals peers stuck
+  /// at an equal stamp). Returns the number whose mode changed.
+  pub(super) fn batch_apply_lightweight_mode(
+    accounts: &mut [AccountRecord],
+    enabled: bool,
+    now: u64,
+  ) -> usize {
+    let mut changed = 0;
+    for acc in accounts.iter_mut() {
+      if acc.provider_id.is_muse() || acc.provider_id.is_hark() {
+        if Self::apply_lightweight_mode(acc, enabled, now) {
+          changed += 1;
+        }
+      }
+    }
+    changed
+  }
+
+  /// Lightweight (protocol) mode merge. Gemini/Muse/Hark merge
+  /// newer-wins by the dedicated mode timestamp
+  /// (`mode_updated_at_ms`, never the probe-refreshed auth
+  /// timestamp) in both directions, so switching back to web mode
+  /// (true -> false) propagates instead of sticking a receiving
+  /// device in protocol mode forever. A single stamped side wins
+  /// over an unstamped (old-client) side in either direction.
+  /// Muse/Hark with no stamp on either side keep the legacy
+  /// sticky-true OR merge as a transition for old clients; Gemini
+  /// double-zero is resolved by the caller via the auth stamps
+  /// (see apply_sync_bundle) and keeps local here. Dot (protocol
+  /// only) and Xiaodou (per-device independent: desktop may use
+  /// web mode while mobile stays native) always keep their local
+  /// mode; other providers keep the sticky-true merge.
   pub(super) fn merged_lightweight_chat(
     provider_id: &ProviderId,
     existing: bool,
@@ -56,14 +112,20 @@ impl SessionManager {
     existing_ts: u64,
     incoming_ts: u64,
   ) -> bool {
-    if provider_id.is_gemini() {
-      if incoming_ts > existing_ts {
+    if provider_id.is_dot() || provider_id.is_xiaodou() {
+      existing
+    } else if provider_id.is_gemini() || provider_id.is_muse() || provider_id.is_hark() {
+      if existing_ts == 0 && incoming_ts == 0 {
+        if provider_id.is_gemini() {
+          existing
+        } else {
+          existing || incoming
+        }
+      } else if incoming_ts > existing_ts {
         incoming
       } else {
         existing
       }
-    } else if provider_id.is_dot() || provider_id.is_xiaodou() {
-      existing
     } else {
       existing || incoming
     }
@@ -1567,12 +1629,19 @@ impl SessionManager {
             existing.last_egress_ip = incoming.last_egress_ip.clone();
           }
           if !gemini_metadata_only {
-            // Mode clock, not auth clock. Legacy records with no
-            // mode stamp on either side fall back to the auth
-            // stamps (pre-upgrade behaviour) until either device
-            // makes a stamped mode decision / cookie import.
+            // Mode clock, not auth clock. Only Gemini legacy
+            // records with no mode stamp on either side fall back
+            // to the auth stamps (pre-upgrade behaviour) until
+            // either device makes a stamped mode decision / cookie
+            // import. Muse/Hark double-zero must reach the merge
+            // as (0, 0) so it keeps the sticky-true OR transition
+            // instead of letting a probe-refreshed auth stamp
+            // decide the mode; a single stamped side wins outright.
             let (existing_mode_ts, incoming_mode_ts) =
-              if existing.mode_updated_at_ms == 0 && incoming.mode_updated_at_ms == 0 {
+              if existing.provider_id.is_gemini()
+                && existing.mode_updated_at_ms == 0
+                && incoming.mode_updated_at_ms == 0
+              {
                 (existing.auth_updated_at_ms, incoming.auth_updated_at_ms)
               } else {
                 (existing.mode_updated_at_ms, incoming.mode_updated_at_ms)

@@ -1577,7 +1577,7 @@ impl SessionManager {
         );
       }
     }
-    let (is_active, is_authed, mode_changed, snap) = {
+    let (is_active, is_authed, _mode_changed, snap) = {
       let mut locked = self.inner.lock().await;
       let idx = locked
         .store
@@ -1585,19 +1585,22 @@ impl SessionManager {
         .iter()
         .position(|a| a.provider_id == provider_id && a.uuid == uuid)
         .ok_or_else(|| "未找到对应的账号记录".to_string())?;
-      let changed = locked.store.accounts[idx].lightweight_chat != enabled;
-      let mut store_dirty = false;
-      if changed {
-        locked.store.accounts[idx].lightweight_chat = enabled;
-        if provider_id.is_gemini() {
-          // Mode merges newer-wins by its own mode timestamp on
-          // receivers; stamp the switch so true->false can actually
-          // propagate. Never stamp auth_updated_at_ms here: that
-          // clock gates cookie overwrite and is refreshed by probes.
-          locked.store.accounts[idx].mode_updated_at_ms = now_ms();
-        }
-        store_dirty = true;
-      }
+      // Every switchable provider (Hark/Muse/Gemini/Xiaodou/Dot)
+      // stamps the switch monotonically: mode merges newer-wins by
+      // its own mode timestamp on receivers, so true->false can
+      // actually propagate instead of sticking. Never stamp
+      // auth_updated_at_ms here: that clock gates cookie overwrite
+      // and is refreshed by probes. Xiaodou/Dot keep their local
+      // mode on merge regardless of the stamp. Even a no-op
+      // re-assertion stamps (and pushes below): it is an explicit
+      // user decision and the only heal for a peer stuck in the
+      // opposite mode at an equal stamp.
+      let changed = Self::apply_lightweight_mode(
+        &mut locked.store.accounts[idx],
+        enabled,
+        now_ms(),
+      );
+      let mut store_dirty = true;
       let is_active = locked
         .active_slot
         .as_ref()
@@ -1695,10 +1698,10 @@ impl SessionManager {
       self.invalidate_windows_protocol_cookie_cache(&key);
       crate::protocol_gemini::invalidate_account_caches(&uuid);
     }
-    if mode_changed {
-      self.mark_store_dirty();
-      self.schedule_auth_cloud_push(app);
-    }
+    // Always push: even a no-op re-assertion minted a newer mode
+    // stamp that peers need in order to converge.
+    self.mark_store_dirty();
+    self.schedule_auth_cloud_push(app);
     self.emit_snapshot(app, &snap);
     if !enabled && is_active {
       return self.switch_account_internal(app, key, true).await;
@@ -1715,20 +1718,20 @@ impl SessionManager {
     app: &AppHandle,
     enabled: bool,
   ) -> Result<ManagerSnapshot, String> {
-    let (changed_count, need_switch_key, snap) = {
+    let (changed_count, stamped_any, need_switch_key, snap) = {
       let mut locked = self.inner.lock().await;
-      let mut target_keys: Vec<(ProviderId, String)> = Vec::new();
-      let mut changed_count = 0usize;
-      for acc in &mut locked.store.accounts {
-        if !acc.provider_id.is_muse() && !acc.provider_id.is_hark() {
-          continue;
-        }
-        target_keys.push((acc.provider_id.clone(), acc.uuid.clone()));
-        if acc.lightweight_chat != enabled {
-          acc.lightweight_chat = enabled;
-          changed_count += 1;
-        }
-      }
+      let target_keys: Vec<(ProviderId, String)> = locked
+        .store
+        .accounts
+        .iter()
+        .filter(|acc| acc.provider_id.is_muse() || acc.provider_id.is_hark())
+        .map(|acc| (acc.provider_id.clone(), acc.uuid.clone()))
+        .collect();
+      // Stamp every Muse/Hark target (explicit global decision),
+      // so it propagates newer-wins including back to web mode
+      // and heals peers stuck at an equal stamp.
+      let changed_count =
+        Self::batch_apply_lightweight_mode(&mut locked.store.accounts, enabled, now_ms());
       if enabled {
         for (provider_id, uuid) in &target_keys {
           let key = AccountKey {
@@ -1795,10 +1798,15 @@ impl SessionManager {
         } else {
           format!("已将 {changed_count} 个账号切回网页端模式")
         });
-        locked.persist_metadata()?;
-        self.mark_store_dirty();
       } else {
         locked.notice = Some("当前没有需要切换的账号".to_string());
+      }
+      if !target_keys.is_empty() {
+        // Targets stamped even when none changed mode: persist and
+        // push so the re-assertion reaches peers stuck at an
+        // equal stamp.
+        locked.persist_metadata()?;
+        self.mark_store_dirty();
       }
       let need_switch_key = if !enabled {
         locked
@@ -1809,8 +1817,15 @@ impl SessionManager {
       } else {
         None
       };
-      (changed_count, need_switch_key, Self::snapshot_from_locked(&locked))
+      (changed_count, !target_keys.is_empty(), need_switch_key, Self::snapshot_from_locked(&locked))
     };
+    // Same push scheduling as the single-account switch (marking
+    // dirty alone left the batch decision waiting for an unrelated
+    // sync trigger); schedule whenever targets stamped, even if
+    // none changed mode locally.
+    if stamped_any {
+      self.schedule_auth_cloud_push(app);
+    }
     self.emit_snapshot(app, &snap);
     if let Some(active_key) = need_switch_key {
       if changed_count > 0 {

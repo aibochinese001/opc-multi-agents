@@ -176,6 +176,7 @@ export const english = {
   "⚡ 纯原生协议": "⚡ Direct protocol",
   "⚡ 轻量原生协议": "⚡ Lightweight chat",
   "网页隔离模式": "Isolated web mode",
+  " （本机独立，不随同步）": " (this device only, not synced)",
   "额度与套餐": "Quota and plan",
   "可用额度": "Quota available",
   "状态": "Status",
