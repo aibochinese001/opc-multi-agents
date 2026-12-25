@@ -988,7 +988,15 @@ pub struct CueSendResult {
   pub reply: ProtocolReply,
   pub last_event_id: Option<String>,
   pub user_remote_id: Option<String>,
+  /// Last assistant server id (delta target or final chat segment).
+  /// Kept for callers that bind a single remote_id to the placeholder.
   pub assistant_remote_id: Option<String>,
+  /// Every assistant server id seen for this reply, in arrival order:
+  /// each chatDelta targetEventId plus each chat segment id. A reply
+  /// can span several ids while the local placeholder binds only one,
+  /// so history/listener merges must skip the whole set or the
+  /// non-bound segments re-import as duplicate bubbles.
+  pub assistant_remote_ids: Vec<String>,
 }
 
 fn extract_event_content(ev: &serde_json::Map<String, Value>) -> String {
@@ -1836,7 +1844,8 @@ pub async fn send_and_stream_reply_with_meta(
   }
 
   let last_event_id = acc.last_event_id.clone();
-  let assistant_remote_id = acc.assistant_msg_ids.last().cloned();
+  let assistant_remote_ids = acc.assistant_msg_ids.clone();
+  let assistant_remote_id = assistant_remote_ids.last().cloned();
   let media = convert_attachments_to_media(proxy_url, cookie_header, &text, acc.attachments).await;
 
   ProtocolOutcome::Ok(CueSendResult {
@@ -1848,6 +1857,7 @@ pub async fn send_and_stream_reply_with_meta(
     last_event_id,
     user_remote_id: acc.expected_user_msg_id,
     assistant_remote_id,
+    assistant_remote_ids,
   })
 }
 
@@ -2030,6 +2040,114 @@ pub enum CueListenerOutcome {
   Disconnected(String),
 }
 
+/// Dual-channel dedup for the session listener. The same assistant
+/// reply can surface twice under different ids: once as a direct
+/// `chat` event (scanned from the frame) and once as the settled
+/// delta stream (keyed by delta targetEventId). Id-only dedup lets
+/// both through and the merge layer then shows two bubbles, so an
+/// identical trimmed content emitted under another id within a short
+/// window is suppressed. The window is bounded so a genuinely
+/// repeated identical reply in a later turn still goes through, and
+/// a later copy carrying more attachments than the first is not
+/// suppressed (the settled stream has none, the chat event may).
+#[derive(Default)]
+pub(crate) struct CueListenerDedup {
+  /// id -> (content len, attachment count) last emitted for that id.
+  by_id: std::collections::HashMap<String, (usize, usize)>,
+  /// content hash -> (emitted_at_ms, attachment count, id).
+  by_content: std::collections::HashMap<u64, (u64, usize, String)>,
+}
+
+const CUE_LISTENER_CONTENT_DEDUP_WINDOW_MS: u64 = 60_000;
+
+impl CueListenerDedup {
+  fn content_hash(content: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content.trim().hash(&mut hasher);
+    hasher.finish()
+  }
+
+  fn content_seen_under_other_id(
+    &self,
+    id: &str,
+    content: &str,
+    attachment_count: usize,
+    now_ms: u64,
+  ) -> bool {
+    if content.trim().is_empty() {
+      return false;
+    }
+    match self.by_content.get(&Self::content_hash(content)) {
+      Some((emitted_at, prev_attachments, prev_id)) => {
+        prev_id != id
+          && now_ms.saturating_sub(*emitted_at) <= CUE_LISTENER_CONTENT_DEDUP_WINDOW_MS
+          && attachment_count <= *prev_attachments
+      }
+      None => false,
+    }
+  }
+
+  fn record(&mut self, id: &str, content: &str, attachment_count: usize, now_ms: u64) {
+    self
+      .by_id
+      .insert(id.to_string(), (content.trim().len(), attachment_count));
+    if !content.trim().is_empty() {
+      self.by_content.insert(
+        Self::content_hash(content),
+        (now_ms, attachment_count, id.to_string()),
+      );
+      // Bound growth on long-lived listeners; entries past the
+      // window can never suppress anything again.
+      if self.by_content.len() > 512 {
+        self.by_content.retain(|_, (emitted_at, _, _)| {
+          now_ms.saturating_sub(*emitted_at) <= CUE_LISTENER_CONTENT_DEDUP_WINDOW_MS
+        });
+      }
+    }
+  }
+
+  /// Direct `chat` channel: re-emit the same id when its content or
+  /// attachments grew (merge updates the existing bubble by id).
+  pub(crate) fn should_emit_direct(
+    &mut self,
+    id: &str,
+    content: &str,
+    attachment_count: usize,
+    now_ms: u64,
+  ) -> bool {
+    let sig = (content.trim().len(), attachment_count);
+    if self.by_id.get(id) == Some(&sig) {
+      return false;
+    }
+    if self.content_seen_under_other_id(id, content, attachment_count, now_ms) {
+      // Remember this id too so a repeat of the suppressed copy
+      // stays suppressed even after the window lapses.
+      self.by_id.insert(id.to_string(), sig);
+      return false;
+    }
+    self.record(id, content, attachment_count, now_ms);
+    true
+  }
+
+  /// Settled delta-stream channel: never re-emit an id the direct
+  /// channel already delivered, and never emit content the direct
+  /// channel just delivered under a different id.
+  pub(crate) fn should_emit_settled(&mut self, id: &str, content: &str, now_ms: u64) -> bool {
+    if self.by_id.contains_key(id) {
+      return false;
+    }
+    if self.content_seen_under_other_id(id, content, 0, now_ms) {
+      self
+        .by_id
+        .insert(id.to_string(), (content.trim().len(), 0));
+      return false;
+    }
+    self.record(id, content, 0, now_ms);
+    true
+  }
+}
+
 pub async fn run_cue_session_listener(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -2073,8 +2191,7 @@ pub async fn run_cue_session_listener(
   };
 
   let mut acc = CueStreamAccumulator::default();
-  let mut emitted_sigs: std::collections::HashMap<String, (usize, usize)> =
-    std::collections::HashMap::new();
+  let mut listener_dedup = CueListenerDedup::default();
   let mut delta_ts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
   let mut last_activity = Instant::now();
 
@@ -2125,23 +2242,27 @@ pub async fn run_cue_session_listener(
 
               let mut out_batch: Vec<CueRemoteMessage> = Vec::new();
               for (_, msg) in direct_msgs {
-                if msg.role == "assistant" {
-                  let sig = (msg.content.len(), msg.attachments.len());
-                  if emitted_sigs.get(&msg.id) != Some(&sig) {
-                    emitted_sigs.insert(msg.id.clone(), sig);
-                    out_batch.push(msg);
-                  }
+                if msg.role == "assistant"
+                  && listener_dedup.should_emit_direct(
+                    &msg.id,
+                    &msg.content,
+                    msg.attachments.len(),
+                    now_ms(),
+                  )
+                {
+                  out_batch.push(msg);
                 }
               }
               if acc.settled {
                 for id in &acc.active_order {
-                  if id == "_default" || emitted_sigs.contains_key(id) {
+                  if id == "_default" {
                     continue;
                   }
                   if let Some(txt) = acc.streams.get(id) {
                     let clean = txt.trim();
-                    if !clean.is_empty() {
-                      emitted_sigs.insert(id.clone(), (clean.len(), 0));
+                    if !clean.is_empty()
+                      && listener_dedup.should_emit_settled(id, clean, now_ms())
+                    {
                       out_batch.push(CueRemoteMessage {
                         id: id.clone(),
                         role: "assistant".to_string(),
@@ -2512,5 +2633,58 @@ mod tests {
     assert_eq!(status, Some(409));
     assert!(msg.contains("409 Conflict"));
     assert!(msg.contains("session conflict"));
+  }
+
+  #[test]
+  fn accumulator_collects_every_assistant_server_id() {
+    // Delta target id differs from the chat segment id: both belong
+    // to one local reply and must both be reported for merge skipping.
+    let mut acc = CueStreamAccumulator {
+      expected_user_msg_id: Some("u1".to_string()),
+      ..CueStreamAccumulator::default()
+    };
+    let ack = serde_json::json!({
+      "type": "event", "sessionId": "s1",
+      "event": { "type": "chat", "id": "u1", "sender": "user", "timestamp": 1000, "content": "hi" }
+    });
+    acc.push_frame(&ack, "s1");
+    let delta = serde_json::json!({
+      "type": "event", "sessionId": "s1",
+      "event": { "type": "chatDelta", "id": "d1", "targetEventId": "delta-target",
+                 "sender": "assistant", "timestamp": 1100, "delta": { "content": "第一段" } }
+    });
+    acc.push_frame(&delta, "s1");
+    let seg2 = serde_json::json!({
+      "type": "event", "sessionId": "s1",
+      "event": { "type": "chat", "id": "chat-seg-2", "sender": "assistant",
+                 "timestamp": 1200, "content": "第二段" }
+    });
+    acc.push_frame(&seg2, "s1");
+    assert_eq!(acc.assistant_msg_ids, vec!["delta-target", "chat-seg-2"]);
+  }
+
+  #[test]
+  fn listener_dedup_suppresses_same_content_under_other_id() {
+    let mut dedup = CueListenerDedup::default();
+    // Direct chat channel delivers first...
+    assert!(dedup.should_emit_direct("chat-1", "同一回复", 0, 10_000));
+    // ...settled stream repeats it under the delta target id.
+    assert!(!dedup.should_emit_settled("delta-target", "同一回复", 10_500));
+    // Reverse order on the next reply: settled first, direct second.
+    assert!(dedup.should_emit_settled("delta-2", "另一回复", 20_000));
+    assert!(!dedup.should_emit_direct("chat-2", "另一回复", 0, 20_500));
+    // Same id growth on the direct channel still emits (update).
+    assert!(dedup.should_emit_direct("chat-1", "同一回复，补充", 0, 21_000));
+    // A genuinely repeated identical reply after the window emits.
+    assert!(dedup.should_emit_direct(
+      "chat-3",
+      "同一回复",
+      0,
+      10_000 + CUE_LISTENER_CONTENT_DEDUP_WINDOW_MS + 1
+    ));
+    // A copy carrying attachments the first lacked is not suppressed.
+    let mut dedup2 = CueListenerDedup::default();
+    assert!(dedup2.should_emit_settled("delta-9", "带图回复", 1_000));
+    assert!(dedup2.should_emit_direct("chat-9", "带图回复", 1, 1_500));
   }
 }

@@ -1367,6 +1367,13 @@ pub struct SessionManager {
   cue_listeners: std::sync::Mutex<HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>,
   pub(crate) cue_account_turn_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
   group_cue_watchers: std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>,
+  /// Cue account uuid -> every assistant server id already shown as a
+  /// locally-sent direct reply (delta targets + chat segments). The
+  /// placeholder binds only one remote_id, so history/listener merges
+  /// consult this set to skip the remaining segments instead of
+  /// re-importing them as duplicate bubbles. In-memory only: after a
+  /// restart the merge content dedup covers the same replies.
+  cue_known_remote_ids: std::sync::Mutex<HashMap<String, HashSet<String>>>,
   dot_followup_watchers: std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>,
   group_webview_interactions:
     std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<(String, Option<String>)>>>,
@@ -1640,6 +1647,7 @@ impl SessionManager {
       cue_listeners: std::sync::Mutex::new(HashMap::new()),
       cue_account_turn_locks: std::sync::Mutex::new(HashMap::new()),
       group_cue_watchers: std::sync::Mutex::new(HashMap::new()),
+      cue_known_remote_ids: std::sync::Mutex::new(HashMap::new()),
       dot_followup_watchers: std::sync::Mutex::new(HashMap::new()),
       group_webview_interactions: std::sync::Mutex::new(HashMap::new()),
       group_section_delivered: std::sync::Mutex::new(HashMap::new()),

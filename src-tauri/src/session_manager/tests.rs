@@ -5048,3 +5048,189 @@
       Some("invalid_client")
     ));
   }
+
+  fn cue_test_msg(
+    id: &str,
+    role: &str,
+    content: &str,
+    created_at_ms: u64,
+    remote_id: Option<&str>,
+  ) -> GroupChatMessage {
+    GroupChatMessage {
+      id: id.to_string(),
+      role: role.to_string(),
+      sender: None,
+      sender_name: String::new(),
+      content: content.to_string(),
+      created_at_ms,
+      status: GroupReplyStatus::Done,
+      targets: Vec::new(),
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: remote_id.map(str::to_string),
+      note_actions: Vec::new(),
+      reply_to_id: None,
+      task: None,
+    }
+  }
+
+  fn cue_already_local(
+    active: &mut Vec<GroupChatMessage>,
+    archived: &mut [DirectChatTopic],
+    known: &HashSet<String>,
+    remote_id: &str,
+    role: &str,
+    content: &str,
+    created_at_ms: u64,
+  ) -> (bool, bool) {
+    SessionManager::cue_remote_already_local(
+      active,
+      archived,
+      known,
+      remote_id,
+      role,
+      content,
+      created_at_ms,
+      &[],
+    )
+  }
+
+  #[test]
+  fn cue_merge_dedup_multi_segment_and_known_ids() {
+    // Local placeholder shows both segments combined and binds only
+    // the last segment id; the first segment re-import must skip
+    // even without the known-id set (restart case)...
+    let mut active = vec![
+      cue_test_msg("u1", "user", "问题", 1_000, Some("ru1")),
+      cue_test_msg(
+        "local-1",
+        "assistant",
+        "第一段内容\n\n第二段内容",
+        2_000,
+        Some("seg2"),
+      ),
+    ];
+    let mut archived: Vec<DirectChatTopic> = Vec::new();
+    let known: HashSet<String> = HashSet::new();
+    let (handled, mutated) =
+      cue_already_local(&mut active, &mut archived, &known, "seg1", "assistant", "第一段内容", 1_500);
+    assert!(handled);
+    assert!(!mutated);
+    assert_eq!(active.len(), 2);
+    // ...and with the known-id set every segment skips by id alone,
+    // whatever its content.
+    let known: HashSet<String> = ["seg1".to_string(), "seg2".to_string()].into_iter().collect();
+    let (handled, _) =
+      cue_already_local(&mut active, &mut archived, &known, "seg1", "assistant", "改写过的第一段", 1_500);
+    assert!(handled);
+  }
+
+  #[test]
+  fn cue_merge_dedup_delta_id_vs_chat_id_and_long_generation() {
+    // Placeholder bound to the delta target id; history carries the
+    // same reply under the chat id, generated over 180s later.
+    let mut active = vec![
+      cue_test_msg("u1", "user", "问题", 1_000, Some("ru1")),
+      cue_test_msg("local-1", "assistant", "同一回复", 2_000, Some("delta-target")),
+    ];
+    let mut archived: Vec<DirectChatTopic> = Vec::new();
+    let known: HashSet<String> = HashSet::new();
+    let (handled, _) = cue_already_local(
+      &mut active,
+      &mut archived,
+      &known,
+      "chat-1",
+      "assistant",
+      "同一回复",
+      602_000,
+    );
+    assert!(handled);
+
+    // Unbound placeholder, exact content, >180s: handled and bound.
+    let mut active = vec![
+      cue_test_msg("u1", "user", "问题", 1_000, Some("ru1")),
+      cue_test_msg("local-1", "assistant", "慢回复", 2_000, None),
+    ];
+    let (handled, mutated) = cue_already_local(
+      &mut active,
+      &mut archived,
+      &known,
+      "chat-2",
+      "assistant",
+      "慢回复",
+      602_000,
+    );
+    assert!(handled && mutated);
+    assert_eq!(active[1].remote_id.as_deref(), Some("chat-2"));
+  }
+
+  #[test]
+  fn cue_merge_dedup_keeps_legit_identical_replies() {
+    let mut archived: Vec<DirectChatTopic> = Vec::new();
+    let known: HashSet<String> = HashSet::new();
+    // Same reply text in a later turn is a new bubble, not a dup:
+    // the earlier placeholder sits before the prompting user msg.
+    let mut active = vec![
+      cue_test_msg("u1", "user", "问题一", 1_000, Some("ru1")),
+      cue_test_msg("local-1", "assistant", "好的", 2_000, Some("a1")),
+      cue_test_msg("u2", "user", "问题二", 5_000, Some("ru2")),
+    ];
+    let (handled, _) =
+      cue_already_local(&mut active, &mut archived, &known, "a2", "assistant", "好的", 6_000);
+    assert!(!handled);
+    // The first turn's own re-import still dedups.
+    let (handled, _) =
+      cue_already_local(&mut active, &mut archived, &known, "a1x", "assistant", "好的", 2_500);
+    assert!(handled);
+
+    // Two identical server messages in history: the imported cue-
+    // bubble never content-matches, so the second one pushes.
+    let mut active = vec![
+      cue_test_msg("cue-ru1", "user", "问题", 1_000, Some("ru1")),
+      cue_test_msg("cue-a1", "assistant", "好的", 2_000, Some("a1")),
+    ];
+    let (handled, _) =
+      cue_already_local(&mut active, &mut archived, &known, "a2", "assistant", "好的", 3_000);
+    assert!(!handled);
+  }
+
+  #[test]
+  fn cue_merge_dedup_checks_archived_and_cue_id_and_user_window() {
+    let known: HashSet<String> = HashSet::new();
+    // Archived copy (remote_id or cue-{id}) blocks re-push to active.
+    let mut active = vec![cue_test_msg("u1", "user", "问题", 1_000, Some("ru1"))];
+    let mut archived = vec![DirectChatTopic {
+      id: "topic-1".to_string(),
+      title: "旧话题".to_string(),
+      thread_url: None,
+      last_remote_event_id: None,
+      updated_at_ms: 0,
+      messages: vec![cue_test_msg("cue-x1", "assistant", "归档回复", 2_000, Some("x1"))],
+    }];
+    let (handled, _) =
+      cue_already_local(&mut active, &mut archived, &known, "x1", "assistant", "归档回复", 2_000);
+    assert!(handled);
+
+    // Existing cue-{id} bubble with unbound remote_id: bind, no push.
+    let mut active = vec![
+      cue_test_msg("u1", "user", "问题", 1_000, Some("ru1")),
+      cue_test_msg("cue-y1", "assistant", "已导入", 2_000, None),
+    ];
+    let mut archived: Vec<DirectChatTopic> = Vec::new();
+    let (handled, mutated) =
+      cue_already_local(&mut active, &mut archived, &known, "y1", "assistant", "已导入", 2_000);
+    assert!(handled && mutated);
+    assert_eq!(active[1].remote_id.as_deref(), Some("y1"));
+
+    // Repeated identical user prompt far apart must not bind the old
+    // remote id to the new placeholder.
+    let mut active = vec![cue_test_msg("u-new", "user", "继续", 1_000_000, None)];
+    let (handled, _) =
+      cue_already_local(&mut active, &mut archived, &known, "ru-old", "user", "继续", 1_000);
+    assert!(!handled);
+    assert!(active[0].remote_id.is_none());
+  }

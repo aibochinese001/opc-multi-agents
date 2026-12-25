@@ -1468,50 +1468,246 @@ impl SessionManager {
     }
   }
 
-  fn merge_chat_messages(local: &mut Vec<GroupChatMessage>, incoming: Vec<GroupChatMessage>) {
-    let mut positions: HashMap<_, _> = local.iter().enumerate()
-      .map(|(index, message)| (message.id.clone(), index)).collect();
-    let previous = local.len();
-    for message in incoming {
-      if let Some(&index) = positions.get(&message.id) {
-        let local_rank = Self::message_status_rank(local[index].status);
-        let incoming_rank = Self::message_status_rank(message.status);
-        let replace = incoming_rank > local_rank
-          || (incoming_rank == local_rank
-            && message.content.len() > local[index].content.len())
-          || (local[index].content.trim().is_empty()
-            && !message.content.trim().is_empty()
-            && incoming_rank >= 2);
-        if replace {
-          // Content/status come from the winning copy; media blobs from
-          // both sides are preserved.
-          let mut winner = message;
-          let loser_media = GroupChatMessage {
-            media: local[index].media.clone(),
-            ..winner.clone()
-          };
-          Self::merge_message_media_sync_blobs(&mut winner, &loser_media);
-          for media in &local[index].media {
-            let already_present = winner.media.iter().any(|m| {
-              m.url == media.url
-                && m.name == media.name
-                && m.kind == media.kind
-                && m.local_path == media.local_path
-            });
-            if !already_present {
-              winner.media.push(media.clone());
-            }
+  /// Non-empty remote binding of a message, if any. Empty/whitespace
+  /// remote ids never participate in secondary de-duplication: two
+  /// unbound messages that merely share content are distinct.
+  fn normalized_remote_id(message: &GroupChatMessage) -> Option<&str> {
+    message
+      .remote_id
+      .as_deref()
+      .map(str::trim)
+      .filter(|remote_id| !remote_id.is_empty())
+  }
+
+  /// Two copies may only be unified by remote_id when they describe
+  /// the same speaker: same role, and senders that do not contradict
+  /// each other (a missing sender on one copy is not a contradiction).
+  /// Callers already scope this to a single conversation.
+  fn remote_id_merge_compatible(a: &GroupChatMessage, b: &GroupChatMessage) -> bool {
+    a.role == b.role && (a.sender.is_none() || b.sender.is_none() || a.sender == b.sender)
+  }
+
+  /// Fold identity/attachment metadata from the losing copy into the
+  /// winning one. The local id stays stable (reply references and the
+  /// rendered bubble keep pointing at it) and a bound remote_id is
+  /// never flushed back to None by a winning copy that lacks it.
+  fn absorb_message_metadata(winner: &mut GroupChatMessage, loser: &GroupChatMessage) {
+    winner.id = loser.id.clone();
+    if Self::normalized_remote_id(winner).is_none() {
+      winner.remote_id = loser.remote_id.clone();
+    }
+    if winner.created_at_ms == 0 {
+      winner.created_at_ms = loser.created_at_ms;
+    }
+    if winner.sender.is_none() {
+      winner.sender = loser.sender.clone();
+    }
+    if winner.sender_name.trim().is_empty() {
+      winner.sender_name = loser.sender_name.clone();
+    }
+    if winner.targets.is_empty() {
+      winner.targets = loser.targets.clone();
+    }
+    if winner.reply_to_id.is_none() {
+      winner.reply_to_id = loser.reply_to_id.clone();
+    }
+    if winner.note_actions.is_empty() {
+      winner.note_actions = loser.note_actions.clone();
+    }
+    if winner.task.is_none() {
+      winner.task = loser.task.clone();
+    }
+    // Media blobs from both sides are preserved.
+    let loser_media = GroupChatMessage {
+      media: loser.media.clone(),
+      ..winner.clone()
+    };
+    Self::merge_message_media_sync_blobs(winner, &loser_media);
+    for media in &loser.media {
+      let already_present = winner.media.iter().any(|m| {
+        m.url == media.url
+          && m.name == media.name
+          && m.kind == media.kind
+          && m.local_path == media.local_path
+      });
+      if !already_present {
+        winner.media.push(media.clone());
+      }
+    }
+  }
+
+  /// Merge two copies of the same message (matched by id or by
+  /// remote_id) into `local`, keeping the Done/more complete copy.
+  fn merge_message_pair(local: &mut GroupChatMessage, message: GroupChatMessage) {
+    let local_rank = Self::message_status_rank(local.status);
+    let incoming_rank = Self::message_status_rank(message.status);
+    let replace = incoming_rank > local_rank
+      || (incoming_rank == local_rank && message.content.len() > local.content.len())
+      || (local.content.trim().is_empty()
+        && !message.content.trim().is_empty()
+        && incoming_rank >= 2);
+    if replace {
+      // Content/status come from the winning copy; identity, the
+      // remote binding and media from both sides are preserved.
+      let mut winner = message;
+      Self::absorb_message_metadata(&mut winner, local);
+      *local = winner;
+    } else {
+      Self::merge_message_media_sync_blobs(local, &message);
+      // A losing copy may still carry the remote binding the kept
+      // copy lacks; adopting it prevents a later duplicate import.
+      if Self::normalized_remote_id(local).is_none()
+        && Self::normalized_remote_id(&message).is_some()
+      {
+        local.remote_id = message.remote_id.clone();
+      }
+    }
+  }
+
+  /// Collapse pre-existing duplicates of one remote_id inside a
+  /// single conversation (e.g. a UUID placeholder plus its cue-{id}
+  /// import) into the first copy. Returns true when anything merged.
+  fn collapse_remote_id_duplicates(
+    messages: &mut Vec<GroupChatMessage>,
+    remote_id: &str,
+    role: &str,
+  ) -> bool {
+    let mut keep: Option<usize> = None;
+    let mut extras: Vec<usize> = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+      if message.role != role || Self::normalized_remote_id(message) != Some(remote_id) {
+        continue;
+      }
+      match keep {
+        None => keep = Some(index),
+        Some(keep_index) => {
+          if Self::remote_id_merge_compatible(&messages[keep_index], message) {
+            extras.push(index);
           }
-          local[index] = winner;
-        } else {
-          Self::merge_message_media_sync_blobs(&mut local[index], &message);
+        }
+      }
+    }
+    let Some(keep_index) = keep else {
+      return false;
+    };
+    if extras.is_empty() {
+      return false;
+    }
+    let mut removed: Vec<GroupChatMessage> = Vec::new();
+    for &index in extras.iter().rev() {
+      removed.push(messages.remove(index));
+    }
+    removed.reverse();
+    for extra in removed {
+      Self::merge_message_pair(&mut messages[keep_index], extra);
+    }
+    true
+  }
+
+  /// Locate the copy a direct-message upsert should update: exact id
+  /// first, then a non-empty remote_id within the same conversation
+  /// (the caller scopes `messages` to one chat) with a compatible
+  /// role/sender. Unbound messages never match by remote_id.
+  fn find_direct_message_upsert_index(
+    messages: &[GroupChatMessage],
+    message: &GroupChatMessage,
+  ) -> Option<usize> {
+    if let Some(index) = messages.iter().position(|m| m.id == message.id) {
+      return Some(index);
+    }
+    let remote_id = Self::normalized_remote_id(message)?;
+    messages.iter().position(|m| {
+      Self::normalized_remote_id(m) == Some(remote_id)
+        && Self::remote_id_merge_compatible(m, message)
+    })
+  }
+
+  fn merge_chat_messages(local: &mut Vec<GroupChatMessage>, incoming: Vec<GroupChatMessage>) {
+    // Heal duplicates already stored locally (UUID placeholder with
+    // remote_id=R next to its cue-{R} import) before merging, so a
+    // snapshot sync collapses them instead of preserving both.
+    let mut deduped: Vec<GroupChatMessage> = Vec::with_capacity(local.len());
+    let mut deduped_remote: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    let mut collapsed = false;
+    for message in local.drain(..) {
+      let remote_key = Self::normalized_remote_id(&message)
+        .map(|remote_id| (message.role.clone(), remote_id.to_string()));
+      let duplicate_index = remote_key.as_ref().and_then(|key| {
+        deduped_remote.get(key).and_then(|indices| {
+          indices
+            .iter()
+            .copied()
+            .find(|&index| Self::remote_id_merge_compatible(&deduped[index], &message))
+        })
+      });
+      if let Some(index) = duplicate_index {
+        Self::merge_message_pair(&mut deduped[index], message);
+        collapsed = true;
+      } else {
+        if let Some(key) = remote_key {
+          deduped_remote.entry(key).or_default().push(deduped.len());
+        }
+        deduped.push(message);
+      }
+    }
+    *local = deduped;
+
+    let mut positions: HashMap<_, _> = local
+      .iter()
+      .enumerate()
+      .map(|(index, message)| (message.id.clone(), index))
+      .collect();
+    let mut remote_positions: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (index, message) in local.iter().enumerate() {
+      if let Some(remote_id) = Self::normalized_remote_id(message) {
+        remote_positions
+          .entry((message.role.clone(), remote_id.to_string()))
+          .or_default()
+          .push(index);
+      }
+    }
+    let mut needs_sort = collapsed;
+    for message in incoming {
+      // Exact id first; otherwise a non-empty remote_id identifies
+      // the same remote message under a different local id (UUID
+      // placeholder vs cue-{remote} import). Different role/sender
+      // copies never unify, and unbound messages never match here.
+      let matched_index = positions.get(&message.id).copied().or_else(|| {
+        let remote_id = Self::normalized_remote_id(&message)?;
+        remote_positions
+          .get(&(message.role.clone(), remote_id.to_string()))
+          .and_then(|indices| {
+            indices
+              .iter()
+              .copied()
+              .find(|&index| Self::remote_id_merge_compatible(&local[index], &message))
+          })
+      });
+      if let Some(index) = matched_index {
+        Self::merge_message_pair(&mut local[index], message);
+        // The merge may have adopted a remote binding; index it so a
+        // later copy in this same batch matches instead of pushing.
+        if let Some(remote_id) = Self::normalized_remote_id(&local[index]) {
+          let indices = remote_positions
+            .entry((local[index].role.clone(), remote_id.to_string()))
+            .or_default();
+          if !indices.contains(&index) {
+            indices.push(index);
+          }
         }
       } else {
         positions.insert(message.id.clone(), local.len());
+        if let Some(remote_id) = Self::normalized_remote_id(&message) {
+          remote_positions
+            .entry((message.role.clone(), remote_id.to_string()))
+            .or_default()
+            .push(local.len());
+        }
         local.push(message);
+        needs_sort = true;
       }
     }
-    if local.len() != previous {
+    if needs_sort {
       local.sort_by_key(|message| message.created_at_ms);
     }
   }
@@ -5273,7 +5469,35 @@ impl SessionManager {
               chat.thread_url = thread_url;
               changed = true;
             }
-            if let Some(existing_msg) = chat.messages.iter_mut().find(|m| m.id == message.id) {
+            // Heal a pre-existing UUID/cue-{remote} duplicate pair for
+            // this remote message before matching, so the upsert
+            // updates the single surviving copy instead of leaving
+            // the second bubble behind.
+            let collapse_target = Self::normalized_remote_id(&message)
+              .map(|remote_id| (remote_id.to_string(), message.role.clone()))
+              .or_else(|| {
+                chat
+                  .messages
+                  .iter()
+                  .find(|m| m.id == message.id)
+                  .and_then(|existing| {
+                    Self::normalized_remote_id(existing)
+                      .map(|remote_id| (remote_id.to_string(), existing.role.clone()))
+                  })
+              });
+            if let Some((remote_id, role)) = collapse_target {
+              if Self::collapse_remote_id_duplicates(&mut chat.messages, &remote_id, &role) {
+                changed = true;
+                chat.messages.sort_by_key(|m| m.created_at_ms);
+              }
+            }
+            // Match by id, else by non-empty remote_id: the same reply
+            // may exist locally as a UUID placeholder while another
+            // device upserts its cue-{remote} copy (or vice versa).
+            let existing_index =
+              Self::find_direct_message_upsert_index(&chat.messages, &message);
+            if let Some(existing_index) = existing_index {
+              let existing_msg = &mut chat.messages[existing_index];
               let media_merged = Self::merge_message_media_sync_blobs(existing_msg, &message);
               let existing_terminal = matches!(
                 existing_msg.status,
@@ -5306,10 +5530,25 @@ impl SessionManager {
                   || (existing_msg.media.is_empty() && !message.media.is_empty())
               };
               if should_update {
-                *existing_msg = message;
+                // Winning copy takes over content/status, but the
+                // local id and a bound remote_id are never flushed.
+                let loser = existing_msg.clone();
+                let mut winner = message;
+                Self::absorb_message_metadata(&mut winner, &loser);
+                *existing_msg = winner;
                 changed = true;
-              } else if media_merged {
-                changed = true;
+              } else {
+                // Keep the remote binding even when the incoming
+                // copy does not win the content merge.
+                if Self::normalized_remote_id(existing_msg).is_none()
+                  && Self::normalized_remote_id(&message).is_some()
+                {
+                  existing_msg.remote_id = message.remote_id.clone();
+                  changed = true;
+                }
+                if media_merged {
+                  changed = true;
+                }
               }
             } else {
               chat.messages.push(message);
@@ -7495,6 +7734,234 @@ mod sync_safety_tests {
       vec![msg("m1", GroupReplyStatus::NeedsAuth, "")],
     );
     assert_eq!(local[0].status, GroupReplyStatus::NeedsAuth);
+  }
+
+  fn msg_remote(
+    id: &str,
+    status: GroupReplyStatus,
+    content: &str,
+    remote_id: Option<&str>,
+  ) -> GroupChatMessage {
+    let mut message = msg(id, status, content);
+    message.remote_id = remote_id.map(str::to_string);
+    message
+  }
+
+  #[test]
+  fn merge_messages_same_remote_id_different_local_ids_collapse() {
+    // UUID placeholder (remote_id=R) vs cue-{R} import: one bubble.
+    let mut local = vec![msg_remote(
+      "uuid-1",
+      GroupReplyStatus::Done,
+      "final",
+      Some("R"),
+    )];
+    SessionManager::merge_chat_messages(
+      &mut local,
+      vec![msg_remote(
+        "cue-R",
+        GroupReplyStatus::Done,
+        "final",
+        Some("R"),
+      )],
+    );
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].remote_id.as_deref(), Some("R"));
+
+    // The Done/more complete copy wins regardless of which local id
+    // it arrived under; the surviving local id stays stable.
+    let mut local = vec![msg_remote(
+      "cue-R",
+      GroupReplyStatus::Streaming,
+      "partial",
+      Some("R"),
+    )];
+    SessionManager::merge_chat_messages(
+      &mut local,
+      vec![msg_remote(
+        "uuid-1",
+        GroupReplyStatus::Done,
+        "final answer",
+        Some("R"),
+      )],
+    );
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].id, "cue-R");
+    assert_eq!(local[0].status, GroupReplyStatus::Done);
+    assert_eq!(local[0].content, "final answer");
+    assert_eq!(local[0].remote_id.as_deref(), Some("R"));
+
+    // Duplicates already stored locally heal on the next merge,
+    // even with nothing incoming.
+    let mut local = vec![
+      msg_remote("uuid-1", GroupReplyStatus::Streaming, "partial", Some("R")),
+      msg_remote("cue-R", GroupReplyStatus::Done, "final answer", Some("R")),
+    ];
+    SessionManager::merge_chat_messages(&mut local, Vec::new());
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].status, GroupReplyStatus::Done);
+    assert_eq!(local[0].content, "final answer");
+
+    // Duplicates inside a single incoming batch also collapse.
+    let mut local = Vec::new();
+    SessionManager::merge_chat_messages(
+      &mut local,
+      vec![
+        msg_remote("uuid-1", GroupReplyStatus::Done, "final", Some("R")),
+        msg_remote("cue-R", GroupReplyStatus::Done, "final", Some("R")),
+      ],
+    );
+    assert_eq!(local.len(), 1);
+  }
+
+  #[test]
+  fn merge_messages_remote_id_binding_is_never_flushed() {
+    // Winning copy without a binding must not flush remote_id.
+    let mut local = vec![msg_remote(
+      "m1",
+      GroupReplyStatus::Streaming,
+      "partial",
+      Some("R"),
+    )];
+    SessionManager::merge_chat_messages(
+      &mut local,
+      vec![msg("m1", GroupReplyStatus::Done, "final answer")],
+    );
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].status, GroupReplyStatus::Done);
+    assert_eq!(local[0].remote_id.as_deref(), Some("R"));
+
+    // Losing copy still donates its binding to the kept copy.
+    let mut local = vec![msg("m1", GroupReplyStatus::Done, "final")];
+    SessionManager::merge_chat_messages(
+      &mut local,
+      vec![msg_remote(
+        "m1",
+        GroupReplyStatus::Streaming,
+        "stale partial",
+        Some("R"),
+      )],
+    );
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].content, "final");
+    assert_eq!(local[0].remote_id.as_deref(), Some("R"));
+  }
+
+  #[test]
+  fn merge_messages_unbound_or_distinct_remote_ids_do_not_collapse() {
+    // Empty remote_id: identical content stays two messages.
+    let mut local = vec![msg("a", GroupReplyStatus::Done, "same")];
+    SessionManager::merge_chat_messages(
+      &mut local,
+      vec![msg("b", GroupReplyStatus::Done, "same")],
+    );
+    assert_eq!(local.len(), 2);
+
+    // Blank/whitespace remote_id is still unbound.
+    let mut local = vec![msg_remote("a", GroupReplyStatus::Done, "same", Some(""))];
+    SessionManager::merge_chat_messages(
+      &mut local,
+      vec![msg_remote("b", GroupReplyStatus::Done, "same", Some("  "))],
+    );
+    assert_eq!(local.len(), 2);
+
+    // Legit repeats: same content, different remote ids.
+    let mut local = vec![msg_remote("a", GroupReplyStatus::Done, "same", Some("R1"))];
+    SessionManager::merge_chat_messages(
+      &mut local,
+      vec![msg_remote("b", GroupReplyStatus::Done, "same", Some("R2"))],
+    );
+    assert_eq!(local.len(), 2);
+
+    // Same remote_id but different role never merges.
+    let mut local = vec![msg_remote("a", GroupReplyStatus::Done, "same", Some("R"))];
+    let mut incoming = msg_remote("cue-R", GroupReplyStatus::Done, "same", Some("R"));
+    incoming.role = "user".to_string();
+    SessionManager::merge_chat_messages(&mut local, vec![incoming]);
+    assert_eq!(local.len(), 2);
+
+    // Same remote_id and role but contradictory senders never merge.
+    let mut local = vec![msg_remote("a", GroupReplyStatus::Done, "same", Some("R"))];
+    local[0].sender = Some(AccountKey {
+      provider_id: ProviderId::cue(),
+      uuid: "11111111-1111-4111-8111-111111111111".to_string(),
+    });
+    let mut incoming = msg_remote("cue-R", GroupReplyStatus::Done, "same", Some("R"));
+    incoming.sender = Some(AccountKey {
+      provider_id: ProviderId::cue(),
+      uuid: "22222222-2222-4222-8222-222222222222".to_string(),
+    });
+    SessionManager::merge_chat_messages(&mut local, vec![incoming]);
+    assert_eq!(local.len(), 2);
+  }
+
+  #[test]
+  fn direct_message_upsert_matches_by_remote_id() {
+    let messages = vec![msg_remote(
+      "uuid-1",
+      GroupReplyStatus::Done,
+      "final",
+      Some("R"),
+    )];
+    // cue-{R} upsert updates the UUID placeholder instead of pushing.
+    assert_eq!(
+      SessionManager::find_direct_message_upsert_index(
+        &messages,
+        &msg_remote("cue-R", GroupReplyStatus::Done, "final", Some("R")),
+      ),
+      Some(0)
+    );
+    // Exact id still matches.
+    assert_eq!(
+      SessionManager::find_direct_message_upsert_index(
+        &messages,
+        &msg("uuid-1", GroupReplyStatus::Done, "final"),
+      ),
+      Some(0)
+    );
+    // Unbound or differently bound messages push as new.
+    assert_eq!(
+      SessionManager::find_direct_message_upsert_index(
+        &messages,
+        &msg("other", GroupReplyStatus::Done, "final"),
+      ),
+      None
+    );
+    assert_eq!(
+      SessionManager::find_direct_message_upsert_index(
+        &messages,
+        &msg_remote("other", GroupReplyStatus::Done, "final", Some("R2")),
+      ),
+      None
+    );
+    // Same remote_id under a different role does not match.
+    let mut wrong_role = msg_remote("cue-R", GroupReplyStatus::Done, "final", Some("R"));
+    wrong_role.role = "user".to_string();
+    assert_eq!(
+      SessionManager::find_direct_message_upsert_index(&messages, &wrong_role),
+      None
+    );
+
+    // Pre-existing duplicate pair collapses to the complete copy.
+    let mut messages = vec![
+      msg_remote("uuid-1", GroupReplyStatus::Streaming, "partial", Some("R")),
+      msg_remote("cue-R", GroupReplyStatus::Done, "final answer", Some("R")),
+      msg_remote("other", GroupReplyStatus::Done, "unrelated", Some("R2")),
+    ];
+    assert!(SessionManager::collapse_remote_id_duplicates(
+      &mut messages,
+      "R",
+      "assistant"
+    ));
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].status, GroupReplyStatus::Done);
+    assert_eq!(messages[0].content, "final answer");
+    assert_eq!(messages[0].remote_id.as_deref(), Some("R"));
+    assert!(!SessionManager::collapse_remote_id_duplicates(
+      &mut messages,
+      "R",
+      "assistant"
+    ));
   }
 
   #[test]

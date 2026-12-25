@@ -1200,6 +1200,218 @@ impl SessionManager {
     guard
   }
 
+  /// Remember every assistant server id of a locally-sent Cue direct
+  /// reply so later history/listener merges skip all of its segments,
+  /// not just the one bound as the placeholder's remote_id.
+  pub(super) fn register_cue_known_remote_ids(&self, uuid: &str, ids: &[String]) {
+    if ids.is_empty() {
+      return;
+    }
+    if let Ok(mut map) = self.cue_known_remote_ids.lock() {
+      let set = map.entry(uuid.to_string()).or_default();
+      // Bounded: past the cap the merge content dedup still covers
+      // older replies, so dropping the set is safe.
+      if set.len() > 2048 {
+        set.clear();
+      }
+      set.extend(ids.iter().cloned());
+    }
+  }
+
+  pub(super) fn cue_known_remote_ids_snapshot(&self, uuid: &str) -> HashSet<String> {
+    self
+      .cue_known_remote_ids
+      .lock()
+      .ok()
+      .and_then(|map| map.get(uuid).cloned())
+      .unwrap_or_default()
+  }
+
+  /// True when `clean_text` is one whole `\n\n`-joined segment of
+  /// `combined` (or vice versa): a multi-segment Cue reply is shown
+  /// locally as one bubble joining the segments, while history sync
+  /// re-imports each segment as its own remote message.
+  pub(super) fn cue_is_segment_of(clean_text: &str, combined: &str) -> bool {
+    combined.starts_with(&format!("{clean_text}\n\n"))
+      || combined.ends_with(&format!("\n\n{clean_text}"))
+      || combined.contains(&format!("\n\n{clean_text}\n\n"))
+  }
+
+  /// Decide whether a remote Cue message is already represented
+  /// locally and must not be pushed as a new bubble. Returns
+  /// (handled, mutated): handled skips the push; mutated reports a
+  /// bind/content/media update the caller must persist.
+  ///
+  /// Layers, strongest first: the known-id set of locally-sent
+  /// replies; an existing `cue-{id}` bubble or archived copy; then
+  /// content matching. Exact/segment content matches no longer
+  /// require an unbound placeholder or a 180s window (long
+  /// generations and delta-id vs chat-id splits defeated both), but
+  /// for assistant messages the candidate must sit after the user
+  /// message that prompted this reply, and an already-imported
+  /// `cue-` bubble never content-matches — so a legitimately
+  /// repeated identical reply in a later turn, or two identical
+  /// server messages in history, are not swallowed.
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn cue_remote_already_local(
+    active: &mut Vec<GroupChatMessage>,
+    archived: &mut [DirectChatTopic],
+    known_ids: &HashSet<String>,
+    remote_id: &str,
+    role: &str,
+    clean_text: &str,
+    created_at_ms: u64,
+    media: &[GroupMediaAttachment],
+  ) -> (bool, bool) {
+    if known_ids.contains(remote_id) {
+      return (true, false);
+    }
+    let local_id = format!("cue-{remote_id}");
+    if let Some(existing) = active.iter_mut().find(|lm| lm.id == local_id) {
+      let mut mutated = false;
+      if existing.remote_id.is_none() {
+        existing.remote_id = Some(remote_id.to_string());
+        mutated = true;
+      }
+      if existing.status == GroupReplyStatus::Done
+        && !clean_text.is_empty()
+        && clean_text.len() > existing.content.trim().len()
+      {
+        existing.content = clean_text.to_string();
+        mutated = true;
+      }
+      if !media.is_empty() && existing.media.is_empty() {
+        existing.media = media.to_vec();
+        mutated = true;
+      }
+      return (true, mutated);
+    }
+    if archived.iter().any(|topic| {
+      topic
+        .messages
+        .iter()
+        .any(|lm| lm.id == local_id || lm.remote_id.as_deref() == Some(remote_id))
+    }) {
+      return (true, false);
+    }
+    if clean_text.is_empty() {
+      return (false, false);
+    }
+    let mut mutated = false;
+    let matched = Self::cue_content_match_in(
+      active,
+      remote_id,
+      role,
+      clean_text,
+      created_at_ms,
+      media,
+      &mut mutated,
+    ) || archived.iter_mut().any(|topic| {
+      Self::cue_content_match_in(
+        &mut topic.messages,
+        remote_id,
+        role,
+        clean_text,
+        created_at_ms,
+        media,
+        &mut mutated,
+      )
+    });
+    (matched, mutated)
+  }
+
+  fn cue_content_match_in(
+    messages: &mut Vec<GroupChatMessage>,
+    remote_id: &str,
+    role: &str,
+    clean_text: &str,
+    created_at_ms: u64,
+    media: &[GroupMediaAttachment],
+    mutated: &mut bool,
+  ) -> bool {
+    // Assistant candidates must belong to the turn that produced
+    // this remote message: after the last user message at or before
+    // its timestamp (the last user message overall when the remote
+    // timestamp is unknown). Earlier identical replies stay legit.
+    let boundary = if role == "assistant" {
+      messages
+        .iter()
+        .rposition(|lm| {
+          lm.role == "user"
+            && (created_at_ms == 0 || lm.created_at_ms == 0 || lm.created_at_ms <= created_at_ms)
+        })
+        .map(|idx| idx + 1)
+        .unwrap_or(0)
+    } else {
+      0
+    };
+    // Pass 0: exact or whole-segment equality. Pass 1: prefix only.
+    for pass in 0..2 {
+      for lm in messages.iter_mut().skip(boundary) {
+        if lm.role != role || lm.status == GroupReplyStatus::Error {
+          continue;
+        }
+        let lt = lm.content.trim();
+        if lt.is_empty() {
+          continue;
+        }
+        let exact_or_segment = lt == clean_text
+          || Self::cue_is_segment_of(clean_text, lt)
+          || Self::cue_is_segment_of(lt, clean_text);
+        let prefix_only = !exact_or_segment
+          && lt.len() >= 12
+          && (clean_text.starts_with(lt) || lt.starts_with(clean_text));
+        if pass == 0 && !exact_or_segment {
+          continue;
+        }
+        if pass == 1 && !prefix_only {
+          continue;
+        }
+        match &lm.remote_id {
+          None => {
+            // Prefix-only matches keep the historical 180s window;
+            // assistant exact/segment equality is strong enough
+            // without it. User messages keep the window for every
+            // relation: repeated identical prompts are common and
+            // must not bind an old remote id to a new placeholder.
+            if (prefix_only || role != "assistant")
+              && created_at_ms > 0
+              && lm.created_at_ms.abs_diff(created_at_ms) > 180_000
+            {
+              continue;
+            }
+          }
+          Some(_) => {
+            // Bound placeholder (delta id or another segment id):
+            // only assistant exact/segment matches, plus long
+            // prefix matches, may skip. Imported cue- bubbles are
+            // server messages in their own right and never match.
+            if role != "assistant" || lm.id.starts_with("cue-") {
+              continue;
+            }
+            if prefix_only && clean_text.len().min(lt.len()) < 24 {
+              continue;
+            }
+          }
+        }
+        if lm.remote_id.is_none() {
+          lm.remote_id = Some(remote_id.to_string());
+          *mutated = true;
+        }
+        if lm.status == GroupReplyStatus::Done && clean_text.len() > lt.len() {
+          lm.content = clean_text.to_string();
+          *mutated = true;
+        }
+        if !media.is_empty() && lm.media.is_empty() {
+          lm.media = media.to_vec();
+          *mutated = true;
+        }
+        return true;
+      }
+    }
+    false
+  }
+
   pub(super) async fn merge_cue_remote_messages(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1314,6 +1526,7 @@ impl SessionManager {
           .flat_map(|t| t.messages.iter())
           .filter_map(|lm| lm.remote_id.clone())
           .collect();
+        let known_remote_ids = self.cue_known_remote_ids_snapshot(uuid);
         let total = prepared.len();
         let start_idx = if local_empty && total > 30 { total - 30 } else { 0 };
         let mut skip_custom_role_reply = false;
@@ -1371,29 +1584,24 @@ impl SessionManager {
             }
           }
 
-          let matched_local = chat.messages.iter_mut().find(|lm| {
-            if lm.remote_id.is_some() || lm.role != m.role {
-              return false;
+          // Known-id set, cue-{id}/archived existence and content
+          // dedup (exact/segment, bound-placeholder aware). The
+          // active remote_id exact match above already handled the
+          // bound segment's content growth.
+          let (already_local, mutated) = Self::cue_remote_already_local(
+            &mut chat.messages,
+            &mut chat.archived_topics,
+            &known_remote_ids,
+            &m.id,
+            &m.role,
+            &clean_text,
+            m.created_at_ms,
+            &media,
+          );
+          if already_local {
+            if mutated {
+              dirty = true;
             }
-            if m.created_at_ms > 0 && lm.created_at_ms.abs_diff(m.created_at_ms) > 180_000 {
-              return false;
-            }
-            let lt = lm.content.trim();
-            if lt.is_empty() {
-              return false;
-            }
-            lt == clean_text
-              || (lt.len() >= 12 && (clean_text.starts_with(lt) || lt.starts_with(&clean_text)))
-          });
-          if let Some(lm) = matched_local {
-            lm.remote_id = Some(m.id);
-            if lm.status == GroupReplyStatus::Done && clean_text.len() > lm.content.trim().len() {
-              lm.content = clean_text;
-            }
-            if !media.is_empty() && lm.media.is_empty() {
-              lm.media = media;
-            }
-            dirty = true;
             continue;
           }
 
@@ -1441,6 +1649,18 @@ impl SessionManager {
 
           let created_at_ms = if m.created_at_ms > 0 { m.created_at_ms } else { now_ms() };
           let local_msg_id = format!("cue-{}", m.id);
+          // Last guard before push: never create a second bubble for
+          // a remote id already present active or archived (covers
+          // repeats within this batch).
+          if chat.messages.iter().any(|lm| {
+            lm.id == local_msg_id || lm.remote_id.as_deref() == Some(m.id.as_str())
+          }) || chat.archived_topics.iter().any(|topic| {
+            topic.messages.iter().any(|lm| {
+              lm.id == local_msg_id || lm.remote_id.as_deref() == Some(m.id.as_str())
+            })
+          }) {
+            continue;
+          }
           if only_assistant_push
             && m.role == "assistant"
             && !crate::desktop_tools::parse_desktop_action_blocks(&clean_text).is_empty()

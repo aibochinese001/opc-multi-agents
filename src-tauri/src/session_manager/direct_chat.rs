@@ -3661,7 +3661,12 @@ impl SessionManager {
         }
       });
 
-      let mut cue_meta: Option<(Option<String>, Option<String>, Option<String>)> = None;
+      let mut cue_meta: Option<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Vec<String>,
+      )> = None;
       let mut dot_followup_meta: Option<crate::protocol_dot::DotFollowupMeta> = None;
       let outcome_opt = tokio::select! {
         _ = &mut cancel_rx => None,
@@ -3816,7 +3821,12 @@ impl SessionManager {
             .await
             {
               crate::protocol_client::ProtocolOutcome::Ok(res) => {
-                cue_meta = Some((res.last_event_id, res.user_remote_id, res.assistant_remote_id));
+                cue_meta = Some((
+                  res.last_event_id,
+                  res.user_remote_id,
+                  res.assistant_remote_id,
+                  res.assistant_remote_ids,
+                ));
                 crate::protocol_client::ProtocolOutcome::Ok(res.reply)
               }
               crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
@@ -3850,10 +3860,10 @@ impl SessionManager {
         } => Some(res),
       };
 
-      if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
-        map.remove(&cancel_key);
-      }
       if outcome_opt.is_none() {
+        if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
+          map.remove(&cancel_key);
+        }
         fwd_handle.abort();
         let _ = mgr.finalize_cancelled_direct_reply(&app_handle, &key, &assistant_msg_id).await;
         return;
@@ -3881,7 +3891,10 @@ impl SessionManager {
           } else {
             Some(cached_media)
           };
-          if let Some((last_ev_id, user_rid, asst_rid)) = cue_meta {
+          if let Some((last_ev_id, user_rid, asst_rid, asst_rids)) = cue_meta {
+            // Whole server-id set of this reply: merges skip every
+            // segment, not just the one bound below as remote_id.
+            mgr.register_cue_known_remote_ids(&key.uuid, &asst_rids);
             let mut locked = mgr.inner.lock().await;
             if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
               c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
@@ -3963,6 +3976,10 @@ impl SessionManager {
               true,
             )
             .await;
+          // remote_id bound and reply Done: merges may run again.
+          if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
+            map.remove(&cancel_key);
+          }
           let has_desktop_actions =
             !crate::desktop_tools::parse_desktop_action_blocks(&final_reply_copy).is_empty();
           if let Some(dmeta) = dot_followup_meta {
@@ -4030,6 +4047,9 @@ impl SessionManager {
           if key.provider_id.is_cue() {
             mgr.stop_cue_realtime_listener(&key.uuid);
           }
+          if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
+            map.remove(&cancel_key);
+          }
           mgr
             .update_direct_reply(
               &app_handle,
@@ -4056,6 +4076,9 @@ impl SessionManager {
           } else {
             Some(partial_text)
           };
+          if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
+            map.remove(&cancel_key);
+          }
           mgr
             .update_direct_reply(
               &app_handle,
@@ -4086,6 +4109,11 @@ impl SessionManager {
               )
               .await;
             }
+          }
+          // Before the Cue recovery sync below, which merges
+          // through the inflight gate.
+          if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
+            map.remove(&cancel_key);
           }
           mgr
             .update_direct_reply(

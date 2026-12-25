@@ -528,7 +528,7 @@ impl SessionManager {
     let mut cookie_header = cookie_header;
     let mut retried_with_fresh_cookie = false;
     let turn_started_ms = now_ms();
-    let mut cue_followup_meta: Option<(Option<String>, Option<String>)> = None;
+    let mut cue_followup_meta: Option<(Option<String>, Option<String>, Vec<String>)> = None;
     let mut dot_followup_meta: Option<crate::protocol_dot::DotFollowupMeta> = None;
     let mut dot_complete = true;
     let checkpoint = |unconfirmed: bool| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
@@ -564,7 +564,11 @@ impl SessionManager {
       .await
       {
         crate::protocol_client::ProtocolOutcome::Ok(res) => {
-          cue_followup_meta = Some((res.last_event_id, res.assistant_remote_id));
+          cue_followup_meta = Some((
+            res.last_event_id,
+            res.assistant_remote_id,
+            res.assistant_remote_ids,
+          ));
           crate::protocol_client::ProtocolOutcome::Ok(res.reply)
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
@@ -761,7 +765,7 @@ impl SessionManager {
         self
           .record_group_context_delivery(group_id, member_key, msg_id, 0, fingerprint, context_ids)
           .await;
-        if let Some((_, Some(ref remote_aid))) = cue_followup_meta {
+        if let Some((_, Some(ref remote_aid), _)) = cue_followup_meta {
           let mut locked = self.inner.lock().await;
           if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
             if let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) {
@@ -796,7 +800,7 @@ impl SessionManager {
         let cue_followup_pending = member_key.provider_id.is_cue()
           && cue_followup_meta
             .as_ref()
-            .is_some_and(|(_, remote_id)| remote_id.is_some());
+            .is_some_and(|(_, remote_id, _)| remote_id.is_some());
         if clean_text.trim().is_empty() && cached_media.is_empty() && !cue_followup_pending {
           self
             .update_group_message_state(
@@ -826,7 +830,8 @@ impl SessionManager {
           return Some(None);
         }
         if member_key.provider_id.is_cue() {
-          let (last_eid, asst_rid) = cue_followup_meta.unwrap_or((None, None));
+          let (last_eid, _asst_rid, asst_rids) =
+            cue_followup_meta.unwrap_or((None, None, Vec::new()));
           self.spawn_group_cue_followup_watcher(
             app,
             group_id.to_string(),
@@ -835,7 +840,7 @@ impl SessionManager {
             msg_id.to_string(),
             reply_thread_url.or(bound_thread_url),
             last_eid,
-            asst_rid,
+            asst_rids,
             turn_started_ms,
             proxy_url.clone(),
             cookie_header.clone(),

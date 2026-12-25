@@ -1868,7 +1868,7 @@ impl SessionManager {
     initial_msg_id: String,
     bound_thread_url: Option<String>,
     initial_last_event_id: Option<String>,
-    initial_assistant_remote_id: Option<String>,
+    initial_assistant_remote_ids: Vec<String>,
     turn_started_ms: u64,
     proxy_url: Option<Url>,
     cookie_header: String,
@@ -1892,6 +1892,13 @@ impl SessionManager {
       let hard_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
       let mut idle_deadline =
         (tokio::time::Instant::now() + std::time::Duration::from_secs(180)).min(hard_deadline);
+      // Every server id of the initial reply (delta targets + chat
+      // segments). Like the Dot watcher: a multi-id initial reply is
+      // already shown combined, so its segments are skipped whole;
+      // a single id may still grow the initial bubble.
+      let initial_id_set: HashSet<String> =
+        initial_assistant_remote_ids.iter().cloned().collect();
+      let single_initial = initial_assistant_remote_ids.len() == 1;
       let mut current_last_id = initial_last_event_id;
       let mut current_thread_url = bound_thread_url;
       let mut reconnects = 0usize;
@@ -1952,6 +1959,9 @@ impl SessionManager {
                 if m.created_at_ms > 0 && m.created_at_ms + 3_000 < turn_started_ms {
                   continue;
                 }
+                if initial_id_set.contains(&m.id) && !single_initial {
+                  continue;
+                }
                 let clean_text = m.content.trim().to_string();
                 let combined_media = crate::protocol_cue::convert_attachments_to_media(
                   proxy_url.as_ref(),
@@ -1992,11 +2002,23 @@ impl SessionManager {
                         .iter()
                         .position(|gm| gm.remote_id.as_deref() == Some(m.id.as_str()))
                         .or_else(|| {
-                          if initial_assistant_remote_id.as_deref() == Some(m.id.as_str()) {
+                          if initial_id_set.contains(&m.id) {
                             g.messages.iter().position(|gm| gm.id == initial_msg_id)
                           } else {
                             None
                           }
+                        })
+                        .or_else(|| {
+                          // Unknown-id repeat of the initial reply
+                          // (delta id vs chat id split): exact or
+                          // whole-segment content updates the
+                          // initial bubble instead of duplicating it.
+                          g.messages.iter().position(|gm| {
+                            gm.id == initial_msg_id
+                              && !clean_text.is_empty()
+                              && (gm.content.trim() == clean_text
+                                || Self::cue_is_segment_of(&clean_text, gm.content.trim()))
+                          })
                         });
                       if let Some(idx) = existing_idx {
                         let existing = &mut g.messages[idx];
@@ -2021,6 +2043,12 @@ impl SessionManager {
                             mutated = true;
                           }
                         }
+                      } else if g
+                        .messages
+                        .iter()
+                        .any(|gm| gm.id == format!("cue-grp-{}", m.id))
+                      {
+                        // Already imported under this remote id.
                       } else {
                         let created_at_ms = if m.created_at_ms > 0 { m.created_at_ms } else { now_ms() };
                         g.messages.push(GroupChatMessage {
