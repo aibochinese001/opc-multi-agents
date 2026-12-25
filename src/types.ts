@@ -707,6 +707,7 @@ export interface GroupChatMessage {
     kind: "reply" | "a2a_relay" | "commander_plan" | "commander_worker" | "commander_summary";
     submissionUnconfirmed?: boolean;
     dotReceipt?: object;
+    museReceipt?: { sessionId: string; nodeId: string; submittedAtMs: number };
     awaitDispatch?: boolean;
     hasDispatch?: boolean;
   };

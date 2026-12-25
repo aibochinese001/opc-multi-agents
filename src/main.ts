@@ -8747,6 +8747,172 @@ async function callCommand(
   }
 }
 
+
+// ---- Unconfirmed group reply sync (Muse / Dot) ----
+// A reply whose submission could not be confirmed must never be resent
+// (the original may already be running server-side); the only safe move
+// is pulling the finished reply back via sync_group_message_reply.
+// Manual clicks and the automatic backoff poll share this helper so the
+// in-flight guard, busy semantics and feedback stay identical.
+const AUTO_SYNC_MAX_ATTEMPTS = 5;
+const AUTO_SYNC_DELAYS_MS = [15_000, 30_000, 60_000, 60_000, 60_000];
+const autoSyncAttempts = new Map<string, number>();
+const autoSyncTimers = new Map<string, number>();
+
+function autoSyncKey(groupId: string, msgId: string): string {
+  return `${groupId}\n${msgId}`;
+}
+
+function isUnconfirmedAutoSyncEligible(msg: GroupChatMessage): boolean {
+  const pid = msg.sender?.providerId;
+  if (pid !== "muse" && pid !== "dot") return false;
+  if (!msg.task?.submissionUnconfirmed) return false;
+  if (
+    msg.status === "queued" ||
+    msg.status === "sending" ||
+    msg.status === "streaming" ||
+    msg.status === "waiting_approval"
+  ) {
+    return false;
+  }
+  // Dot can only pull back a reply it holds a receipt for (same rule as
+  // the manual button); Muse without a receipt still gets a bounded,
+  // silent try so older unconfirmed messages are not stranded.
+  if (pid === "dot" && !msg.task?.dotReceipt) return false;
+  return true;
+}
+
+function collectUnconfirmedAutoSyncTargets(): Array<{ groupId: string; msgId: string }> {
+  if (!snapshot) return [];
+  const targets: Array<{ groupId: string; msgId: string }> = [];
+  for (const group of snapshot.groupChats) {
+    for (const msg of group.messages) {
+      if (isUnconfirmedAutoSyncEligible(msg)) {
+        targets.push({ groupId: group.id, msgId: msg.id });
+      }
+    }
+  }
+  return targets;
+}
+
+// Scan the current snapshot and arm a backoff timer for every eligible
+// unconfirmed reply that is not already syncing, scheduled or exhausted.
+// Called from render() (covers first load and every snapshot update) and
+// after each sync attempt; it only sets timers, never renders.
+function scheduleUnconfirmedAutoSync(): void {
+  if (!snapshot) return;
+  const targets = collectUnconfirmedAutoSyncTargets();
+  const eligibleKeys = new Set(targets.map((tgt) => autoSyncKey(tgt.groupId, tgt.msgId)));
+  // Prune state for messages that resolved or disappeared so a later
+  // unconfirmed message starts with a fresh attempt budget.
+  for (const [key, timer] of [...autoSyncTimers]) {
+    if (!eligibleKeys.has(key)) {
+      window.clearTimeout(timer);
+      autoSyncTimers.delete(key);
+    }
+  }
+  for (const key of [...autoSyncAttempts.keys()]) {
+    if (!eligibleKeys.has(key)) autoSyncAttempts.delete(key);
+  }
+  for (const tgt of targets) {
+    const key = autoSyncKey(tgt.groupId, tgt.msgId);
+    if (syncingMsgIds.has(tgt.msgId) || autoSyncTimers.has(key)) continue;
+    const attempts = autoSyncAttempts.get(key) ?? 0;
+    if (attempts >= AUTO_SYNC_MAX_ATTEMPTS) continue;
+    const delay = AUTO_SYNC_DELAYS_MS[Math.min(attempts, AUTO_SYNC_DELAYS_MS.length - 1)];
+    const timer = window.setTimeout(() => {
+      autoSyncTimers.delete(key);
+      void runUnconfirmedAutoSync(tgt.groupId, tgt.msgId);
+    }, delay);
+    autoSyncTimers.set(key, timer);
+  }
+}
+
+async function runUnconfirmedAutoSync(groupId: string, msgId: string): Promise<void> {
+  const key = autoSyncKey(groupId, msgId);
+  if (syncingMsgIds.has(msgId)) return;
+  if (busy) {
+    // Another command is in flight: retry shortly without spending an
+    // attempt, and never surface the busy notice for a background pull.
+    if (!autoSyncTimers.has(key)) {
+      const timer = window.setTimeout(() => {
+        autoSyncTimers.delete(key);
+        void runUnconfirmedAutoSync(groupId, msgId);
+      }, AUTO_SYNC_DELAYS_MS[0]);
+      autoSyncTimers.set(key, timer);
+    }
+    return;
+  }
+  const attempts = autoSyncAttempts.get(key) ?? 0;
+  if (attempts >= AUTO_SYNC_MAX_ATTEMPTS) return;
+  autoSyncAttempts.set(key, attempts + 1);
+  await syncGroupMessageReply(groupId, msgId, false);
+}
+
+// Foreground return: pull once right away instead of waiting out the
+// backoff. An exhausted budget is reset so returning to the app always
+// gets a fresh round of automatic attempts.
+function triggerUnconfirmedAutoSyncNow(): void {
+  for (const tgt of collectUnconfirmedAutoSyncTargets()) {
+    const key = autoSyncKey(tgt.groupId, tgt.msgId);
+    const timer = autoSyncTimers.get(key);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      autoSyncTimers.delete(key);
+    }
+    if ((autoSyncAttempts.get(key) ?? 0) >= AUTO_SYNC_MAX_ATTEMPTS) {
+      autoSyncAttempts.delete(key);
+    }
+    void runUnconfirmedAutoSync(tgt.groupId, tgt.msgId);
+  }
+}
+
+// Pull-only sync: invokes sync_group_message_reply and nothing else, so
+// the original message is never resent. Manual runs report the outcome;
+// automatic runs stay silent and rely on the backoff schedule.
+async function syncGroupMessageReply(
+  groupId: string,
+  msgId: string,
+  manual: boolean
+): Promise<boolean> {
+  if (!groupId || !msgId || syncingMsgIds.has(msgId) || busy) return false;
+  busy = true;
+  syncingMsgIds.add(msgId);
+  rerenderPreservingScroll();
+  try {
+    snapshot = await invoke<ManagerSnapshot>("sync_group_message_reply", {
+      groupId,
+      msgId,
+    });
+    syncViewModeFromSnapshot(snapshot);
+    if (manual) showInlineNotice(t("已同步最新回复"));
+    return true;
+  } catch (err) {
+    if (manual) {
+      const raw = String(err);
+      const notReadyPrefix = "sync_not_ready:";
+      if (raw.startsWith(notReadyPrefix)) {
+        const detail = raw.slice(notReadyPrefix.length).trim();
+        showInlineNotice(
+          detail
+            ? t("回复还在生成中，稍后自动同步：{0}", tBackend(detail))
+            : t("回复还在生成中，稍后自动同步")
+        );
+      } else {
+        showInlineNotice(t("同步回复失败：{0}", tBackend(raw)));
+      }
+    }
+    return false;
+  } finally {
+    syncingMsgIds.delete(msgId);
+    busy = false;
+    rerenderPreservingScroll();
+    // Re-arm the backoff poll if the reply is still unconfirmed (also
+    // after a manual "not ready" tap, so the promised auto-sync happens).
+    scheduleUnconfirmedAutoSync();
+  }
+}
+
 function currentProvider(state: ManagerSnapshot): ProviderInfo {
   return (
     state.providers.find((p) => p.id === state.selectedProviderId) ??
@@ -14857,12 +15023,15 @@ function renderGroupMessagesHtml(
                         ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
                         : "";
 
+            const isMuse = senderKey?.providerId === "muse";
             const canSyncReply = Boolean(
               senderKey &&
                 !meta?.isExternal &&
                 !isRunning(msg) && msg.status !== "waiting_approval" &&
                 (isDot ? msg.task?.dotReceipt && unconfirmed
-                  : !isMobilePlatform(state.platform) && senderKey.providerId !== "cue")
+                  : isMuse && (unconfirmed || msg.task?.museReceipt)
+                    ? true
+                    : !isMobilePlatform(state.platform) && senderKey.providerId !== "cue")
             );
             const isSyncing = syncingMsgIds.has(msg.id);
             const syncBtnHtml = canSyncReply
@@ -15482,6 +15651,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  scheduleUnconfirmedAutoSync();
   persistMobileUiState();
   document.documentElement.dataset.platform = snapshot.platform;
   const sameModal = modal.kind !== "none" && modal.kind === lastRenderedModalKind;
@@ -16109,18 +16279,8 @@ function bindGroupMessageRegionEvents(
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none" || !state.activeGroupId || busy) return;
       const msgId = btn.dataset.syncMsgId;
-      if (!msgId || syncingMsgIds.has(msgId)) return;
-      syncingMsgIds.add(msgId);
-      rerenderPreservingScroll();
-      try {
-        await callCommand("sync_group_message_reply", {
-          groupId: state.activeGroupId,
-          msgId,
-        });
-      } finally {
-        syncingMsgIds.delete(msgId);
-        rerenderPreservingScroll();
-      }
+      if (!msgId) return;
+      await syncGroupMessageReply(state.activeGroupId, msgId, true);
     });
   });
 
@@ -18381,18 +18541,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none" || !state.activeGroupId || busy) return;
       const msgId = btn.dataset.syncMsgId;
-      if (!msgId || syncingMsgIds.has(msgId)) return;
-      syncingMsgIds.add(msgId);
-      rerenderPreservingScroll();
-      try {
-        await callCommand("sync_group_message_reply", {
-          groupId: state.activeGroupId,
-          msgId,
-        });
-      } finally {
-        syncingMsgIds.delete(msgId);
-        rerenderPreservingScroll();
-      }
+      if (!msgId) return;
+      await syncGroupMessageReply(state.activeGroupId, msgId, true);
     });
   });
 
@@ -26686,6 +26836,7 @@ async function bootstrap(): Promise<void> {
       persistMobileUiState();
     }
     if (document.visibilityState === "visible") {
+      triggerUnconfirmedAutoSyncNow();
       void refreshCloudProfileThrottled();
       const clearedUnread = clearUnreadForActiveSelection(snapshot);
       if (pendingRenderWhileHidden) {

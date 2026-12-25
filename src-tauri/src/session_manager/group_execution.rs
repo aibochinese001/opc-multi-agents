@@ -1,6 +1,64 @@
 use super::*;
 
 impl SessionManager {
+  /// Muse group send with in-flight/activity tracking (same
+  /// bookkeeping as `send_muse_group_protocol_with_tracking`) and a
+  /// receipt-carrying pre-send checkpoint.
+  #[allow(clippy::too_many_arguments)]
+  async fn send_muse_group_protocol_with_receipt_tracking(
+    &self,
+    key: &AccountKey,
+    group_title: &str,
+    bound_thread_url: Option<&str>,
+    proxy_url: Option<&Url>,
+    cookie_header: &str,
+    prompt: &str,
+    attachments: &[crate::protocol_client::DirectUploadAttachment],
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    checkpoint: Option<crate::protocol_muse::MuseSubmissionCheckpoint<'_>>,
+  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+    let base_key = base_account_key(key);
+    {
+      let mut locked = self.inner.lock().await;
+      *locked
+        .in_flight_protocol_muse
+        .entry(base_key.clone())
+        .or_insert(0) += 1;
+      locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
+    }
+    let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
+      enabled: &self.auto_approve,
+      max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
+      pick_decision: &pick_muse_auto_approve_decision,
+    };
+    let res = crate::protocol_muse::send_group_session_stream_reply_with_receipt(
+      &key.uuid,
+      group_title,
+      bound_thread_url,
+      proxy_url,
+      cookie_header,
+      prompt,
+      attachments,
+      progress_tx,
+      Some(&muse_auto),
+      checkpoint,
+    )
+    .await;
+    let mut locked = self.inner.lock().await;
+    if let Some(cnt) = locked.in_flight_protocol_muse.get_mut(&base_key) {
+      *cnt = cnt.saturating_sub(1);
+      if *cnt == 0 {
+        locked.in_flight_protocol_muse.remove(&base_key);
+      }
+    }
+    let now = now_ms();
+    locked.recent_muse_activity_ms.insert(base_key, now);
+    locked
+      .recent_muse_activity_ms
+      .retain(|_, ts| now.saturating_sub(*ts) <= 300_000);
+    res
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn try_protocol_member_turn(
     self: &Arc<Self>,
@@ -475,7 +533,7 @@ impl SessionManager {
     let mut dot_complete = true;
     let checkpoint = |unconfirmed: bool| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
       Box::pin(self.store_group_submission(
-        group_id, msg_id, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
+        group_id, msg_id, None, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
       ))
     };
     let outcome = loop {
@@ -561,7 +619,7 @@ impl SessionManager {
         prompt.clone()
       };
       let checkpoint = |receipt| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
-        Box::pin(self.store_group_submission(group_id, msg_id, receipt, true, None))
+        Box::pin(self.store_group_submission(group_id, msg_id, receipt, None, true, None))
       };
       let result = crate::protocol_dot::send_and_stream_reply_with_meta(
         &dot_profile_dir,
@@ -597,8 +655,23 @@ impl SessionManager {
       }
     } else {
       let muse_group_title = format!("智能组织引擎群聊 · {group_name} · {group_id}");
+      // Persist submission_unconfirmed together with the Muse
+      // receipt (session id + node id + submit time) at the pre-send
+      // checkpoint, so an empty reply after a long-connection
+      // timeout can be synced read-only from /chat/history.
+      let muse_checkpoint = |submission: crate::protocol_muse::MuseSubmission|
+       -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(self.store_group_submission(
+          group_id,
+          msg_id,
+          None,
+          submission.receipt,
+          submission.unconfirmed,
+          submission.unconfirmed.then_some(prompt.as_str()),
+        ))
+      };
       self
-        .send_muse_group_protocol_with_tracking(
+        .send_muse_group_protocol_with_receipt_tracking(
           &base_key,
           &muse_group_title,
           bound_thread_url.as_deref(),
@@ -607,7 +680,7 @@ impl SessionManager {
           &prompt,
           &user_uploads,
           Some(prog_tx.clone()),
-          Some(&checkpoint),
+          Some(&muse_checkpoint),
         )
         .await
     };
@@ -806,7 +879,7 @@ impl SessionManager {
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
         if member_key.provider_id.is_dot() {
-          let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+          let _ = self.store_group_submission(group_id, msg_id, None, None, false, None).await;
         }
         // Reverify before needs_auth for EVERY provider: drop
         // caches, re-read the cookie fresh, and run that provider's
@@ -971,7 +1044,7 @@ impl SessionManager {
             || reason.contains("未能定位")
             || reason.contains("流式订阅失败"));
         if definite_dot_unsubmitted {
-          let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+          let _ = self.store_group_submission(group_id, msg_id, None, None, false, None).await;
           submission_unconfirmed = false;
         }
         if submission_unconfirmed
@@ -2313,7 +2386,7 @@ impl SessionManager {
       }
 
       if let Err(error) = self.store_group_submission(
-        group_id, msg_id, None, true, Some(&effective_prompt_text),
+        group_id, msg_id, None, None, true, Some(&effective_prompt_text),
       ).await {
         self.update_group_message_state(
           app, group_id, msg_id, GroupReplyStatus::Error, None, Some(Some(error)), true,
@@ -2348,7 +2421,7 @@ impl SessionManager {
       if let Some(send_res) = send_res_opt.filter(|result| result.get("ok").and_then(|v| v.as_bool()) != Some(true)) {
         let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
         if matches!(status_str, "no_composer" | "logged_out" | "needs_auth" | "page_error") {
-          let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+          let _ = self.store_group_submission(group_id, msg_id, None, None, false, None).await;
         }
         let err_msg = send_res
           .get("error")

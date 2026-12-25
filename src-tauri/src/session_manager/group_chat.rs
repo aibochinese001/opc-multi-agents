@@ -2725,6 +2725,7 @@ impl SessionManager {
     group_id: &str,
     msg_id: &str,
     receipt: Option<crate::protocol_dot::DotFollowupMeta>,
+    muse_receipt: Option<crate::storage::MuseReceipt>,
     unconfirmed: bool,
     submitted_prompt: Option<&str>,
   ) -> Result<(), String> {
@@ -2737,6 +2738,7 @@ impl SessionManager {
     let task = locked.store.group_chats[group_index].messages[message_index].task.as_mut()
       .ok_or_else(|| "未找到原任务".to_string())?;
     if task.submission_unconfirmed == unconfirmed && task.dot_receipt == receipt
+      && task.muse_receipt == muse_receipt
       && task.submitted_prompt.as_deref() == submitted_prompt
     {
       return Ok(());
@@ -2744,11 +2746,17 @@ impl SessionManager {
     let previous = (
       std::mem::replace(&mut task.submission_unconfirmed, unconfirmed),
       std::mem::replace(&mut task.dot_receipt, receipt),
+      std::mem::replace(&mut task.muse_receipt, muse_receipt),
       std::mem::replace(&mut task.submitted_prompt, submitted_prompt.map(str::to_owned)),
     );
     if let Err(error) = locked.persist_message(msg_id) {
       if let Some(task) = locked.store.group_chats[group_index].messages[message_index].task.as_mut() {
-        (task.submission_unconfirmed, task.dot_receipt, task.submitted_prompt) = previous;
+        (
+          task.submission_unconfirmed,
+          task.dot_receipt,
+          task.muse_receipt,
+          task.submitted_prompt,
+        ) = previous;
       }
       return Err(error);
     }
@@ -3295,6 +3303,180 @@ impl SessionManager {
       Ok(snap)
   }
 
+
+  /// Read-only Muse reply sync via the persisted receipt
+  /// (session id + node id -> /chat/history). Returns Ok(None) when
+  /// the message is not a Muse reply with a receipt, so the caller
+  /// falls back to the legacy desktop WebView sync. Works on mobile:
+  /// no WebView involved. Never resends the original message.
+  ///
+  /// Error contract: `sync_not_ready:` prefix = reply not complete
+  /// yet, frontend may auto-retry; plain error = real failure
+  /// (not logged in, network, task gone).
+  async fn sync_muse_group_message_reply(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+  ) -> Result<Option<ManagerSnapshot>, String> {
+    let (member, task, receipt, previous_status, member_lock, proxy) = {
+      let mut locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        return Err("存在 UUID 归属冲突，请先处理冲突后再同步".to_string());
+      }
+      let Some(message) = locked
+        .store
+        .group_chats
+        .iter()
+        .find(|group| group.id == group_id)
+        .and_then(|group| {
+          group
+            .messages
+            .iter()
+            .find(|message| message.id == msg_id && message.role == "assistant")
+        })
+      else {
+        return Err("未找到可同步的回复消息".to_string());
+      };
+      let Some(member) = message.sender.clone().filter(|m| m.provider_id.is_muse()) else {
+        return Ok(None);
+      };
+      let Some(task) = message.task.as_deref().cloned() else {
+        return Ok(None);
+      };
+      let Some(receipt) = task
+        .muse_receipt
+        .clone()
+        .filter(|r| !r.session_id.trim().is_empty() && !r.node_id.trim().is_empty())
+      else {
+        return Ok(None);
+      };
+      if matches!(
+        message.status,
+        GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+      ) {
+        return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
+      }
+      if message.status == GroupReplyStatus::Done && !message.content.trim().is_empty() {
+        return Ok(Some(Self::snapshot_from_locked(&locked)));
+      }
+      let account = Self::find_group_member_account_locked(&locked, &member)
+        .filter(|acc| {
+          acc.auth_state != AuthState::LoggedOut
+            && resolve_provider(&acc.provider_id).is_some_and(|spec| spec.info.enabled)
+        })
+        .ok_or_else(|| "该成员当前未登录或配置不可用，请先检查成员状态".to_string())?;
+      let proxy = Self::resolve_account_effective_proxy(&locked.store, account)?;
+      let previous_status = message.status;
+      let member_lock = Arc::clone(
+        locked
+          .group_member_locks
+          .entry(base_account_key(&member))
+          .or_default(),
+      );
+      (member, task, receipt, previous_status, member_lock, proxy)
+    };
+
+    let _member_guard = member_lock
+      .try_lock()
+      .map_err(|_| "sync_not_ready:该成员正在处理其他任务，稍后自动同步".to_string())?;
+    let base_key = base_account_key(&member);
+    let cookie = self
+      .read_protocol_cookie_header_for_key(app, &base_key)
+      .await
+      .unwrap_or_default();
+    if cookie.trim().is_empty() {
+      return Err("该成员当前未登录，请先登录后再同步回复".to_string());
+    }
+
+    let reply = match crate::protocol_muse::sync_muse_reply_from_history(
+      proxy.as_ref(),
+      &cookie,
+      &receipt,
+    )
+    .await
+    {
+      crate::protocol_muse::MuseHistorySyncOutcome::Completed(reply) => reply,
+      crate::protocol_muse::MuseHistorySyncOutcome::NotReady(reason) => {
+        return Err(format!("sync_not_ready:{reason}"));
+      }
+      crate::protocol_muse::MuseHistorySyncOutcome::Failed(reason) => {
+        return Err(reason);
+      }
+    };
+    if task.await_dispatch && !crate::group_orchestrator::has_complete_dispatch(&reply.text) {
+      return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
+    }
+    let (clean_text, cached_media) = self
+      .process_reply_text_and_media(
+        reply.text,
+        reply.media,
+        &member.provider_id,
+        proxy.as_ref(),
+        &cookie,
+      )
+      .await;
+    if clean_text.trim().is_empty() && cached_media.is_empty() {
+      return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
+    }
+
+    {
+      let mut locked = self.inner.lock().await;
+      let message = locked
+        .store
+        .group_chats
+        .iter_mut()
+        .find(|group| group.id == group_id)
+        .and_then(|group| {
+          group
+            .messages
+            .iter_mut()
+            .find(|message| message.id == msg_id && message.role == "assistant")
+        })
+        .ok_or_else(|| "未找到可同步的回复消息".to_string())?;
+      if message.status == GroupReplyStatus::Done && !message.content.trim().is_empty() {
+        return Ok(Some(Self::snapshot_from_locked(&locked)));
+      }
+      if message.status != previous_status
+        || message.sender.as_ref() != Some(&member)
+        || message.task.as_deref() != Some(&task)
+      {
+        return Err("任务状态已更新，请刷新后再同步".to_string());
+      }
+      if previous_status != GroupReplyStatus::Done {
+        message.status = GroupReplyStatus::Streaming;
+      }
+    }
+    if !cached_media.is_empty() {
+      self
+        .update_group_message_media(app, group_id, msg_id, cached_media)
+        .await;
+    }
+    // Done clears submission_unconfirmed + muse_receipt and persists
+    // (with receipt rollback on persist failure).
+    let updated = self
+      .update_group_message_state(
+        app,
+        group_id,
+        msg_id,
+        GroupReplyStatus::Done,
+        Some(clean_text),
+        Some(None),
+        true,
+      )
+      .await;
+    if !updated {
+      return Err("同步回复落盘失败，请稍后重试同步".to_string());
+    }
+    drop(_member_guard);
+    if previous_status != GroupReplyStatus::Done {
+      self
+        .resume_group_workflow_after_recovery(app, group_id, msg_id)
+        .await;
+    }
+    Ok(Some(self.get_snapshot().await))
+  }
+
   pub async fn sync_group_message_reply(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -3312,10 +3494,22 @@ impl SessionManager {
       return self.recover_unconfirmed_group_reply(app, &group_id, &msg_id).await?
         .ok_or_else(|| "当前消息没有待同步的 Dot 请求".to_string());
     }
+    // Muse replies with a persisted receipt sync read-only via the
+    // protocol history path, on desktop and mobile alike. Only
+    // receipt-less legacy messages fall through to WebView sync.
+    if let Some(snapshot) = self
+      .sync_muse_group_message_reply(app, &group_id, &msg_id)
+      .await?
+    {
+      return Ok(snapshot);
+    }
     #[cfg(not(desktop))]
     {
       let _ = (app, group_id, msg_id);
-      Err("群聊功能暂仅支持桌面端".to_string())
+      Err(
+        "该回复没有可用的协议同步回执，移动端无法从页面同步，请在桌面端点击「同步回复」或前往原会话查看"
+          .to_string(),
+      )
     }
 
     #[cfg(desktop)]
@@ -3542,10 +3736,22 @@ impl SessionManager {
           changed = true;
         }
       }
+      let prev_receipts = if status == GroupReplyStatus::Done {
+        m.task.as_ref().map(|task| {
+          (
+            task.dot_receipt.clone(),
+            task.muse_receipt.clone(),
+            task.submitted_prompt.clone(),
+          )
+        })
+      } else {
+        None
+      };
       if status == GroupReplyStatus::Done {
         if let Some(task) = m.task.as_mut() {
           task.submission_unconfirmed = false;
           task.dot_receipt = None;
+          task.muse_receipt = None;
           task.submitted_prompt = None;
           task.has_dispatch = has_dispatch;
         }
@@ -3598,6 +3804,11 @@ impl SessionManager {
           message.error = Some(error.clone());
           if let Some(task) = message.task.as_mut() {
             task.submission_unconfirmed |= status == GroupReplyStatus::Done;
+            if let Some((dot_receipt, muse_receipt, submitted_prompt)) = prev_receipts {
+              task.dot_receipt = dot_receipt;
+              task.muse_receipt = muse_receipt;
+              task.submitted_prompt = submitted_prompt;
+            }
           }
           locked.notice = Some(error);
           let snapshot = Self::snapshot_from_locked(&locked);

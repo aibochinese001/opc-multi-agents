@@ -4,7 +4,7 @@ use crate::protocol_client::{
   DirectUploadAttachment, ProtocolOutcome, ProtocolReply, SubmissionCheckpoint,
 };
 use crate::storage::{
-  DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, QuotaDetail,
+  DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, MuseReceipt, QuotaDetail,
 };
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
@@ -7295,7 +7295,17 @@ async fn stream_muse_reply_core(
     && state.captured_candidates.is_empty()
     && !state.sent_node_id.trim().is_empty()
   {
-    try_recover_muse_reply_from_history(conn, proxy_url, cookie_header, &mut state).await;
+    // The reply may still be landing in /chat/history after a
+    // long-connection timeout: retry the read-only history recovery
+    // a few times with backoff before giving up as FallbackWebView.
+    // This never resends the user message.
+    for attempt in 0..3 {
+      try_recover_muse_reply_from_history(conn, proxy_url, cookie_header, &mut state).await;
+      if muse_state_has_output(&state) || attempt == 2 {
+        break;
+      }
+      tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
+    }
   }
 
   if muse_state_has_output(&state) {
@@ -7403,6 +7413,40 @@ pub async fn send_and_stream_reply(
     None,
   )
   .await
+}
+
+/// Pre-send checkpoint payload for Muse protocol sends. `unconfirmed`
+/// mirrors the legacy bool checkpoint (true = the request is about to
+/// be submitted and its outcome is not yet confirmed); `receipt`
+/// carries the server session + client node id of this exact turn so
+/// group chat can persist it and later recover the reply read-only
+/// from /chat/history instead of resending. Receipt is `None` only
+/// for session-less sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuseSubmission {
+  pub unconfirmed: bool,
+  pub receipt: Option<MuseReceipt>,
+}
+
+pub type MuseSubmissionCheckpoint<'a> = SubmissionCheckpoint<'a, MuseSubmission>;
+
+/// Internal checkpoint union: legacy bool callers (direct/side chat)
+/// keep their exact previous behaviour and simply discard the
+/// receipt; group chat uses the receipt-carrying variant.
+#[derive(Clone, Copy)]
+enum MuseCheckpoint<'a> {
+  Bool(Option<SubmissionCheckpoint<'a, bool>>),
+  Receipt(Option<MuseSubmissionCheckpoint<'a>>),
+}
+
+impl MuseCheckpoint<'_> {
+  async fn call(self, submission: MuseSubmission) -> Result<(), String> {
+    match self {
+      MuseCheckpoint::Bool(Some(cp)) => cp(submission.unconfirmed).await,
+      MuseCheckpoint::Receipt(Some(cp)) => cp(submission).await,
+      MuseCheckpoint::Bool(None) | MuseCheckpoint::Receipt(None) => Ok(()),
+    }
+  }
 }
 
 pub async fn send_and_stream_reply_with_auto_approve(
@@ -7737,6 +7781,9 @@ fn attach_muse_thread_url(
   }
 }
 
+/// Legacy bool-checkpoint entry; group chat now uses the
+/// receipt-carrying variant below.
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub async fn send_group_session_stream_reply(
   account_uuid: &str,
@@ -7749,6 +7796,65 @@ pub async fn send_group_session_stream_reply(
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
   checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  send_group_session_stream_reply_inner(
+    account_uuid,
+    group_title,
+    bound_thread_url,
+    proxy_url,
+    cookie_header,
+    prompt,
+    attachments,
+    progress_tx,
+    auto_approve,
+    MuseCheckpoint::Bool(checkpoint),
+  )
+  .await
+}
+
+/// Group-session send whose pre-send checkpoint also receives the
+/// MuseReceipt (session id + node id + submit time) for durable
+/// storage; see MuseSubmission.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_group_session_stream_reply_with_receipt(
+  account_uuid: &str,
+  group_title: &str,
+  bound_thread_url: Option<&str>,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  checkpoint: Option<MuseSubmissionCheckpoint<'_>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  send_group_session_stream_reply_inner(
+    account_uuid,
+    group_title,
+    bound_thread_url,
+    proxy_url,
+    cookie_header,
+    prompt,
+    attachments,
+    progress_tx,
+    auto_approve,
+    MuseCheckpoint::Receipt(checkpoint),
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_group_session_stream_reply_inner(
+  account_uuid: &str,
+  group_title: &str,
+  bound_thread_url: Option<&str>,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  checkpoint: MuseCheckpoint<'_>,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
@@ -8047,7 +8153,7 @@ pub async fn send_direct_session_stream_reply(
         attachments,
         relay_tx,
         auto_approve,
-        checkpoint,
+        MuseCheckpoint::Bool(checkpoint),
       )
       .await;
       if let Some(handle) = relay_handle {
@@ -8084,7 +8190,7 @@ pub async fn send_direct_session_stream_reply(
         attachments,
         progress_tx,
         auto_approve,
-        checkpoint,
+        MuseCheckpoint::Bool(checkpoint),
       )
       .await;
       attach_muse_thread_url(res, &new_sid)
@@ -8102,7 +8208,7 @@ pub async fn send_direct_session_stream_reply(
         attachments,
         progress_tx,
         auto_approve,
-        checkpoint,
+        MuseCheckpoint::Bool(checkpoint),
       )
       .await
     }
@@ -8153,7 +8259,7 @@ pub async fn send_side_chat_stream_reply(
       attachments,
       progress_tx.clone(),
       auto_approve,
-      checkpoint,
+      MuseCheckpoint::Bool(checkpoint),
     )
     .await;
     match res {
@@ -8205,7 +8311,7 @@ async fn send_and_stream_reply_in_session(
     attachments,
     progress_tx,
     auto_approve,
-    checkpoint,
+    MuseCheckpoint::Bool(checkpoint),
   )
   .await
 }
@@ -8220,7 +8326,7 @@ async fn send_on_connected_muse(
   attachments: &[DirectUploadAttachment],
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
-  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+  checkpoint: MuseCheckpoint<'_>,
 ) -> ProtocolOutcome<ProtocolReply> {
   let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
   let sub_body = if let Some(sid) = clean_sid {
@@ -8267,8 +8373,23 @@ async fn send_on_connected_muse(
   }
   let chat_body = chat_json.to_string();
   let stream_sid = conn.alloc_stream_id();
-  if let Some(checkpoint) = checkpoint {
-    if let Err(error) = checkpoint(true).await {
+  {
+    // Persist submission_unconfirmed together with this turn's
+    // receipt BEFORE writing /chat/stream: if the long connection
+    // later times out with an empty reply, the group message can be
+    // recovered read-only from /chat/history by node id.
+    let submission = MuseSubmission {
+      unconfirmed: true,
+      receipt: clean_sid.map(|sid| MuseReceipt {
+        session_id: sid.to_string(),
+        node_id: node_id.clone(),
+        submitted_at_ms: SystemTime::now()
+          .duration_since(UNIX_EPOCH)
+          .map(|d| d.as_millis() as u64)
+          .unwrap_or(0),
+      }),
+    };
+    if let Err(error) = checkpoint.call(submission).await {
       return ProtocolOutcome::FallbackWebView(error);
     }
   }
@@ -9351,6 +9472,183 @@ pub(crate) async fn sync_studio_muse_request_result(
   }
 }
 
+
+/// Outcome of a read-only Muse group-reply history sync.
+/// `NotReady` means the turn is still generating (or waiting on
+/// approval) and a later sync may succeed; `Failed` is a real
+/// failure (auth, network, bad receipt). Callers surface NotReady
+/// with the `sync_not_ready:` prefix so the frontend can auto-retry
+/// only that case.
+pub enum MuseHistorySyncOutcome {
+  Completed(ProtocolReply),
+  NotReady(String),
+  Failed(String),
+}
+
+enum MuseHistoryTurnLookup {
+  NotReady { has_user_entry: bool },
+  Found {
+    text: String,
+    candidates: Vec<MuseMediaCandidate>,
+  },
+}
+
+/// Pure history lookup for one submitted turn, matched strictly by
+/// node id (Studio history matching). Deliberately NO latest-turn
+/// fallback: grabbing another turn's reply would corrupt the group
+/// message, so an unmatched node is simply NotReady.
+fn lookup_muse_history_turn(hist_val: &Value, node_id: &str) -> MuseHistoryTurnLookup {
+  let has_user_entry = muse_history_turn_window(hist_val, node_id).is_some();
+  let (text, candidates) = collect_studio_history_candidates_and_text(hist_val, node_id);
+  let candidates = filter_out_muse_uploaded_candidates(candidates, &HashSet::new());
+  if text.trim().is_empty() && candidates.is_empty() {
+    MuseHistoryTurnLookup::NotReady { has_user_entry }
+  } else {
+    MuseHistoryTurnLookup::Found { text, candidates }
+  }
+}
+
+/// Read-only recovery of a Muse group reply from /chat/history using
+/// the persisted receipt (session id + node id). Never resends the
+/// original message and never touches sync credentials.
+pub async fn sync_muse_reply_from_history(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  receipt: &MuseReceipt,
+) -> MuseHistorySyncOutcome {
+  if cookie_header.trim().is_empty() {
+    return MuseHistorySyncOutcome::Failed(
+      "该成员当前未登录，请先登录后再同步回复".to_string(),
+    );
+  }
+  let clean_sid = receipt.session_id.trim();
+  let clean_nid = receipt.node_id.trim();
+  if clean_sid.is_empty() || clean_nid.is_empty() {
+    return MuseHistorySyncOutcome::Failed(
+      "原请求缺少 Muse 会话回执，无法同步回复".to_string(),
+    );
+  }
+  let client = match build_protocol_http_client(proxy_url, 25) {
+    Ok(c) => c,
+    Err(e) => return MuseHistorySyncOutcome::Failed(e),
+  };
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) => return MuseHistorySyncOutcome::Failed(m),
+    ProtocolOutcome::FallbackWebView(m) => return MuseHistorySyncOutcome::Failed(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      return MuseHistorySyncOutcome::Failed("建立 Muse 连接前存在待审批请求".to_string());
+    }
+  };
+
+  let hist_path = muse_history_path_with_limit(Some(clean_sid), 60);
+  let mut hist_res = conn
+    .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
+    .await;
+  if hist_res.is_err()
+    && reconnect_and_resubscribe_muse(&mut conn, proxy_url, cookie_header, Some(clean_sid)).await
+  {
+    hist_res = conn
+      .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
+      .await;
+  }
+  let hist_val = match hist_res {
+    Ok((st, _)) if st == 401 => {
+      return MuseHistorySyncOutcome::Failed(
+        "Muse 登录已过期，请先重新登录该成员账号".to_string(),
+      );
+    }
+    Ok((st, val)) if (200..300).contains(&st) => {
+      if let Err(detail) = unwrap_muse_api_result(&val) {
+        return MuseHistorySyncOutcome::Failed(format!(
+          "查询 Muse 会话历史失败: {detail}"
+        ));
+      }
+      val
+    }
+    Ok((st, _)) => {
+      return MuseHistorySyncOutcome::Failed(format!(
+        "查询 Muse 会话历史返回 HTTP {st}，请稍后重试同步"
+      ));
+    }
+    Err(e) => {
+      return MuseHistorySyncOutcome::Failed(format!(
+        "查询 Muse 会话历史失败: {e}"
+      ));
+    }
+  };
+
+  // A pending approval bound to this session/turn means the reply is
+  // not complete yet, even if partial text already landed in history.
+  let turn_started_ms = (receipt.submitted_at_ms > 0)
+    .then(|| (receipt.submitted_at_ms as i64).saturating_sub(30_000));
+  if fetch_matching_pending_approval(&mut conn, &HashSet::new(), Some(clean_sid), turn_started_ms)
+    .await
+    .is_some()
+  {
+    return MuseHistorySyncOutcome::NotReady(
+      "回复等待审批确认，请在原会话处理审批后自动同步".to_string(),
+    );
+  }
+
+  let (text, candidates) = match lookup_muse_history_turn(&hist_val, clean_nid) {
+    MuseHistoryTurnLookup::NotReady { has_user_entry } => {
+      return MuseHistorySyncOutcome::NotReady(if has_user_entry {
+        "回复还在生成中，稍后自动同步".to_string()
+      } else {
+        "原会话中暂未查到该请求，回复可能还在生成中，稍后自动同步".to_string()
+      });
+    }
+    MuseHistoryTurnLookup::Found { text, candidates } => (text, candidates),
+  };
+
+  let mut media_state = MuseStreamState {
+    reply_text: String::new(),
+    media: Vec::new(),
+    seen_media_keys: HashSet::new(),
+    captured_candidates: Vec::new(),
+    studio_no_thumb: false,
+    expected_media_kind: None,
+    sent_node_id: clean_nid.to_string(),
+    session_id: Some(clean_sid.to_string()),
+    execution_id: None,
+    seen_message_ids: HashSet::new(),
+    root_agent_id: None,
+    active_subagent_count: 0,
+    appended_msg_ids: HashSet::new(),
+    last_emit_at: Instant::now(),
+    last_emit_len: 0,
+    last_text_at: Instant::now(),
+    cur_msg_has_text: false,
+    need_paragraph_sep: false,
+    saw_message_done: true,
+    last_activity_code: String::new(),
+    chat_stream_ended: true,
+    last_meaningful_event_at: Instant::now(),
+    settle_deadline: None,
+    root_completed_bubbles: 0,
+    last_status_sig: None,
+    had_progress_event: false,
+    malformed_event_lines: 0,
+    turn_started_unix_ms: turn_started_ms,
+  };
+  if !candidates.is_empty() {
+    resolve_muse_media_candidates(&mut conn, proxy_url, cookie_header, candidates, &mut media_state)
+      .await;
+  }
+  let text = strip_muse_sandbox_markdown_placeholders(&text);
+  if text.trim().is_empty() && media_state.media.is_empty() {
+    return MuseHistorySyncOutcome::Failed(
+      "已找到该轮回复，但媒体拉取失败，请稍后重试同步".to_string(),
+    );
+  }
+  MuseHistorySyncOutcome::Completed(ProtocolReply {
+    text,
+    media: media_state.media,
+    thread_url: Some(format_muse_session_thread_url(clean_sid)),
+  })
+}
+
 #[allow(dead_code)]
 pub(crate) async fn download_studio_muse_media(
   proxy_url: Option<&url::Url>,
@@ -10030,6 +10328,52 @@ mod tests {
     let (txt, cands) = collect_studio_history_candidates_and_text(&hist, "req-1");
     assert!(txt.contains("已生成图片"));
     assert!(!cands.is_empty());
+  }
+
+  #[test]
+  fn muse_history_turn_lookup_is_strict_by_node_id() {
+    // Another turn's reply must never be picked up for a missing node.
+    let hist = serde_json::json!({
+      "data": {
+        "chat_events": [
+          { "role": "user", "node_id": "node-other", "display_text": "别的问题" },
+          { "role": "assistant", "message_id": "a-other", "display_text": "别的回复" }
+        ]
+      }
+    });
+    assert!(matches!(
+      lookup_muse_history_turn(&hist, "node-missing"),
+      MuseHistoryTurnLookup::NotReady { has_user_entry: false }
+    ));
+
+    // User entry landed but no assistant reply yet: still generating.
+    let hist = serde_json::json!({
+      "data": {
+        "chat_events": [
+          { "role": "user", "node_id": "node-cur", "display_text": "问题" }
+        ]
+      }
+    });
+    assert!(matches!(
+      lookup_muse_history_turn(&hist, "node-cur"),
+      MuseHistoryTurnLookup::NotReady { has_user_entry: true }
+    ));
+
+    // Completed turn: exact text for this node only.
+    let hist = serde_json::json!({
+      "data": {
+        "chat_events": [
+          { "role": "user", "node_id": "node-cur", "display_text": "问题" },
+          { "role": "assistant", "message_id": "a-cur", "display_text": "本轮回复" },
+          { "role": "user", "node_id": "node-next", "display_text": "下一问" },
+          { "role": "assistant", "message_id": "a-next", "display_text": "下一轮回复" }
+        ]
+      }
+    });
+    match lookup_muse_history_turn(&hist, "node-cur") {
+      MuseHistoryTurnLookup::Found { text, .. } => assert_eq!(text, "本轮回复"),
+      MuseHistoryTurnLookup::NotReady { .. } => panic!("expected found turn"),
+    }
   }
 
   #[test]

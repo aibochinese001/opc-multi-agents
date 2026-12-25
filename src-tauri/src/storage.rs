@@ -1580,6 +1580,21 @@ pub enum GroupTaskKind {
   CommanderSummary,
 }
 
+/// Durable receipt for a Muse group-chat protocol submission: the
+/// server session and the client node id of the submitted user turn.
+/// Persisted at the pre-send checkpoint together with
+/// `submission_unconfirmed`, so a reply lost to a long-connection
+/// timeout can later be recovered read-only from /chat/history by
+/// node id (never by resending). Old records simply lack the field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MuseReceipt {
+  pub session_id: String,
+  pub node_id: String,
+  #[serde(default)]
+  pub submitted_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupReplyTask {
@@ -1595,6 +1610,8 @@ pub struct GroupReplyTask {
   pub attachment: Option<GroupAttachment>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub dot_receipt: Option<crate::protocol_dot::DotFollowupMeta>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub muse_receipt: Option<MuseReceipt>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub submitted_prompt: Option<String>,
   #[serde(default)]
@@ -1621,6 +1638,7 @@ impl GroupReplyTask {
       fallback_instruction: None,
       attachment: None,
       dot_receipt: None,
+      muse_receipt: None,
       submitted_prompt: None,
       submission_unconfirmed: false,
       await_dispatch: false,
