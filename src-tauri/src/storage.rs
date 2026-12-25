@@ -1401,6 +1401,9 @@ pub struct ExternalAgentRecord {
   pub host_device_id: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub host_device_name: Option<String>,
+  /// Last-writer-wins clock for rename/model/key edits (0 = legacy).
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub updated_at_ms: u64,
 }
 
 impl ExternalAgentRecord {
@@ -1699,6 +1702,12 @@ pub struct GroupChatRecord {
   pub relay_templates: Vec<GroupRelayTemplate>,
   #[serde(default)]
   pub automation: GroupAutomationConfig,
+  /// LWW clock for the whole metadata/config group (name, members,
+  /// roles, workflow, commander, shared context/skills, cross-member,
+  /// automation, thread bindings). Messages merge separately.
+  /// 0 = legacy record never stamped by a metadata write.
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub metadata_updated_at_ms: u64,
 }
 
 /// Deletion tombstone for a group chat, propagated through sync bundles so
@@ -3220,6 +3229,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         enable_computer_use,
         host_device_id,
         host_device_name,
+        updated_at_ms: ext_obj
+          .get("updatedAtMs")
+          .or_else(|| ext_obj.get("updated_at_ms"))
+          .and_then(|v| v.as_u64())
+          .unwrap_or(0),
       });
     }
   }
@@ -3720,6 +3734,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         task_cards,
         relay_templates,
         automation,
+        metadata_updated_at_ms: item_obj
+          .get("metadataUpdatedAtMs")
+          .or_else(|| item_obj.get("metadata_updated_at_ms"))
+          .and_then(|v| v.as_u64())
+          .unwrap_or(0),
       });
     }
   }

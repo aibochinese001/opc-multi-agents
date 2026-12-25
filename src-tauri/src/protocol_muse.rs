@@ -285,9 +285,130 @@ pub fn resolve_noise_ws_url(gateway_url: &str) -> url::Url {
   url::Url::parse(DEFAULT_MUSE_NOISE_WS).unwrap()
 }
 
+
+/// A Muse session cookie name: the protocol client only talks to
+/// muse.ai, so a header/spec set with no session-like cookie is
+/// incomplete (sync/read dropped it), not proof of expiry.
+pub fn is_muse_key_cookie_name(name: &str) -> bool {
+  let n = name.trim().to_ascii_lowercase();
+  !n.is_empty()
+    && (n.contains("session")
+      || n.contains("auth")
+      || n.contains("token")
+      || n.starts_with("__secure-")
+      || n.starts_with("__host-"))
+}
+
+pub fn has_muse_key_cookie(cookie_header: &str) -> bool {
+  cookie_header.split(';').any(|seg| {
+    seg.trim().split_once('=').is_some_and(|(k, v)| {
+      is_muse_key_cookie_name(k) && !v.trim().is_empty()
+    })
+  })
+}
+
+fn muse_domain_ok(domain: &str) -> bool {
+  let d = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+  d.is_empty() || d == "muse.ai" || d.ends_with(".muse.ai")
+}
+
+/// Specs -> muse.ai-only, same-name deduped like Gemini: domain
+/// rank wins (host-only muse.ai > .muse.ai > blank > subdomain),
+/// because enumeration order is scope order and a stale copy listed
+/// last must not win; within one rank the newest (last) wins. This
+/// is the mobile same-name dedupe path too.
+pub fn normalize_muse_cookie_specs(
+  specs: Vec<crate::platform::ImportedCookieSpec>,
+) -> Vec<crate::platform::ImportedCookieSpec> {
+  fn rank(domain: &str) -> u8 {
+    let raw = domain.trim().to_ascii_lowercase();
+    let d = raw.trim_start_matches('.');
+    if d == "muse.ai" && !raw.starts_with('.') {
+      3
+    } else if d == "muse.ai" {
+      2
+    } else if d.is_empty() {
+      1
+    } else {
+      0
+    }
+  }
+  let mut out: Vec<crate::platform::ImportedCookieSpec> = Vec::new();
+  for c in specs {
+    if c.name.trim().is_empty() || c.value.trim().is_empty() || !muse_domain_ok(&c.domain) {
+      continue;
+    }
+    if let Some(existing) = out.iter_mut().find(|x| x.name == c.name.trim()) {
+      if rank(&c.domain) >= rank(&existing.domain) {
+        *existing = c;
+      }
+    } else {
+      out.push(c);
+    }
+  }
+  out
+}
+
+pub fn muse_specs_have_key_cookie(specs: &[crate::platform::ImportedCookieSpec]) -> bool {
+  specs.iter().any(|c| {
+    muse_domain_ok(&c.domain)
+      && is_muse_key_cookie_name(&c.name)
+      && !c.value.trim().is_empty()
+  })
+}
+
+/// Header cleaning: drop empties/malformed, same-name newest wins.
+/// Domain filtering happens at spec level (normalize_muse_cookie_specs
+/// / muse.ai-only reads); a bare header carries no domains.
+pub fn sanitize_muse_cookie_header(raw: &str) -> String {
+  let mut order: Vec<String> = Vec::new();
+  let mut values: HashMap<String, String> = HashMap::new();
+  for seg in raw.split(';') {
+    let Some((k, v)) = seg.trim().split_once('=') else { continue };
+    let name = k.trim();
+    if name.is_empty()
+      || v.trim().is_empty()
+      || !name.chars().all(|c| c.is_ascii_graphic() && c != '=' && c != ';')
+    {
+      continue;
+    }
+    if !values.contains_key(name) {
+      order.push(name.to_string());
+    }
+    values.insert(name.to_string(), v.trim().to_string());
+  }
+  order
+    .iter()
+    .map(|n| format!("{n}={}", values[n]))
+    .collect::<Vec<_>>()
+    .join("; ")
+}
+
+/// 403 is a block/challenge, never proof the login expired; only a
+/// conclusive 401 (or explicit ok=false from auth/check) is NeedsAuth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuseAuthClass {
+  Ok,
+  NeedsAuth,
+  Blocked,
+}
+
+pub fn classify_muse_auth_http(status: u16, ok_flag: Option<bool>) -> MuseAuthClass {
+  match status {
+    401 => MuseAuthClass::NeedsAuth,
+    403 => MuseAuthClass::Blocked,
+    200..=299 => match ok_flag {
+      Some(true) => MuseAuthClass::Ok,
+      Some(false) => MuseAuthClass::NeedsAuth,
+      None => MuseAuthClass::Blocked,
+    },
+    _ => MuseAuthClass::Blocked,
+  }
+}
+
 fn muse_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
   let mut h = reqwest::header::HeaderMap::new();
-  if let Ok(v) = reqwest::header::HeaderValue::from_str(cookie_header) {
+  if let Ok(v) = reqwest::header::HeaderValue::from_str(&sanitize_muse_cookie_header(cookie_header)) {
     h.insert(reqwest::header::COOKIE, v);
   }
   h.insert(
@@ -492,22 +613,27 @@ pub async fn auth_check_with_set_cookies(
   let mut set_cookies = Vec::new();
   collect_muse_set_cookies(resp.headers(), &mut set_cookies);
   let body_text = resp.text().await.unwrap_or_default();
-  if status == 401 || status == 403 {
-    return (
-      ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string()),
-      set_cookies,
-      Some(status),
-    );
-  }
-  if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
-    if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
-      return (ProtocolOutcome::Ok(true), set_cookies, Some(status));
+  let ok_flag = serde_json::from_str::<Value>(&body_text)
+    .ok()
+    .and_then(|v| v.get("ok").and_then(|b| b.as_bool()));
+  match classify_muse_auth_http(status, ok_flag) {
+    MuseAuthClass::Ok => return (ProtocolOutcome::Ok(true), set_cookies, Some(status)),
+    MuseAuthClass::NeedsAuth => {
+      return (
+        ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string()),
+        set_cookies,
+        Some(status),
+      )
     }
-    return (
-      ProtocolOutcome::NeedsAuth("Muse 会话未登录".to_string()),
-      set_cookies,
-      Some(status),
-    );
+    MuseAuthClass::Blocked => {
+      return (
+        ProtocolOutcome::FallbackWebView(format!(
+          "Muse 鉴权请求被拦截或无法确认（HTTP {status}），未判定登录过期"
+        )),
+        set_cookies,
+        Some(status),
+      )
+    }
   }
   (
     ProtocolOutcome::FallbackWebView("Muse 鉴权响应解析失败".to_string()),
@@ -1152,7 +1278,7 @@ pub async fn fetch_gateway_creds(
       let code = resp.status().as_u16();
       diag.http_code = Some(code);
       diag.bad_json = false;
-      if code == 401 || code == 403 {
+      if code == 401 {
         return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
       }
       if code == 429 {
@@ -1280,7 +1406,7 @@ pub async fn fetch_gateway_creds(
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse 获取 token 失败: {e}")),
   };
   let tok_code = tok_resp.status().as_u16();
-  if tok_code == 401 || tok_code == 403 {
+  if tok_code == 401 {
     return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
   }
   if !(200..300).contains(&tok_code) {
@@ -3223,7 +3349,7 @@ async fn connect_muse_noise(
         if matches!(code, Some(401) | Some(403)) {
           // Bad/stale token: never reuse these creds again.
           evict_cached_muse_creds(cookie_header, proxy_url);
-          if attempt > 0 {
+          if attempt > 0 && code == Some(401) {
             fresh_auth_rejected = Some((
               code.unwrap_or(401),
               ws_host.clone(),
@@ -5535,7 +5661,7 @@ async fn try_handle_muse_approval(
                   }
                 }
               }
-              if status == 401 || status == 403 {
+              if status == 401 {
                 return Some(ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string()));
               }
               eprintln!(
@@ -5668,7 +5794,7 @@ async fn process_muse_event_line(
       }));
     }
     let lower = reason.to_ascii_lowercase();
-    if lower.contains("401") || lower.contains("unauthorized") || lower.contains("登录") {
+    if lower.contains("401") || lower.contains("unauthorized") {
       return Some(ProtocolOutcome::NeedsAuth(reason));
     }
     return Some(ProtocolOutcome::FallbackWebView(reason));
@@ -7000,7 +7126,7 @@ async fn stream_muse_reply_core(
             } else {
               format!("Muse chat.stream 返回 HTTP {status}: {detail}")
             };
-            let outcome = if status == 401 || status == 403 {
+            let outcome = if status == 401 {
               ProtocolOutcome::NeedsAuth(msg)
             } else {
               ProtocolOutcome::FallbackWebView(msg)
@@ -7048,7 +7174,7 @@ async fn stream_muse_reply_core(
               } else {
                 format!("Muse chat.stream 返回 HTTP {status}: {detail}")
               };
-              let outcome = if status == 401 || status == 403 {
+              let outcome = if status == 401 {
                 ProtocolOutcome::NeedsAuth(msg)
               } else {
                 ProtocolOutcome::FallbackWebView(msg)
@@ -8247,7 +8373,7 @@ pub async fn resolve_approval_and_resume_in_session(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse 提交审批失败: {e}")),
   };
-  if status == 401 || status == 403 {
+  if status == 401 {
     return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
   }
   if !(200..300).contains(&status) && !matches!(status, 404 | 409 | 410) {
@@ -9041,7 +9167,7 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
     }
   }
   match res {
-    Ok((st, _)) if st == 401 || st == 403 => {
+    Ok((st, _)) if st == 401 => {
       return MuseStudioOutcome::NeedsAuth("Muse 登录已过期".to_string());
     }
     Ok((st, val)) if !(200..300).contains(&st) && !matches!(st, 404 | 409 | 410) => {
@@ -9171,7 +9297,7 @@ pub(crate) async fn sync_studio_muse_request_result(
     .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
     .await
   {
-    Ok((st, _)) if st == 401 || st == 403 => {
+    Ok((st, _)) if st == 401 => {
       MuseStudioOutcome::NeedsAuth("Muse 登录已过期".to_string())
     }
     Ok((st, val)) if (200..300).contains(&st) => {
@@ -9273,6 +9399,75 @@ pub(crate) async fn download_studio_muse_media(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+    #[test]
+  fn muse_side_chat_cache_cleared_per_account_on_sync_invalidate() {
+    // Side-chat sessions have no TTL; a sync cookie write must drop
+    // this account's cached session ids (only this account's).
+    {
+      let mut map = side_chat_cache().lock().unwrap();
+      map.insert("acct-a::title".to_string(), "sid-a".to_string());
+      map.insert("acct-b::title".to_string(), "sid-b".to_string());
+    }
+    invalidate_account_caches("acct-a");
+    let map = side_chat_cache().lock().unwrap();
+    assert!(!map.contains_key("acct-a::title"));
+    assert_eq!(map.get("acct-b::title").map(String::as_str), Some("sid-b"));
+  }
+
+  #[test]
+  fn muse_403_is_blocked_not_expired() {
+    assert_eq!(classify_muse_auth_http(403, None), MuseAuthClass::Blocked);
+    assert_eq!(classify_muse_auth_http(401, None), MuseAuthClass::NeedsAuth);
+    assert_eq!(classify_muse_auth_http(200, Some(true)), MuseAuthClass::Ok);
+    assert_eq!(classify_muse_auth_http(200, Some(false)), MuseAuthClass::NeedsAuth);
+    assert_eq!(classify_muse_auth_http(200, None), MuseAuthClass::Blocked);
+  }
+
+  #[test]
+  fn muse_header_sanitize_newest_wins_keeps_unknown_and_equals() {
+    let h = sanitize_muse_cookie_header(
+      "session_token=old; _ga=1; session_token=new=with=equals; empty=; badseg; theme=dark",
+    );
+    assert!(h.contains("session_token=new=with=equals"), "{h}");
+    assert!(!h.contains("old"), "{h}");
+    assert!(h.contains("_ga=1"), "{h}");
+    assert!(h.contains("theme=dark"), "{h}");
+    assert!(!h.contains("empty="), "{h}");
+    assert!(has_muse_key_cookie(&h));
+    assert!(!has_muse_key_cookie("_ga=1; theme=dark"));
+  }
+
+  #[test]
+  fn muse_specs_filter_foreign_domains() {
+    let spec = |name: &str, domain: &str, value: &str| crate::platform::ImportedCookieSpec {
+      name: name.to_string(),
+      value: value.to_string(),
+      domain: domain.to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: None,
+    };
+    let out = normalize_muse_cookie_specs(vec![
+      spec("session_token", ".facebook.com", "foreign"),
+      spec("session_token", ".muse.ai", "old"),
+      spec("session_token", "muse.ai", "new"),
+      spec("c_user", ".facebook.com", "x"),
+    ]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].value, "new");
+    assert!(muse_specs_have_key_cookie(&out));
+    // Scope-order enumeration: a stale subdomain copy listed last
+    // must not beat the host-only muse.ai cookie (Gemini parity).
+    let out = normalize_muse_cookie_specs(vec![
+      spec("session_token", "muse.ai", "live"),
+      spec("session_token", "app.muse.ai", "stale"),
+    ]);
+    assert_eq!(out[0].value, "live");
+  }
+
 
   #[test]
   fn lease_payload_nested_and_status_kinds() {

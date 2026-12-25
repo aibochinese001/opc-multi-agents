@@ -689,6 +689,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      metadata_updated_at_ms: 0,
       messages: vec![
         GroupChatMessage {
           id: "msg-old-removed".to_string(),
@@ -1052,6 +1053,7 @@
         task_cards: Vec::new(),
         relay_templates: Vec::new(),
         automation: Default::default(),
+        metadata_updated_at_ms: 0,
       });
     }
 
@@ -1201,6 +1203,7 @@
         task_cards: Vec::new(),
         relay_templates: Vec::new(),
         automation: Default::default(),
+        metadata_updated_at_ms: 0,
       });
       locked.store.settings.computer_use.local_brain_agent_keys =
         vec![format!("api:{}", api_key.uuid)];
@@ -1379,6 +1382,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      metadata_updated_at_ms: 0,
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -1511,6 +1515,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      metadata_updated_at_ms: 0,
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -1645,6 +1650,7 @@
         task_cards: Vec::new(),
         relay_templates: Vec::new(),
         automation: Default::default(),
+        metadata_updated_at_ms: 0,
       }],
       deleted_group_chats: Vec::new(),
       deleted_accounts: Vec::new(),
@@ -2246,6 +2252,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      metadata_updated_at_ms: 0,
     });
 
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
@@ -2354,6 +2361,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      metadata_updated_at_ms: 0,
     });
 
     // 撤销 append 恢复原文
@@ -2680,6 +2688,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      metadata_updated_at_ms: 0,
       messages: vec![
         GroupChatMessage {
           id: "u1".to_string(),
@@ -3228,6 +3237,7 @@
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      metadata_updated_at_ms: 0,
       messages: vec![
         msg("msg-u-1", "user", "请评审", GroupReplyStatus::Done),
         msg("msg-a-2", "assistant", "", GroupReplyStatus::Queued),
@@ -3765,11 +3775,19 @@
       ),
       AuthState::Unknown
     );
-    // Other providers keep verify-first reset.
+    // Muse sender-verified also stays green (group protocol must
+    // not report re-login while single-chat web is logged in).
     assert_eq!(
       SessionManager::synced_auth_state_after_cookie_write(
         &ProviderId::muse(),
         &AuthState::Authenticated
+      ),
+      AuthState::Authenticated
+    );
+    assert_eq!(
+      SessionManager::synced_auth_state_after_cookie_write(
+        &ProviderId::muse(),
+        &AuthState::Unknown
       ),
       AuthState::Unknown
     );
@@ -4134,3 +4152,298 @@
     drop(locked);
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
+  fn make_group(id: &str, name: &str, stamp: u64) -> GroupChatRecord {
+    GroupChatRecord {
+      id: id.to_string(),
+      name: name.to_string(),
+      members: Vec::new(),
+      created_at_ms: 1,
+      messages: Vec::new(),
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      commander: None,
+      thread_bindings: Vec::new(),
+      cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
+      metadata_updated_at_ms: stamp,
+    }
+  }
+
+  #[test]
+  fn group_metadata_lww_rename_and_old_event_no_rollback() {
+    let mut local = make_group("g1", "群聊 6", 100);
+    let renamed = make_group("g1", "新群名", 200);
+    assert!(SessionManager::merge_group_record(&mut local, renamed));
+    assert_eq!(local.name, "新群名");
+    // Old event / stale bundle must not roll back.
+    let stale = make_group("g1", "群聊 6", 100);
+    assert!(!SessionManager::merge_group_record(&mut local, stale));
+    assert_eq!(local.name, "新群名");
+    // Unstamped old copy vs stamped local: no rollback.
+    let unstamped = make_group("g1", "群聊 6", 0);
+    assert!(!SessionManager::merge_group_record(&mut local, unstamped));
+    assert_eq!(local.name, "新群名");
+    // Both unstamped (legacy): incoming rename propagates.
+    let mut legacy = make_group("g1", "群聊 6", 0);
+    assert!(SessionManager::merge_group_record(
+      &mut legacy,
+      make_group("g1", "旧端改名", 0)
+    ));
+    assert_eq!(legacy.name, "旧端改名");
+    // Equal stamps converge deterministically both directions.
+    let mut a = make_group("g1", "甲", 500);
+    let mut b = make_group("g1", "乙", 500);
+    SessionManager::merge_group_record(&mut a, b.clone());
+    SessionManager::merge_group_record(&mut b, a.clone());
+    assert_eq!(a.name, b.name);
+  }
+
+  #[test]
+  fn group_metadata_lww_keeps_members_and_messages() {
+    let member = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000001".to_string(),
+    };
+    let mut local = make_group("g1", "旧名", 100);
+    local.members = vec![member.clone()];
+    let mut incoming = make_group("g1", "新名", 200);
+    incoming.members = Vec::new(); // filtered copy must not swallow
+    assert!(SessionManager::merge_group_record(&mut local, incoming));
+    assert_eq!(local.name, "新名");
+    assert_eq!(local.members, vec![member]);
+  }
+
+  #[test]
+  fn group_stamp_only_on_real_change_monotonic() {
+    let before = make_group("g1", "群聊 6", 100);
+    let mut same = before.clone();
+    assert!(!SessionManager::stamp_group_metadata_if_changed(&mut same, &before, 50));
+    assert_eq!(same.metadata_updated_at_ms, 100);
+    let mut renamed = before.clone();
+    renamed.name = "新名".to_string();
+    assert!(SessionManager::stamp_group_metadata_if_changed(&mut renamed, &before, 50));
+    assert_eq!(renamed.metadata_updated_at_ms, 101);
+  }
+
+  #[test]
+  fn sync_external_agent_lww_pure_api_and_remote_old_no_overwrite() {
+    let mk = |name: &str, model: &str, key: &str, host: Option<&str>, stamp: u64| {
+      ExternalAgentRecord {
+        id: "00000000-0000-4000-8000-000000000002".to_string(),
+        kind: ExternalAgentKind::OpenaiApi,
+        name: name.to_string(),
+        base_url: "https://api.example.com".to_string(),
+        api_key: key.to_string(),
+        model: model.to_string(),
+        command: String::new(),
+        args: Vec::new(),
+        workdir: None,
+        created_at_ms: 1,
+        provider_preset: String::new(),
+        supports_vision: false,
+        enable_computer_use: false,
+        host_device_id: host.map(ToString::to_string),
+        host_device_name: None,
+        updated_at_ms: stamp,
+      }
+    };
+    let mut local = mk("旧名", "m1", "k1", None, 100);
+    assert!(SessionManager::merge_external_agent_record(
+      &mut local,
+      mk("新名", "m2", "k2", None, 200),
+      "dev-local"
+    ));
+    assert_eq!((local.name.as_str(), local.model.as_str(), local.api_key.as_str()), ("新名", "m2", "k2"));
+    // Older copy never overwrites.
+    assert!(!SessionManager::merge_external_agent_record(
+      &mut local,
+      mk("旧名", "m1", "k1", None, 100),
+      "dev-local"
+    ));
+    assert_eq!(local.name, "新名");
+    // Remote-hosted newer: display fields only, key untouched.
+    assert!(SessionManager::merge_external_agent_record(
+      &mut local,
+      mk("远程名", "m3", "evil", Some("dev-remote"), 300),
+      "dev-local"
+    ));
+    assert_eq!(local.name, "远程名");
+    assert_eq!(local.api_key, "k2");
+  }
+
+  #[test]
+  fn auth_needs_auth_recheck_and_recent_verified_protection() {
+    let now = 10_000_000;
+    // Recently verified Authenticated never drops to needs_auth.
+    assert!(!SessionManager::needs_auth_is_conclusive(
+      &AuthState::Authenticated, now - 60_000, 0, now, AuthRecheck::ConclusiveExpired
+    ));
+    // Blocked / verified-ok recheck: not conclusive.
+    assert!(!SessionManager::needs_auth_is_conclusive(
+      &AuthState::Unknown, 0, 0, now, AuthRecheck::Blocked
+    ));
+    assert!(!SessionManager::needs_auth_is_conclusive(
+      &AuthState::Unknown, 0, 0, now, AuthRecheck::VerifiedOk
+    ));
+    // Stale + conclusive recheck: needs_auth.
+    assert!(SessionManager::needs_auth_is_conclusive(
+      &AuthState::Authenticated, now - 3_600_000, 0, now, AuthRecheck::ConclusiveExpired
+    ));
+    // Auto-select exclusion clears after re-login.
+    assert!(SessionManager::needs_auth_exclusion_cleared(
+      &AuthState::Authenticated, 200, 0, 100
+    ));
+    assert!(!SessionManager::needs_auth_exclusion_cleared(
+      &AuthState::Authenticated, 50, 0, 100
+    ));
+    assert!(!SessionManager::needs_auth_exclusion_cleared(
+      &AuthState::Unknown, 200, 0, 100
+    ));
+  }
+
+  #[test]
+  fn synced_muse_landing_keeps_cookie_guard_armed() {
+    // Landing must stay Authenticated: should_accept_synced_cookie
+    // accepts anything while local is Unknown, so a Muse landing
+    // downgraded to Unknown disarmed the stale-overwrite guard and
+    // any later stale sync could clobber the live login.
+    let landed = SessionManager::synced_auth_state_after_cookie_write(
+      &ProviderId::muse(),
+      &AuthState::Authenticated,
+    );
+    assert_eq!(landed, AuthState::Authenticated);
+    assert!(!SessionManager::should_accept_synced_cookie(
+      &landed, 2_000_000, 1_500_000
+    ));
+    assert!(!SessionManager::should_accept_synced_cookie(
+      &landed, 2_000_000, 0
+    ));
+    assert!(SessionManager::should_accept_synced_cookie(
+      &landed, 2_000_000, 2_500_000
+    ));
+  }
+
+  #[test]
+  fn sync_muse_hark_cookie_cache_invalidated_after_write() {
+    // pending_cookie_writes success path calls this for every
+    // provider; Muse/Hark must not keep the pre-sync snapshot.
+    let temp_dir = std::env::temp_dir().join(format!("maam-cache-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let muse_key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-0000000000a1".to_string(),
+    };
+    let hark_key = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: "00000000-0000-4000-8000-0000000000a2".to_string(),
+    };
+    let other_key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-0000000000a3".to_string(),
+    };
+    {
+      let mut cache = mgr.windows_protocol_cookie_cache.lock().unwrap();
+      cache.insert(muse_key.clone(), ("old=1".to_string(), now_ms()));
+      cache.insert(hark_key.clone(), ("old=1".to_string(), now_ms()));
+      cache.insert(other_key.clone(), ("keep=1".to_string(), now_ms()));
+    }
+    mgr.invalidate_protocol_caches_for_key(&muse_key);
+    mgr.invalidate_protocol_caches_for_key(&hark_key);
+    let cache = mgr.windows_protocol_cookie_cache.lock().unwrap();
+    assert!(!cache.contains_key(&muse_key));
+    assert!(!cache.contains_key(&hark_key));
+    assert!(cache.contains_key(&other_key), "invalidation is per-account, not global");
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn auth_macos_cookie_fallback_never_returns_stale_on_empty_read() {
+    let cached = ("session_token=stale".to_string(), 1_000u64);
+    // Fresh empty read: no stale replay.
+    assert_eq!(
+      SessionManager::cookie_read_fallback(&Ok(String::new()), Some(&cached), 2_000),
+      None
+    );
+    // Fresh value wins.
+    assert_eq!(
+      SessionManager::cookie_read_fallback(
+        &Ok("session_token=live".to_string()),
+        Some(&cached),
+        2_000
+      )
+      .as_deref(),
+      Some("session_token=live")
+    );
+    // Read error may use a fresh-enough cache, not an expired one.
+    assert_eq!(
+      SessionManager::cookie_read_fallback(&Err("boom".to_string()), Some(&cached), 2_000)
+        .as_deref(),
+      Some("session_token=stale")
+    );
+    assert_eq!(
+      SessionManager::cookie_read_fallback(&Err("boom".to_string()), Some(&cached), 700_000),
+      None
+    );
+  }
+
+  #[test]
+  fn auth_key_cookie_definitions_per_provider() {
+    let spec = |name: &str, domain: &str| platform::ImportedCookieSpec {
+      name: name.to_string(),
+      value: "v".to_string(),
+      domain: domain.to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: None,
+    };
+    assert!(SessionManager::sync_specs_have_key_cookie(
+      &ProviderId::muse(),
+      &[spec("session_token", ".muse.ai")]
+    ));
+    // Foreign-domain session cookie does not count for Muse.
+    assert!(!SessionManager::sync_specs_have_key_cookie(
+      &ProviderId::muse(),
+      &[spec("session_token", ".facebook.com")]
+    ));
+    assert!(!SessionManager::sync_specs_have_key_cookie(
+      &ProviderId::muse(),
+      &[spec("_ga", ".muse.ai")]
+    ));
+    assert!(SessionManager::header_has_key_cookie(
+      &ProviderId::hark(),
+      "__Secure-better-auth.session_token=abc"
+    ));
+    assert!(!SessionManager::header_has_key_cookie(
+      &ProviderId::hark(),
+      "_ga=abc"
+    ));
+    assert!(SessionManager::missing_key_cookie_message(&ProviderId::muse())
+      .contains("不是登录过期"));
+  }
+
+  #[test]
+  fn legacy_group_and_external_json_default_stamps_zero() {
+    let g: GroupChatRecord = serde_json::from_value(serde_json::json!({
+      "id": "g1", "name": "群聊 6", "members": [], "createdAtMs": 1
+    }))
+    .expect("legacy group parses");
+    assert_eq!(g.metadata_updated_at_ms, 0);
+    let e: ExternalAgentRecord = serde_json::from_value(serde_json::json!({
+      "id": "00000000-0000-4000-8000-000000000002",
+      "kind": "openai_api", "name": "API"
+    }))
+    .expect("legacy external parses");
+    assert_eq!(e.updated_at_ms, 0);
+  }
+

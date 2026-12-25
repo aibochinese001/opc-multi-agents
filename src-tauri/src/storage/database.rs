@@ -127,6 +127,7 @@ fn group_head(group: &GroupChatRecord) -> GroupChatRecord {
     task_cards: group.task_cards.clone(),
     relay_templates: group.relay_templates.clone(),
     automation: group.automation.clone(),
+    metadata_updated_at_ms: group.metadata_updated_at_ms,
     members: Vec::new(), messages: Vec::new(),
   }
 }
@@ -988,6 +989,7 @@ mod tests {
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      metadata_updated_at_ms: 0,
     }
   }
 

@@ -202,22 +202,111 @@ impl SessionManager {
       && (*auth_state == AuthState::Authenticated || auth_updated_at_ms > 0)
   }
 
+  /// Key session-cookie name per protocol provider. Missing key
+  /// cookie = incomplete sync/read, never "login expired".
+  pub(super) fn is_key_session_cookie_name(provider_id: &ProviderId, name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() {
+      return false;
+    }
+    if provider_id.is_gemini() {
+      name.trim() == "__Secure-1PSID"
+    } else if provider_id.is_muse() {
+      crate::protocol_muse::is_muse_key_cookie_name(name)
+    } else if provider_id.is_hark() {
+      n.contains("session_token") || n.contains("better-auth")
+    } else if provider_id.is_cue() {
+      n == "cue_session_id" || n == "session_id"
+    } else if provider_id.is_xiaodou() {
+      matches!(n.as_str(), "sessionid" | "sid_tt" | "sessionid_ss")
+    } else if provider_id.is_dot() {
+      n.contains("next-auth.session-token") || n.contains("authjs.session-token")
+    } else {
+      true
+    }
+  }
+
   pub(super) fn sync_specs_have_key_cookie(
     provider_id: &ProviderId,
     specs: &[platform::ImportedCookieSpec],
   ) -> bool {
-    if provider_id.is_gemini() {
-      specs
-        .iter()
-        .any(|c| c.name == "__Secure-1PSID" && !c.value.trim().is_empty())
-    } else {
-      specs.iter().any(|c| !c.name.trim().is_empty() && !c.value.trim().is_empty())
+    if provider_id.is_muse() {
+      return crate::protocol_muse::muse_specs_have_key_cookie(specs);
     }
+    specs.iter().any(|c| {
+      Self::is_key_session_cookie_name(provider_id, &c.name) && !c.value.trim().is_empty()
+    })
+  }
+
+  pub(super) fn header_has_key_cookie(provider_id: &ProviderId, header: &str) -> bool {
+    if provider_id.is_muse() {
+      return crate::protocol_muse::has_muse_key_cookie(header);
+    }
+    header.split(';').any(|seg| {
+      seg.trim().split_once('=').is_some_and(|(k, v)| {
+        Self::is_key_session_cookie_name(provider_id, k) && !v.trim().is_empty()
+      })
+    })
+  }
+
+  pub(super) fn missing_key_cookie_message(provider_id: &ProviderId) -> String {
+    let label = if provider_id.is_muse() {
+      "Muse"
+    } else if provider_id.is_gemini() {
+      "Gemini"
+    } else if provider_id.is_hark() {
+      "Hark"
+    } else if provider_id.is_cue() {
+      "Cue"
+    } else if provider_id.is_xiaodou() {
+      "小豆"
+    } else if provider_id.is_dot() {
+      "Dot"
+    } else {
+      "账号"
+    };
+    format!(
+      "{label} 登录态不完整：缺少关键会话 Cookie（不是登录过期），请在已登录设备重新同步登录态，或在本机重新导入 Cookie"
+    )
   }
 
   /// A snapshot is incomplete for an account that should have a
   /// login cookie but whose profile read failed or lacks the key
   /// cookie. Such a snapshot must never silently succeed.
+
+
+  /// A protocol NeedsAuth only lands as needs_auth when a fresh-cookie
+  /// auth_check recheck conclusively confirms expiry. An account
+  /// verified Authenticated within 10 minutes never drops to
+  /// needs_auth on a single protocol failure (stale cache / 403).
+  pub(super) fn needs_auth_is_conclusive(
+    auth_state: &AuthState,
+    last_verified_ms: u64,
+    auth_updated_ms: u64,
+    now: u64,
+    recheck: AuthRecheck,
+  ) -> bool {
+    let recent = *auth_state == AuthState::Authenticated
+      && now.saturating_sub(last_verified_ms.max(auth_updated_ms)) <= 600_000
+      && last_verified_ms.max(auth_updated_ms) > 0;
+    if recent {
+      return false;
+    }
+    recheck == AuthRecheck::ConclusiveExpired
+  }
+
+  /// Auto-select exclusion clears once the account logged in again
+  /// after the needs_auth message.
+  pub(super) fn needs_auth_exclusion_cleared(
+    auth_state: &AuthState,
+    auth_updated_ms: u64,
+    last_verified_ms: u64,
+    needs_auth_msg_ms: u64,
+  ) -> bool {
+    *auth_state == AuthState::Authenticated
+      && auth_updated_ms.max(last_verified_ms) > needs_auth_msg_ms
+  }
+
   pub(super) fn sync_cookie_snapshot_incomplete(
     expects_cookie: bool,
     read_failed: bool,
@@ -346,7 +435,9 @@ impl SessionManager {
     if provider_id.is_custom() {
       return AuthState::Authenticated;
     }
-    if provider_id.is_gemini() && *incoming == AuthState::Authenticated {
+    if (provider_id.is_gemini() || provider_id.is_muse())
+      && *incoming == AuthState::Authenticated
+    {
       return AuthState::Authenticated;
     }
     AuthState::Unknown
@@ -856,6 +947,167 @@ impl SessionManager {
       | GroupReplyStatus::Sending
       | GroupReplyStatus::Streaming => 0,
     }
+  }
+
+
+  pub(super) fn next_metadata_stamp(prev_ts: u64, now: u64) -> u64 {
+    now.max(prev_ts.saturating_add(1))
+  }
+
+  fn group_metadata_fingerprint(g: &GroupChatRecord) -> String {
+    format!(
+      "{:?}|{:?}|{:?}|{:?}|{}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}",
+      g.name, g.members, g.member_roles, g.workflow_mode, g.max_relay_hops,
+      g.commander, g.shared_context, g.shared_skills, g.cross_member_context,
+      g.allow_relay_return, g.max_revisits_per_member, g.automation,
+      g.thread_bindings
+    )
+  }
+
+  pub(super) fn group_metadata_equal(a: &GroupChatRecord, b: &GroupChatRecord) -> bool {
+    Self::group_metadata_fingerprint(a) == Self::group_metadata_fingerprint(b)
+  }
+
+  /// Stamp a group after a local metadata write iff it really changed.
+  pub(super) fn stamp_group_metadata_if_changed(
+    g: &mut GroupChatRecord,
+    before: &GroupChatRecord,
+    now: u64,
+  ) -> bool {
+    if Self::group_metadata_equal(g, before) {
+      return false;
+    }
+    g.metadata_updated_at_ms = Self::next_metadata_stamp(before.metadata_updated_at_ms, now);
+    true
+  }
+
+  /// Whole-group metadata LWW shared by bundle + realtime event.
+  /// Newer stamp wins whole (name/members/roles/workflow/commander/
+  /// shared/skills/cross/automation/thread_bindings); an older or
+  /// unstamped copy never rolls back a stamped local group. Both
+  /// unstamped = legacy peers, incoming applies (old-client rename
+  /// still propagates). Equal non-zero stamps tie-break on the
+  /// metadata fingerprint so two devices converge deterministically.
+  /// Messages/task-cards/relay-templates merge separately per item.
+  /// Returns whether metadata was applied.
+  pub(super) fn merge_group_record(
+    existing: &mut GroupChatRecord,
+    incoming: GroupChatRecord,
+  ) -> bool {
+    let local_ts = existing.metadata_updated_at_ms;
+    let incoming_ts = incoming.metadata_updated_at_ms;
+    let apply = incoming_ts > local_ts
+      || (incoming_ts == 0 && local_ts == 0)
+      || (incoming_ts == local_ts
+        && incoming_ts > 0
+        && Self::group_metadata_fingerprint(&incoming)
+          > Self::group_metadata_fingerprint(existing));
+    let merged_report_date = match (
+      existing.automation.last_daily_report_date.clone(),
+      incoming.automation.last_daily_report_date.clone(),
+    ) {
+      (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+      (Some(a), None) => Some(a),
+      (None, b) => b,
+    };
+    if apply {
+      let keep_members = incoming.members.is_empty() && !existing.members.is_empty();
+      let (old_members, old_roles, old_cmd, old_bindings) = (
+        existing.members.clone(),
+        existing.member_roles.clone(),
+        existing.commander.clone(),
+        existing.thread_bindings.clone(),
+      );
+      existing.name = incoming.name.clone();
+      existing.members = incoming.members.clone();
+      existing.member_roles = incoming.member_roles.clone();
+      existing.workflow_mode = incoming.workflow_mode;
+      existing.max_relay_hops = incoming.max_relay_hops;
+      existing.commander = incoming.commander.clone();
+      existing.shared_context = incoming.shared_context.clone();
+      existing.shared_skills = incoming.shared_skills.clone();
+      existing.cross_member_context = incoming.cross_member_context;
+      existing.allow_relay_return = incoming.allow_relay_return;
+      existing.max_revisits_per_member = incoming.max_revisits_per_member;
+      existing.automation = incoming.automation.clone();
+      existing.thread_bindings = incoming.thread_bindings.clone();
+      if keep_members {
+        existing.members = old_members;
+        existing.member_roles = old_roles;
+        existing.commander = old_cmd;
+        existing.thread_bindings = old_bindings;
+      }
+      existing.metadata_updated_at_ms = incoming_ts.max(local_ts);
+    }
+    existing.automation.last_daily_report_date = merged_report_date;
+    for card in incoming.task_cards {
+      if let Some(cur) = existing.task_cards.iter_mut().find(|c| c.id == card.id) {
+        if card.updated_at_ms >= cur.updated_at_ms {
+          *cur = card;
+        }
+      } else {
+        existing.task_cards.push(card);
+      }
+    }
+    for tpl in incoming.relay_templates {
+      if let Some(cur) = existing.relay_templates.iter_mut().find(|x| x.id == tpl.id) {
+        if tpl.updated_at_ms >= cur.updated_at_ms {
+          *cur = tpl;
+        }
+      } else {
+        existing.relay_templates.push(tpl);
+      }
+    }
+    Self::merge_chat_messages(&mut existing.messages, incoming.messages);
+    apply
+  }
+
+  /// External-agent LWW. Pure API members merge whole (rename/model/
+  /// key propagate); a remote-hosted copy only carries display fields
+  /// and an older remote copy never overwrites a newer local one.
+  /// Both unstamped = legacy, incoming applies.
+  pub(super) fn merge_external_agent_record(
+    existing: &mut ExternalAgentRecord,
+    incoming: ExternalAgentRecord,
+    local_device_id: &str,
+  ) -> bool {
+    if incoming.updated_at_ms < existing.updated_at_ms {
+      return false;
+    }
+    let remote_hosted = incoming
+      .host_device_id
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .is_some_and(|hid| hid != local_device_id);
+    let before = existing.clone();
+    if remote_hosted {
+      existing.host_device_id = incoming.host_device_id.clone();
+      existing.host_device_name = incoming.host_device_name.clone();
+      existing.name = incoming.name.clone();
+      if !incoming.model.is_empty() {
+        existing.model = incoming.model.clone();
+      }
+      existing.enable_computer_use = incoming.enable_computer_use;
+    } else {
+      existing.kind = incoming.kind;
+      existing.name = incoming.name.clone();
+      existing.base_url = incoming.base_url.clone();
+      existing.api_key = incoming.api_key.clone();
+      existing.model = incoming.model.clone();
+      existing.command = incoming.command.clone();
+      existing.args = incoming.args.clone();
+      existing.workdir = incoming.workdir.clone();
+      existing.provider_preset = incoming.provider_preset.clone();
+      existing.supports_vision = incoming.supports_vision;
+      existing.enable_computer_use = incoming.enable_computer_use;
+      if incoming.host_device_id.is_some() {
+        existing.host_device_id = incoming.host_device_id.clone();
+        existing.host_device_name = incoming.host_device_name.clone();
+      }
+    }
+    existing.updated_at_ms = existing.updated_at_ms.max(incoming.updated_at_ms);
+    *existing != before
   }
 
   fn merge_chat_messages(local: &mut Vec<GroupChatMessage>, incoming: Vec<GroupChatMessage>) {
@@ -1482,7 +1734,8 @@ impl SessionManager {
         // bundle, sender not logged out): the cookie was gated or
         // unreadable on the sender. It must not green this device,
         // flip its mode, or replace a working local login.
-        let gemini_metadata_only = incoming.provider_id.is_gemini()
+        let gemini_metadata_only = (incoming.provider_id.is_gemini()
+          || incoming.provider_id.is_muse())
           && incoming.auth_state != AuthState::LoggedOut
           && !incoming_cookie_keys
             .contains(&(incoming.provider_id.clone(), incoming.uuid.clone()));
@@ -1533,7 +1786,7 @@ impl SessionManager {
             );
           // Green travels: a verified Gemini login from the sender
           // (not older than local) merges as Authenticated.
-          if existing.provider_id.is_gemini()
+          if (existing.provider_id.is_gemini() || existing.provider_id.is_muse())
             && !bound_conflict
             && !gemini_metadata_only
             && !incoming.identity_mismatch
@@ -1717,7 +1970,7 @@ impl SessionManager {
           // the sender's, so the verified snapshot can still switch
           // this device back to web mode.
           rec.auth_state = if rec.provider_id.is_custom()
-            || (rec.provider_id.is_gemini()
+            || ((rec.provider_id.is_gemini() || rec.provider_id.is_muse())
               && !gemini_metadata_only
               && !rec.identity_mismatch
               && rec.auth_state == AuthState::Authenticated)
@@ -1843,6 +2096,7 @@ impl SessionManager {
               .host_device_name
               .map(|s| s.trim().to_string())
               .filter(|s| !s.is_empty()),
+            updated_at_ms: ext.updated_at_ms,
           }
         } else {
           let Ok(mut norm) = group_transport::normalize_external_agent_input(
@@ -1867,6 +2121,7 @@ impl SessionManager {
           {
             continue;
           }
+          norm.updated_at_ms = ext.updated_at_ms;
           if norm.requires_host_binding() {
             norm.host_device_id = ext
               .host_device_id
@@ -1886,33 +2141,20 @@ impl SessionManager {
           .iter_mut()
           .find(|e| e.id == validated.id)
         {
-          if existing
+          // A locally-hosted CLI/computer-use member is owned by this
+          // device: a remote copy must not rewrite its command/key.
+          let locally_hosted = existing
             .host_device_id
             .as_deref()
-            .is_none_or(|hid| hid != local_dev_id)
-            && (validated.host_device_id.is_some() || existing.host_device_id.is_some())
+            .is_some_and(|hid| hid == local_dev_id)
+            && validated
+              .host_device_id
+              .as_deref()
+              .is_some_and(|hid| hid != local_dev_id);
+          if !locally_hosted
+            && Self::merge_external_agent_record(existing, validated, &local_dev_id)
           {
-            let mut changed_ext = false;
-            if existing.host_device_id != validated.host_device_id {
-              existing.host_device_id = validated.host_device_id;
-              existing.host_device_name = validated.host_device_name;
-              changed_ext = true;
-            }
-            if existing.name != validated.name {
-              existing.name = validated.name;
-              changed_ext = true;
-            }
-            if existing.model != validated.model && !validated.model.is_empty() {
-              existing.model = validated.model;
-              changed_ext = true;
-            }
-            if existing.enable_computer_use != validated.enable_computer_use {
-              existing.enable_computer_use = validated.enable_computer_use;
-              changed_ext = true;
-            }
-            if changed_ext {
-              merged_external_agents += 1;
-            }
+            merged_external_agents += 1;
           }
         } else {
           locked.store.external_agents.push(validated);
@@ -1981,74 +2223,27 @@ impl SessionManager {
               .any(|a| a.provider_id == base.provider_id && a.uuid == base.uuid)
           }
         };
+        let members_before_filter = grp.members.len();
         grp.members.retain(&member_valid);
+        if grp.members.len() < members_before_filter {
+          // Some incoming members reference accounts not on this
+          // device yet: whole-group LWW must not swallow local
+          // members just because the sender copy was filtered.
+          if let Some(existing) = locked.store.group_chats.iter().find(|g| g.id == grp.id) {
+            for m in &existing.members {
+              if !grp.members.contains(m) {
+                grp.members.push(m.clone());
+              }
+            }
+          }
+        }
         grp.member_roles.retain(|r| member_valid(&r.member));
         grp.thread_bindings.retain(|tb| member_valid(&tb.member));
         if grp.commander.as_ref().is_some_and(|c| !grp.members.contains(c)) {
           grp.commander = grp.members.first().cloned();
         }
         if let Some(existing) = locked.store.group_chats.iter_mut().find(|g| g.id == grp.id) {
-          for m in grp.members {
-            if !existing.members.contains(&m) {
-              existing.members.push(m);
-            }
-          }
-          for role in grp.member_roles {
-            if existing.members.contains(&role.member)
-              && !existing.member_roles.iter().any(|r| r.member == role.member)
-            {
-              existing.member_roles.push(role);
-            }
-          }
-          if existing.workflow_mode == GroupWorkflowMode::Parallel
-            && grp.workflow_mode != GroupWorkflowMode::Parallel
-          {
-            existing.workflow_mode = grp.workflow_mode;
-            existing.max_relay_hops = grp.max_relay_hops;
-          }
-          existing.cross_member_context = grp.cross_member_context;
-          if existing.commander.is_none() && grp.commander.is_some() {
-            existing.commander = grp.commander.filter(|c| existing.members.contains(c));
-          }
-          if existing.shared_context.trim().is_empty() && !grp.shared_context.trim().is_empty() {
-            existing.shared_context = grp.shared_context;
-          }
-          for sk in grp.shared_skills {
-            if !existing.shared_skills.iter().any(|s| s.id == sk.id) {
-              existing.shared_skills.push(sk);
-            }
-          }
-          existing.allow_relay_return = grp.allow_relay_return;
-          existing.max_revisits_per_member = grp.max_revisits_per_member;
-          for card in grp.task_cards {
-            if let Some(cur) = existing.task_cards.iter_mut().find(|c| c.id == card.id) {
-              if card.updated_at_ms >= cur.updated_at_ms {
-                *cur = card;
-              }
-            } else {
-              existing.task_cards.push(card);
-            }
-          }
-          for tpl in grp.relay_templates {
-            if let Some(cur) = existing.relay_templates.iter_mut().find(|t| t.id == tpl.id) {
-              if tpl.updated_at_ms >= cur.updated_at_ms {
-                *cur = tpl;
-              }
-            } else {
-              existing.relay_templates.push(tpl);
-            }
-          }
-          let merged_report_date = match (
-            existing.automation.last_daily_report_date.take(),
-            grp.automation.last_daily_report_date.clone(),
-          ) {
-            (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
-            (Some(a), None) => Some(a),
-            (None, b) => b,
-          };
-          existing.automation = grp.automation;
-          existing.automation.last_daily_report_date = merged_report_date;
-          Self::merge_chat_messages(&mut existing.messages, grp.messages);
+          Self::merge_group_record(existing, grp);
         } else if !grp.members.is_empty() {
           locked.store.group_chats.push(grp);
           merged_groups += 1;
@@ -2396,29 +2591,34 @@ impl SessionManager {
           // profile, so a sender-verified Gemini login repairs a
           // local Unknown/LoggedOut back to green, and a sender in
           // web mode switches this device to web mode too.
-          if key.provider_id.is_gemini() && !target.identity_mismatch {
+          if (key.provider_id.is_gemini() || key.provider_id.is_muse())
+            && !target.identity_mismatch
+          {
             if accepted_incoming_auth
               .get(&(key.provider_id.clone(), key.uuid.clone()))
               == Some(&AuthState::Authenticated)
             {
               target.auth_state = AuthState::Authenticated;
             }
-            if let Some(&(incoming_lightweight, incoming_mode_ts)) =
-              accepted_incoming_mode.get(&(key.provider_id.clone(), key.uuid.clone()))
-            {
-              if Self::gemini_cookie_landing_forces_web(
-                incoming_lightweight,
-                incoming_mode_ts,
-                target.mode_updated_at_ms,
-              ) {
-                target.lightweight_chat = false;
-                if incoming_mode_ts > target.mode_updated_at_ms {
-                  target.mode_updated_at_ms = incoming_mode_ts;
+            if key.provider_id.is_gemini() {
+              if let Some(&(incoming_lightweight, incoming_mode_ts)) =
+                accepted_incoming_mode.get(&(key.provider_id.clone(), key.uuid.clone()))
+              {
+                if Self::gemini_cookie_landing_forces_web(
+                  incoming_lightweight,
+                  incoming_mode_ts,
+                  target.mode_updated_at_ms,
+                ) {
+                  target.lightweight_chat = false;
+                  if incoming_mode_ts > target.mode_updated_at_ms {
+                    target.mode_updated_at_ms = incoming_mode_ts;
+                  }
                 }
               }
             }
           }
         }
+        self.invalidate_protocol_caches_for_key(key);
         super::keepalive::append_auth_event_log(
           &app_data_dir,
           key.provider_id.as_str(),
@@ -2528,6 +2728,7 @@ impl SessionManager {
         .await
       {
         Ok(_) => {
+          self.invalidate_protocol_caches_for_key(&key);
           if key.provider_id.is_gemini() {
             // The synced cookie just replaced the profile cookie:
             // any locally rotated-TS shadow now belongs to the old
@@ -2535,8 +2736,6 @@ impl SessionManager {
             // the protocol session cache and the Windows snapshot.
             crate::protocol_gemini::clear_rotated_cookie_file(&profile_dir);
             crate::protocol_gemini::clear_gemini_pending_set_cookies(&key.uuid);
-            crate::protocol_gemini::invalidate_account_caches(&key.uuid);
-            self.invalidate_windows_protocol_cookie_cache(&key);
           }
           cookie_ok_keys.insert(key.clone());
           if !refreshed_keys.contains(&key) {
@@ -2559,6 +2758,7 @@ impl SessionManager {
     for (key, profile_dir, creds) in pending_dot_writes {
       match crate::protocol_dot::save_oauth_credentials(&profile_dir, &creds) {
         Ok(_) => {
+          self.invalidate_protocol_caches_for_key(&key);
           cookie_ok_keys.insert(key.clone());
           if !refreshed_keys.contains(&key) {
             refreshed_keys.push(key);
@@ -4536,38 +4736,7 @@ impl SessionManager {
               .iter_mut()
               .find(|g| g.id == group.id)
             {
-              existing.name = group.name;
-              existing.members = group.members;
-              existing.member_roles = group.member_roles;
-              existing.workflow_mode = group.workflow_mode;
-              existing.max_relay_hops = group.max_relay_hops;
-              existing.commander = group.commander;
-              existing.cross_member_context = group.cross_member_context;
-              existing.shared_context = group.shared_context;
-              existing.shared_skills = group.shared_skills;
-              existing.allow_relay_return = group.allow_relay_return;
-              existing.max_revisits_per_member = group.max_revisits_per_member;
-              for card in group.task_cards {
-                if let Some(cur) = existing.task_cards.iter_mut().find(|c| c.id == card.id) {
-                  if card.updated_at_ms >= cur.updated_at_ms {
-                    *cur = card;
-                  }
-                } else {
-                  existing.task_cards.push(card);
-                }
-              }
-              existing.relay_templates = group.relay_templates;
-              let merged_report_date = match (
-                existing.automation.last_daily_report_date.take(),
-                group.automation.last_daily_report_date.clone(),
-              ) {
-                (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
-                (Some(a), None) => Some(a),
-                (None, b) => b,
-              };
-              existing.automation = group.automation;
-              existing.automation.last_daily_report_date = merged_report_date;
-              Self::merge_chat_messages(&mut existing.messages, group.messages);
+              Self::merge_group_record(existing, group);
               changed = true;
             } else {
               group.messages.sort_by_key(|m| m.created_at_ms);

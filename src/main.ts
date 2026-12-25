@@ -507,6 +507,7 @@ type ModalMode =
       gwPoolAliasDraft: string;
       gwPoolStrategyDraft: GatewayRoutingStrategy;
       gwPoolKeysDraft: string[];
+      baselineDraft?: string;
       gwPoolTestingId?: string | null;
       gwPoolTestResults: Record<string, LocalGatewayPoolTestResult>;
       error?: string;
@@ -6961,8 +6962,35 @@ function renderUserAvatarHtml(): string {
   return `<div class="chat-user-avatar" aria-hidden="true">${ICON_ME}</div>`;
 }
 
+function latestAssistantMsgForMember(
+  group: GroupChatRecord,
+  member: AccountKey
+): GroupChatMessage | undefined {
+  for (let i = group.messages.length - 1; i >= 0; i--) {
+    const m = group.messages[i];
+    if (m.sender && sameAccountKey(m.sender, member)) return m;
+  }
+  return undefined;
+}
+
+function memberNeedsAuthNow(
+  group: GroupChatRecord,
+  member: AccountKey,
+  acc: { authState?: string } | null | undefined
+): boolean {
+  // Authenticated (green) never warns: a stale needs_auth message
+  // must not downgrade a verified login.
+  if (acc?.authState === "authenticated") return false;
+  return latestAssistantMsgForMember(group, member)?.status === "needs_auth";
+}
+
 function groupHasNeedsAuth(group: GroupChatRecord): boolean {
-  return group.messages.some((m) => m.status === "needs_auth");
+  return group.members.some((member) => {
+    const acc = snapshot?.accounts.find(
+      (a) => a.providerId === member.providerId && a.uuid === member.uuid
+    );
+    return memberNeedsAuthNow(group, member, acc);
+  });
 }
 
 function isExternalProviderId(providerId: ProviderId): boolean {
@@ -8462,7 +8490,8 @@ function modalHasUnsavedDraft(
   }
   if (m.kind === "brain") {
     return Boolean(
-      m.mcpNameDraft.trim() ||
+      brainDraftKey(m) !== (m.baselineDraft ?? "") ||
+        m.mcpNameDraft.trim() ||
         m.mcpCommandDraft.trim() ||
         m.mcpUrlDraft.trim() ||
         m.mcpTokenDraft.trim() ||
@@ -13717,6 +13746,20 @@ async function openGroupKnowledgeModal(
 
 
 
+function brainDraftKey(m: Extract<ModalMode, { kind: "brain" }>): string {
+  return JSON.stringify([
+    m.nameDraft,
+    m.baseUrlDraft,
+    m.apiKeyDraft,
+    m.modelDraft,
+    m.providerPresetDraft,
+    m.supportsVisionDraft,
+    m.cuEnabledDraft,
+    m.localBrainIdDraft,
+    [...m.localBrainKeysDraft].sort(),
+  ]);
+}
+
 function externalAgentDraftKey(
   m: Extract<ModalMode, { kind: "external-agent" }>
 ): string {
@@ -13839,9 +13882,20 @@ async function openBrainModal(_initialTab: "model" = "model"): Promise<void> {
   const lm = snapshot?.settings.localMcp;
   const gw = snapshot?.settings.localGateway;
   const isDesktop = !isMobilePlatform(snapshot?.platform);
-  const brain = snapshot
+  let brain = snapshot
     ? getConfiguredLocalBrainAgent(snapshot)
     : undefined;
+  if (brain) {
+    // Desktop snapshots slim baseUrl/apiKey/model: fetch the full
+    // record or rename-only save is skipped and re-typing the URL
+    // would overwrite the saved key with empty.
+    try {
+      brain = await invoke<ExternalAgentRecord>("get_external_agent", { id: brain.id });
+    } catch (err) {
+      showInlineNotice(tBackend(String(err)));
+      return;
+    }
+  }
   const defaultBrainId = isDesktop ? BUILTIN_BRAIN_AGENT_ID : MOBILE_BRAIN_AGENT_ID;
   const targetModal: Extract<ModalMode, { kind: "brain" }> = {
     kind: "brain",
@@ -13890,6 +13944,7 @@ async function openBrainModal(_initialTab: "model" = "model"): Promise<void> {
     gwPoolTestingId: null,
     gwPoolTestResults: {},
   };
+  targetModal.baselineDraft = brainDraftKey(targetModal);
   await setModal(targetModal);
 }
 
@@ -14927,10 +14982,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   );
   const memberEntries = activeGroup.members.map((m) => {
     const meta = resolveMemberMeta(state, m);
-    const isNeedsAuth = activeGroup.messages.some(
-      (msg) =>
-        msg.status === "needs_auth" && msg.sender && sameAccountKey(msg.sender, m)
-    );
+    const isNeedsAuth = memberNeedsAuthNow(activeGroup, m, meta.acc);
     const isBusy = activeGroup.messages.some(
       (msg) =>
         (msg.status === "queued" || msg.status === "sending" || msg.status === "streaming") &&
@@ -24273,6 +24325,24 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     }
   });
 
+  document.querySelector<HTMLInputElement>("#modal-group-name-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "group") {
+      modal.nameDraft = (ev.currentTarget as HTMLInputElement).value;
+      if (modal.error) {
+        modal.error = undefined;
+        document.querySelector("#modal-error-box")?.remove();
+      }
+    }
+  });
+
+  document.querySelector<HTMLInputElement>("#modal-group-name-input")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !isImeComposingKeyEvent(ev) && modal.kind === "group" && !modal.saving) {
+      ev.preventDefault();
+      modal.nameDraft = (ev.currentTarget as HTMLInputElement).value;
+      document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.click();
+    }
+  });
+
   document.querySelector<HTMLInputElement>("#modal-alias-input")?.addEventListener("input", (ev) => {
     if (modal.kind === "add" || modal.kind === "rename") {
       modal.draft = (ev.currentTarget as HTMLInputElement).value;
@@ -24505,28 +24575,38 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     rerenderPreservingScroll();
   });
 
-  document.querySelector<HTMLSelectElement>("#brain-local-pick-select")?.addEventListener("change", (ev) => {
+  document.querySelector<HTMLSelectElement>("#brain-local-pick-select")?.addEventListener("change", async (ev) => {
     if (modal.kind !== "brain") return;
+    const cur = modal;
     const picked = (ev.currentTarget as HTMLSelectElement).value || MOBILE_BRAIN_AGENT_ID;
-    modal.localBrainIdDraft = picked;
-    const found = (snapshot?.externalAgents ?? []).find((a) => a.id === picked);
+    cur.localBrainIdDraft = picked;
+    const slim = (snapshot?.externalAgents ?? []).find((a) => a.id === picked);
+    // Full record, not the slim snapshot (empty url/key/model).
+    const found = slim
+      ? await invoke<ExternalAgentRecord>("get_external_agent", { id: slim.id }).catch(() => null)
+      : null;
+    if (modal !== cur) return;
     if (found) {
-      modal.nameDraft = found.name;
-      modal.baseUrlDraft = found.baseUrl;
-      modal.apiKeyDraft = found.apiKey;
-      modal.modelDraft = found.model;
-      modal.providerPresetDraft = found.providerPreset ?? "";
-      modal.supportsVisionDraft = Boolean(found.supportsVision);
+      cur.nameDraft = found.name;
+      cur.baseUrlDraft = found.baseUrl ?? "";
+      cur.apiKeyDraft = found.apiKey ?? "";
+      cur.modelDraft = found.model ?? "";
+      cur.providerPresetDraft = found.providerPreset ?? "";
+      cur.supportsVisionDraft = Boolean(found.supportsVision);
+    } else if (slim) {
+      cur.error = t("未找到对应的 API / CLI 成员配置");
+      rerenderPreservingScroll();
+      return;
     } else {
-      modal.nameDraft = t("本机内置大脑");
-      modal.baseUrlDraft = "";
-      modal.apiKeyDraft = "";
-      modal.modelDraft = "";
-      modal.providerPresetDraft = "";
-      modal.supportsVisionDraft = true;
+      cur.nameDraft = t("本机内置大脑");
+      cur.baseUrlDraft = "";
+      cur.apiKeyDraft = "";
+      cur.modelDraft = "";
+      cur.providerPresetDraft = "";
+      cur.supportsVisionDraft = true;
     }
-    modal.fetchedModels = [];
-    modal.error = undefined;
+    cur.fetchedModels = [];
+    cur.error = undefined;
     rerenderPreservingScroll();
   });
 
@@ -24708,6 +24788,8 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   document.querySelector("#brain-save-btn")?.addEventListener("click", async () => {
     const cur = modal;
     if (cur.kind !== "brain" || cur.saving) return;
+    const brainNameInput = document.querySelector<HTMLInputElement>("#brain-name-input");
+    if (brainNameInput) cur.nameDraft = brainNameInput.value;
     const hasModelInput = Boolean(cur.baseUrlDraft.trim() || cur.modelDraft.trim());
     if (hasModelInput && (!cur.baseUrlDraft.trim() || !cur.modelDraft.trim())) {
       cur.tab = "model";
@@ -24722,7 +24804,12 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       const isDesktop = !isMobilePlatform(state.platform);
       const targetBrainId =
         cur.localBrainIdDraft?.trim() || (isDesktop ? BUILTIN_BRAIN_AGENT_ID : MOBILE_BRAIN_AGENT_ID);
-      if (hasModelInput) {
+      const existingBrain = (snapshot?.externalAgents ?? []).find((a) => a.id === targetBrainId);
+      const defaultBrainName = isDesktop ? t("内置大脑") : t("本机内置大脑");
+      const renameOnly =
+        !hasModelInput &&
+        (Boolean(existingBrain) || cur.nameDraft.trim() !== defaultBrainName);
+      if (hasModelInput || renameOnly) {
         const saved = await callCommand("upsert_external_agent", {
           id: targetBrainId,
           kind: "openai_api",
@@ -24749,7 +24836,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
             appBlocklist: blocklist,
             appAllowlist: snapshot?.settings.computerUse?.appAllowlist ?? [],
             allowRemoteControl: cur.cuAllowRemoteControlDraft,
-            localBrainAgentId: hasModelInput ? targetBrainId : (cur.localBrainIdDraft || null),
+            localBrainAgentId: hasModelInput || renameOnly ? targetBrainId : (cur.localBrainIdDraft || null),
             localBrainAgentKeys: cur.localBrainKeysDraft,
           },
         });
@@ -24763,7 +24850,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
             appBlocklist: prevCu?.appBlocklist ?? [],
             appAllowlist: prevCu?.appAllowlist ?? [],
             allowRemoteControl: prevCu?.allowRemoteControl ?? false,
-            localBrainAgentId: hasModelInput ? targetBrainId : (cur.localBrainIdDraft || null),
+            localBrainAgentId: hasModelInput || renameOnly ? targetBrainId : (cur.localBrainIdDraft || null),
             localBrainAgentKeys: cur.localBrainKeysDraft,
           },
         });
@@ -25510,6 +25597,8 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       }
     } else if (currentModal.kind === "group") {
       if (currentModal.saving) return;
+      const groupNameInput = document.querySelector<HTMLInputElement>("#modal-group-name-input");
+      if (groupNameInput) currentModal.nameDraft = groupNameInput.value;
       currentModal.error = undefined;
       currentModal.saving = true;
       render();

@@ -57,6 +57,7 @@ impl SessionManager {
   pub(super) fn is_account_group_eligible(acc: &AccountRecord, now: u64) -> bool {
     resolve_provider(&acc.provider_id).is_some_and(|s| s.info.enabled)
       && acc.auth_state == AuthState::Authenticated
+      && !acc.identity_mismatch
       && acc.cookie_expires_at_ms.is_none_or(|exp| exp > now)
   }
 
@@ -531,6 +532,7 @@ impl SessionManager {
         task_cards: Vec::new(),
         relay_templates: Vec::new(),
         automation: Default::default(),
+        metadata_updated_at_ms: now_ms(),
       };
       let new_id = record.id.clone();
       let group_payload = Self::group_metadata_event_payload(&record);
@@ -588,6 +590,7 @@ impl SessionManager {
       let valid_members =
         Self::normalize_group_members(&locked, members, Some(&existing_members))?;
 
+      let before_group = locked.store.group_chats[idx].clone();
       let prev_name = locked.store.group_chats[idx].name.clone();
       let prev_roles = locked.store.group_chats[idx].member_roles.clone();
       let prev_bindings = locked.store.group_chats[idx].thread_bindings.clone();
@@ -607,7 +610,14 @@ impl SessionManager {
       {
         locked.store.group_chats[idx].commander = valid_members.first().cloned();
       }
+      let metadata_changed = Self::stamp_group_metadata_if_changed(
+        &mut locked.store.group_chats[idx],
+        &before_group,
+        now_ms(),
+      );
       if let Err(err) = locked.persist_metadata() {
+        locked.store.group_chats[idx].metadata_updated_at_ms =
+          before_group.metadata_updated_at_ms;
         locked.store.group_chats[idx].name = prev_name;
         locked.store.group_chats[idx].members = existing_members;
         locked.store.group_chats[idx].member_roles = prev_roles;
@@ -624,6 +634,9 @@ impl SessionManager {
         .group_member_context_ids
         .retain(|(gid, k), _| gid != &group_id || valid_members.contains(k));
 
+      if metadata_changed {
+        self.mark_store_dirty();
+      }
       Self::spawn_self_hosted_event_push(
         app,
         &locked.store.settings.webdav,
@@ -694,9 +707,11 @@ impl SessionManager {
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
     let members = locked.store.group_chats[idx].members.clone();
 
+    let before_group = locked.store.group_chats[idx].clone();
     let prev_ctx = locked.store.group_chats[idx].shared_context.clone();
     let prev_skills = locked.store.group_chats[idx].shared_skills.clone();
     let prev_roles = locked.store.group_chats[idx].member_roles.clone();
+    let prev_bindings = locked.store.group_chats[idx].thread_bindings.clone();
 
     let role_update_ts = now_ms();
     let mut clean_roles: Vec<GroupMemberRole> = Vec::new();
@@ -752,11 +767,22 @@ impl SessionManager {
         !changed_cue_role_members.contains(&(tb.member.provider_id.clone(), tb.member.uuid.clone()))
       });
     }
+    let metadata_changed = Self::stamp_group_metadata_if_changed(
+      &mut locked.store.group_chats[idx],
+      &before_group,
+      now_ms(),
+    );
     if let Err(err) = locked.persist_metadata() {
+      locked.store.group_chats[idx].metadata_updated_at_ms =
+        before_group.metadata_updated_at_ms;
       locked.store.group_chats[idx].shared_context = prev_ctx;
       locked.store.group_chats[idx].shared_skills = prev_skills;
       locked.store.group_chats[idx].member_roles = prev_roles;
+      locked.store.group_chats[idx].thread_bindings = prev_bindings;
       return Err(err);
+    }
+    if metadata_changed {
+      self.mark_store_dirty();
     }
 
     locked
@@ -787,6 +813,7 @@ impl SessionManager {
       .position(|g| g.id == group_id)
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
 
+    let before_group = locked.store.group_chats[idx].clone();
     let prev = locked.store.group_chats[idx].shared_context.clone();
     let combined = if prev.trim().is_empty() {
       clean_snippet.to_string()
@@ -801,9 +828,19 @@ impl SessionManager {
     };
 
     locked.store.group_chats[idx].shared_context = final_ctx;
+    let metadata_changed = Self::stamp_group_metadata_if_changed(
+      &mut locked.store.group_chats[idx],
+      &before_group,
+      now_ms(),
+    );
     if let Err(err) = locked.persist_metadata() {
+      locked.store.group_chats[idx].metadata_updated_at_ms =
+        before_group.metadata_updated_at_ms;
       locked.store.group_chats[idx].shared_context = prev;
       return Err(err);
+    }
+    if metadata_changed {
+      self.mark_store_dirty();
     }
 
     locked
@@ -1150,6 +1187,28 @@ impl SessionManager {
       .and_then(|norm_id| locked.store.external_agents.iter().position(|e| e.id == norm_id));
     let created_at = existing_pos.map(|pos| locked.store.external_agents[pos].created_at_ms);
 
+    // Rename-only save (brain settings with empty model fields):
+    // fill base/model/key from the existing record instead of
+    // silently skipping or failing validation.
+    let (base_url, api_key, model) = match existing_pos {
+      Some(pos)
+        if kind == ExternalAgentKind::OpenaiApi
+          && base_url.trim().is_empty()
+          && model.trim().is_empty() =>
+      {
+        let ex = &locked.store.external_agents[pos];
+        (
+          ex.base_url.clone(),
+          if api_key.trim().is_empty() {
+            ex.api_key.clone()
+          } else {
+            api_key
+          },
+          ex.model.clone(),
+        )
+      }
+      _ => (base_url, api_key, model),
+    };
     let mut record = group_transport::normalize_external_agent_input(
       id.as_deref(),
       kind,
@@ -1190,6 +1249,20 @@ impl SessionManager {
       record.host_device_name = None;
     }
 
+    // LWW stamp: real change only, monotonic past the previous stamp.
+    record.updated_at_ms = match existing_pos {
+      Some(pos) => {
+        let prev = &locked.store.external_agents[pos];
+        let mut cmp = record.clone();
+        cmp.updated_at_ms = prev.updated_at_ms;
+        if cmp == *prev {
+          prev.updated_at_ms
+        } else {
+          Self::next_metadata_stamp(prev.updated_at_ms, now_ms())
+        }
+      }
+      None => now_ms(),
+    };
     let prev_agents = locked.store.external_agents.clone();
     let prev_groups = locked.store.group_chats.clone();
     if let Some(pos) = existing_pos {
@@ -1198,6 +1271,7 @@ impl SessionManager {
       locked.store.external_agents[pos] = record;
       if old_key != new_key {
         for group in &mut locked.store.group_chats {
+          let before_group = group.clone();
           for m in &mut group.members {
             if *m == old_key {
               *m = new_key.clone();
@@ -1228,6 +1302,7 @@ impl SessionManager {
               }
             }
           }
+          Self::stamp_group_metadata_if_changed(group, &before_group, now_ms());
         }
         // Direct-chat history and brain polling keys are keyed by
         // provider (api/cli) + uuid, so a kind change must move them
@@ -1312,6 +1387,7 @@ impl SessionManager {
         && c.account_uuid == removed_key.uuid)
     });
     for group in &mut locked.store.group_chats {
+      let before_group = group.clone();
       group.members.retain(|m| m != &removed_key);
       group.member_roles.retain(|mr| mr.member != removed_key);
       group.thread_bindings.retain(|tb| tb.member != removed_key);
@@ -1327,6 +1403,7 @@ impl SessionManager {
       for template in &mut group.relay_templates {
         template.steps.retain(|step| step.member != removed_key);
       }
+      Self::stamp_group_metadata_if_changed(group, &before_group, now_ms());
       // Historical messages keep their sender/targets; rendering
       // resolves a missing member to a placeholder instead of
       // crashing, and the history stays readable.
@@ -1383,6 +1460,7 @@ impl SessionManager {
       .iter()
       .position(|g| g.id == group_id)
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
+    let before_group = locked.store.group_chats[idx].clone();
     let prev_mode = locked.store.group_chats[idx].workflow_mode;
     let prev_hops = locked.store.group_chats[idx].max_relay_hops;
     let prev_commander = locked.store.group_chats[idx].commander.clone();
@@ -1417,7 +1495,14 @@ impl SessionManager {
       locked.store.group_chats[idx].max_revisits_per_member = revisits.clamp(1, 10);
     }
 
+    let metadata_changed = Self::stamp_group_metadata_if_changed(
+      &mut locked.store.group_chats[idx],
+      &before_group,
+      now_ms(),
+    );
     if let Err(err) = locked.persist_metadata() {
+      locked.store.group_chats[idx].metadata_updated_at_ms =
+        before_group.metadata_updated_at_ms;
       locked.store.group_chats[idx].workflow_mode = prev_mode;
       locked.store.group_chats[idx].max_relay_hops = prev_hops;
       locked.store.group_chats[idx].commander = prev_commander;
@@ -1426,7 +1511,9 @@ impl SessionManager {
       locked.store.group_chats[idx].max_revisits_per_member = prev_revisits;
       return Err(err);
     }
-    self.mark_store_dirty();
+    if metadata_changed {
+      self.mark_store_dirty();
+    }
 
     Ok(Self::snapshot_from_locked(&locked))
   }
@@ -1445,13 +1532,24 @@ impl SessionManager {
       .iter()
       .position(|g| g.id == group_id)
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
+    let before_group = locked.store.group_chats[idx].clone();
     let prev_bindings = locked.store.group_chats[idx].thread_bindings.clone();
     locked.store.group_chats[idx]
       .thread_bindings
       .retain(|tb| tb.member != target_key);
+    let metadata_changed = Self::stamp_group_metadata_if_changed(
+      &mut locked.store.group_chats[idx],
+      &before_group,
+      now_ms(),
+    );
     if let Err(err) = locked.persist_metadata() {
+      locked.store.group_chats[idx].metadata_updated_at_ms =
+        before_group.metadata_updated_at_ms;
       locked.store.group_chats[idx].thread_bindings = prev_bindings;
       return Err(err);
+    }
+    if metadata_changed {
+      self.mark_store_dirty();
     }
     locked
       .group_context_synced
@@ -1546,18 +1644,28 @@ impl SessionManager {
     }) {
       return Err("有成员正在回复或等待审批，请等待完成后再开启新话题".to_string());
     }
+    let before_group = locked.store.group_chats[idx].clone();
     let prev_msgs = std::mem::take(&mut locked.store.group_chats[idx].messages);
     let prev_bindings = std::mem::take(&mut locked.store.group_chats[idx].thread_bindings);
     let prev_ctx = locked.store.group_chats[idx].shared_context.clone();
     if !keep_shared_context {
       locked.store.group_chats[idx].shared_context.clear();
     }
+    let metadata_changed = Self::stamp_group_metadata_if_changed(
+      &mut locked.store.group_chats[idx],
+      &before_group,
+      now_ms(),
+    );
     if let Err(err) = locked.persist_metadata() {
       let g = &mut locked.store.group_chats[idx];
+      g.metadata_updated_at_ms = before_group.metadata_updated_at_ms;
       g.messages = prev_msgs;
       g.thread_bindings = prev_bindings;
       g.shared_context = prev_ctx;
       return Err(err);
+    }
+    if metadata_changed {
+      self.mark_store_dirty();
     }
     if let Ok(mut map) = self.group_webview_interactions.lock() {
       for m in &prev_msgs {
@@ -1599,6 +1707,7 @@ impl SessionManager {
       } else if let Some(acc) = Self::find_group_member_account_locked(locked, member) {
         let base_key = base_account_key(member);
         if acc.auth_state != AuthState::LoggedOut
+          && !acc.identity_mismatch
           && resolve_provider(&acc.provider_id).is_some_and(|s| s.info.enabled)
           && !locked.account_page_errors.contains_key(&base_key)
         {
@@ -1636,7 +1745,9 @@ impl SessionManager {
         }
         "API/CLI 成员不存在或已被移除".to_string()
       } else if let Some(acc) = Self::find_group_member_account_locked(locked, member) {
-        if acc.auth_state == AuthState::LoggedOut {
+        if acc.identity_mismatch {
+          "账号身份不匹配（串号），请先处理身份绑定".to_string()
+        } else if acc.auth_state == AuthState::LoggedOut {
           "账号未登录（已登出）".to_string()
         } else if !resolve_provider(&acc.provider_id).is_some_and(|s| s.info.enabled) {
           "该渠道当前未启用".to_string()
@@ -1715,8 +1826,18 @@ impl SessionManager {
         .iter()
         .rev()
         .find(|m| m.role == "assistant" && m.sender.as_ref() == Some(&key));
-      if latest_msg.is_some_and(|m| m.status == GroupReplyStatus::NeedsAuth) {
-        continue;
+      if let Some(m) = latest_msg.filter(|m| m.status == GroupReplyStatus::NeedsAuth) {
+        let cleared = Self::find_group_member_account_locked(locked, &key).is_some_and(|acc| {
+          Self::needs_auth_exclusion_cleared(
+            &acc.auth_state,
+            acc.auth_updated_at_ms,
+            acc.last_session_verified_at_ms,
+            m.created_at_ms,
+          )
+        });
+        if !cleared {
+          continue;
+        }
       }
 
       let quota = if key.provider_id.is_external() {
@@ -3782,6 +3903,7 @@ impl SessionManager {
       else {
         return;
       };
+      let before_group = g.clone();
       if let Some(existing) = g
         .thread_bindings
         .iter_mut()
@@ -3806,6 +3928,16 @@ impl SessionManager {
       let sync_key = (group_id.to_string(), member_key.clone());
       locked.group_context_synced.remove(&sync_key);
       locked.group_member_context_ids.remove(&sync_key);
+      if let Some(g) = locked
+        .store
+        .group_chats
+        .iter_mut()
+        .find(|g| g.id == group_id)
+      {
+        if Self::stamp_group_metadata_if_changed(g, &before_group, now_ms()) {
+          self.mark_store_dirty();
+        }
+      }
       locked.persist_or_notify(MessageWrites::Unchanged);
       Some(Self::snapshot_from_locked(&locked))
     };

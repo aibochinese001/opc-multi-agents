@@ -576,6 +576,7 @@ export interface ExternalAgentRecord {
   enableComputerUse?: boolean;
   hostDeviceId?: string | null;
   hostDeviceName?: string | null;
+  updatedAtMs?: number;
 }
 
 export interface SiteAdapterConfig {
@@ -729,6 +730,7 @@ export interface GroupChatRecord {
   taskCards?: GroupTaskCard[];
   relayTemplates?: GroupRelayTemplate[];
   automation?: GroupAutomationConfig;
+  metadataUpdatedAtMs?: number;
 }
 
 export interface NoteRecord {

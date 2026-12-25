@@ -707,6 +707,14 @@ impl SessionManager {
       return self.read_xiaodou_cookie_header_for_key(app, key).await;
     }
     let spec = resolve_provider(&key.provider_id).ok_or_else(|| "未找到对应的服务配置".to_string())?;
+    if key.provider_id.is_muse() {
+      // muse.ai domain only (the 15 allowed hosts are for web
+      // navigation, not the protocol header), same-name newest wins.
+      let header = self
+        .read_multi_host_cookie_header(app, key, vec!["muse.ai".to_string()])
+        .await?;
+      return Ok(crate::protocol_muse::sanitize_muse_cookie_header(&header));
+    }
     if key.provider_id.is_gemini() {
       // Multi-host read so accounts-scope OSID/LSID are included,
       // then sanitize to the auth set with newest copy winning

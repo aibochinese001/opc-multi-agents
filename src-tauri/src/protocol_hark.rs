@@ -260,6 +260,60 @@ fn hark_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
   h
 }
 
+
+/// 403 / empty body is a block or transient, never proof of logout;
+/// only 401 or an explicit null session is conclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarkAuthClass { Ok, NeedsAuth, Blocked }
+pub fn classify_hark_session_http(status: u16, body: &str) -> HarkAuthClass {
+  if status == 401 { return HarkAuthClass::NeedsAuth; }
+  if status == 403 || !(200..300).contains(&status) { return HarkAuthClass::Blocked; }
+  let trimmed = body.trim();
+  if trimmed.is_empty() { return HarkAuthClass::Blocked; }
+  if trimmed == "null" { return HarkAuthClass::NeedsAuth; }
+  match serde_json::from_str::<Value>(trimmed) {
+    Ok(v) if v.get("user").is_some() || v.get("session").is_some() => HarkAuthClass::Ok,
+    Ok(_) => HarkAuthClass::NeedsAuth,
+    Err(_) => HarkAuthClass::Blocked,
+  }
+}
+/// Billing is quota-only: its 401/403/empty body never judges login.
+/// Specs -> hark-only, same-name deduped like Muse/Gemini: domain
+/// rank wins (app.hark.com > hark.com > blank > other hark scope),
+/// newest (last) within a rank. Mobile same-name copies must not
+/// replay the stale session.
+pub fn normalize_hark_cookie_specs(
+  specs: Vec<crate::platform::ImportedCookieSpec>,
+) -> Vec<crate::platform::ImportedCookieSpec> {
+  fn rank(domain: &str) -> Option<u8> {
+    let raw = domain.trim().to_ascii_lowercase();
+    let d = raw.trim_start_matches('.');
+    Some(match d {
+      "app.hark.com" => 4,
+      "hark.com" if !raw.starts_with('.') => 3,
+      "hark.com" => 2,
+      "" => 1,
+      _ if d.ends_with(".hark.com") || d == "hark.ai" || d.ends_with(".hark.ai") => 0,
+      _ => return None,
+    })
+  }
+  let mut out: Vec<crate::platform::ImportedCookieSpec> = Vec::new();
+  for c in specs {
+    if c.name.trim().is_empty() || c.value.trim().is_empty() || rank(&c.domain).is_none() {
+      continue;
+    }
+    if let Some(existing) = out.iter_mut().find(|x| x.name == c.name.trim()) {
+      if rank(&c.domain) >= rank(&existing.domain) {
+        *existing = c;
+      }
+    } else {
+      out.push(c);
+    }
+  }
+  out
+}
+pub fn hark_billing_is_auth_failure(_status: u16, _body_empty: bool) -> bool { false }
+
 pub async fn check_session(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -279,22 +333,17 @@ pub async fn check_session(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 会话检查请求失败: {e}")),
   };
-  if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
-    return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
-  }
+  let status = resp.status().as_u16();
   let Ok(text) = resp.text().await else {
     return ProtocolOutcome::FallbackWebView("读取 Hark 会话响应失败".to_string());
   };
-  let trimmed = text.trim();
-  if trimmed == "null" || trimmed.is_empty() {
-    return ProtocolOutcome::NeedsAuth("Hark 未登录".to_string());
+  match classify_hark_session_http(status, &text) {
+    HarkAuthClass::Ok => ProtocolOutcome::Ok(true),
+    HarkAuthClass::NeedsAuth => ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string()),
+    HarkAuthClass::Blocked => ProtocolOutcome::FallbackWebView(format!(
+      "Hark 会话检查被拦截或无法确认（HTTP {status}），未判定登录过期"
+    )),
   }
-  if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-    if v.get("user").is_some() || v.get("session").is_some() {
-      return ProtocolOutcome::Ok(true);
-    }
-  }
-  ProtocolOutcome::NeedsAuth("Hark 会话无效".to_string())
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -549,20 +598,23 @@ pub async fn fetch_account_status(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("请求 Hark 会话失败: {e}")),
   };
-  if sess_resp.status().as_u16() == 401 || sess_resp.status().as_u16() == 403 {
-    return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
-  }
+  let sess_status = sess_resp.status().as_u16();
   let sess_text = sess_resp.text().await.unwrap_or_default();
+  match classify_hark_session_http(sess_status, &sess_text) {
+    HarkAuthClass::Ok => {}
+    HarkAuthClass::NeedsAuth => {
+      return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string())
+    }
+    HarkAuthClass::Blocked => {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "Hark 会话检查被拦截或无法确认（HTTP {sess_status}），未判定登录过期"
+      ))
+    }
+  }
   let trimmed = sess_text.trim();
-  if trimmed == "null" || trimmed.is_empty() {
-    return ProtocolOutcome::NeedsAuth("Hark 未登录".to_string());
-  }
   let Ok(sess_val) = serde_json::from_str::<Value>(trimmed) else {
-    return ProtocolOutcome::NeedsAuth("Hark 会话无效".to_string());
+    return ProtocolOutcome::FallbackWebView("Hark 会话响应无法确认，未判定登录过期".to_string());
   };
-  if sess_val.get("user").is_none() && sess_val.get("session").is_none() {
-    return ProtocolOutcome::NeedsAuth("Hark 会话无效".to_string());
-  }
   let mut email = sess_val
     .get("user")
     .and_then(|u| u.get("email"))
@@ -585,9 +637,9 @@ pub async fn fetch_account_status(
     .await
   {
     let code = bill_resp.status().as_u16();
-    if code == 401 || code == 403 {
-      return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
-    }
+    // Billing 401/403/empty body is quota-only failure (session was
+    // already verified above); never judge logout from it.
+    let _ = hark_billing_is_auth_failure(code, false);
     if bill_resp.status().is_success() {
       if let Ok(bill_val) = bill_resp.json::<Value>().await {
         if let Some((qt, qp, qd)) = parse_hark_billing_summary(&bill_val) {
@@ -3049,6 +3101,47 @@ pub async fn redeem_hark_desktop_code(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+    #[test]
+  fn auth_hark_specs_dedupe_newest_wins() {
+    let spec = |domain: &str, value: &str| crate::platform::ImportedCookieSpec {
+      name: "better-auth.session_token".to_string(),
+      value: value.to_string(),
+      domain: domain.to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: None,
+    };
+    let out = normalize_hark_cookie_specs(vec![
+      spec("app.hark.com", "live"),
+      spec("assets.hark.com", "stale"),
+      spec(".facebook.com", "foreign"),
+    ]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].value, "live");
+    let out = normalize_hark_cookie_specs(vec![
+      spec("app.hark.com", "old"),
+      spec("app.hark.com", "new"),
+    ]);
+    assert_eq!(out[0].value, "new");
+  }
+
+  #[test]
+  fn auth_hark_billing_and_403_never_judge_logout() {
+    assert!(!hark_billing_is_auth_failure(403, true));
+    assert!(!hark_billing_is_auth_failure(401, true));
+    assert_eq!(classify_hark_session_http(403, ""), HarkAuthClass::Blocked);
+    assert_eq!(classify_hark_session_http(200, ""), HarkAuthClass::Blocked);
+    assert_eq!(classify_hark_session_http(200, "null"), HarkAuthClass::NeedsAuth);
+    assert_eq!(classify_hark_session_http(401, ""), HarkAuthClass::NeedsAuth);
+    assert_eq!(
+      classify_hark_session_http(200, "{\"user\":{\"id\":\"1\"}}"),
+      HarkAuthClass::Ok
+    );
+  }
+
 
   #[test]
   fn apply_hark_snapshot_and_patch_extracts_text_and_artifacts() {

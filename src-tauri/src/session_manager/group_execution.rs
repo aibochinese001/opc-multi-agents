@@ -86,6 +86,10 @@ impl SessionManager {
                   group_name,
                   acc.bound_identity_email.clone(),
                   acc.bound_auth_user,
+                  acc.auth_state.clone(),
+                  acc.last_session_verified_at_ms,
+                  acc.auth_updated_at_ms,
+                  acc.identity_mismatch,
                 ))
               }
             }
@@ -102,6 +106,10 @@ impl SessionManager {
       group_name,
       bound_identity_email,
       bound_auth_user,
+      member_auth_state,
+      member_last_verified_ms,
+      member_auth_updated_ms,
+      member_identity_mismatch,
     ) = match setup {
       Ok(val) => val,
       Err(SetupAbort::Fallback) => return None,
@@ -122,6 +130,22 @@ impl SessionManager {
     };
     if !enabled {
       return None;
+    }
+    if member_identity_mismatch {
+      self
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          GroupReplyStatus::Error,
+          None,
+          Some(Some(
+            "账号身份不匹配（串号），已跳过该成员，请先在账号页处理身份绑定".to_string(),
+          )),
+          true,
+        )
+        .await;
+      return Some(None);
     }
     let await_dispatch = member_key.provider_id.is_dot() && {
       let locked = self.inner.lock().await;
@@ -279,10 +303,7 @@ impl SessionManager {
       !has_dot_oauth && !crate::protocol_dot::has_dot_auth_cookie(&cookie_header)
     } else {
       cookie_header.trim().is_empty()
-        || (member_key.provider_id.is_xiaodou()
-          && crate::protocol_xiaodou::extract_xiaodou_session(&cookie_header).is_none())
-        || (member_key.provider_id.is_gemini()
-          && !crate::protocol_gemini::has_gemini_auth_cookie(&cookie_header))
+        || !Self::header_has_key_cookie(&member_key.provider_id, &cookie_header)
     };
     if missing_member_auth {
       if cfg!(not(desktop))
@@ -292,6 +313,25 @@ impl SessionManager {
         || member_key.provider_id.is_gemini()
         || member_key.provider_id.is_muse()
       {
+        // Missing key cookie on a not-logged-out account is an
+        // incomplete sync/read, not expiry: Error, never needs_auth,
+        // and the green dot stays.
+        if member_auth_state != AuthState::LoggedOut {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              None,
+              Some(Some(Self::missing_key_cookie_message(
+                &member_key.provider_id,
+              ))),
+              true,
+            )
+            .await;
+          return Some(None);
+        }
         let msg = if member_key.provider_id.is_cue() {
           "未读取到 Cue 登录凭据，请重新授权"
         } else if member_key.provider_id.is_dot() {
@@ -427,6 +467,8 @@ impl SessionManager {
       }
     });
 
+    let mut cookie_header = cookie_header;
+    let mut retried_with_fresh_cookie = false;
     let turn_started_ms = now_ms();
     let mut cue_followup_meta: Option<(Option<String>, Option<String>)> = None;
     let mut dot_followup_meta: Option<crate::protocol_dot::DotFollowupMeta> = None;
@@ -436,6 +478,7 @@ impl SessionManager {
         group_id, msg_id, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
       ))
     };
+    let outcome = loop {
     let initial_outcome = if member_key.provider_id.is_hark() {
       crate::protocol_hark::send_and_poll_reply(
         proxy_url.as_ref(),
@@ -576,9 +619,40 @@ impl SessionManager {
       &self.auto_approve,
       true,
       initial_outcome,
-      Some(prog_tx),
+      Some(prog_tx.clone()),
     )
     .await;
+    // Freshness retry, exactly once: a NeedsAuth from a stale
+    // protocol cookie snapshot (sync wrote a newer login after the
+    // snapshot) must not surface as relogin. Drop caches, re-read;
+    // only resend when the fresh header actually differs and still
+    // carries the key cookie, so a conclusive expiry on the current
+    // cookie is never resent and retry is bounded at one.
+    if retried_with_fresh_cookie
+      || !matches!(
+        outcome,
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(_)
+      )
+    {
+      break outcome;
+    }
+    retried_with_fresh_cookie = true;
+    self.invalidate_protocol_caches_for_key(&base_key);
+    match self.read_protocol_cookie_header_for_key(app, &base_key).await {
+      Ok(fresh)
+        if fresh != cookie_header
+          && Self::header_has_key_cookie(&member_key.provider_id, &fresh) =>
+      {
+        cookie_header = fresh;
+        cue_followup_meta = None;
+        dot_followup_meta = None;
+        dot_complete = true;
+        continue;
+      }
+      _ => break outcome,
+    }
+    };
+    drop(prog_tx);
     let _ = fwd_handle.await;
 
     match outcome {
@@ -734,7 +808,67 @@ impl SessionManager {
         if member_key.provider_id.is_dot() {
           let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
         }
-        self.invalidate_windows_protocol_cookie_cache(&base_key);
+        // Reverify before needs_auth: drop caches, re-read the cookie
+        // fresh, and auth_check. 403/blocked or a recently verified
+        // Authenticated account never lands as needs_auth.
+        self.invalidate_protocol_caches_for_key(&base_key);
+        let recheck = if member_key.provider_id.is_muse()
+          || member_key.provider_id.is_hark()
+          || member_key.provider_id.is_cue()
+        {
+          match self.read_protocol_cookie_header_for_key(app, &base_key).await {
+            Ok(fresh) if Self::header_has_key_cookie(&member_key.provider_id, &fresh) => {
+              macro_rules! classify {
+                ($outcome:expr) => {
+                  match $outcome {
+                    crate::protocol_client::ProtocolOutcome::Ok(_) => AuthRecheck::VerifiedOk,
+                    crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => {
+                      AuthRecheck::ConclusiveExpired
+                    }
+                    _ => AuthRecheck::Blocked,
+                  }
+                };
+              }
+              if member_key.provider_id.is_muse() {
+                classify!(crate::protocol_muse::auth_check(proxy_url.as_ref(), &fresh).await)
+              } else if member_key.provider_id.is_hark() {
+                classify!(crate::protocol_hark::check_session(proxy_url.as_ref(), &fresh).await)
+              } else {
+                classify!(crate::protocol_cue::check_session(proxy_url.as_ref(), &fresh).await)
+              }
+            }
+            _ => AuthRecheck::Blocked,
+          }
+        } else {
+          // Gemini/Xiaodou/Dot protocol NeedsAuth is already
+          // conclusive-gated upstream; recent-verified still protects.
+          AuthRecheck::ConclusiveExpired
+        };
+        if !Self::needs_auth_is_conclusive(
+          &member_auth_state,
+          member_last_verified_ms,
+          member_auth_updated_ms,
+          now_ms(),
+          recheck,
+        ) {
+          let msg = if recheck == AuthRecheck::VerifiedOk {
+            "协议通道校验未通过，但账号登录态复核正常（未判定过期），请点击重试".to_string()
+          } else {
+            format!("{reason}（复核未确认登录过期，未判定登出），请稍后重试或切网页确认")
+          };
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              None,
+              Some(Some(msg)),
+              true,
+            )
+            .await;
+          return Some(None);
+        }
         eprintln!(
           "[protocol] {:?} {} -> NeedsAuth: {}",
           member_key.provider_id, member_key.uuid, reason

@@ -1943,6 +1943,21 @@ impl SessionManager {
   pub(super) fn invalidate_windows_protocol_cookie_cache(&self, key: &AccountKey) {
     if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
       cache.remove(key);
+      cache.remove(&base_account_key(key));
+    }
+  }
+
+  /// Every provider: a cookie write (sync/import/rotation) must drop
+  /// the protocol cookie snapshot (300s/600s TTL) and any per-account
+  /// protocol session cache, or group protocol sends keep replaying
+  /// the pre-sync login while the web page already shows the new one.
+  pub(super) fn invalidate_protocol_caches_for_key(&self, key: &AccountKey) {
+    self.invalidate_windows_protocol_cookie_cache(key);
+    if key.provider_id.is_muse() {
+      crate::protocol_muse::invalidate_account_caches(&key.uuid);
+    }
+    if key.provider_id.is_gemini() {
+      crate::protocol_gemini::invalidate_account_caches(&key.uuid);
     }
   }
 
@@ -2116,25 +2131,10 @@ impl SessionManager {
     specs: &[platform::ImportedCookieSpec],
     clear_hosts: &[String],
   ) -> Result<Option<platform::CookieExpirySummary>, String> {
-    // Seed the protocol cookie cache from the pasted specs on every
-    // platform: first verification must not depend on WebView profile
-    // write->close->reopen read-back (Windows flush/lock race).
-    {
-      let seeded_header = specs
-        .iter()
-        .filter(|c| !c.name.trim().is_empty())
-        .map(|c| format!("{}={}", c.name.trim(), c.value))
-        .collect::<Vec<_>>()
-        .join("; ");
-      if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
-        let cache_key = base_account_key(key);
-        if seeded_header.is_empty() {
-          cache.remove(&cache_key);
-        } else {
-          cache.insert(cache_key, (seeded_header, now_ms()));
-        }
-      }
-    }
+    // Any cookie write invalidates protocol caches up front for
+    // every provider; seeding the cache from unwritten specs would
+    // serve a login that never landed if the write then fails.
+    self.invalidate_protocol_caches_for_key(key);
     #[cfg(target_os = "macos")]
     {
       let _ = (url, proxy_raw, profile_dir);
@@ -2144,7 +2144,7 @@ impl SessionManager {
       // a partial spec list (e.g. Set-Cookie write-back) would
       // masquerade as the full cookie set. Invalidate so the
       // next read comes from the profile store.
-      self.invalidate_windows_protocol_cookie_cache(key);
+      self.invalidate_protocol_caches_for_key(key);
       return Ok(None);
     }
 
@@ -2238,7 +2238,7 @@ impl SessionManager {
         let _ = wv.close();
       }
       if apply_res.is_ok() {
-        self.invalidate_windows_protocol_cookie_cache(key);
+        self.invalidate_protocol_caches_for_key(key);
       }
       apply_res
     }
@@ -2272,7 +2272,7 @@ impl SessionManager {
         clear_hosts.to_vec(),
       )
       .await?;
-      self.invalidate_windows_protocol_cookie_cache(key);
+      self.invalidate_protocol_caches_for_key(key);
       Ok(None)
     }
 

@@ -1,6 +1,24 @@
 use super::*;
 
 impl SessionManager {
+  /// macOS read fallback: a fresh read that succeeds empty means
+  /// the profile really has no cookie now; serving the 600s cache
+  /// would replay a stale login (Cue/Xiaodou weak form). Only a
+  /// read error may fall back to a fresh-enough cache entry.
+  pub(super) fn cookie_read_fallback(
+    fresh: &Result<String, String>,
+    cached: Option<&(String, u64)>,
+    now: u64,
+  ) -> Option<String> {
+    match fresh {
+      Ok(h) if !h.trim().is_empty() => Some(h.clone()),
+      Ok(_) => None,
+      Err(_) => cached
+        .filter(|(h, ts)| now.saturating_sub(*ts) < 600_000 && !h.trim().is_empty())
+        .map(|(h, _)| h.clone()),
+    }
+  }
+
   pub(super) async fn read_multi_host_cookie_header(
     &self,
     app: &AppHandle,
@@ -17,7 +35,25 @@ impl SessionManager {
       // the shared read path for protocol send, keepalive and
       // status verification.
       let gemini = key.provider_id.is_gemini();
+      let muse = key.provider_id.is_muse();
+      let hark = key.provider_id.is_hark();
       let format_specs = move |specs: Vec<platform::ImportedCookieSpec>| {
+        if hark {
+          let specs = crate::protocol_hark::normalize_hark_cookie_specs(specs);
+          return specs
+            .into_iter()
+            .map(|c| format!("{}={}", c.name.trim(), c.value))
+            .collect::<Vec<_>>()
+            .join("; ");
+        }
+        if muse {
+          let specs = crate::protocol_muse::normalize_muse_cookie_specs(specs);
+          return specs
+            .into_iter()
+            .map(|c| format!("{}={}", c.name.trim(), c.value))
+            .collect::<Vec<_>>()
+            .join("; ");
+        }
         crate::protocol_gemini::cookie_header_from_specs(specs, gemini)
       };
       let mut res = platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, hosts.clone())
@@ -37,13 +73,16 @@ impl SessionManager {
           }
           return Ok(header.clone());
         }
+        // Fresh empty read: drop the stale snapshot, never serve it.
+        if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+          cache.remove(&base_key);
+        }
+        return res;
       }
       let now = now_ms();
       if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
-        if let Some((cached, ts)) = cache.get(&base_key) {
-          if now.saturating_sub(*ts) < 600_000 && !cached.trim().is_empty() {
-            return Ok(cached.clone());
-          }
+        if let Some(header) = Self::cookie_read_fallback(&res, cache.get(&base_key), now) {
+          return Ok(header);
         }
       }
       return res;
@@ -53,6 +92,26 @@ impl SessionManager {
       let specs = self
         .read_windows_cookie_specs_for_hosts(app, key, hosts)
         .await?;
+      if key.provider_id.is_muse() {
+        let specs = crate::protocol_muse::normalize_muse_cookie_specs(specs);
+        return Ok(
+          specs
+            .into_iter()
+            .map(|c| format!("{}={}", c.name.trim(), c.value))
+            .collect::<Vec<_>>()
+            .join("; "),
+        );
+      }
+      if key.provider_id.is_hark() {
+        let specs = crate::protocol_hark::normalize_hark_cookie_specs(specs);
+        return Ok(
+          specs
+            .into_iter()
+            .map(|c| format!("{}={}", c.name.trim(), c.value))
+            .collect::<Vec<_>>()
+            .join("; "),
+        );
+      }
       // Gemini: domain-rank normalize before header (see macOS).
       return Ok(crate::protocol_gemini::cookie_header_from_specs(
         specs,
@@ -61,13 +120,19 @@ impl SessionManager {
     }
     #[cfg(mobile)]
     {
-      let _ = hosts;
       let spec = resolve_provider(&key.provider_id).ok_or_else(|| "未找到对应的服务配置".to_string())?;
       let urls = Self::collect_provider_cookie_urls(&spec)
         .into_iter()
         .map(|u| u.to_string())
         .collect::<Vec<_>>();
-      let specs = platform::mobile::export_profile_cookies(app, &key.uuid, spec.cookie_hosts(), urls).await?;
+      // Muse: muse.ai only, not the 15 web-navigation hosts.
+      let read_hosts = if key.provider_id.is_muse() {
+        vec!["muse.ai".to_string()]
+      } else {
+        let _ = &hosts;
+        spec.cookie_hosts()
+      };
+      let specs = platform::mobile::export_profile_cookies(app, &key.uuid, read_hosts, urls).await?;
       let converted: Vec<platform::ImportedCookieSpec> = specs
         .into_iter()
         .map(|c| platform::ImportedCookieSpec {
@@ -81,6 +146,26 @@ impl SessionManager {
           max_age_secs: c.max_age_secs,
         })
         .collect();
+      if key.provider_id.is_hark() {
+        let specs = crate::protocol_hark::normalize_hark_cookie_specs(converted);
+        return Ok(
+          specs
+            .into_iter()
+            .map(|c| format!("{}={}", c.name.trim(), c.value))
+            .collect::<Vec<_>>()
+            .join("; "),
+        );
+      }
+      if key.provider_id.is_muse() {
+        let specs = crate::protocol_muse::normalize_muse_cookie_specs(converted);
+        return Ok(
+          specs
+            .into_iter()
+            .map(|c| format!("{}={}", c.name.trim(), c.value))
+            .collect::<Vec<_>>()
+            .join("; "),
+        );
+      }
       // Gemini: domain-rank normalize before header (see macOS).
       return Ok(crate::protocol_gemini::cookie_header_from_specs(
         converted,
