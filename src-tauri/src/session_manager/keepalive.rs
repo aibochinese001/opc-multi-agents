@@ -229,7 +229,7 @@ impl SessionManager {
   /// fresh install does not probe everything at once. At most 4 accounts
   /// per tick, processed sequentially; consecutive same-provider probes
   /// are spaced 30-90s. Failures never pop a notice: protocol outcomes
-  /// already distinguish NeedsAuth (401/403) from transient errors
+  /// already distinguish NeedsAuth (401 only; 403 is blocked) from transient errors
   /// (429/network -> FallbackWebView), and only NeedsAuth marks logout
   /// through the existing refresh paths.
   pub(super) async fn run_keepalive_probe_tick(self: &Arc<Self>, app: &AppHandle, tick_index: u64) {
@@ -422,7 +422,7 @@ impl SessionManager {
           key.provider_id.as_str(),
           &key.uuid,
           "dot_token_refresh_failed",
-          &err,
+          &err.message,
         );
       }
     }

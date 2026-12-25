@@ -408,6 +408,21 @@ fn cue_rpc_headers(cookie_header: &str, token: Option<&str>) -> reqwest::header:
   h
 }
 
+
+/// permission_denied = authenticated but not allowed (workspace/role),
+/// never logout. Only unauthenticated / 401 is conclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CueAuthClass { Ok, NeedsAuth, Blocked }
+pub fn classify_cue_rpc_http(status: u16, code: &str) -> CueAuthClass {
+  if status == 401 || code == "unauthenticated" {
+    CueAuthClass::NeedsAuth
+  } else if (200..300).contains(&status) {
+    CueAuthClass::Ok
+  } else {
+    CueAuthClass::Blocked
+  }
+}
+
 async fn cue_rpc_post(
   client: &reqwest::Client,
   cookie_header: &str,
@@ -429,10 +444,6 @@ async fn cue_rpc_post(
 
   let status = resp.status();
   let text = resp.text().await.unwrap_or_default();
-  if status.as_u16() == 401 || status.as_u16() == 403 {
-    return ProtocolOutcome::NeedsAuth(format!("Cue 登录已失效 (HTTP {})", status.as_u16()));
-  }
-
   let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
   if !status.is_success() {
     let code = parsed
@@ -443,17 +454,20 @@ async fn cue_rpc_post(
       .get("message")
       .and_then(|v| v.as_str())
       .unwrap_or("");
-    if code == "unauthenticated" || code == "permission_denied" {
+    if classify_cue_rpc_http(status.as_u16(), code) == CueAuthClass::NeedsAuth {
       return ProtocolOutcome::NeedsAuth(if msg.is_empty() {
-        format!("Cue 认证失效 ({code})")
+        format!("Cue 登录已失效 (HTTP {})", status.as_u16())
       } else {
         format!("Cue 认证失效: {msg}")
       });
     }
     return ProtocolOutcome::FallbackWebView(if msg.is_empty() {
-      format!("Cue RPC {service_method} 返回 HTTP {}", status.as_u16())
+      format!(
+        "Cue RPC {service_method} 返回 HTTP {}，未判定登录失效",
+        status.as_u16()
+      )
     } else {
-      format!("Cue RPC {service_method}: {msg}")
+      format!("Cue RPC {service_method}: {msg}（未判定登录失效）")
     });
   }
 
@@ -1980,8 +1994,16 @@ pub async fn fetch_session_messages(
       }
     };
     let status = resp.status();
-    if status.as_u16() == 401 || status.as_u16() == 403 {
+    if classify_cue_rpc_http(status.as_u16(), "") == CueAuthClass::NeedsAuth {
       return ProtocolOutcome::NeedsAuth(format!("Cue 登录已失效 (HTTP {})", status.as_u16()));
+    }
+    if status.as_u16() == 403 {
+      // Blocked / permission, not logout: try the next layout, then
+      // surface Fallback (never NeedsAuth) if both are blocked.
+      last_err = Some(
+        "Cue getSessionView 被拦截或无权限（HTTP 403），未判定登录过期".to_string(),
+      );
+      continue;
     }
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -2171,6 +2193,19 @@ pub async fn run_cue_session_listener(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn auth_cue_permission_denied_is_not_logout() {
+    assert_eq!(classify_cue_rpc_http(403, "permission_denied"), CueAuthClass::Blocked);
+    assert_eq!(classify_cue_rpc_http(403, ""), CueAuthClass::Blocked);
+    assert_eq!(classify_cue_rpc_http(401, ""), CueAuthClass::NeedsAuth);
+    assert_eq!(
+      classify_cue_rpc_http(400, "unauthenticated"),
+      CueAuthClass::NeedsAuth
+    );
+    assert_eq!(classify_cue_rpc_http(200, ""), CueAuthClass::Ok);
+  }
+
 
   #[test]
   fn extracts_session_id_cookie_and_uid_from_url() {

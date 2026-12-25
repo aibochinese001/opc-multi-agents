@@ -2257,6 +2257,13 @@ export const english = {
   "API / CLI 成员已保存": "API / CLI agent saved",
   "API / CLI 成员已删除": "API / CLI agent deleted",
   "未找到对应的 API / CLI 成员配置": "API / CLI agent configuration not found",
+  "（未判定登录失效）": " (not judged as signed out)",
+  "会话检查被拦截或无法确认（HTTP": "session check was blocked or inconclusive (HTTP",
+  "鉴权请求被拦截或无法确认（HTTP": "auth check was blocked or inconclusive (HTTP",
+  "），未判定登录过期": "), not judged as expired",
+  "未判定登录过期": "not judged as expired",
+  "登录态不完整：缺少关键会话 Cookie（不是登录过期），请在已登录设备重新同步登录态，或在本机重新导入 Cookie": "login state is incomplete: the key session cookie is missing (not expired). Re-sync the login state from a signed-in device, or re-import the cookie here",
+  "（复核未确认登录过期，未判定登出），请稍后重试或切网页确认": " (recheck did not confirm expiry; not judged as signed out). Retry later or confirm on the web page",
 } as const;
 
 // gemini webview login

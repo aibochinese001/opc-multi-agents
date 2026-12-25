@@ -1,6 +1,6 @@
 use crate::platform::ImportedCookieSpec;
 use crate::storage::{
-  now_ms, AccountRecord, BrowserBridgeConfig, CloudSyncProvider, ComputerUseSettings,
+  now_ms, AccountKey, AccountRecord, BrowserBridgeConfig, CloudSyncProvider, ComputerUseSettings,
   CueDirectChatRecord, CustomProviderRecord, ExternalAgentRecord, GroupChatRecord,
   ImChannelConfig, LocalGatewayConfig, LocalMcpServerConfig, McpServerConfig, NoteRecord,
   PromptTemplate, ProxyPool, RelayProxyConfig, WebDavConfig,
@@ -104,6 +104,17 @@ pub struct SyncAppConfigBundle {
   pub preferences: Option<SyncAppPreferences>,
 }
 
+/// A group member omitted from a subset export only because its
+/// account was not selected — NOT because the sender deleted it.
+/// Receivers refill these from their existing group instead of
+/// letting whole-metadata LWW delete them (and the commander).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilteredGroupMember {
+  pub group_id: String,
+  pub member: AccountKey,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncBundlePayload {
@@ -134,6 +145,14 @@ pub struct SyncBundlePayload {
   pub custom_providers: Vec<CustomProviderRecord>,
   #[serde(default)]
   pub prompt_templates: Vec<PromptTemplate>,
+  /// Whole-list LWW clock for `prompt_templates` (deletions).
+  /// Old bundles default to 0 = legacy union merge.
+  #[serde(default, skip_serializing_if = "crate::storage::is_zero_u64")]
+  pub prompt_templates_updated_at_ms: u64,
+  /// Members filtered out of `group_chats` by a subset export.
+  /// Absent in old bundles (legacy: absent = sender-deleted).
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub filtered_group_members: Vec<FilteredGroupMember>,
   #[serde(default)]
   pub notes: Vec<NoteRecord>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2512,6 +2531,7 @@ mod tests {
         lightweight_chat: false,
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
+        cue_agents_updated_at_ms: 0,
         last_session_verified_at_ms: 0,
         last_auth_event: String::new(),
         keepalive_pinned: false,
@@ -2532,6 +2552,8 @@ mod tests {
       cue_direct_chats: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      prompt_templates_updated_at_ms: 0,
+      filtered_group_members: Vec::new(),
       notes: Vec::new(),
       proxy_pools: vec![ProxyPool {
         id: "pool-socks5-test".to_string(),

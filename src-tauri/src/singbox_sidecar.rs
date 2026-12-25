@@ -3844,6 +3844,7 @@ default            192.168.1.1        UGScIg                en0
       lightweight_chat: false,
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
+        cue_agents_updated_at_ms: 0,
       last_session_verified_at_ms: 0,
       last_auth_event: String::new(),
       keepalive_pinned: false,

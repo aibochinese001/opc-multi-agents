@@ -1,6 +1,24 @@
 use super::*;
 
 impl SessionManager {
+  /// macOS read fallback: a fresh read that succeeds empty means
+  /// the profile really has no cookie now; serving the 600s cache
+  /// would replay a stale login (Cue/Xiaodou weak form). Only a
+  /// read error may fall back to a fresh-enough cache entry.
+  pub(super) fn cookie_read_fallback(
+    fresh: &Result<String, String>,
+    cached: Option<&(String, u64)>,
+    now: u64,
+  ) -> Option<String> {
+    match fresh {
+      Ok(h) if !h.trim().is_empty() => Some(h.clone()),
+      Ok(_) => None,
+      Err(_) => cached
+        .filter(|(h, ts)| now.saturating_sub(*ts) < 600_000 && !h.trim().is_empty())
+        .map(|(h, _)| h.clone()),
+    }
+  }
+
   pub(super) async fn read_multi_host_cookie_header(
     &self,
     app: &AppHandle,
@@ -17,7 +35,25 @@ impl SessionManager {
       // the shared read path for protocol send, keepalive and
       // status verification.
       let gemini = key.provider_id.is_gemini();
+      let muse = key.provider_id.is_muse();
+      let hark = key.provider_id.is_hark();
       let format_specs = move |specs: Vec<platform::ImportedCookieSpec>| {
+        if hark {
+          let specs = crate::protocol_hark::normalize_hark_cookie_specs(specs);
+          return specs
+            .into_iter()
+            .map(|c| format!("{}={}", c.name.trim(), c.value))
+            .collect::<Vec<_>>()
+            .join("; ");
+        }
+        if muse {
+          let specs = crate::protocol_muse::normalize_muse_cookie_specs(specs);
+          return specs
+            .into_iter()
+            .map(|c| format!("{}={}", c.name.trim(), c.value))
+            .collect::<Vec<_>>()
+            .join("; ");
+        }
         crate::protocol_gemini::cookie_header_from_specs(specs, gemini)
       };
       let mut res = platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, hosts.clone())
@@ -37,13 +73,16 @@ impl SessionManager {
           }
           return Ok(header.clone());
         }
+        // Fresh empty read: drop the stale snapshot, never serve it.
+        if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+          cache.remove(&base_key);
+        }
+        return res;
       }
       let now = now_ms();
       if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
-        if let Some((cached, ts)) = cache.get(&base_key) {
-          if now.saturating_sub(*ts) < 600_000 && !cached.trim().is_empty() {
-            return Ok(cached.clone());
-          }
+        if let Some(header) = Self::cookie_read_fallback(&res, cache.get(&base_key), now) {
+          return Ok(header);
         }
       }
       return res;
@@ -53,6 +92,26 @@ impl SessionManager {
       let specs = self
         .read_windows_cookie_specs_for_hosts(app, key, hosts)
         .await?;
+      if key.provider_id.is_muse() {
+        let specs = crate::protocol_muse::normalize_muse_cookie_specs(specs);
+        return Ok(
+          specs
+            .into_iter()
+            .map(|c| format!("{}={}", c.name.trim(), c.value))
+            .collect::<Vec<_>>()
+            .join("; "),
+        );
+      }
+      if key.provider_id.is_hark() {
+        let specs = crate::protocol_hark::normalize_hark_cookie_specs(specs);
+        return Ok(
+          specs
+            .into_iter()
+            .map(|c| format!("{}={}", c.name.trim(), c.value))
+            .collect::<Vec<_>>()
+            .join("; "),
+        );
+      }
       // Gemini: domain-rank normalize before header (see macOS).
       return Ok(crate::protocol_gemini::cookie_header_from_specs(
         specs,
@@ -61,13 +120,19 @@ impl SessionManager {
     }
     #[cfg(mobile)]
     {
-      let _ = hosts;
       let spec = resolve_provider(&key.provider_id).ok_or_else(|| "未找到对应的服务配置".to_string())?;
       let urls = Self::collect_provider_cookie_urls(&spec)
         .into_iter()
         .map(|u| u.to_string())
         .collect::<Vec<_>>();
-      let specs = platform::mobile::export_profile_cookies(app, &key.uuid, spec.cookie_hosts(), urls).await?;
+      // Muse: muse.ai only, not the 15 web-navigation hosts.
+      let read_hosts = if key.provider_id.is_muse() {
+        vec!["muse.ai".to_string()]
+      } else {
+        let _ = &hosts;
+        spec.cookie_hosts()
+      };
+      let specs = platform::mobile::export_profile_cookies(app, &key.uuid, read_hosts, urls).await?;
       let converted: Vec<platform::ImportedCookieSpec> = specs
         .into_iter()
         .map(|c| platform::ImportedCookieSpec {
@@ -81,6 +146,26 @@ impl SessionManager {
           max_age_secs: c.max_age_secs,
         })
         .collect();
+      if key.provider_id.is_hark() {
+        let specs = crate::protocol_hark::normalize_hark_cookie_specs(converted);
+        return Ok(
+          specs
+            .into_iter()
+            .map(|c| format!("{}={}", c.name.trim(), c.value))
+            .collect::<Vec<_>>()
+            .join("; "),
+        );
+      }
+      if key.provider_id.is_muse() {
+        let specs = crate::protocol_muse::normalize_muse_cookie_specs(converted);
+        return Ok(
+          specs
+            .into_iter()
+            .map(|c| format!("{}={}", c.name.trim(), c.value))
+            .collect::<Vec<_>>()
+            .join("; "),
+        );
+      }
       // Gemini: domain-rank normalize before header (see macOS).
       return Ok(crate::protocol_gemini::cookie_header_from_specs(
         converted,
@@ -1058,12 +1143,38 @@ impl SessionManager {
 
   pub(crate) fn stop_cue_realtime_listener(&self, uuid: &str) -> bool {
     if let Ok(mut map) = self.cue_listeners.lock() {
-      if let Some(tx) = map.remove(uuid) {
+      if let Some((_, tx)) = map.remove(uuid) {
         let _ = tx.send(true);
         return true;
       }
     }
     false
+  }
+
+  /// Stop any listener bound to the previous Cue session, then
+  /// start a fresh one that re-reads the current cookie. Used
+  /// after a sync/import cookie replacement so the old session's
+  /// listener never lingers alongside (or instead of) the new one.
+  pub(super) fn remove_cue_listener_if_generation(
+    map: &mut HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>,
+    uuid: &str,
+    generation: u64,
+  ) -> bool {
+    if map.get(uuid).is_some_and(|(gen, _)| *gen == generation) {
+      map.remove(uuid);
+      true
+    } else {
+      false
+    }
+  }
+
+  pub(crate) fn restart_cue_realtime_listener(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    uuid: &str,
+  ) {
+    self.stop_cue_realtime_listener(uuid);
+    self.ensure_cue_realtime_listener(app, uuid.to_string());
   }
 
   pub(crate) async fn acquire_cue_ws_turn(&self, raw_uuid: &str) -> tokio::sync::OwnedMutexGuard<()> {
@@ -1508,17 +1619,19 @@ impl SessionManager {
     {
       return;
     }
+    static NEXT_CUE_LISTENER_GEN: AtomicU64 = AtomicU64::new(1);
+    let generation = NEXT_CUE_LISTENER_GEN.fetch_add(1, Ordering::SeqCst);
     let cancel_rx = {
       let Ok(mut map) = self.cue_listeners.lock() else {
         return;
       };
-      if let Some(existing) = map.get(&uuid) {
+      if let Some((_, existing)) = map.get(&uuid) {
         if !existing.is_closed() && !*existing.borrow() {
           return;
         }
       }
       let (tx, rx) = tokio::sync::watch::channel(false);
-      map.insert(uuid.clone(), tx);
+      map.insert(uuid.clone(), (generation, tx));
       rx
     };
 
@@ -1651,10 +1764,12 @@ impl SessionManager {
           }
         }
       }
+      // Remove only our own generation: a restarted listener for
+      // the new session must not be deleted by this old task, and
+      // a task that exited on its own (auth/custom-role/no token)
+      // must not leave a stale entry blocking the next ensure.
       if let Ok(mut map) = mgr.cue_listeners.lock() {
-        if map.get(&uuid).is_some_and(|tx| *tx.borrow()) {
-          map.remove(&uuid);
-        }
+        Self::remove_cue_listener_if_generation(&mut map, &uuid, generation);
       }
     });
   }
@@ -1864,6 +1979,7 @@ impl SessionManager {
       } else {
         acc.cue_agents = next;
         acc.active_cue_agent_uid = next_active;
+        Self::stamp_cue_agents(acc, now_ms());
         locked.persist_or_notify(MessageWrites::Unchanged);
         self.mark_store_dirty();
         Some(Self::snapshot_from_locked(&locked))
@@ -1953,6 +2069,7 @@ impl SessionManager {
         .ok_or_else(|| "未找到目标 Cue Agent / 角色".to_string())?;
 
       locked.store.accounts[acc_idx].active_cue_agent_uid = Some(target_agent.agent_uid.clone());
+      Self::stamp_cue_agents(&mut locked.store.accounts[acc_idx], now_ms());
 
       let chat_pos = locked
         .store
@@ -2079,6 +2196,7 @@ impl SessionManager {
           role_prompt,
         });
       }
+      Self::stamp_cue_agents(acc, now_ms());
       locked.persist_metadata()?;
       self.mark_store_dirty();
       Self::snapshot_from_locked(&locked)
@@ -2105,7 +2223,14 @@ impl SessionManager {
         .find(|a| a.provider_id.is_cue() && a.uuid == uuid)
         .ok_or_else(|| "未找到对应的 Cue 账号".to_string())?;
       let was_active = acc.active_cue_agent_uid.as_deref() == Some(role_id);
+      let role_existed = acc
+        .cue_agents
+        .iter()
+        .any(|p| p.is_custom && p.agent_uid == role_id);
       acc.cue_agents.retain(|p| !(p.is_custom && p.agent_uid == role_id));
+      if role_existed || was_active {
+        Self::stamp_cue_agents(acc, now_ms());
+      }
       let next_active = if was_active {
         acc.active_cue_agent_uid = acc.cue_agents.first().map(|p| p.agent_uid.clone());
         acc.active_cue_agent_uid.clone()
@@ -2128,14 +2253,11 @@ impl SessionManager {
         provider_id: ProviderId::cue(),
         uuid: format_cue_role_uuid(&uuid, role_id),
       };
-      for group in &mut locked.store.group_chats {
-        group.members.retain(|m| m != &removed_role_key);
-        group.member_roles.retain(|mr| mr.member != removed_role_key);
-        group.thread_bindings.retain(|tb| tb.member != removed_role_key);
-        if group.commander.as_ref() == Some(&removed_role_key) {
-          group.commander = group.members.first().cloned();
-        }
-      }
+      Self::remove_group_members_and_stamp(
+        &mut locked.store.group_chats,
+        |m| m == &removed_role_key,
+        now_ms(),
+      );
       locked.persist_metadata()?;
       self.mark_store_dirty();
       (next_active, Self::snapshot_from_locked(&locked))

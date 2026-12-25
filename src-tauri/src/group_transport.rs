@@ -93,6 +93,7 @@ pub fn normalize_external_agent_input(
         enable_computer_use,
         host_device_id: None,
         host_device_name: None,
+        updated_at_ms: 0,
       })
     }
     ExternalAgentKind::LocalCli => {
@@ -132,6 +133,7 @@ pub fn normalize_external_agent_input(
         enable_computer_use: false,
         host_device_id: None,
         host_device_name: None,
+        updated_at_ms: 0,
       })
     }
   }

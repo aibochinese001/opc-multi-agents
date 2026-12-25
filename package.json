@@ -6,14 +6,15 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "node scripts/check-quick-actions.mjs && node scripts/check-i18n.mjs && node scripts/check-external-navigation.mjs && node scripts/check-cue-agent-layout.mjs && tsc && vite build",
+    "build": "node scripts/check-quick-actions.mjs && node scripts/check-i18n.mjs && node scripts/check-external-navigation.mjs && node scripts/check-cue-agent-layout.mjs && node scripts/check-modal-draft-inputs.mjs && tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
     "check:quick-actions": "node scripts/check-quick-actions.mjs",
     "check:i18n": "node scripts/check-i18n.mjs",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "check:external-navigation": "node scripts/check-external-navigation.mjs",
-    "check:cue-agent-layout": "node scripts/check-cue-agent-layout.mjs"
+    "check:cue-agent-layout": "node scripts/check-cue-agent-layout.mjs",
+    "check:modal-draft-inputs": "node scripts/check-modal-draft-inputs.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.5",

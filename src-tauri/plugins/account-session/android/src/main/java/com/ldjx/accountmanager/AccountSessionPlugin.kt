@@ -636,7 +636,13 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     .filter { it.isNotEmpty() }
                     .toSet()
                 if (cookieManager != null) {
-                    val seen = HashSet<String>()
+                    // Dedup by host|name. Google auth keeps the
+                    // first (google.com-canonical) copy; every
+                    // other duplicate is newest-wins: a later
+                    // occurrence replaces the earlier one and moves
+                    // to the end, so export order never replays a
+                    // stale same-host copy (e.g. Hark session).
+                    val exportedByKey = LinkedHashMap<String, JSObject>()
                     // Mirror of Rust GEMINI_AUTH_COOKIE_NAMES.
                     val geminiAuthNames = setOf(
                         "__Secure-1PSID", "__Secure-1PSIDTS", "__Secure-1PSIDCC",
@@ -682,7 +688,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                             val isGoogleAuth = (host == "google.com" || host.endsWith(".google.com")) &&
                                 geminiAuthNames.contains(name) && !name.startsWith("__Host-")
                             val dedupKey = if (isGoogleAuth) "google.com|$name" else "$host|$name"
-                            if (!seen.add(dedupKey)) continue
+                            if (isGoogleAuth && exportedByKey.containsKey(dedupKey)) continue
                             val exportedDomain = when {
                                 name.startsWith("__Host-") -> host
                                 isGoogleAuth && hostScopedNames.contains(name) &&
@@ -703,9 +709,11 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                                 // revocation is still caught by auth probes.
                                 put("maxAgeSecs", 7776000L)
                             }
-                            arr.put(item)
+                            exportedByKey.remove(dedupKey)
+                            exportedByKey[dedupKey] = item
                         }
                     }
+                    for (item in exportedByKey.values) arr.put(item)
                 }
                 val ret = JSObject().apply {
                     put("cookies", arr)

@@ -234,6 +234,8 @@ impl SessionManager {
         // so the new import replaces all old copies wholesale.
         let specs = if provider_id.is_gemini() {
           crate::protocol_gemini::normalize_gemini_cookie_specs(specs)
+        } else if provider_id.is_hark() {
+          crate::protocol_hark::normalize_hark_cookie_specs(specs)
         } else {
           specs
         };
@@ -319,6 +321,7 @@ impl SessionManager {
         lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot(),
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
+        cue_agents_updated_at_ms: 0,
         last_session_verified_at_ms: 0,
         last_auth_event: String::new(),
         keepalive_pinned: false,
@@ -1857,6 +1860,8 @@ impl SessionManager {
         platform::read_macos_cookie_specs_for_hosts(app, uuid, spec.cookie_hosts()).await?;
       let specs = if provider_id.is_gemini() {
         crate::protocol_gemini::normalize_gemini_export_specs(specs)
+      } else if provider_id.is_hark() {
+        crate::protocol_hark::normalize_hark_cookie_specs(specs)
       } else {
         specs
       };
@@ -1880,6 +1885,8 @@ impl SessionManager {
       let specs = specs_res?;
       let specs = if provider_id.is_gemini() {
         crate::protocol_gemini::normalize_gemini_export_specs(specs)
+      } else if provider_id.is_hark() {
+        crate::protocol_hark::normalize_hark_cookie_specs(specs)
       } else {
         specs
       };
@@ -1926,6 +1933,8 @@ impl SessionManager {
       // .google.com copy per auth name, newest wins.
       let specs = if provider_id.is_gemini() {
         crate::protocol_gemini::normalize_gemini_export_specs(specs)
+      } else if provider_id.is_hark() {
+        crate::protocol_hark::normalize_hark_cookie_specs(specs)
       } else {
         specs
       };
@@ -1943,6 +1952,21 @@ impl SessionManager {
   pub(super) fn invalidate_windows_protocol_cookie_cache(&self, key: &AccountKey) {
     if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
       cache.remove(key);
+      cache.remove(&base_account_key(key));
+    }
+  }
+
+  /// Every provider: a cookie write (sync/import/rotation) must drop
+  /// the protocol cookie snapshot (300s/600s TTL) and any per-account
+  /// protocol session cache, or group protocol sends keep replaying
+  /// the pre-sync login while the web page already shows the new one.
+  pub(super) fn invalidate_protocol_caches_for_key(&self, key: &AccountKey) {
+    self.invalidate_windows_protocol_cookie_cache(key);
+    if key.provider_id.is_muse() {
+      crate::protocol_muse::invalidate_account_caches(&key.uuid);
+    }
+    if key.provider_id.is_gemini() {
+      crate::protocol_gemini::invalidate_account_caches(&key.uuid);
     }
   }
 
@@ -2116,25 +2140,10 @@ impl SessionManager {
     specs: &[platform::ImportedCookieSpec],
     clear_hosts: &[String],
   ) -> Result<Option<platform::CookieExpirySummary>, String> {
-    // Seed the protocol cookie cache from the pasted specs on every
-    // platform: first verification must not depend on WebView profile
-    // write->close->reopen read-back (Windows flush/lock race).
-    {
-      let seeded_header = specs
-        .iter()
-        .filter(|c| !c.name.trim().is_empty())
-        .map(|c| format!("{}={}", c.name.trim(), c.value))
-        .collect::<Vec<_>>()
-        .join("; ");
-      if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
-        let cache_key = base_account_key(key);
-        if seeded_header.is_empty() {
-          cache.remove(&cache_key);
-        } else {
-          cache.insert(cache_key, (seeded_header, now_ms()));
-        }
-      }
-    }
+    // Any cookie write invalidates protocol caches up front for
+    // every provider; seeding the cache from unwritten specs would
+    // serve a login that never landed if the write then fails.
+    self.invalidate_protocol_caches_for_key(key);
     #[cfg(target_os = "macos")]
     {
       let _ = (url, proxy_raw, profile_dir);
@@ -2144,7 +2153,7 @@ impl SessionManager {
       // a partial spec list (e.g. Set-Cookie write-back) would
       // masquerade as the full cookie set. Invalidate so the
       // next read comes from the profile store.
-      self.invalidate_windows_protocol_cookie_cache(key);
+      self.invalidate_protocol_caches_for_key(key);
       return Ok(None);
     }
 
@@ -2238,7 +2247,7 @@ impl SessionManager {
         let _ = wv.close();
       }
       if apply_res.is_ok() {
-        self.invalidate_windows_protocol_cookie_cache(key);
+        self.invalidate_protocol_caches_for_key(key);
       }
       apply_res
     }
@@ -2272,7 +2281,7 @@ impl SessionManager {
         clear_hosts.to_vec(),
       )
       .await?;
-      self.invalidate_windows_protocol_cookie_cache(key);
+      self.invalidate_protocol_caches_for_key(key);
       Ok(None)
     }
 
@@ -2345,6 +2354,9 @@ impl SessionManager {
       &cookie_hosts,
       (now_ms() / 1000) as i64,
     )?;
+    if provider_id.is_hark() {
+      specs = crate::protocol_hark::normalize_hark_cookie_specs(specs);
+    }
     if provider_id.is_gemini() {
       crate::protocol_gemini::clear_gemini_pending_set_cookies(&uuid);
       // Newest import wins over every same-name old scope copy:
@@ -2574,7 +2586,12 @@ impl SessionManager {
       return Ok(snap);
     }
 
-    let win_cold_summary = self
+    if provider_id.is_cue() {
+      // Old session listener must not survive the cookie swap;
+      // refresh_cue_account_status below restarts it on success.
+      self.stop_cue_realtime_listener(&uuid);
+    }
+    let win_cold_summary = match self
       .write_imported_cookies_to_store(
         app,
         &key,
@@ -2584,7 +2601,16 @@ impl SessionManager {
         &specs,
         &cookie_hosts,
       )
-      .await?;
+      .await
+    {
+      Ok(summary) => summary,
+      Err(err) => {
+        if provider_id.is_cue() {
+          self.ensure_cue_realtime_listener(app, uuid.clone());
+        }
+        return Err(err);
+      }
+    };
     // Keep the seeded protocol cookie cache: first verification uses
     // the pasted specs directly, not profile read-back.
     Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
@@ -2780,20 +2806,11 @@ impl SessionManager {
       locked.store.cue_direct_chats.retain(|chat| {
         chat.account_uuid != uuid || chat.provider_id.as_ref().unwrap_or(&ProviderId::cue()) != &provider_id
       });
-      for group in &mut locked.store.group_chats {
-        group
-          .members
-          .retain(|m| base_account_key(m) != key);
-        group
-          .member_roles
-          .retain(|mr| base_account_key(&mr.member) != key);
-        group
-          .thread_bindings
-          .retain(|tb| base_account_key(&tb.member) != key);
-        if group.commander.as_ref().is_some_and(|c| base_account_key(c) == key) {
-          group.commander = group.members.first().cloned();
-        }
-      }
+      Self::remove_group_members_and_stamp(
+        &mut locked.store.group_chats,
+        |m| base_account_key(m) == key,
+        now_ms(),
+      );
       if locked.store.last_committed.as_ref() == Some(&key) {
         locked.store.last_committed = None;
       }

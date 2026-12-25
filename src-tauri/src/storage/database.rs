@@ -127,6 +127,7 @@ fn group_head(group: &GroupChatRecord) -> GroupChatRecord {
     task_cards: group.task_cards.clone(),
     relay_templates: group.relay_templates.clone(),
     automation: group.automation.clone(),
+    metadata_updated_at_ms: group.metadata_updated_at_ms,
     members: Vec::new(), messages: Vec::new(),
   }
 }
@@ -319,6 +320,9 @@ impl Writer<'_> {
       prev.map(|p| &p.deleted_group_chats))?;
     self.put_eq("state", "", "deleted_accounts", 4, &store.deleted_accounts,
       prev.map(|p| &p.deleted_accounts))?;
+    self.put_eq("state", "", "prompt_templates_updated_at_ms", 5,
+      &store.prompt_templates_updated_at_ms,
+      prev.map(|p| &p.prompt_templates_updated_at_ms))?;
     self.collection_eq("accounts", "", &store.accounts,
       prev.map(|p| p.accounts.as_slice()).unwrap_or(&[]),
       |account| account_id(&account.provider_id, &account.uuid))?;
@@ -475,9 +479,14 @@ impl Reader<'_> {
     reader.index.starts = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
       .collect::<rusqlite::Result<_>>()?;
     let mut state: Vec<Value> = reader.collection("state", "")?;
-    if state.len() < 2 || state.len() > 5 {
+    if state.len() < 2 || state.len() > 6 {
       return Err("数据库缺少应用配置".into());
     }
+    let prompt_templates_updated_at_ms: u64 = if state.len() == 6 {
+      serde_json::from_value(state.remove(5))?
+    } else {
+      0
+    };
     let deleted_accounts: Vec<DeletedAccountTombstone> = if state.len() == 5 {
       serde_json::from_value(state.remove(4))?
     } else {
@@ -508,6 +517,7 @@ impl Reader<'_> {
       proxy_pools: reader.collection("proxy_pools", "")?,
       custom_providers: reader.collection("custom_providers", "")?,
       prompt_templates: reader.collection("prompt_templates", "")?,
+      prompt_templates_updated_at_ms,
       notes: reader.collection("notes", "")?,
       cloud_account,
     };
@@ -737,6 +747,9 @@ impl Database {
     }
     if saved.prompt_templates != store.prompt_templates {
       saved.prompt_templates = store.prompt_templates.clone();
+    }
+    if saved.prompt_templates_updated_at_ms != store.prompt_templates_updated_at_ms {
+      saved.prompt_templates_updated_at_ms = store.prompt_templates_updated_at_ms;
     }
     if saved.notes != store.notes {
       saved.notes = store.notes.clone();
@@ -988,6 +1001,7 @@ mod tests {
       task_cards: Vec::new(),
       relay_templates: Vec::new(),
       automation: Default::default(),
+      metadata_updated_at_ms: 0,
     }
   }
 

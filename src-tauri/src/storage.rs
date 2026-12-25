@@ -1097,6 +1097,12 @@ pub struct AccountRecord {
   pub cue_agents: Vec<CueAgentProfile>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub active_cue_agent_uid: Option<String>,
+  /// LWW clock for the whole Cue role group (`cue_agents` +
+  /// `active_cue_agent_uid`): edits, selection and custom-role
+  /// deletion stamp it so an older snapshot cannot resurrect a
+  /// deleted role or roll back a rename. 0 = legacy/unstamped.
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub cue_agents_updated_at_ms: u64,
   /// Keepalive health ledger (serde default: old stores load as 0/""/false).
   #[serde(default)]
   pub last_session_verified_at_ms: u64,
@@ -1192,7 +1198,7 @@ pub struct GroupMemberRole {
   pub work_note_updated_at_ms: u64,
 }
 
-fn is_zero_u64(v: &u64) -> bool {
+pub(crate) fn is_zero_u64(v: &u64) -> bool {
   *v == 0
 }
 
@@ -1401,6 +1407,9 @@ pub struct ExternalAgentRecord {
   pub host_device_id: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub host_device_name: Option<String>,
+  /// Last-writer-wins clock for rename/model/key edits (0 = legacy).
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub updated_at_ms: u64,
 }
 
 impl ExternalAgentRecord {
@@ -1699,6 +1708,12 @@ pub struct GroupChatRecord {
   pub relay_templates: Vec<GroupRelayTemplate>,
   #[serde(default)]
   pub automation: GroupAutomationConfig,
+  /// LWW clock for the whole metadata/config group (name, members,
+  /// roles, workflow, commander, shared context/skills, cross-member,
+  /// automation, thread bindings). Messages merge separately.
+  /// 0 = legacy record never stamped by a metadata write.
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub metadata_updated_at_ms: u64,
 }
 
 /// Deletion tombstone for a group chat, propagated through sync bundles so
@@ -1767,6 +1782,12 @@ pub struct PromptTemplate {
   pub shortcut: String,
   pub title: String,
   pub content: String,
+  /// Per-template LWW clock (0 = legacy/builtin). Whole-list
+  /// deletion propagation uses `prompt_templates_updated_at_ms`
+  /// on the store/payload, since a deleted item has no record
+  /// left to carry its own stamp.
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub updated_at_ms: u64,
 }
 
 pub fn default_prompt_templates() -> Vec<PromptTemplate> {
@@ -1776,24 +1797,28 @@ pub fn default_prompt_templates() -> Vec<PromptTemplate> {
       shortcut: "sum".to_string(),
       title: "总结核心要点".to_string(),
       content: "请用条理清晰的分点方式总结以上内容的核心结论、关键数据与待办事项：\n".to_string(),
+      updated_at_ms: 0,
     },
     PromptTemplate {
       id: "builtin-tr".to_string(),
       shortcut: "tr".to_string(),
       title: "中英专业翻译".to_string(),
       content: "请将以下内容自然准确地翻译为简体中文（如原文已是中文则译为地道英文），保留专业术语：\n".to_string(),
+      updated_at_ms: 0,
     },
     PromptTemplate {
       id: "builtin-code".to_string(),
       shortcut: "code".to_string(),
       title: "代码审查与优化".to_string(),
       content: "请审查以下代码或报错信息，指出潜在 bug、性能隐患并给出直接可运行的修改方案：\n".to_string(),
+      updated_at_ms: 0,
     },
     PromptTemplate {
       id: "builtin-polish".to_string(),
       shortcut: "polish".to_string(),
       title: "润色与精简表达".to_string(),
       content: "请在不改变原意的前提下润色以下文案，使表达更简洁、专业且重点突出：\n".to_string(),
+      updated_at_ms: 0,
     },
   ]
 }
@@ -2017,6 +2042,11 @@ pub struct AccountsStoreFile {
   pub custom_providers: Vec<CustomProviderRecord>,
   #[serde(default = "default_prompt_templates")]
   pub prompt_templates: Vec<PromptTemplate>,
+  /// Whole-list LWW clock for prompt templates (save/delete).
+  /// A newer list replaces whole, so deletions propagate and an
+  /// older snapshot cannot resurrect a deleted template.
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub prompt_templates_updated_at_ms: u64,
   #[serde(default)]
   pub notes: Vec<NoteRecord>,
   #[serde(default)]
@@ -2040,6 +2070,7 @@ impl Default for AccountsStoreFile {
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: default_prompt_templates(),
+      prompt_templates_updated_at_ms: 0,
       notes: Vec::new(),
       cloud_account: CloudAccountSession::default(),
       settings: AppSettings::default(),
@@ -2437,6 +2468,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+      let cue_agents_updated_at_ms = item_obj
+        .get("cueAgentsUpdatedAtMs")
+        .or_else(|| item_obj.get("cue_agents_updated_at_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
       let auth_updated_at_ms = item_obj
         .get("authUpdatedAtMs")
         .or_else(|| item_obj.get("auth_updated_at_ms"))
@@ -2499,6 +2535,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         lightweight_chat,
         cue_agents,
         active_cue_agent_uid,
+        cue_agents_updated_at_ms,
         last_session_verified_at_ms,
         last_auth_event,
         keepalive_pinned,
@@ -3220,6 +3257,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         enable_computer_use,
         host_device_id,
         host_device_name,
+        updated_at_ms: ext_obj
+          .get("updatedAtMs")
+          .or_else(|| ext_obj.get("updated_at_ms"))
+          .and_then(|v| v.as_u64())
+          .unwrap_or(0),
       });
     }
   }
@@ -3720,6 +3762,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         task_cards,
         relay_templates,
         automation,
+        metadata_updated_at_ms: item_obj
+          .get("metadataUpdatedAtMs")
+          .or_else(|| item_obj.get("metadata_updated_at_ms"))
+          .and_then(|v| v.as_u64())
+          .unwrap_or(0),
       });
     }
   }
@@ -3801,6 +3848,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
     .or_else(|| root.get("prompt_templates"))
     .and_then(|v| serde_json::from_value::<Vec<PromptTemplate>>(v.clone()).ok())
     .unwrap_or_else(default_prompt_templates);
+  let prompt_templates_updated_at_ms = root
+    .get("promptTemplatesUpdatedAtMs")
+    .or_else(|| root.get("prompt_templates_updated_at_ms"))
+    .and_then(|v| v.as_u64())
+    .unwrap_or(0);
 
   let mut seen_note_ids = std::collections::HashSet::new();
   let mut notes: Vec<NoteRecord> = root
@@ -3856,6 +3908,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       proxy_pools,
       custom_providers,
       prompt_templates,
+      prompt_templates_updated_at_ms,
       notes,
       cloud_account: CloudAccountSession::default(),
       settings,

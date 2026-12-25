@@ -129,24 +129,6 @@ final class LegacyCookieVault {
     return result
   }
 
-  func saveCookies(uuid: String, cookies: [HTTPCookie]) {
-    guard !cookies.isEmpty else {
-      return
-    }
-    lock.lock()
-    defer { lock.unlock() }
-    var merged = loadCookiesLocked(uuid: uuid).filter { old in
-      let oldDom = old.domain.lowercased()
-      return !cookies.contains { inc in
-        inc.name == old.name
-          && inc.domain.lowercased() == oldDom
-          && inc.path == old.path
-      }
-    }
-    merged.append(contentsOf: cookies)
-    try? saveCookiesLocked(uuid: uuid, cookies: merged)
-  }
-
   private func saveCookiesLocked(uuid: String, cookies: [HTTPCookie]) throws {
     let now = Date().timeIntervalSince1970
     let items: [StoredCookie] = cookies.compactMap { cookie in
@@ -171,6 +153,16 @@ final class LegacyCookieVault {
     try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
     let data = try JSONEncoder().encode(items)
     try data.write(to: fileUrl(for: uuid), options: .atomic)
+  }
+
+  /// Authoritative replace from a successful live-store read:
+  /// the live set (even when empty) supersedes the vault, so a
+  /// logged-out / rotated-away cookie can never be resurrected
+  /// from the fallback on a later export.
+  func replaceCookies(uuid: String, cookies: [HTTPCookie]) {
+    lock.lock()
+    defer { lock.unlock() }
+    try? saveCookiesLocked(uuid: uuid, cookies: cookies)
   }
 
   func mergeAndSaveCookies(
@@ -682,7 +674,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
 
   func bindSessionSpec(_ spec: MobileAccountSessionSpec) {
     if mainWebView != nil {
-      persistLegacyCookiesIfNeeded()
+      persistLiveCookiesToVault()
     }
     currentSpec = spec
     committedSent = false
@@ -794,26 +786,23 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
           DispatchQueue.main.async {
             guard let self = self, let wv = wv, self.mainWebView === wv else { return }
             guard AccountSessionCoordinator.shared.isCurrent(switchSeq, viewInstanceId) else { return }
-            let savedCookies = existing.isEmpty ? LegacyCookieVault.shared.loadCookies(uuid: uuid) : []
-            if savedCookies.isEmpty {
-              self.loadInitialEntry(wv, entryUrl)
-            } else {
-              let group = DispatchGroup()
-              for cookie in savedCookies {
-                group.enter()
-                dataStore.httpCookieStore.setCookie(cookie) {
-                  group.leave()
-                }
-              }
-              group.notify(queue: .main) { [weak self, weak wv] in
-                guard let self = self, let wv = wv, self.mainWebView === wv else { return }
-                guard AccountSessionCoordinator.shared.isCurrent(switchSeq, viewInstanceId) else { return }
-                self.loadInitialEntry(wv, entryUrl)
-              }
-            }
+            // Live persistent store is authoritative: mirror it
+            // whole into the vault (an empty live set clears the
+            // vault) and never seed from the vault — otherwise a
+            // logged-out live store resurrects stale vault
+            // cookies on the next open.
+            LegacyCookieVault.shared.replaceCookies(uuid: uuid, cookies: existing)
+            self.loadInitialEntry(wv, entryUrl)
           }
         }
       } else {
+        // Pre-iOS17 the store is nonPersistent (empty by
+        // construction on every bind), so the vault IS the
+        // persistence layer and seeding is required. Logout
+        // cannot resurrect through it: every live save replaces
+        // the vault whole, empty set included (see
+        // persistLiveCookiesToVault), so the vault only ever
+        // holds the latest live set.
         let savedCookies = LegacyCookieVault.shared.loadCookies(uuid: spec.uuid)
         if savedCookies.isEmpty {
           self.loadInitialEntry(wv, entryUrl)
@@ -968,15 +957,17 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
   }
 
-  private func persistLegacyCookiesIfNeeded() {
+  private func persistLiveCookiesToVault() {
     guard let cookieStore = mainWebView?.configuration.websiteDataStore.httpCookieStore else {
       return
     }
     let uuid = currentSpec.uuid
     cookieStore.getAllCookies { cookies in
-      if !cookies.isEmpty {
-        LegacyCookieVault.shared.saveCookies(uuid: uuid, cookies: cookies)
-      }
+      // Whole-table replace, empty set included: the old
+      // merge-save (skipped when live was empty) kept cookies
+      // the live store had dropped — logout, rotation — alive
+      // in the vault, ready to resurrect on the next seed.
+      LegacyCookieVault.shared.replaceCookies(uuid: uuid, cookies: cookies)
     }
   }
 
@@ -990,7 +981,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 
   func closeFromManager() {
-    persistLegacyCookiesIfNeeded()
+    persistLiveCookiesToVault()
     verifyTimeoutWork?.cancel()
     initialLoadWork?.cancel()
     probeTimer?.invalidate()
@@ -1137,7 +1128,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       closePopupWebView()
       return
     }
-    persistLegacyCookiesIfNeeded()
+    persistLiveCookiesToVault()
     probeTimer?.invalidate()
     probeTimer = nil
     cancelAllDownloads()
@@ -1347,7 +1338,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
     if webView === mainWebView {
       spinner.stopAnimating()
-      persistLegacyCookiesIfNeeded()
+      persistLiveCookiesToVault()
       runProbeTick()
     }
     if (currentSpec.providerId == "muse" || googleLoginIsInternal()),
@@ -1553,7 +1544,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         self.hasConfirmedAuth = true
         self.consecutiveLoggedOutCount = 0
         self.staleResetDone = false
-        self.persistLegacyCookiesIfNeeded()
+        self.persistLiveCookiesToVault()
         let email = (dict["email"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedId = !email.isEmpty ? email : self.capturedTypedIdentity
         let avatar = dict["avatar"] as? String

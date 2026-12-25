@@ -42,6 +42,13 @@ use url::Url;
 use uuid::Uuid;
 
 pub const APP_TITLE: &str = "智能组织引擎";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthRecheck {
+  ConclusiveExpired,
+  VerifiedOk,
+  Blocked,
+}
 const MAX_GROUP_MEMBERS: usize = 30;
 const BROWSER_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
@@ -1357,7 +1364,7 @@ pub struct SessionManager {
   dot_oauth_pending: std::sync::Mutex<Option<DotOAuthPending>>,
   direct_inflight_cancels:
     std::sync::Mutex<HashMap<(ProviderId, String, String), tokio::sync::oneshot::Sender<()>>>,
-  cue_listeners: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+  cue_listeners: std::sync::Mutex<HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>,
   pub(crate) cue_account_turn_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
   group_cue_watchers: std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>,
   dot_followup_watchers: std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>,
