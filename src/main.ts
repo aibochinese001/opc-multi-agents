@@ -523,6 +523,13 @@ type ModalMode =
     }
   | { kind: "delete-group"; group: GroupChatRecord }
   | {
+      kind: "abandon-unconfirmed";
+      groupId: string;
+      msgId: string;
+      error?: string;
+      saving?: boolean;
+    }
+  | {
       kind: "external-agent";
       agentId: string | null;
       agentKind: ExternalAgentKind;
@@ -8342,7 +8349,8 @@ function isModalCloseBlocked(m: ModalMode): boolean {
     m.kind === "group" ||
     m.kind === "group-knowledge" ||
     m.kind === "custom-provider" ||
-    m.kind === "delete-external-agent"
+    m.kind === "delete-external-agent" ||
+    m.kind === "abandon-unconfirmed"
   ) {
     return Boolean(m.saving);
   }
@@ -8635,6 +8643,10 @@ async function setModal(
     next.kind === "delete-external-agent"
   ) {
     document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
+  } else if (next.kind === "abandon-unconfirmed") {
+    // Escape hatch: default focus stays on Cancel so an accidental Enter
+    // never unlocks an unconfirmed reply.
+    document.querySelector<HTMLButtonElement>("#modal-cancel-btn")?.focus();
   } else if (next.kind === "external-agent") {
     const input = document.querySelector<HTMLInputElement>("#ext-name-input");
     if (input) {
@@ -8732,7 +8744,9 @@ async function callCommand(
         (modal.kind === "brain" ||
           modal.kind === "external-agent" ||
           modal.kind === "delete-external-agent")) ||
-      (cmd === "update_app_settings" && modal.kind === "settings")
+      (cmd === "update_app_settings" && modal.kind === "settings") ||
+      (cmd === "abandon_unconfirmed_group_reply" &&
+        modal.kind === "abandon-unconfirmed")
     ) {
       modal.error = String(err);
     } else if (snapshot) {
@@ -10614,6 +10628,24 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
             <button id="modal-confirm-btn" class="btn danger" type="button">${tHtml("确认删除")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "abandon-unconfirmed") {
+    const aModal = modal;
+    const saving = Boolean(aModal.saving);
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card">
+          <div class="modal-title">${tHtml("放弃等待这条回复？")}</div>
+          <div class="modal-desc">${tHtml("请先点「前往查看」核对该成员的原生会话，确认这条请求没有在执行、也没有已经回复，再放弃等待。放弃后将解除「提交待确认」，这条回复可以重试；但如果原请求其实已经执行，重发可能造成重复执行。")}</div>
+          ${aModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.error))}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
+            <button id="modal-confirm-btn" class="btn danger" type="button" ${saving ? "disabled" : ""}>${saving ? t("处理中...") : t("我已核对，放弃等待")}</button>
           </div>
         </div>
       </div>
@@ -15033,6 +15065,20 @@ function renderGroupMessagesHtml(
                     ? true
                     : !isMobilePlatform(state.platform) && senderKey.providerId !== "cue")
             );
+            // Escape hatch for an unconfirmed reply with no receipt to pull
+            // back (no dotReceipt / museReceipt): only a human who checked
+            // the native session may unlock it, via the confirm modal.
+            // Never auto-unlock, never auto-resend.
+            const canAbandonUnconfirmed = Boolean(
+              unconfirmed &&
+                !msg.task?.dotReceipt &&
+                !msg.task?.museReceipt &&
+                !isRunning(msg) &&
+                msg.status !== "waiting_approval"
+            );
+            const abandonBtnHtml = canAbandonUnconfirmed
+              ? `<button class="mini-btn" data-abandon-unconfirmed-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("我已核对，放弃等待")}</button>`
+              : "";
             const isSyncing = syncingMsgIds.has(msg.id);
             const syncBtnHtml = canSyncReply
               ? `<button class="group-pin-icon-btn ${isSyncing ? "is-spinning" : ""}" data-sync-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("同步最新回复（不重发）")}" aria-label="${tHtml("同步最新回复")}" type="button" ${isSyncing ? "disabled" : ""}>${ICON_REFRESH}</button>`
@@ -15092,17 +15138,19 @@ function renderGroupMessagesHtml(
                       ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
                       ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
                       ${senderKey ? `<button class="mini-btn warn-btn" type="button" ${jumpAttrs}>${tHtml(senderKey.providerId === "gemini" ? "导入 Cookie →" : "前往该账号授权 →")}</button>` : ""}
+                      ${abandonBtnHtml}
                     </div>
                   </div>
                 `
-                : msg.status === "error" && msg.error
+                : msg.status === "error" && (msg.error || canAbandonUnconfirmed)
                   ? `
                     <div class="group-error-box">
-                      <span>${escapeHtml(tBackend(msg.error))}</span>
+                      ${msg.error ? `<span>${escapeHtml(tBackend(msg.error))}</span>` : ""}
                       <div class="group-error-ops">
                         ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
                         ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
                         ${senderKey ? `<button class="mini-btn" type="button" ${jumpAttrs}>${meta?.isExternal ? t("检查配置") : t("前往查看")}</button>` : ""}
+                        ${abandonBtnHtml}
                       </div>
                     </div>
                   `
@@ -16283,6 +16331,21 @@ function bindGroupMessageRegionEvents(
       await syncGroupMessageReply(state.activeGroupId, msgId, true);
     });
   });
+
+  scopeRoot
+    .querySelectorAll<HTMLButtonElement>("[data-abandon-unconfirmed-msg-id]")
+    .forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (modal.kind !== "none" || !state.activeGroupId || busy) return;
+        const msgId = btn.dataset.abandonUnconfirmedMsgId;
+        if (!msgId) return;
+        await setModal({
+          kind: "abandon-unconfirmed",
+          groupId: state.activeGroupId,
+          msgId,
+        });
+      });
+    });
 
   scopeRoot.querySelectorAll<HTMLButtonElement>("[data-resend-group-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -18545,6 +18608,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       await syncGroupMessageReply(state.activeGroupId, msgId, true);
     });
   });
+
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-abandon-unconfirmed-msg-id]")
+    .forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (modal.kind !== "none" || !state.activeGroupId || busy) return;
+        const msgId = btn.dataset.abandonUnconfirmedMsgId;
+        if (!msgId) return;
+        await setModal({
+          kind: "abandon-unconfirmed",
+          groupId: state.activeGroupId,
+          msgId,
+        });
+      });
+    });
 
   document.querySelector("#group-edit-members-btn")?.addEventListener("click", async () => {
     const activeGroup = state.activeGroupId
@@ -25964,6 +26042,34 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       if (deleted && modal === currentModal) {
         await setModal({ kind: "none" });
         showInlineNotice(t("API / CLI 成员已删除"));
+      }
+    } else if (currentModal.kind === "abandon-unconfirmed") {
+      if (currentModal.saving) return;
+      currentModal.error = undefined;
+      currentModal.saving = true;
+      render();
+      let done = false;
+      try {
+        // confirmed:true is only ever sent from this human confirm click;
+        // unlocking never resends the original message by itself.
+        done = await callCommand("abandon_unconfirmed_group_reply", {
+          groupId: currentModal.groupId,
+          msgId: currentModal.msgId,
+          confirmed: true,
+        });
+      } finally {
+        currentModal.saving = false;
+        if (modal === currentModal && !done) {
+          if (!currentModal.error) {
+            currentModal.error = t("放弃等待失败，请稍后重试");
+          }
+          render();
+          document.querySelector("#modal-error-box")?.scrollIntoView({ block: "nearest" });
+        }
+      }
+      if (done && modal === currentModal) {
+        await setModal({ kind: "none" });
+        showInlineNotice(t("已放弃等待，可重试这条回复"));
       }
     } else if (currentModal.kind === "delete-group") {
       await setModal({ kind: "none" });

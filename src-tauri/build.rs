@@ -97,6 +97,7 @@ const APP_COMMANDS: &[&str] = &[
   "load_chat_history",
   "save_cached_media_to_downloads",
   "sync_group_message_reply",
+  "abandon_unconfirmed_group_reply",
   "clear_group_messages",
   "start_group_new_topic",
   "update_group_knowledge",

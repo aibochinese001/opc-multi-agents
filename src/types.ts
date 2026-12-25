@@ -706,7 +706,23 @@ export interface GroupChatMessage {
     userMsgId: string;
     kind: "reply" | "a2a_relay" | "commander_plan" | "commander_worker" | "commander_summary";
     submissionUnconfirmed?: boolean;
-    dotReceipt?: object;
+    dotReceipt?: {
+      room_id?: string;
+      sent_msg_id?: string | null;
+      sent_req_id?: string;
+      dot_member_user_ids?: string[];
+      baseline_msg_ids?: string[];
+      initial_remote_ids?: string[];
+      // ASB receipt written by the Dot protocol lane; presence of
+      // dotReceipt alone (truthiness) is what unlocks sync eligibility.
+      asb?: {
+        thread_id: string;
+        client_user_message_id: string;
+        turn_id?: string | null;
+        submitted_at_ms?: number;
+      } | null;
+      [key: string]: unknown;
+    };
     museReceipt?: { sessionId: string; nodeId: string; submittedAtMs: number };
     awaitDispatch?: boolean;
     hasDispatch?: boolean;

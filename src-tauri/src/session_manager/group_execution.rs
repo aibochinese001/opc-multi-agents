@@ -713,6 +713,22 @@ impl SessionManager {
     {
       break outcome;
     }
+    // Dot: once a receipt was checkpointed (or the submission is
+    // marked unconfirmed) the request may already be submitted, so a
+    // fresh-cookie whole-turn resend could duplicate it. Break and
+    // let the unconfirmed handling below / read-only sync take over.
+    if member_key.provider_id.is_dot() {
+      let dot_submission_pending = {
+        let locked = self.inner.lock().await;
+        locked.store.group_chats.iter().find(|group| group.id == group_id)
+          .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+          .and_then(|message| message.task.as_ref())
+          .is_some_and(|task| task.dot_receipt.is_some() || task.submission_unconfirmed)
+      };
+      if dot_submission_pending {
+        break outcome;
+      }
+    }
     retried_with_fresh_cookie = true;
     self.invalidate_protocol_caches_for_key(&base_key);
     match self.read_protocol_cookie_header_for_key(app, &base_key).await {
@@ -884,7 +900,27 @@ impl SessionManager {
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
         if member_key.provider_id.is_dot() {
-          let _ = self.store_group_submission(group_id, msg_id, None, None, false, None).await;
+          // Only clear the unconfirmed marker when nothing proves the
+          // request was submitted: no receipt at all, or a receipt
+          // with neither a room sent_msg_id nor an ASB turn_id. With
+          // either id present, keep marker + receipt (the message
+          // still lands as NeedsAuth/Error below) so a later retry
+          // goes through the read-only sync gate, never a resend.
+          let dot_receipt_clearable = {
+            let locked = self.inner.lock().await;
+            locked.store.group_chats.iter().find(|group| group.id == group_id)
+              .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+              .and_then(|message| message.task.as_ref())
+              .map(|task| match task.dot_receipt.as_ref() {
+                None => true,
+                Some(receipt) => receipt.sent_msg_id.is_none()
+                  && receipt.asb.as_ref().map_or(true, |asb| asb.turn_id.is_none()),
+              })
+              .unwrap_or(true)
+          };
+          if dot_receipt_clearable {
+            let _ = self.store_group_submission(group_id, msg_id, None, None, false, None).await;
+          }
         }
         // Reverify before needs_auth for EVERY provider: drop
         // caches, re-read the cookie fresh, and run that provider's
@@ -1037,17 +1073,19 @@ impl SessionManager {
             .and_then(|message| message.task.as_ref())
             .map(|task| (
               task.submission_unconfirmed,
-              task.dot_receipt.as_ref().is_some_and(|r| r.sent_msg_id.is_some()),
+              task.dot_receipt.as_ref().is_some_and(|receipt| {
+                receipt.sent_msg_id.is_some()
+                  || receipt.asb.as_ref().is_some_and(|asb| asb.turn_id.is_some())
+              }),
             ))
             .unwrap_or((false, false))
         };
+        // Definite = protocol layer proves nothing was submitted
+        // (5xx / risk-control no longer qualify). A receipt carrying
+        // a room sent_msg_id or an ASB turn_id is never cleared here.
         let definite_dot_unsubmitted = member_key.provider_id.is_dot()
           && !dot_receipt_has_id
-          && (reason.contains("HTTP 4")
-            || reason.contains("HTTP 5")
-            || reason.contains("风控")
-            || reason.contains("未能定位")
-            || reason.contains("流式订阅失败"));
+          && crate::protocol_dot::dot_definite_unsubmitted(&reason);
         if definite_dot_unsubmitted {
           let _ = self.store_group_submission(group_id, msg_id, None, None, false, None).await;
           submission_unconfirmed = false;

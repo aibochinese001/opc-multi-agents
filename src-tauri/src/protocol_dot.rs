@@ -1503,14 +1503,134 @@ pub struct DotRoomMessage {
   pub media: Vec<GroupMediaAttachment>,
 }
 
+/// ASB (ThreadService) submission receipt. Persisted via the group
+/// checkpoint BEFORE `AddUserMessage` is sent, so a lost response can
+/// be recovered read-only via `poll_asb_dot_messages` instead of
+/// resending. `turn_id` is filled in by a second checkpoint once the
+/// AddUserMessage response returns it; until then the pre-generated
+/// `client_user_message_id` identifies the turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DotAsbReceipt {
+  pub thread_id: String,
+  pub client_user_message_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub turn_id: Option<String>,
+  #[serde(default)]
+  pub submitted_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DotFollowupMeta {
+  // Defaulted so an ASB-only receipt (empty room fields) and receipts
+  // persisted by older builds deserialize without the room keys.
+  #[serde(default)]
   pub room_id: String,
   pub sent_msg_id: Option<String>,
+  #[serde(default)]
   pub sent_req_id: String,
+  #[serde(default)]
   pub dot_member_user_ids: HashSet<String>,
+  #[serde(default)]
   pub baseline_msg_ids: HashSet<String>,
+  #[serde(default)]
   pub initial_remote_ids: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub asb: Option<DotAsbReceipt>,
+}
+
+/// True only when `err` proves the request was never submitted, so a
+/// resend (room -> ASB fallback, clearing the unconfirmed marker)
+/// cannot duplicate a message the server already accepted.
+///
+/// Whitelist, deliberately narrow:
+/// - pre-submit local failures (room/thread not located, ASB stream
+///   subscription failed before AddUserMessage);
+/// - an explicit HTTP 4xx rejection (except 408, whose server-side
+///   outcome is unknown; 429 stays definite: rate-limited requests
+///   are rejected before processing);
+/// - connection-never-established transport failures: DNS, TLS,
+///   the specific 网络连接失败 hint from `format_reqwest_error`
+///   (reqwest `is_connect`), proxy tunnel / proxy auth failures,
+///   connection refused / unreachable.
+///
+/// Everything ambiguous is NOT definite: timeouts, HTTP 5xx,
+/// 风控/验证页 (a challenge page may be served after processing),
+/// connection reset/closed/aborted, broken pipe, and broad
+/// "proxy"/"connect" wording. Ambiguous markers win over the
+/// whitelist when both appear, except the pre-submit phrases above
+/// which by construction happen before any submission.
+pub fn dot_definite_unsubmitted(err: &str) -> bool {
+  // A 待确认 marker means a previous layer already judged the
+  // submission possibly-accepted; never override that here.
+  if err.contains("待确认") {
+    return false;
+  }
+  // Pre-submit: locating the room/thread and establishing the ASB
+  // Attach subscription both happen before any message is sent.
+  if err.contains("未能定位") || err.contains("流式订阅失败") {
+    return true;
+  }
+  let low = err.to_ascii_lowercase();
+  // Possibly-submitted markers win over every whitelist entry below.
+  if low.contains("timeout")
+    || low.contains("timed out")
+    || err.contains("连接超时")
+    || err.contains("风控")
+    || err.contains("验证页")
+    || low.contains("connection reset")
+    || low.contains("connection closed")
+    || low.contains("connection aborted")
+    || low.contains("reset by peer")
+    || low.contains("broken pipe")
+    || err.contains("连接被重置")
+  {
+    return false;
+  }
+  // Proxy tunnel/auth hints are only produced by the transport
+  // classifier (CONNECT never reached the origin), and client
+  // construction failures happen before any request exists.
+  if err.contains("代理隧道")
+    || err.contains("代理认证失败")
+    || err.contains("构造协议代理失败")
+    || err.contains("初始化协议 HTTP 客户端失败")
+  {
+    return true;
+  }
+  // An explicit HTTP status decides before free-text transport
+  // wording, so a 5xx body mentioning dns/tls/tunnel cannot leak in.
+  if let Some(code) = extract_http_status_code(&low) {
+    return (400..=499).contains(&code) && code != 408;
+  }
+  err.contains("网络连接失败")
+    || err.contains("连接被拒绝")
+    || low.contains("dns")
+    || low.contains("tls")
+    || low.contains("tunnel")
+    || low.contains("failed to lookup")
+    || low.contains("name or service not known")
+    || low.contains("connection refused")
+    || low.contains("network is unreachable")
+    || low.contains("no route to host")
+    || low.contains("host unreachable")
+}
+
+/// First `HTTP <3 digits>` status in a lowercased error string.
+/// Our error formats put the real status first
+/// ("... 返回 HTTP 400: <body snippet>"), before any body text.
+fn extract_http_status_code(low: &str) -> Option<u16> {
+  let mut rest = low;
+  while let Some(pos) = rest.find("http ") {
+    let tail = &rest[pos + 5..];
+    let digits: String = tail.chars().take(3).collect();
+    if digits.len() == 3
+      && digits.bytes().all(|b| b.is_ascii_digit())
+      && !tail.chars().nth(3).is_some_and(|c| c.is_ascii_digit())
+    {
+      return digits.parse().ok();
+    }
+    rest = &rest[pos + 5..];
+  }
+  None
 }
 
 #[derive(Debug, Clone)]
@@ -1826,6 +1946,7 @@ async fn send_and_receive_via_messaging_room(
     dot_member_user_ids: room_info.dot_member_user_ids,
     baseline_msg_ids: room_info.baseline_msg_ids,
     initial_remote_ids: Vec::new(),
+    asb: None,
   };
   if let Some(checkpoint) = group_checkpoint {
     if let Err(error) = checkpoint(Some(receipt.clone())).await {
@@ -1862,15 +1983,11 @@ async fn send_and_receive_via_messaging_room(
     }
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(err) => {
-      let low = err.to_ascii_lowercase();
-      let definite_unsubmitted = err.contains("HTTP 4")
-        || err.contains("HTTP 5")
-        || err.contains("风控")
-        || err.contains("代理")
-        || low.contains("connect")
-        || low.contains("dns")
-        || low.contains("tls")
-        || low.contains("timeout");
+      // Narrow whitelist: 5xx / 风控 / timeout / reset may all mean
+      // the server already accepted the message. Those keep the
+      // persisted receipt and poll briefly instead of being treated
+      // as unsubmitted (which would license an ASB resend upstream).
+      let definite_unsubmitted = dot_definite_unsubmitted(&err);
       if definite_unsubmitted || group_checkpoint.is_none() {
         return ProtocolOutcome::FallbackWebView(err);
       }
@@ -1941,7 +2058,21 @@ async fn send_and_receive_via_messaging_room(
         .and_then(|a| a.as_array())
         .cloned()
         .unwrap_or_default(),
-      Ok(ProtocolOutcome::NeedsAuth(m)) => return ProtocolOutcome::NeedsAuth(m),
+      Ok(ProtocolOutcome::NeedsAuth(m)) => {
+        // Polling only runs after the POST was accepted or its
+        // outcome is ambiguous. A 401 here must not become a
+        // whole-round resend (OAuth refresh upstream): with a group
+        // checkpoint the receipt is persisted, so surface it as
+        // 待确认 for read-only sync after re-login, mirroring the
+        // ASB in-stream AuthError handling. No checkpoint (single /
+        // studio) keeps the plain NeedsAuth refresh path.
+        if group_checkpoint.is_some() {
+          return ProtocolOutcome::FallbackWebView(format!(
+            "Dot 回复待确认（登录状态已失效，请重新登录后同步回复）: {m}"
+          ));
+        }
+        return ProtocolOutcome::NeedsAuth(m);
+      }
       Ok(ProtocolOutcome::FallbackWebView(_)) => continue,
       Ok(ProtocolOutcome::NeedsApproval { .. }) => unreachable!(),
       Err(_) => break,
@@ -2213,6 +2344,278 @@ pub async fn poll_room_dot_messages(
     &meta.baseline_msg_ids,
     )
   })
+}
+
+/// Read-only recovery for an ASB submission receipt: ReadThread and
+/// extract exactly the turn the receipt identifies. Never resends.
+/// Mirrors `poll_room_dot_messages` session resolution.
+pub async fn poll_asb_dot_messages(
+  profile_dir: &Path,
+  proxy_url: Option<&Url>,
+  cookie_header: &str,
+  meta: &DotFollowupMeta,
+) -> ProtocolOutcome<RoomReplySnapshot> {
+  let Some(receipt) = meta.asb.as_ref().filter(|r| !r.thread_id.trim().is_empty()) else {
+    return ProtocolOutcome::FallbackWebView(
+      "Dot ASB 回执缺失，无法同步回复".to_string(),
+    );
+  };
+  let session = match resolve_session_info(profile_dir, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(s) => s,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+  let client = match build_protocol_http_client(proxy_url, 25) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let resp = match asb_unary_rpc(
+    &client,
+    &session,
+    "ReadThread",
+    serde_json::json!({ "threadId": receipt.thread_id, "includeTurns": true }),
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(v) => v,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+  ProtocolOutcome::Ok(extract_asb_receipt_snapshot(&resp, receipt))
+}
+
+fn asb_turns(val: &Value) -> Vec<Value> {
+  let thread = val
+    .get("thread")
+    .or_else(|| val.pointer("/data/thread"))
+    .or_else(|| val.get("data"))
+    .unwrap_or(val);
+  thread
+    .get("turns")
+    .and_then(|t| t.get("values").and_then(|v| v.as_array()).or_else(|| t.as_array()))
+    .cloned()
+    .unwrap_or_default()
+}
+
+fn asb_turn_items(turn: &Value) -> Vec<Value> {
+  turn
+    .get("items")
+    .and_then(|it| it.get("values").and_then(|v| v.as_array()).or_else(|| it.as_array()))
+    .cloned()
+    .unwrap_or_default()
+}
+
+fn asb_turn_id(turn: &Value) -> Option<String> {
+  non_empty_str(turn.get("id"))
+    .or_else(|| non_empty_str(turn.get("turnId")))
+    .or_else(|| non_empty_str(turn.get("turn_id")))
+}
+
+fn asb_item_matches_client_id(item: &Value, client_user_message_id: &str) -> bool {
+  let Some(um) = item.get("userMessage").or_else(|| item.get("user_message")) else {
+    return false;
+  };
+  ["id", "clientUserMessageId", "client_user_message_id"]
+    .iter()
+    .any(|key| non_empty_str(um.get(key)).as_deref() == Some(client_user_message_id))
+}
+
+/// (message id, trimmed text) for an assistant/agentMessage item.
+fn asb_agent_message(item: &Value) -> Option<(Option<String>, String)> {
+  if let Some(am) = item
+    .get("agentMessage")
+    .or_else(|| item.get("agent_message"))
+    .or_else(|| item.get("assistantMessage"))
+    .or_else(|| item.get("assistant_message"))
+  {
+    let text = non_empty_str(am.get("text"))
+      .or_else(|| am.get("text").and_then(|t| non_empty_str(t.get("text"))))
+      .or_else(|| {
+        am.get("content")
+          .map(extract_user_input_text)
+          .filter(|t| !t.trim().is_empty())
+      })?;
+    return Some((non_empty_str(am.get("id")), text.trim().to_string()));
+  }
+  if item.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+    let text = non_empty_str(item.get("text"))
+      .or_else(|| item.get("content").and_then(|c| non_empty_str(c.get("text"))))
+      .or_else(|| {
+        item.get("content")
+          .map(extract_user_input_text)
+          .filter(|t| !t.trim().is_empty())
+      })?;
+    return Some((non_empty_str(item.get("id")), text.trim().to_string()));
+  }
+  None
+}
+
+fn asb_status_string(turn: &Value) -> Option<String> {
+  for key in ["status", "state"] {
+    match turn.get(key) {
+      Some(Value::String(s)) if !s.trim().is_empty() => return Some(s.clone()),
+      Some(obj @ Value::Object(_)) => {
+        for inner in ["type", "state", "status", "name"] {
+          if let Some(s) = non_empty_str(obj.get(inner)) {
+            return Some(s);
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  None
+}
+
+/// Completion judgement for the receipt turn. Explicit terminal
+/// markers (error, completed flag/timestamp, terminal status) end
+/// the turn; an explicit running status keeps it in progress; an
+/// unrecognized status string is treated as still running (safe
+/// side: never solidify a partial reply as final).
+///
+/// With NO status fields at all, an existing agentMessage counts as
+/// complete. This mirrors the existing ASB stream fallback, where a
+/// ReadThread agentMessage after the last user message is accepted
+/// as the reply when the stream ends empty. It is NOT yet verified
+/// on a real device that ReadThread only exposes agentMessage items
+/// once finished; the alternative (forever in_progress) would make
+/// read-only sync never succeed for receipts whose turn carries no
+/// status fields, so completion-on-agentMessage is the chosen
+/// trade-off until real-device evidence says otherwise.
+fn asb_turn_in_progress(turn: &Value, has_agent_text: bool) -> bool {
+  let has_error = match turn.get("error") {
+    Some(Value::String(s)) => !s.trim().is_empty(),
+    Some(Value::Object(o)) => !o.is_empty(),
+    _ => false,
+  } || non_empty_str(turn.get("errorMessage")).is_some()
+    || non_empty_str(turn.get("error_message")).is_some();
+  if has_error {
+    return false;
+  }
+  for key in ["completed", "isCompleted", "is_complete", "done"] {
+    if turn.get(key).and_then(|v| v.as_bool()) == Some(true) {
+      return false;
+    }
+  }
+  for key in [
+    "completedAt",
+    "completed_at",
+    "finishedAt",
+    "finished_at",
+    "endedAt",
+    "ended_at",
+  ] {
+    match turn.get(key) {
+      Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v > 0) => return false,
+      Some(Value::String(s)) if !s.trim().is_empty() => return false,
+      _ => {}
+    }
+  }
+  if let Some(status) = asb_status_string(turn) {
+    let norm: String = status
+      .to_ascii_lowercase()
+      .chars()
+      .filter(|c| c.is_ascii_alphanumeric())
+      .collect();
+    return !matches!(
+      norm.as_str(),
+      "completed"
+        | "complete"
+        | "done"
+        | "finished"
+        | "finish"
+        | "succeeded"
+        | "success"
+        | "successful"
+        | "ok"
+        | "failed"
+        | "failure"
+        | "error"
+        | "errored"
+        | "cancelled"
+        | "canceled"
+        | "aborted"
+        | "terminated"
+        | "interrupted"
+    );
+  }
+  !has_agent_text
+}
+
+/// Strict receipt-turn extraction from a ReadThread response.
+/// Selection is by turn id when the receipt has one, otherwise by
+/// the pre-generated client user message id on the turn's
+/// userMessage. No match yields an empty in-progress snapshot:
+/// not-ready is always preferable to attributing another turn's
+/// reply to this submission.
+fn extract_asb_receipt_snapshot(val: &Value, receipt: &DotAsbReceipt) -> RoomReplySnapshot {
+  let turns = asb_turns(val);
+  let turn = match receipt.turn_id.as_deref().filter(|t| !t.trim().is_empty()) {
+    Some(turn_id) => turns.iter().find(|t| asb_turn_id(t).as_deref() == Some(turn_id)),
+    None => turns.iter().find(|t| {
+      asb_turn_items(t)
+        .iter()
+        .any(|item| asb_item_matches_client_id(item, &receipt.client_user_message_id))
+    }),
+  };
+  let Some(turn) = turn else {
+    return RoomReplySnapshot {
+      text: String::new(),
+      in_progress: true,
+      messages: Vec::new(),
+      media: Vec::new(),
+    };
+  };
+  let base_ts = turn
+    .get("startedAt")
+    .or_else(|| turn.get("started_at"))
+    .and_then(|v| v.as_u64())
+    .map(|s| if s < 10_000_000_000 { s * 1000 } else { s })
+    .filter(|ts| *ts > 0)
+    .unwrap_or_else(|| {
+      if receipt.submitted_at_ms > 0 {
+        receipt.submitted_at_ms
+      } else {
+        now_ms()
+      }
+    });
+  let mut parts: Vec<String> = Vec::new();
+  let mut messages: Vec<DotRoomMessage> = Vec::new();
+  for (idx, item) in asb_turn_items(turn).iter().enumerate() {
+    let Some((id, text)) = asb_agent_message(item) else {
+      continue;
+    };
+    // Mirror the stream path: consecutive duplicate agent items are
+    // one segment, distinct segments join with a blank line.
+    if parts.last().map(String::as_str) == Some(text.as_str()) {
+      continue;
+    }
+    messages.push(DotRoomMessage {
+      id: id.unwrap_or_else(|| {
+        format!(
+          "dot-asb-{}-{idx}",
+          receipt
+            .turn_id
+            .as_deref()
+            .unwrap_or(&receipt.client_user_message_id)
+        )
+      }),
+      text: text.clone(),
+      created_at_ms: base_ts.saturating_add(idx as u64),
+      media: Vec::new(),
+    });
+    parts.push(text);
+  }
+  let text = parts.join("\n\n");
+  let in_progress = asb_turn_in_progress(turn, !text.trim().is_empty());
+  RoomReplySnapshot {
+    text,
+    in_progress,
+    messages,
+    media: Vec::new(),
+  }
 }
 
 fn now_ms() -> u64 {
@@ -3770,8 +4173,28 @@ async fn send_and_stream_via_asb(
     return map_asb_error(st, &val, &raw);
   }
 
+  // Persist the ASB receipt BEFORE AddUserMessage, with a
+  // pre-generated client user message id, so a lost/ambiguous
+  // response is recoverable read-only (poll_asb_dot_messages)
+  // instead of destroying the receipt (the old checkpoint(None)).
+  // If the receipt cannot be persisted, do not submit at all.
+  let client_user_message_id = Uuid::new_v4().to_string();
+  let mut asb_receipt_meta = DotFollowupMeta {
+    room_id: String::new(),
+    sent_msg_id: None,
+    sent_req_id: String::new(),
+    dot_member_user_ids: HashSet::new(),
+    baseline_msg_ids: HashSet::new(),
+    initial_remote_ids: Vec::new(),
+    asb: Some(DotAsbReceipt {
+      thread_id: thread_id.to_string(),
+      client_user_message_id: client_user_message_id.clone(),
+      turn_id: None,
+      submitted_at_ms: now_ms(),
+    }),
+  };
   if let Some(checkpoint) = group_checkpoint {
-    if let Err(error) = checkpoint(None).await {
+    if let Err(error) = checkpoint(Some(asb_receipt_meta.clone())).await {
       return ProtocolOutcome::FallbackWebView(error);
     }
   }
@@ -3781,7 +4204,7 @@ async fn send_and_stream_via_asb(
     "AddUserMessage",
     serde_json::json!({
       "threadId": thread_id,
-      "clientUserMessageId": Uuid::new_v4().to_string(),
+      "clientUserMessageId": client_user_message_id,
       "input": {
         "values": [
           {
@@ -3805,6 +4228,14 @@ async fn send_and_stream_via_asb(
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
+  // Record the server turn id on the persisted receipt (best
+  // effort: the client id already identifies the turn for polling).
+  if let (Some(checkpoint), Some(turn_id)) = (group_checkpoint, target_turn_id.as_ref()) {
+    if let Some(asb) = asb_receipt_meta.asb.as_mut() {
+      asb.turn_id = Some(turn_id.clone());
+    }
+    let _ = checkpoint(Some(asb_receipt_meta.clone())).await;
+  }
 
   let mut buf = String::new();
   let mut completed_items: Vec<String> = Vec::new();
@@ -3990,17 +4421,26 @@ async fn send_and_stream_with_session(
           ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
           ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
           ProtocolOutcome::FallbackWebView(err) => {
-            if let Some(ref root_tid) = selected.active_root_thread_id {
-              return send_and_stream_via_asb(
-                &client,
-                session,
-                root_tid,
-                &canonical_url,
-                prompt,
-                progress_tx,
-                group_checkpoint,
-              )
-              .await;
+            // Only a provably-unsubmitted room failure may fall back
+            // to an ASB resend. Anything ambiguous (timeout, 5xx,
+            // 风控, reset, polling exhaustion, 待确认) may already
+            // be accepted in the room: return the error and keep
+            // the persisted receipt for read-only sync. This gate
+            // also covers single chat (no checkpoint), where a
+            // resend would duplicate just the same.
+            if dot_definite_unsubmitted(&err) {
+              if let Some(ref root_tid) = selected.active_root_thread_id {
+                return send_and_stream_via_asb(
+                  &client,
+                  session,
+                  root_tid,
+                  &canonical_url,
+                  prompt,
+                  progress_tx,
+                  group_checkpoint,
+                )
+                .await;
+              }
             }
             return ProtocolOutcome::FallbackWebView(err);
           }
@@ -4059,19 +4499,38 @@ pub async fn send_and_stream_reply_with_meta(
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
 
+  // A checkpoint call means a submission receipt was persisted,
+  // i.e. the message may already have been submitted. Refreshing
+  // the token and resending the whole round after that could
+  // duplicate it, so the refresh-resend below only runs when no
+  // checkpoint was ever called (auth failed before submission).
+  // With no checkpoint at all (single chat) the flag never sets
+  // and the previous refresh behavior is preserved.
+  let checkpoint_called = std::sync::atomic::AtomicBool::new(false);
+  let wrapped_checkpoint = |receipt: Option<DotFollowupMeta>| {
+    checkpoint_called.store(true, std::sync::atomic::Ordering::SeqCst);
+    group_checkpoint.expect("wrapped checkpoint only passed when present")(receipt)
+  };
+  let effective_checkpoint: Option<SubmissionCheckpoint<'_, Option<DotFollowupMeta>>> =
+    group_checkpoint.map(|_| {
+      &wrapped_checkpoint as SubmissionCheckpoint<'_, Option<DotFollowupMeta>>
+    });
   let first = send_and_stream_with_session(
     proxy_url,
     &session,
     prompt,
     bound_thread_url,
     progress_tx.clone(),
-    group_checkpoint,
+    effective_checkpoint,
     await_dispatch,
     false,
     false,
   )
   .await;
   if let ProtocolOutcome::NeedsAuth(_) = &first {
+    if checkpoint_called.load(std::sync::atomic::Ordering::SeqCst) {
+      return first;
+    }
     if let Some(creds) = load_oauth_credentials(profile_dir) {
       if let Some(ref rt) = creds.refresh_token {
         if let Ok(refreshed) = refresh_oauth_token(proxy_url, rt, Some(&creds)).await {
@@ -4082,7 +4541,7 @@ pub async fn send_and_stream_reply_with_meta(
             prompt,
             bound_thread_url,
             progress_tx,
-            group_checkpoint,
+            effective_checkpoint,
             await_dispatch,
             false,
             false,
@@ -4110,6 +4569,11 @@ pub async fn send_and_stream_reply_for_studio(
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
 
+  // Studio has no group checkpoint/receipt, so there is no
+  // persisted submission marker to consult: the refresh-resend
+  // below keeps its previous behavior (a post-submit 401 here is
+  // not converted to 待确认; see send_and_stream_reply_with_meta
+  // for the checkpoint-guarded group path).
   let mut outcome = send_and_stream_with_session(
     proxy_url,
     &session,
@@ -4845,6 +5309,7 @@ mod tests {
       dot_member_user_ids: empty_uids.clone(),
       baseline_msg_ids: baseline.clone(),
       initial_remote_ids: Vec::new(),
+      asb: None,
     };
     let snap = extract_confirmed_room_reply(&items_no_role, &meta_no_sent, true);
     assert_eq!(snap.text, "Dot 已完成检查");
@@ -4859,6 +5324,7 @@ mod tests {
       dot_member_user_ids: empty_uids,
       baseline_msg_ids: baseline,
       initial_remote_ids: Vec::new(),
+      asb: None,
     };
     let snap_fallback = extract_confirmed_room_reply(&items_no_role, &meta_with_sent, false);
     assert_eq!(snap_fallback.text, "Dot 已完成检查");
@@ -4933,6 +5399,7 @@ mod tests {
       dot_member_user_ids: HashSet::from(["au_dot_member".to_string()]),
       baseline_msg_ids: HashSet::new(),
       initial_remote_ids: Vec::new(),
+      asb: None,
     };
     let snap = extract_confirmed_room_reply(&items, &meta, true);
     assert_eq!(snap.text, "我在");
@@ -4985,5 +5452,212 @@ mod tests {
       extract_download_url_from_json(&serde_json::json!({ "data": { "signedUrl": "https://cdn.test/b.png" } })),
       Some("https://cdn.test/b.png".to_string())
     );
+  }
+
+  #[test]
+  fn dot_definite_unsubmitted_whitelist() {
+    // Definite: explicit 4xx rejection (incl. 429), pre-submit and
+    // connection-never-established failures.
+    for err in [
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 400: bad request",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 403: forbidden",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 429: slow down",
+      "Dot RPC 返回 HTTP 404",
+      "未能定位当前 Dot 助手的聊天房间",
+      "建立 Dot 流式订阅失败: connection reset by peer",
+      "请求 Dot 接口失败: 网络连接失败，请检查代理或网络 (error sending request: dns error: failed to lookup address information)",
+      "请求 Dot 接口失败: 网络连接失败，请检查代理或网络 (tls handshake eof)",
+      "请求 Dot 接口失败: 代理隧道不可用，请检查账号代理或系统代理节点 (tunnel error)",
+      "请求 Dot 接口失败: 代理认证失败 (HTTP 407)",
+      "请求 Dot 接口失败: 网络连接失败，请检查代理或网络 (tcp connect error: Connection refused (os error 111))",
+    ] {
+      assert!(dot_definite_unsubmitted(err), "expected definite: {err}");
+    }
+    // Not definite: possibly submitted / ambiguous.
+    for err in [
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 408: request timeout",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 500: internal error",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 503: tunnel unavailable",
+      "Dot 接口触发风控验证，请稍后重试",
+      "Dot 接口返回验证页，请切回网页端处理",
+      "请求 Dot 接口失败: 连接超时 (error sending request: operation timed out)",
+      "请求 Dot 接口失败: 请求发送失败（连接被重置），请确认 VPN/代理节点可访问目标站点后重试 (connection reset by peer)",
+      "请求 Dot 接口失败: error sending request: connection closed before message completed",
+      "请求 Dot 接口失败: error sending request for url: client error (Connect)",
+      "请检查代理或网络后重试",
+      "Dot 聊天房间暂未返回回复，请稍后重试",
+      "Dot 回复待确认（登录状态已失效，请重新登录后同步回复）: HTTP 401",
+      "当前账号暂无 Dot 权限或需要 Plus / Pro 订阅",
+    ] {
+      assert!(!dot_definite_unsubmitted(err), "expected not definite: {err}");
+    }
+  }
+
+  #[test]
+  fn dot_followup_meta_old_json_and_asb_roundtrip() {
+    // Receipt persisted by an older build: no `asb` key at all.
+    let old: DotFollowupMeta = serde_json::from_value(serde_json::json!({
+      "room_id": "room_1",
+      "sent_msg_id": "msg_1",
+      "sent_req_id": "req_1",
+      "dot_member_user_ids": ["au_dot"],
+      "baseline_msg_ids": ["msg_old"],
+      "initial_remote_ids": []
+    }))
+    .expect("old receipt json");
+    assert_eq!(old.room_id, "room_1");
+    assert_eq!(old.asb, None);
+    // Room receipt serialization omits `asb` (shape unchanged).
+    let old_json = serde_json::to_value(&old).expect("serialize room receipt");
+    assert!(old_json.get("asb").is_none());
+
+    // ASB-only receipt: empty room fields, round-trips exactly.
+    let meta = DotFollowupMeta {
+      room_id: String::new(),
+      sent_msg_id: None,
+      sent_req_id: String::new(),
+      dot_member_user_ids: HashSet::new(),
+      baseline_msg_ids: HashSet::new(),
+      initial_remote_ids: Vec::new(),
+      asb: Some(DotAsbReceipt {
+        thread_id: "thread_1".into(),
+        client_user_message_id: "client_1".into(),
+        turn_id: Some("turn_1".into()),
+        submitted_at_ms: 1_700_000_000_000,
+      }),
+    };
+    let json = serde_json::to_string(&meta).expect("serialize asb receipt");
+    let back: DotFollowupMeta = serde_json::from_str(&json).expect("deserialize asb receipt");
+    assert_eq!(back, meta);
+
+    // ASB receipt without turn_id / submitted_at_ms still parses.
+    let partial: DotFollowupMeta = serde_json::from_value(serde_json::json!({
+      "sent_msg_id": null,
+      "asb": { "thread_id": "thread_1", "client_user_message_id": "client_1" }
+    }))
+    .expect("partial asb receipt json");
+    let asb = partial.asb.expect("asb present");
+    assert_eq!(asb.turn_id, None);
+    assert_eq!(asb.submitted_at_ms, 0);
+    assert_eq!(partial.room_id, "");
+    assert_eq!(partial.sent_req_id, "");
+  }
+
+  fn asb_receipt(turn_id: Option<&str>) -> DotAsbReceipt {
+    DotAsbReceipt {
+      thread_id: "thread_1".into(),
+      client_user_message_id: "client_1".into(),
+      turn_id: turn_id.map(str::to_string),
+      submitted_at_ms: 1_700_000_000_000,
+    }
+  }
+
+  fn read_thread_fixture() -> Value {
+    serde_json::json!({
+      "thread": {
+        "id": "thread_1",
+        "turns": { "values": [
+          {
+            "id": "turn_old",
+            "status": "completed",
+            "items": { "values": [
+              { "userMessage": { "id": "client_old", "content": { "values": [{ "text": { "text": "旧问题" } }] } } },
+              { "agentMessage": { "id": "am_old", "text": "旧回复" } }
+            ] }
+          },
+          {
+            "id": "turn_1",
+            "items": { "values": [
+              { "userMessage": { "id": "um_1", "clientUserMessageId": "client_1", "content": { "values": [{ "text": { "text": "新问题" } }] } } },
+              { "agentMessage": { "id": "am_1", "text": "第一段" } },
+              { "agentMessage": { "id": "am_2", "text": "第二段" } }
+            ] }
+          }
+        ] }
+      }
+    })
+  }
+
+  #[test]
+  fn asb_snapshot_selects_turn_by_turn_id() {
+    let snap = extract_asb_receipt_snapshot(&read_thread_fixture(), &asb_receipt(Some("turn_1")));
+    assert_eq!(snap.text, "第一段\n\n第二段");
+    // No status fields on turn_1 + agentMessage present = complete
+    // (documented trade-off in asb_turn_in_progress).
+    assert!(!snap.in_progress);
+    assert_eq!(snap.messages.len(), 2);
+    assert_eq!(snap.messages[0].id, "am_1");
+  }
+
+  #[test]
+  fn asb_snapshot_selects_turn_by_client_id_without_turn_id() {
+    let snap = extract_asb_receipt_snapshot(&read_thread_fixture(), &asb_receipt(None));
+    assert_eq!(snap.text, "第一段\n\n第二段");
+    assert!(!snap.in_progress);
+  }
+
+  #[test]
+  fn asb_snapshot_no_match_is_empty_in_progress() {
+    // Unknown turn id: never fall back to another turn's reply,
+    // not even via the client id.
+    let snap = extract_asb_receipt_snapshot(&read_thread_fixture(), &asb_receipt(Some("turn_missing")));
+    assert_eq!(snap.text, "");
+    assert!(snap.in_progress);
+    assert!(snap.messages.is_empty());
+
+    let mut other = asb_receipt(None);
+    other.client_user_message_id = "client_missing".into();
+    let snap = extract_asb_receipt_snapshot(&read_thread_fixture(), &other);
+    assert_eq!(snap.text, "");
+    assert!(snap.in_progress);
+  }
+
+  #[test]
+  fn asb_snapshot_running_status_and_no_agent_text_stay_in_progress() {
+    let running = serde_json::json!({
+      "thread": { "turns": [
+        {
+          "id": "turn_1",
+          "status": { "type": "in_progress" },
+          "items": [
+            { "userMessage": { "client_user_message_id": "client_1" } },
+            { "agentMessage": { "text": "生成中…" } }
+          ]
+        }
+      ] }
+    });
+    let snap = extract_asb_receipt_snapshot(&running, &asb_receipt(Some("turn_1")));
+    assert_eq!(snap.text, "生成中…");
+    assert!(snap.in_progress);
+
+    let no_reply_yet = serde_json::json!({
+      "thread": { "turns": [
+        {
+          "id": "turn_1",
+          "items": [
+            { "userMessage": { "clientUserMessageId": "client_1" } }
+          ]
+        }
+      ] }
+    });
+    let snap = extract_asb_receipt_snapshot(&no_reply_yet, &asb_receipt(None));
+    assert_eq!(snap.text, "");
+    assert!(snap.in_progress);
+
+    let completed_at = serde_json::json!({
+      "thread": { "turns": [
+        {
+          "id": "turn_1",
+          "completedAt": 1_700_000_100u64,
+          "items": [
+            { "userMessage": { "clientUserMessageId": "client_1" } },
+            { "agentMessage": { "text": "已完成" } }
+          ]
+        }
+      ] }
+    });
+    let snap = extract_asb_receipt_snapshot(&completed_at, &asb_receipt(Some("turn_1")));
+    assert_eq!(snap.text, "已完成");
+    assert!(!snap.in_progress);
   }
 }

@@ -106,6 +106,7 @@
     "allow-load-chat-history",
     "allow-save-cached-media-to-downloads",
     "allow-sync-group-message-reply",
+    "allow-abandon-unconfirmed-group-reply",
     "allow-clear-group-messages",
     "allow-start-group-new-topic",
     "allow-update-group-knowledge",
