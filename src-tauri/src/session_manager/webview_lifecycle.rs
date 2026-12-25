@@ -1606,6 +1606,11 @@ impl SessionManager {
           if (event.type === 'auxclick' && event.button !== 1) return;
           const anchor = event.composedPath().find(node => node instanceof HTMLAnchorElement && node.hasAttribute('href'));
           if (!anchor || anchor.hasAttribute('download')) return;
+          // Installer/file downloads must reach on_download, not be
+          // swallowed as non-whitelisted links (e.g. ai.opcgrow.org
+          // download page opened inside the client).
+          if (/\.(apk|exe|msi|dmg|pkg|deb|zip|7z|rar|tar|gz|pdf)(\?|#|$)/i.test(anchor.href) ||
+              /\/downloads\//i.test(anchor.href)) return;
           let url;
           try {{
             url = new URL(anchor.href, location.href);
