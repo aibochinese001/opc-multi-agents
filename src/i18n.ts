@@ -832,6 +832,7 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
 const BACKEND_FRAGMENT_EN: ReadonlyArray<readonly [string, string]> = [
   ["登录态不完整：缺少关键会话 Cookie（不是登录过期），请在已登录设备重新同步登录态，或在本机重新导入 Cookie", "login state is incomplete: the key session cookie is missing (not expired). Re-sync the login state from a signed-in device, or re-import the cookie here"],
   ["（复核未确认登录过期，未判定登出），请稍后重试或切网页确认", "(recheck did not confirm expiry; not judged as signed out). Retry later or confirm on the web page"],
+  ["（复核未确认登录过期，未判定登出）；原请求可能已提交，请点击「同步回复」或等待自动同步，不要重发", "(recheck did not confirm sign-out); the original request may already have been submitted. Use Sync reply or wait for automatic sync instead of resending."],
   ["会话检查被拦截或无法确认（HTTP", "session check was blocked or inconclusive (HTTP"],
   ["鉴权请求被拦截或无法确认（HTTP", "auth check was blocked or inconclusive (HTTP"],
   ["），未判定登录过期", "), not judged as expired"],

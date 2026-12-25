@@ -522,6 +522,7 @@ type ModalMode =
       hiddenDraft: string[];
     }
   | { kind: "delete-group"; group: GroupChatRecord }
+  | { kind: "resend-unconfirmed"; groupId: string; msgId: string }
   | {
       kind: "external-agent";
       agentId: string | null;
@@ -8635,6 +8636,13 @@ async function setModal(
     next.kind === "delete-external-agent"
   ) {
     document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
+  } else if (next.kind === "resend-unconfirmed") {
+    // Strong-confirm dialog: focus the safe action, never "resend anyway",
+    // so a stray Enter cannot duplicate the original request.
+    const safeBtn =
+      document.querySelector<HTMLButtonElement>("#resend-sync-first-btn") ??
+      document.querySelector<HTMLButtonElement>("#modal-cancel-btn");
+    safeBtn?.focus();
   } else if (next.kind === "external-agent") {
     const input = document.querySelector<HTMLInputElement>("#ext-name-input");
     if (input) {
@@ -8748,24 +8756,89 @@ async function callCommand(
 }
 
 
-// ---- Unconfirmed group reply sync (Muse / Dot) ----
+// ---- Unconfirmed group reply sync (provider capability registry) ----
 // A reply whose submission could not be confirmed must never be resent
 // (the original may already be running server-side); the only safe move
 // is pulling the finished reply back via sync_group_message_reply.
 // Manual clicks and the automatic backoff poll share this helper so the
 // in-flight guard, busy semantics and feedback stay identical.
+//
+// Onboarding a provider (P0b/c/d): the backend must persist
+// submissionUnconfirmed plus a submission receipt on the reply task and
+// make sync_group_message_reply pull the original reply back without
+// resending; add the receipt field to GroupChatMessage["task"] in
+// types.ts, then register the provider in AUTO_SYNC_PROVIDERS below.
+// Eligibility, the manual sync button and the unconfirmed copy all read
+// this registry, so no other frontend code should hardcode provider ids
+// for unconfirmed-sync behaviour.
+interface UnconfirmedSyncCapability {
+  // Automatic backoff pull-back of unconfirmed replies.
+  autoSync: boolean;
+  // Manual and automatic sync are usable on mobile (protocol members);
+  // WebView-only members stay desktop-only and get desktop copy instead.
+  syncOnMobile: boolean;
+  // Task field holding the submission receipt, if the provider has one.
+  receiptKey: "dotReceipt" | "museReceipt" | null;
+  // Auto-sync only when a receipt is held (Dot); Muse without a receipt
+  // still gets a bounded, silent try so older unconfirmed messages are
+  // not stranded.
+  autoSyncRequiresReceipt: boolean;
+  // Manual sync button rules, preserving each provider's shipped
+  // behaviour: Dot needs receipt + unconfirmed, Muse syncs when either
+  // is present and also from desktop once settled.
+  manualSyncRequiresUnconfirmed: boolean;
+  manualSyncRequiresReceipt: boolean;
+  manualSyncOnDesktopWhenSettled: boolean;
+}
+
+const AUTO_SYNC_PROVIDERS: Record<string, UnconfirmedSyncCapability> = {
+  muse: {
+    autoSync: true,
+    syncOnMobile: true,
+    receiptKey: "museReceipt",
+    autoSyncRequiresReceipt: false,
+    manualSyncRequiresUnconfirmed: false,
+    manualSyncRequiresReceipt: false,
+    manualSyncOnDesktopWhenSettled: true,
+  },
+  dot: {
+    autoSync: true,
+    syncOnMobile: true,
+    receiptKey: "dotReceipt",
+    autoSyncRequiresReceipt: true,
+    manualSyncRequiresUnconfirmed: true,
+    manualSyncRequiresReceipt: true,
+    manualSyncOnDesktopWhenSettled: false,
+  },
+};
+
 const AUTO_SYNC_MAX_ATTEMPTS = 5;
 const AUTO_SYNC_DELAYS_MS = [15_000, 30_000, 60_000, 60_000, 60_000];
 const autoSyncAttempts = new Map<string, number>();
 const autoSyncTimers = new Map<string, number>();
+let lastUnconfirmedForegroundSyncAtMs = 0;
 
 function autoSyncKey(groupId: string, msgId: string): string {
   return `${groupId}\n${msgId}`;
 }
 
+function unconfirmedSyncCapability(
+  providerId: string | undefined
+): UnconfirmedSyncCapability | undefined {
+  return providerId ? AUTO_SYNC_PROVIDERS[providerId] : undefined;
+}
+
+function hasUnconfirmedSyncReceipt(
+  msg: GroupChatMessage,
+  cap: UnconfirmedSyncCapability
+): boolean {
+  return Boolean(cap.receiptKey && msg.task?.[cap.receiptKey]);
+}
+
 function isUnconfirmedAutoSyncEligible(msg: GroupChatMessage): boolean {
-  const pid = msg.sender?.providerId;
-  if (pid !== "muse" && pid !== "dot") return false;
+  const cap = unconfirmedSyncCapability(msg.sender?.providerId);
+  if (!cap?.autoSync) return false;
+  if (isMobilePlatform(snapshot?.platform) && !cap.syncOnMobile) return false;
   if (!msg.task?.submissionUnconfirmed) return false;
   if (
     msg.status === "queued" ||
@@ -8775,11 +8848,76 @@ function isUnconfirmedAutoSyncEligible(msg: GroupChatMessage): boolean {
   ) {
     return false;
   }
-  // Dot can only pull back a reply it holds a receipt for (same rule as
-  // the manual button); Muse without a receipt still gets a bounded,
-  // silent try so older unconfirmed messages are not stranded.
-  if (pid === "dot" && !msg.task?.dotReceipt) return false;
+  if (cap.autoSyncRequiresReceipt && !hasUnconfirmedSyncReceipt(msg, cap)) {
+    return false;
+  }
   return true;
+}
+
+// Whether the manual "sync reply" action is offered for this reply.
+// Registered providers follow their capability entry; unregistered
+// (WebView) members keep the legacy rule exactly: desktop only, Cue
+// excluded, until they are registered above.
+function canManuallySyncGroupReply(
+  msg: GroupChatMessage,
+  platform: ManagerSnapshot["platform"],
+  isExternal: boolean
+): boolean {
+  const senderKey = msg.sender;
+  if (!senderKey || isExternal) return false;
+  if (
+    msg.status === "queued" ||
+    msg.status === "sending" ||
+    msg.status === "streaming" ||
+    msg.status === "waiting_approval"
+  ) {
+    return false;
+  }
+  const cap = unconfirmedSyncCapability(senderKey.providerId);
+  if (!cap) {
+    return !isMobilePlatform(platform) && senderKey.providerId !== "cue";
+  }
+  const unconfirmed = Boolean(msg.task?.submissionUnconfirmed);
+  const hasReceipt = hasUnconfirmedSyncReceipt(msg, cap);
+  if (cap.manualSyncRequiresUnconfirmed && !unconfirmed) return false;
+  if (cap.manualSyncRequiresReceipt && !hasReceipt) return false;
+  if (!unconfirmed && !hasReceipt) {
+    return cap.manualSyncOnDesktopWhenSettled && !isMobilePlatform(platform);
+  }
+  return cap.syncOnMobile || !isMobilePlatform(platform);
+}
+
+// Unconfirmed copy always points at syncing the original reply (or
+// waiting for the automatic pull), never at a retry/resend button that
+// is hidden in this state. Backend error text is not shown here: it may
+// still say "click retry" or promise a sync-on-retry that never happens.
+function unconfirmedReplyHint(
+  msg: GroupChatMessage,
+  platform: ManagerSnapshot["platform"],
+  canSyncReply: boolean,
+  isExternal: boolean
+): string {
+  const cap = unconfirmedSyncCapability(msg.sender?.providerId);
+  let hint: string;
+  if (
+    isMobilePlatform(platform) &&
+    !cap?.syncOnMobile &&
+    canManuallySyncGroupReply(msg, "windows", isExternal)
+  ) {
+    // Mobile WebView members have no sync button here; send the user to
+    // desktop instead of pointing at a button that does not exist.
+    hint = t("原请求可能已提交，提交状态待确认。请在桌面端同步回复，不要重发，以免重复提问。");
+  } else if (canSyncReply && isUnconfirmedAutoSyncEligible(msg)) {
+    hint = t("原请求可能已提交，提交状态待确认。请点击「同步回复」拉取原回复，或等待自动同步；不要重发，以免重复提问。");
+  } else if (canSyncReply) {
+    hint = t("原请求可能已提交，提交状态待确认。请点击「同步回复」拉取原回复，不要重发，以免重复提问。");
+  } else {
+    hint = t("原请求可能已提交，提交状态待确认。暂时无法在此同步回复，请稍后再查看，不要重发，以免重复提问。");
+  }
+  if (msg.status === "needs_auth") {
+    hint += " " + t("如需授权，请先前往该账号完成授权。");
+  }
+  return hint;
 }
 
 function collectUnconfirmedAutoSyncTargets(): Array<{ groupId: string; msgId: string }> {
@@ -8851,9 +8989,16 @@ async function runUnconfirmedAutoSync(groupId: string, msgId: string): Promise<v
 
 // Foreground return: pull once right away instead of waiting out the
 // backoff. An exhausted budget is reset so returning to the app always
-// gets a fresh round of automatic attempts.
+// gets a fresh round of automatic attempts. Shared by visibilitychange
+// and desktop window focus; throttled so the pair firing together (or
+// rapid focus flips) cannot burn the attempt budget on duplicate pulls.
 function triggerUnconfirmedAutoSyncNow(): void {
-  for (const tgt of collectUnconfirmedAutoSyncTargets()) {
+  const targets = collectUnconfirmedAutoSyncTargets();
+  if (targets.length === 0) return;
+  const now = Date.now();
+  if (now - lastUnconfirmedForegroundSyncAtMs < 5_000) return;
+  lastUnconfirmedForegroundSyncAtMs = now;
+  for (const tgt of targets) {
     const key = autoSyncKey(tgt.groupId, tgt.msgId);
     const timer = autoSyncTimers.get(key);
     if (timer !== undefined) {
@@ -8910,6 +9055,98 @@ async function syncGroupMessageReply(
     // Re-arm the backoff poll if the reply is still unconfirmed (also
     // after a manual "not ready" tap, so the promised auto-sync happens).
     scheduleUnconfirmedAutoSync();
+  }
+}
+
+// Replies in the same round as a user message whose submission is
+// still unconfirmed: resending that user message could duplicate a
+// request that is already running server-side.
+function unconfirmedRepliesForUserMessage(
+  group: GroupChatRecord,
+  userMsgId: string
+): GroupChatMessage[] {
+  return group.messages.filter(
+    (m) =>
+      m.role !== "user" &&
+      m.task?.userMsgId === userMsgId &&
+      Boolean(m.task?.submissionUnconfirmed)
+  );
+}
+
+// Pull-only sync of every syncable unconfirmed reply in the round
+// (the confirm dialog's safe action). Never resends anything.
+async function syncUnconfirmedRepliesForUserMessage(
+  groupId: string,
+  userMsgId: string
+): Promise<void> {
+  if (!snapshot) return;
+  if (busy) {
+    showInlineNotice(t("正在处理上一项操作，请稍后再试"));
+    return;
+  }
+  const group = snapshot.groupChats.find((g) => g.id === groupId);
+  if (!group) return;
+  const targets = unconfirmedRepliesForUserMessage(group, userMsgId).filter(
+    (m) =>
+      m.sender &&
+      canManuallySyncGroupReply(
+        m,
+        snapshot!.platform,
+        resolveMemberMeta(snapshot!, m.sender).isExternal
+      )
+  );
+  for (const target of targets) {
+    await syncGroupMessageReply(groupId, target.id, true);
+  }
+}
+
+// Resend a user message as a new round. When the original round still
+// has unconfirmed member replies, a strong-confirm dialog intercepts
+// first; only its explicit "resend anyway" passes confirmedUnconfirmed.
+async function resendGroupUserMessage(
+  groupId: string,
+  msgId: string,
+  confirmedUnconfirmed = false
+): Promise<void> {
+  if (groupSending) return;
+  const activeGroup = snapshot?.groupChats.find((g) => g.id === groupId);
+  const msg = activeGroup?.messages.find((m) => m.id === msgId);
+  if (!activeGroup || !msg || msg.role !== "user") return;
+  if (
+    !confirmedUnconfirmed &&
+    unconfirmedRepliesForUserMessage(activeGroup, msgId).length > 0
+  ) {
+    await setModal({ kind: "resend-unconfirmed", groupId, msgId });
+    return;
+  }
+  groupSending = true;
+  forceChatScrollBottomKeys.add(`group:${groupId}`);
+  render();
+  restoreScrollPosition();
+  try {
+    const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
+    if (!msg.content.trim() && uploadAttachments.length === 0) return;
+    const validTargets = (msg.targets ?? []).filter((t) =>
+      activeGroup.members.some((m) => sameAccountKey(m, t))
+    );
+    const targetMembers =
+      validTargets.length > 0 && validTargets.length < activeGroup.members.length
+        ? validTargets
+        : null;
+    await callCommand("send_group_message", {
+      groupId,
+      content: msg.content,
+      targetMembers,
+      autoChannels: null,
+      attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
+      replyToId: msg.replyToId ?? null,
+    });
+  } catch (err) {
+    if (snapshot) snapshot.notice = String(err);
+  } finally {
+    groupSending = false;
+    render();
+    restoreScrollPosition();
   }
 }
 
@@ -10614,6 +10851,36 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
             <button id="modal-confirm-btn" class="btn danger" type="button">${tHtml("确认删除")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "resend-unconfirmed") {
+    const rModal = modal;
+    const resendGroup = state.groupChats.find((g) => g.id === rModal.groupId);
+    const unconfirmedReplies = resendGroup
+      ? unconfirmedRepliesForUserMessage(resendGroup, rModal.msgId)
+      : [];
+    const canSyncFirst = unconfirmedReplies.some(
+      (m) =>
+        m.sender &&
+        canManuallySyncGroupReply(
+          m,
+          state.platform,
+          resolveMemberMeta(state, m.sender).isExternal
+        )
+    );
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card">
+          <div class="modal-title">${tHtml("本轮回复提交待确认")}</div>
+          <div class="modal-desc">${canSyncFirst ? tHtml("本轮有成员的原请求可能已经提交，只是回复尚未确认。此时重发可能造成重复提问，甚至重复计费。建议先同步回复，确认原回复没有返回后再决定是否重发。") : tHtml("本轮有成员的原请求可能已经提交，只是回复尚未确认。此时重发可能造成重复提问，甚至重复计费。建议先等待原回复确认，再决定是否重发。")}</div>
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
+            ${canSyncFirst ? `<button id="resend-sync-first-btn" class="btn primary" type="button">${tHtml("先同步回复")}</button>` : ""}
+            <button id="modal-confirm-btn" class="btn danger" type="button">${tHtml("仍要重发")}</button>
           </div>
         </div>
       </div>
@@ -14965,7 +15232,6 @@ function renderGroupMessagesHtml(
             const isRunning = (message: GroupChatMessage) =>
               message.status === "queued" || message.status === "sending" || message.status === "streaming";
             const unconfirmed = Boolean(msg.task?.submissionUnconfirmed);
-            const isDot = senderKey?.providerId === "dot";
             const waitingDispatch = msg.task?.awaitDispatch && isRunning(msg);
             const isCommanderSummary = msg.task?.kind === "commander_summary";
             const canContinueCommander = msg.status === "done" && msg.task?.hasDispatch &&
@@ -15023,16 +15289,14 @@ function renderGroupMessagesHtml(
                         ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
                         : "";
 
-            const isMuse = senderKey?.providerId === "muse";
-            const canSyncReply = Boolean(
-              senderKey &&
-                !meta?.isExternal &&
-                !isRunning(msg) && msg.status !== "waiting_approval" &&
-                (isDot ? msg.task?.dotReceipt && unconfirmed
-                  : isMuse && (unconfirmed || msg.task?.museReceipt)
-                    ? true
-                    : !isMobilePlatform(state.platform) && senderKey.providerId !== "cue")
+            const canSyncReply = canManuallySyncGroupReply(
+              msg,
+              state.platform,
+              Boolean(meta?.isExternal)
             );
+            const unconfirmedHint = unconfirmed
+              ? unconfirmedReplyHint(msg, state.platform, canSyncReply, Boolean(meta?.isExternal))
+              : "";
             const isSyncing = syncingMsgIds.has(msg.id);
             const syncBtnHtml = canSyncReply
               ? `<button class="group-pin-icon-btn ${isSyncing ? "is-spinning" : ""}" data-sync-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("同步最新回复（不重发）")}" aria-label="${tHtml("同步最新回复")}" type="button" ${isSyncing ? "disabled" : ""}>${ICON_REFRESH}</button>`
@@ -15087,7 +15351,7 @@ function renderGroupMessagesHtml(
               msg.status === "needs_auth"
                 ? `
                   <div class="group-auth-card">
-                    <span>${escapeHtml(msg.error ? tBackend(msg.error) : senderKey?.providerId === "gemini" ? t("Gemini 登录已失效，请导入 Cookie 后重试") : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
+                    <span>${escapeHtml(unconfirmed ? unconfirmedHint : msg.error ? tBackend(msg.error) : senderKey?.providerId === "gemini" ? t("Gemini 登录已失效，请导入 Cookie 后重试") : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
                     <div class="group-error-ops">
                       ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
                       ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
@@ -15095,10 +15359,10 @@ function renderGroupMessagesHtml(
                     </div>
                   </div>
                 `
-                : msg.status === "error" && msg.error
+                : msg.status === "error" && (msg.error || unconfirmed)
                   ? `
                     <div class="group-error-box">
-                      <span>${escapeHtml(tBackend(msg.error))}</span>
+                      <span>${escapeHtml(unconfirmed ? unconfirmedHint : tBackend(msg.error ?? ""))}</span>
                       <div class="group-error-ops">
                         ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
                         ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
@@ -16287,40 +16551,9 @@ function bindGroupMessageRegionEvents(
   scopeRoot.querySelectorAll<HTMLButtonElement>("[data-resend-group-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const gid = state.activeGroupId;
-      if (!gid || groupSending) return;
       const mid = btn.dataset.resendGroupMsgId;
-      const activeGroup = state.groupChats.find((g) => g.id === gid);
-      const msg = activeGroup?.messages.find((m) => m.id === mid);
-      if (!activeGroup || !msg) return;
-      groupSending = true;
-      forceChatScrollBottomKeys.add(`group:${gid}`);
-      render();
-      restoreScrollPosition();
-      try {
-        const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
-        if (!msg.content.trim() && uploadAttachments.length === 0) return;
-        const validTargets = (msg.targets ?? []).filter((t) =>
-          activeGroup.members.some((m) => sameAccountKey(m, t))
-        );
-        const targetMembers =
-          validTargets.length > 0 && validTargets.length < activeGroup.members.length
-            ? validTargets
-            : null;
-        await callCommand("send_group_message", {
-          groupId: gid,
-          content: msg.content,
-          targetMembers,
-          autoChannels: null,
-          attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
-          replyToId: msg.replyToId ?? null,
-        });
-      } catch (err) {
-        if (snapshot) snapshot.notice = String(err);
-      } finally {
-        groupSending = false;
-        render();
-        restoreScrollPosition();
-      }
+      if (!gid || !mid) return;
+      await resendGroupUserMessage(gid, mid);
     });
   });
 
@@ -18600,40 +18833,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLButtonElement>("[data-resend-group-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const gid = state.activeGroupId;
-      if (!gid || groupSending) return;
       const mid = btn.dataset.resendGroupMsgId;
-      const activeGroup = state.groupChats.find((g) => g.id === gid);
-      const msg = activeGroup?.messages.find((m) => m.id === mid);
-      if (!activeGroup || !msg) return;
-      groupSending = true;
-      forceChatScrollBottomKeys.add(`group:${gid}`);
-      render();
-      restoreScrollPosition();
-      try {
-        const uploadAttachments = await rebuildAttachmentsFromMessageMedia(msg.media);
-        if (!msg.content.trim() && uploadAttachments.length === 0) return;
-        const validTargets = (msg.targets ?? []).filter((t) =>
-          activeGroup.members.some((m) => sameAccountKey(m, t))
-        );
-        const targetMembers =
-          validTargets.length > 0 && validTargets.length < activeGroup.members.length
-            ? validTargets
-            : null;
-        await callCommand("send_group_message", {
-          groupId: gid,
-          content: msg.content,
-          targetMembers,
-          autoChannels: null,
-          attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
-          replyToId: msg.replyToId ?? null,
-        });
-      } catch (err) {
-        if (snapshot) snapshot.notice = String(err);
-      } finally {
-        groupSending = false;
-        render();
-        restoreScrollPosition();
-      }
+      if (!gid || !mid) return;
+      await resendGroupUserMessage(gid, mid);
     });
   });
 
@@ -25965,6 +26167,9 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         await setModal({ kind: "none" });
         showInlineNotice(t("API / CLI 成员已删除"));
       }
+    } else if (currentModal.kind === "resend-unconfirmed") {
+      await setModal({ kind: "none" });
+      await resendGroupUserMessage(currentModal.groupId, currentModal.msgId, true);
     } else if (currentModal.kind === "delete-group") {
       await setModal({ kind: "none" });
       await callCommand("delete_group_chat", { groupId: currentModal.group.id });
@@ -25975,6 +26180,13 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         uuid: currentModal.account.uuid,
       });
     }
+  });
+
+  document.querySelector("#resend-sync-first-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "resend-unconfirmed") return;
+    const { groupId, msgId } = modal;
+    await setModal({ kind: "none" });
+    await syncUnconfirmedRepliesForUserMessage(groupId, msgId);
   });
 
   document.querySelector("#open-custom-provider-btn")?.addEventListener("click", () => {
@@ -26831,6 +27043,14 @@ async function bootstrap(): Promise<void> {
     },
     true
   );
+  // Desktop: switching back to the window may not fire
+  // visibilitychange, so window focus runs the same foreground pull
+  // (triggerUnconfirmedAutoSyncNow throttles double-fires).
+  window.addEventListener("focus", () => {
+    if (document.visibilityState !== "visible") return;
+    if (snapshot && isMobilePlatform(snapshot.platform)) return;
+    triggerUnconfirmedAutoSyncNow();
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       persistMobileUiState();

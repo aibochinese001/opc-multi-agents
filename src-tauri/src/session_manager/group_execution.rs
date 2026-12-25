@@ -705,12 +705,36 @@ impl SessionManager {
     // only resend when the fresh header actually differs and still
     // carries the key cookie, so a conclusive expiry on the current
     // cookie is never resent and retry is bounded at one.
-    if retried_with_fresh_cookie
-      || !matches!(
-        outcome,
-        crate::protocol_client::ProtocolOutcome::NeedsAuth(_)
-      )
-    {
+    //
+    // 判定依据 is the persisted `submission_unconfirmed` marker: it
+    // is set at the pre-send checkpoint and cleared only on a
+    // definitive submission rejection (or completion), so a
+    // NeedsAuth that arrives while it is still set (poll/stream
+    // auth failure after the original request was submitted) must
+    // never resend the whole turn — the marker and any receipt
+    // stay put and the reply is pulled back via sync instead. A
+    // pre-submission NeedsAuth leaves the marker clear and keeps
+    // the stale-cookie recovery resend below.
+    let outcome_is_needs_auth = matches!(
+      outcome,
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(_)
+    );
+    let submission_unconfirmed = if outcome_is_needs_auth && !retried_with_fresh_cookie {
+      self.group_submission_unconfirmed(group_id, msg_id).await
+    } else {
+      false
+    };
+    if !Self::fresh_cookie_resend_allowed(
+      retried_with_fresh_cookie,
+      outcome_is_needs_auth,
+      submission_unconfirmed,
+    ) {
+      if submission_unconfirmed {
+        eprintln!(
+          "[protocol] {:?} {} -> NeedsAuth after submission; fresh-cookie resend blocked, keeping unconfirmed marker for sync",
+          member_key.provider_id, member_key.uuid
+        );
+      }
       break outcome;
     }
     retried_with_fresh_cookie = true;
@@ -755,9 +779,9 @@ impl SessionManager {
           self.update_group_message_state(
             app, group_id, msg_id, GroupReplyStatus::Error, Some(reply.text),
             Some(Some(if await_dispatch {
-              "派单超时，重试时会先同步原请求"
+              "派单超时，请点击「同步回复」拉取原请求结果或等待自动同步"
             } else {
-              "原请求尚未返回回复，重试时会先同步原请求"
+              "原请求尚未返回回复，请点击「同步回复」拉取原请求结果或等待自动同步"
             }.to_string())), true,
           ).await;
           return Some(None);
@@ -802,6 +826,11 @@ impl SessionManager {
             .as_ref()
             .is_some_and(|(_, remote_id, _)| remote_id.is_some());
         if clean_text.trim().is_empty() && cached_media.is_empty() && !cue_followup_pending {
+          let empty_reply_error = if self.group_submission_unconfirmed(group_id, msg_id).await {
+            "成员返回了空回复，原请求可能已提交，请点击「同步回复」或等待自动同步，不要重发"
+          } else {
+            "成员返回了空回复，请点击重试"
+          };
           self
             .update_group_message_state(
               app,
@@ -809,7 +838,7 @@ impl SessionManager {
               msg_id,
               GroupReplyStatus::Error,
               Some(clean_text),
-              Some(Some("成员返回了空回复，请点击重试".to_string())),
+              Some(Some(empty_reply_error.to_string())),
               true,
             )
             .await;
@@ -883,7 +912,13 @@ impl SessionManager {
         Some(Some(clean_text))
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
-        if member_key.provider_id.is_dot() {
+        let submission_unconfirmed = self.group_submission_unconfirmed(group_id, msg_id).await;
+        if member_key.provider_id.is_dot() && !submission_unconfirmed {
+          // Pre-submission Dot NeedsAuth: clear any stale receipt
+          // so the normal retry path stays available. When the
+          // submission is unconfirmed the marker and receipt must
+          // survive for pull-only sync — clearing them here would
+          // destroy the only handle on the original request.
           let _ = self.store_group_submission(group_id, msg_id, None, None, false, None).await;
         }
         // Reverify before needs_auth for EVERY provider: drop
@@ -956,7 +991,14 @@ impl SessionManager {
           now_ms(),
           recheck,
         ) {
-          let msg = if recheck == AuthRecheck::VerifiedOk {
+          let msg = if submission_unconfirmed {
+            // Retry is hidden while unconfirmed; point at sync.
+            if recheck == AuthRecheck::VerifiedOk {
+              "协议通道校验未通过，但账号登录态复核正常（未判定过期）；原请求可能已提交，请点击「同步回复」或等待自动同步，不要重发".to_string()
+            } else {
+              format!("{reason}（复核未确认登录过期，未判定登出）；原请求可能已提交，请点击「同步回复」或等待自动同步，不要重发")
+            }
+          } else if recheck == AuthRecheck::VerifiedOk {
             "协议通道校验未通过，但账号登录态复核正常（未判定过期），请点击重试".to_string()
           } else {
             format!("{reason}（复核未确认登录过期，未判定登出），请稍后重试或切网页确认")
@@ -2548,7 +2590,7 @@ impl SessionManager {
                 msg_id,
                 GroupReplyStatus::Error,
                 Some(String::new()),
-                Some(Some("发送后页面仍在发送中未发出，请切换至该账号页面检查网络后重试".to_string())),
+                Some(Some("发送后页面仍在发送中，原请求可能已提交，请点击「同步回复」确认结果或前往该账号页面检查".to_string())),
                 true,
               )
               .await;
@@ -2789,7 +2831,7 @@ impl SessionManager {
                     msg_id,
                     GroupReplyStatus::Error,
                     None,
-                    Some(Some("等待交互确认超时，请重试或前往网页端处理".to_string())),
+                    Some(Some("等待交互确认超时，请前往网页端处理，处理后点击「同步回复」拉取原回复".to_string())),
                     true,
                   )
                   .await;
