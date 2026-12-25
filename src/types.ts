@@ -708,6 +708,18 @@ export interface GroupChatMessage {
     submissionUnconfirmed?: boolean;
     dotReceipt?: object;
     museReceipt?: { sessionId: string; nodeId: string; submittedAtMs: number };
+    harkReceipt?: {
+      cid: string;
+      responseMessageId?: string | null;
+      idempotencyKey?: string | null;
+      submittedAtMs: number;
+    };
+    xiaodouReceipt?: {
+      localMsgId: string;
+      conversationId?: string | null;
+      questionId?: string | null;
+      submittedAtMs: number;
+    };
     awaitDispatch?: boolean;
     hasDispatch?: boolean;
   };

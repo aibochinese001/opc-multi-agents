@@ -8748,7 +8748,7 @@ async function callCommand(
 }
 
 
-// ---- Unconfirmed group reply sync (Muse / Dot) ----
+// ---- Unconfirmed group reply sync (Muse / Dot / Hark / Xiaodou) ----
 // A reply whose submission could not be confirmed must never be resent
 // (the original may already be running server-side); the only safe move
 // is pulling the finished reply back via sync_group_message_reply.
@@ -8765,7 +8765,9 @@ function autoSyncKey(groupId: string, msgId: string): string {
 
 function isUnconfirmedAutoSyncEligible(msg: GroupChatMessage): boolean {
   const pid = msg.sender?.providerId;
-  if (pid !== "muse" && pid !== "dot") return false;
+  if (pid !== "muse" && pid !== "dot" && pid !== "hark" && pid !== "xiaodou") {
+    return false;
+  }
   if (!msg.task?.submissionUnconfirmed) return false;
   if (
     msg.status === "queued" ||
@@ -8775,10 +8777,14 @@ function isUnconfirmedAutoSyncEligible(msg: GroupChatMessage): boolean {
   ) {
     return false;
   }
-  // Dot can only pull back a reply it holds a receipt for (same rule as
-  // the manual button); Muse without a receipt still gets a bounded,
-  // silent try so older unconfirmed messages are not stranded.
+  // Dot/Hark/Xiaodou can only pull back a reply they hold a receipt
+  // for (same rule as the manual button); without one the protocol
+  // sync would fail deterministically, so do not spin the backoff
+  // poll. Muse without a receipt still gets a bounded, silent try
+  // so older unconfirmed messages are not stranded.
   if (pid === "dot" && !msg.task?.dotReceipt) return false;
+  if (pid === "hark" && !msg.task?.harkReceipt) return false;
+  if (pid === "xiaodou" && !msg.task?.xiaodouReceipt) return false;
   return true;
 }
 
@@ -15024,6 +15030,8 @@ function renderGroupMessagesHtml(
                         : "";
 
             const isMuse = senderKey?.providerId === "muse";
+            const isHark = senderKey?.providerId === "hark";
+            const isXiaodou = senderKey?.providerId === "xiaodou";
             const canSyncReply = Boolean(
               senderKey &&
                 !meta?.isExternal &&
@@ -15031,7 +15039,10 @@ function renderGroupMessagesHtml(
                 (isDot ? msg.task?.dotReceipt && unconfirmed
                   : isMuse && (unconfirmed || msg.task?.museReceipt)
                     ? true
-                    : !isMobilePlatform(state.platform) && senderKey.providerId !== "cue")
+                    : (isHark && msg.task?.harkReceipt && unconfirmed) ||
+                        (isXiaodou && msg.task?.xiaodouReceipt && unconfirmed)
+                      ? true
+                      : !isMobilePlatform(state.platform) && senderKey.providerId !== "cue")
             );
             const isSyncing = syncingMsgIds.has(msg.id);
             const syncBtnHtml = canSyncReply
