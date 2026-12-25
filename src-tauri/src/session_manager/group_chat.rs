@@ -1,6 +1,64 @@
 use super::*;
 
 impl SessionManager {
+  /// Error contract shared by every group-reply sync path (Muse
+  /// protocol history, Dot room poll, desktop WebView scrape):
+  /// an error starting with this prefix means the original reply
+  /// is not ready to pull back yet (still generating, member busy,
+  /// transient read failure) and the frontend may auto-retry the
+  /// sync; a plain error is a real failure (not logged in, no
+  /// receipt, task gone) that auto-sync cannot fix. Sync is
+  /// pull-only: neither form ever resends the original message.
+  pub(super) const SYNC_NOT_READY_PREFIX: &'static str = "sync_not_ready:";
+
+  pub(super) fn sync_not_ready_error(detail: impl AsRef<str>) -> String {
+    let detail = detail.as_ref();
+    if detail.starts_with(Self::SYNC_NOT_READY_PREFIX) {
+      detail.to_string()
+    } else {
+      format!("{}{detail}", Self::SYNC_NOT_READY_PREFIX)
+    }
+  }
+
+  pub(super) fn is_sync_not_ready_error(error: &str) -> bool {
+    error.starts_with(Self::SYNC_NOT_READY_PREFIX)
+  }
+
+  /// Detail text of a sync-not-ready error, for callers that
+  /// surface the message outside the sync UI (which strips the
+  /// prefix itself) and must not leak the raw contract prefix.
+  pub(super) fn sync_not_ready_detail(error: &str) -> Option<&str> {
+    error.strip_prefix(Self::SYNC_NOT_READY_PREFIX)
+  }
+
+  /// Whether a NeedsAuth outcome may be resent once with a fresh
+  /// cookie header. `submission_unconfirmed` is the 判定依据: it is
+  /// persisted at the pre-send checkpoint and cleared only when a
+  /// provider definitively rejects the submission (or the reply
+  /// completes), so `true` means the original request may already
+  /// be running server-side and a whole-turn resend could ask
+  /// twice. A pre-submission NeedsAuth leaves it `false` and keeps
+  /// the stale-cookie recovery resend.
+  pub(super) fn fresh_cookie_resend_allowed(
+    already_retried: bool,
+    outcome_is_needs_auth: bool,
+    submission_unconfirmed: bool,
+  ) -> bool {
+    !already_retried && outcome_is_needs_auth && !submission_unconfirmed
+  }
+
+  pub(super) async fn group_submission_unconfirmed(&self, group_id: &str, msg_id: &str) -> bool {
+    let locked = self.inner.lock().await;
+    locked
+      .store
+      .group_chats
+      .iter()
+      .find(|group| group.id == group_id)
+      .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+      .and_then(|message| message.task.as_ref())
+      .is_some_and(|task| task.submission_unconfirmed)
+  }
+
   pub(crate) fn normalize_group_member_key(raw: &AccountKey) -> Option<AccountKey> {
     if raw.provider_id.is_cue() {
       let (base, role) = parse_cue_role_uuid(&raw.uuid)?;
@@ -3022,7 +3080,9 @@ impl SessionManager {
       return Ok(None);
     };
     let Some(receipt) = task.dot_receipt.as_ref() else {
-      return Err("原请求可能已提交，请先在原会话确认执行结果".to_string());
+      // No receipt = nothing to pull back by; this is a real
+      // failure, not sync-not-ready, so no prefix.
+      return Err("原请求可能已提交，但没有可用的同步回执，请先在原会话确认执行结果".to_string());
     };
     let base_key = base_account_key(&member);
     let proxy = {
@@ -3035,17 +3095,26 @@ impl SessionManager {
     let response = crate::protocol_dot::poll_room_dot_messages(
       &app_data_dir.join("profiles").join(&base_key.uuid), proxy.as_ref(), &cookie, receipt, true,
     ).await;
-    let crate::protocol_client::ProtocolOutcome::Ok(response) = response else {
-      return Err("暂时无法核对原请求，请稍后重试".to_string());
+    let response = match response {
+      crate::protocol_client::ProtocolOutcome::Ok(response) => response,
+      // A conclusive auth failure is a real failure: surface it
+      // plainly instead of promising a later retry will work.
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => return Err(reason),
+      // Transient read failure: the reply may still land, so this
+      // is sync-not-ready and auto-sync may pull again.
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(_)
+      | crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
+        return Err(Self::sync_not_ready_error("暂时无法核对原请求"));
+      }
     };
     if response.in_progress || response.text.trim().is_empty()
       || (task.await_dispatch && !crate::group_orchestrator::has_complete_dispatch(&response.text))
     {
-      return Err("原请求尚未返回完整结果，请稍后再同步".to_string());
+      return Err(Self::sync_not_ready_error("原请求尚未返回完整结果"));
     }
     let text = Self::clean_extracted_reply_text(&response.text);
     if text.trim().is_empty() {
-      return Err("原请求尚未返回完整结果，请稍后再同步".to_string());
+      return Err(Self::sync_not_ready_error("原请求尚未返回完整结果"));
     }
     let hop_depth = {
       let mut locked = self.inner.lock().await;
@@ -3089,8 +3158,19 @@ impl SessionManager {
       if resume_commander {
         return self.continue_group_commander(app, &group_id, &msg_id).await;
       }
-      if let Some(snapshot) = self.recover_unconfirmed_group_reply(app, &group_id, &msg_id).await? {
-        return Ok(snapshot);
+      match self.recover_unconfirmed_group_reply(app, &group_id, &msg_id).await {
+        Ok(Some(snapshot)) => return Ok(snapshot),
+        Ok(None) => {}
+        // The retry entry point is not the sync UI, so it does not
+        // strip the sync-not-ready prefix; do it here instead of
+        // leaking the raw contract prefix into the notice.
+        Err(error) => {
+          return Err(
+            Self::sync_not_ready_detail(&error)
+              .map(|detail| format!("{detail}，请点击「同步回复」或等待自动同步"))
+              .unwrap_or(error),
+          );
+        }
       }
       let (snap, member_key, task, hop_depth, auto_ch, run_msg_id) = {
         let mut locked = self.inner.lock().await;
@@ -3119,7 +3199,9 @@ impl SessionManager {
           return Err("仅支持重试失败的任务或重新汇总".to_string());
         }
         if target_msg.task.as_ref().is_some_and(|task| task.submission_unconfirmed) {
-          return Err("原请求可能已提交，请先在原会话确认执行结果".to_string());
+          return Err(
+            "原请求可能已提交，请点击「同步回复」拉取原回复或等待自动同步，不要重发".to_string(),
+          );
         }
         let member_key = target_msg
           .sender
@@ -3310,9 +3392,7 @@ impl SessionManager {
   /// falls back to the legacy desktop WebView sync. Works on mobile:
   /// no WebView involved. Never resends the original message.
   ///
-  /// Error contract: `sync_not_ready:` prefix = reply not complete
-  /// yet, frontend may auto-retry; plain error = real failure
-  /// (not logged in, network, task gone).
+  /// Error contract: see `SYNC_NOT_READY_PREFIX`.
   async fn sync_muse_group_message_reply(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -3355,7 +3435,7 @@ impl SessionManager {
         message.status,
         GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
       ) {
-        return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
+        return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
       }
       if message.status == GroupReplyStatus::Done && !message.content.trim().is_empty() {
         return Ok(Some(Self::snapshot_from_locked(&locked)));
@@ -3379,7 +3459,7 @@ impl SessionManager {
 
     let _member_guard = member_lock
       .try_lock()
-      .map_err(|_| "sync_not_ready:该成员正在处理其他任务，稍后自动同步".to_string())?;
+      .map_err(|_| Self::sync_not_ready_error("该成员正在处理其他任务，稍后自动同步"))?;
     let base_key = base_account_key(&member);
     let cookie = self
       .read_protocol_cookie_header_for_key(app, &base_key)
@@ -3398,14 +3478,14 @@ impl SessionManager {
     {
       crate::protocol_muse::MuseHistorySyncOutcome::Completed(reply) => reply,
       crate::protocol_muse::MuseHistorySyncOutcome::NotReady(reason) => {
-        return Err(format!("sync_not_ready:{reason}"));
+        return Err(Self::sync_not_ready_error(reason));
       }
       crate::protocol_muse::MuseHistorySyncOutcome::Failed(reason) => {
         return Err(reason);
       }
     };
     if task.await_dispatch && !crate::group_orchestrator::has_complete_dispatch(&reply.text) {
-      return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
+      return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
     }
     let (clean_text, cached_media) = self
       .process_reply_text_and_media(
@@ -3417,7 +3497,7 @@ impl SessionManager {
       )
       .await;
     if clean_text.trim().is_empty() && cached_media.is_empty() {
-      return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
+      return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
     }
 
     {
@@ -3483,13 +3563,24 @@ impl SessionManager {
     group_id: String,
     msg_id: String,
   ) -> Result<ManagerSnapshot, String> {
-    let is_dot_reply = {
+    let (is_dot_reply, dot_reply_running) = {
       let locked = self.inner.lock().await;
       locked.store.group_chats.iter().find(|group| group.id == group_id)
         .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
-        .and_then(|message| message.sender.as_ref())
-        .is_some_and(|member| member.provider_id.is_dot())
+        .map(|message| {
+          (
+            message.sender.as_ref().is_some_and(|member| member.provider_id.is_dot()),
+            matches!(
+              message.status,
+              GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+            ),
+          )
+        })
+        .unwrap_or((false, false))
     };
+    if is_dot_reply && dot_reply_running {
+      return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
+    }
     if is_dot_reply {
       return self.recover_unconfirmed_group_reply(app, &group_id, &msg_id).await?
         .ok_or_else(|| "当前消息没有待同步的 Dot 请求".to_string());
@@ -3536,17 +3627,28 @@ impl SessionManager {
           target_msg.status,
           GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
         ) {
-          return Err("该消息仍在生成中，请稍候".to_string());
+          return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
         }
         let member_key = target_msg
           .sender
           .clone()
           .ok_or_else(|| "找不到该消息对应的成员".to_string())?;
+        let match_original = target_msg.task.as_ref().is_some_and(|task| task.submission_unconfirmed);
         if member_key.provider_id.is_external() {
-          return Err("API/CLI 成员不支持从页面同步，请使用重试".to_string());
+          return Err(if match_original {
+            "原请求可能已提交，请先在原会话确认执行结果，不要重发".to_string()
+          } else {
+            "API/CLI 成员不支持从页面同步，请使用重试".to_string()
+          });
         }
         if member_key.provider_id.is_cue() {
-          return Err("Cue 使用原生协议通道，请直接点击「重试」".to_string());
+          // An unconfirmed Cue reply has no retry button (and no
+          // sync path yet); pointing at「重试」would be a dead end.
+          return Err(if match_original {
+            "原请求可能已提交，请先在原会话确认执行结果，不要重发".to_string()
+          } else {
+            "Cue 使用原生协议通道，请直接点击「重试」".to_string()
+          });
         }
         let member_available = Self::find_group_member_account_locked(&locked, &member_key).is_some_and(|acc| {
           acc.auth_state != AuthState::LoggedOut
@@ -3555,7 +3657,6 @@ impl SessionManager {
         if !member_available {
           return Err("该成员当前未登录或配置不可用，请先检查成员状态".to_string());
         }
-        let match_original = target_msg.task.as_ref().is_some_and(|task| task.submission_unconfirmed);
         let prompt = if match_original {
           target_msg.task.as_ref().and_then(|task| task.submitted_prompt.clone())
             .ok_or_else(|| "原请求可能已提交，请先在原会话确认执行结果".to_string())?
@@ -3575,7 +3676,7 @@ impl SessionManager {
       };
 
       let _member_guard = member_lock.try_lock()
-        .map_err(|_| "该成员正在处理其他任务，请稍后再同步".to_string())?;
+        .map_err(|_| Self::sync_not_ready_error("该成员正在处理其他任务，稍后自动同步"))?;
       let (wv, _) = self
         .ensure_group_member_webview_ready(app, &member_key)
         .await?;
@@ -3596,7 +3697,7 @@ impl SessionManager {
       let sync_js = build_group_sync_latest_js(&adapter, &prompt, match_original || member_key.provider_id.is_muse());
       let res = Self::eval_json_callback(&wv, &sync_js)
         .await
-        .ok_or_else(|| "读取该账号页面内容超时，请前往原生页面确认后重试".to_string())?;
+        .ok_or_else(|| Self::sync_not_ready_error("读取该账号页面内容超时"))?;
       let raw_text = res
         .get("text")
         .and_then(|v| v.as_str())
@@ -3614,8 +3715,17 @@ impl SessionManager {
           .get("error")
           .and_then(|v| v.as_str())
           .filter(|s| !s.trim().is_empty())
-          .unwrap_or("暂未从该账号原生页面读取到有效回复，请前往页面确认后再同步");
-        return Err(err_hint.to_string());
+          .unwrap_or("暂未从该账号原生页面读取到有效回复");
+        return Err(match err_hint {
+          "原请求仍在生成，请稍后再同步" => Self::sync_not_ready_error("原请求仍在生成"),
+          "原请求暂未返回可同步的回复"
+          | "未在当前页面检测到可同步的助手回复"
+          | "暂未从该账号原生页面读取到有效回复" => Self::sync_not_ready_error(err_hint),
+          // "未能确认原请求…" (the original prompt cannot be
+          // anchored on the page) and JS exceptions are real
+          // failures auto-sync cannot fix: keep them plain.
+          _ => err_hint.to_string(),
+        });
       }
 
       {
@@ -5190,5 +5300,37 @@ impl SessionManager {
       format!("{system_section}\n\n{user_section}")
     };
     Some((system_section, user_section, full_prompt, fingerprint, context_ids))
+  }
+}
+
+#[cfg(test)]
+mod sync_not_ready_contract_tests {
+  use super::*;
+
+  #[test]
+  fn sync_not_ready_prefix_round_trips() {
+    let error = SessionManager::sync_not_ready_error("回复还在生成中，稍后自动同步");
+    assert_eq!(error, "sync_not_ready:回复还在生成中，稍后自动同步");
+    assert!(SessionManager::is_sync_not_ready_error(&error));
+    assert_eq!(
+      SessionManager::sync_not_ready_detail(&error),
+      Some("回复还在生成中，稍后自动同步")
+    );
+    // Already-prefixed details are not double-prefixed.
+    assert_eq!(SessionManager::sync_not_ready_error(&error), error);
+    // Plain failures stay plain.
+    assert!(!SessionManager::is_sync_not_ready_error("该成员当前未登录"));
+    assert_eq!(SessionManager::sync_not_ready_detail("该成员当前未登录"), None);
+  }
+
+  #[test]
+  fn fresh_cookie_resend_blocked_only_when_submission_unconfirmed() {
+    // Pre-submission NeedsAuth: stale-cookie recovery resend stays.
+    assert!(SessionManager::fresh_cookie_resend_allowed(false, true, false));
+    // Submitted-but-unconfirmed: never resend the whole turn.
+    assert!(!SessionManager::fresh_cookie_resend_allowed(false, true, true));
+    // Bounded at one resend, and only for NeedsAuth outcomes.
+    assert!(!SessionManager::fresh_cookie_resend_allowed(true, true, false));
+    assert!(!SessionManager::fresh_cookie_resend_allowed(false, false, false));
   }
 }
