@@ -1197,7 +1197,9 @@ async fn download_dot_bytes_with_session(
     match fetch_dot_binary_url(client, session, cookie_header, false, &cand, max_bytes).await {
       Ok(res) => return Ok(res),
       Err((code, msg)) => {
-        let is_auth = matches!(code, Some(401) | Some(403));
+        // 403 is blocked/permission, not auth expiry: only 401
+        // counts as an auth error (cookie retry below still runs).
+        let is_auth = matches!(code, Some(401));
         saw_auth_err |= is_auth;
         last_err = format!("{cand}: {msg}");
         if has_cookie
@@ -1207,7 +1209,7 @@ async fn download_dot_bytes_with_session(
           match fetch_dot_binary_url(client, session, cookie_header, true, &cand, max_bytes).await {
             Ok(res) => return Ok(res),
             Err((code2, msg2)) => {
-              saw_auth_err |= matches!(code2, Some(401) | Some(403));
+              saw_auth_err |= matches!(code2, Some(401));
               last_err = format!("{cand} (cookie): {msg2}");
             }
           }
@@ -2473,11 +2475,41 @@ pub fn parse_manual_callback_input(raw: &str) -> Result<DotManualCallbackInput, 
   Err("未识别到有效的回调 URL（含 ?code=）或 OpenAI Access Token".to_string())
 }
 
+/// OAuth token-endpoint failure. `conclusive` only for an
+/// explicit grant rejection (invalid_grant / revoked / expired
+/// refresh token on 400/401): that alone may judge logout.
+/// 403 (block/permission/risk), 429, 5xx and transport errors
+/// are never proof the login expired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DotOAuthTokenError {
+  pub message: String,
+  pub conclusive: bool,
+}
+
+pub fn dot_oauth_refresh_is_conclusive(status: u16, error_code: Option<&str>) -> bool {
+  if status == 403 || status == 429 || status >= 500 {
+    return false;
+  }
+  matches!(status, 400 | 401)
+    && matches!(
+      error_code.map(|c| c.trim().to_ascii_lowercase()).as_deref(),
+      Some(
+        "invalid_grant"
+          | "invalid_token"
+          | "expired_token"
+          | "token_expired"
+          | "refresh_token_expired"
+          | "refresh_token_revoked"
+          | "token_revoked"
+      )
+    )
+}
+
 fn parse_token_endpoint_response(
   status: reqwest::StatusCode,
   body: &str,
   fallback: Option<&DotOAuthCredentials>,
-) -> Result<DotOAuthCredentials, String> {
+) -> Result<DotOAuthCredentials, DotOAuthTokenError> {
   let val: Value = serde_json::from_str(body).unwrap_or(Value::Null);
   if !status.is_success() {
     let err_msg = val
@@ -2495,14 +2527,26 @@ fn parse_token_endpoint_response(
           format!("OpenAI OAuth Token 接口返回 HTTP {}: {snip}", status.as_u16())
         }
       });
-    return Err(err_msg);
+    let error_code = val
+      .get("error")
+      .and_then(|e| e.as_str().or_else(|| e.get("code").and_then(|c| c.as_str())));
+    let conclusive = dot_oauth_refresh_is_conclusive(status.as_u16(), error_code);
+    let message = if status.as_u16() == 403 {
+      format!("OpenAI OAuth 刷新被拦截或无权限（HTTP 403），未判定登录过期：{err_msg}")
+    } else {
+      err_msg
+    };
+    return Err(DotOAuthTokenError { message, conclusive });
   }
   let access_token = val
     .get("access_token")
     .and_then(|v| v.as_str())
     .map(str::trim)
     .filter(|s| !s.is_empty())
-    .ok_or_else(|| "OpenAI Token 响应缺少 access_token".to_string())?
+    .ok_or_else(|| DotOAuthTokenError {
+      message: "OpenAI Token 响应缺少 access_token".to_string(),
+      conclusive: false,
+    })?
     .to_string();
   let refresh_token = val
     .get("refresh_token")
@@ -2568,15 +2612,18 @@ pub async fn exchange_oauth_code(
     .map_err(|e| format!("换取 OpenAI Token 失败: {e}"))?;
   let status = resp.status();
   let body = resp.text().await.unwrap_or_default();
-  parse_token_endpoint_response(status, &body, None)
+  parse_token_endpoint_response(status, &body, None).map_err(|e| e.message)
 }
 
 pub async fn refresh_oauth_token(
   proxy_url: Option<&Url>,
   refresh_token: &str,
   existing: Option<&DotOAuthCredentials>,
-) -> Result<DotOAuthCredentials, String> {
-  let client = build_protocol_http_client(proxy_url, 30)?;
+) -> Result<DotOAuthCredentials, DotOAuthTokenError> {
+  let client = build_protocol_http_client(proxy_url, 30).map_err(|e| DotOAuthTokenError {
+    message: e,
+    conclusive: false,
+  })?;
   let form_body = url::form_urlencoded::Serializer::new(String::new())
     .extend_pairs([
       ("grant_type", "refresh_token"),
@@ -2593,7 +2640,10 @@ pub async fn refresh_oauth_token(
     .body(form_body)
     .send()
     .await
-    .map_err(|e| format!("刷新 OpenAI Token 失败: {e}"))?;
+    .map_err(|e| DotOAuthTokenError {
+      message: format!("刷新 OpenAI Token 失败: {e}"),
+      conclusive: false,
+    })?;
   let status = resp.status();
   let body = resp.text().await.unwrap_or_default();
   parse_token_endpoint_response(status, &body, existing)
@@ -2617,8 +2667,18 @@ pub async fn resolve_session_info(
             return ProtocolOutcome::Ok(refreshed.to_session_info());
           }
           Err(err) => {
-            if creds.expires_at_ms.map(|exp| exp <= now_ms()).unwrap_or(true) {
-              return ProtocolOutcome::NeedsAuth(format!("OpenAI 登录态已过期: {err}"));
+            let access_expired =
+              creds.expires_at_ms.map(|exp| exp <= now_ms()).unwrap_or(true);
+            if access_expired && err.conclusive {
+              return ProtocolOutcome::NeedsAuth(format!(
+                "OpenAI 登录态已过期: {}",
+                err.message
+              ));
+            }
+            if access_expired {
+              // 403/429/5xx/network refresh failure is a block or
+              // transient, never a logout verdict.
+              return ProtocolOutcome::FallbackWebView(err.message);
             }
           }
         }
@@ -4183,6 +4243,32 @@ mod tests {
       map_asb_error::<()>(401, &serde_json::json!({}), ""),
       ProtocolOutcome::NeedsAuth(_)
     ));
+  }
+
+  #[test]
+  fn dot_oauth_refresh_403_not_conclusive_invalid_grant_is() {
+    let blocked = parse_token_endpoint_response(
+      reqwest::StatusCode::FORBIDDEN,
+      r#"{"error":"invalid_grant","error_description":"blocked"}"#,
+      None,
+    )
+    .unwrap_err();
+    assert!(!blocked.conclusive);
+    assert!(blocked.message.contains("未判定登录过期"));
+    let revoked = parse_token_endpoint_response(
+      reqwest::StatusCode::BAD_REQUEST,
+      r#"{"error":"invalid_grant","error_description":"revoked"}"#,
+      None,
+    )
+    .unwrap_err();
+    assert!(revoked.conclusive);
+    let transient = parse_token_endpoint_response(
+      reqwest::StatusCode::SERVICE_UNAVAILABLE,
+      "{}",
+      None,
+    )
+    .unwrap_err();
+    assert!(!transient.conclusive);
   }
 
   #[test]

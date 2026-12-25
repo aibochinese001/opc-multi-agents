@@ -422,7 +422,7 @@ impl SessionManager {
           key.provider_id.as_str(),
           &key.uuid,
           "dot_token_refresh_failed",
-          &err,
+          &err.message,
         );
       }
     }

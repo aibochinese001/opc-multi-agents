@@ -2730,11 +2730,11 @@ impl SessionManager {
           closed_keys.push((k.clone(), entry));
         }
       }
-      for group in &mut locked.store.group_chats {
-        group.members.retain(|m| m.provider_id != provider_id);
-        group.member_roles.retain(|mr| mr.member.provider_id != provider_id);
-        group.thread_bindings.retain(|tb| tb.member.provider_id != provider_id);
-      }
+      Self::remove_group_members_and_stamp(
+        &mut locked.store.group_chats,
+        |m| m.provider_id == provider_id,
+        now_ms(),
+      );
       locked.last_active_per_provider.remove(&provider_id);
       if locked
         .active_slot

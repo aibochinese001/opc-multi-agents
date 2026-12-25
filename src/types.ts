@@ -163,6 +163,7 @@ export interface PromptTemplate {
   shortcut: string;
   title: string;
   content: string;
+  updatedAtMs?: number;
 }
 
 export interface CustomProviderRecord {

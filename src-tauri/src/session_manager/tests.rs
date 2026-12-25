@@ -29,6 +29,7 @@
       lightweight_chat: false,
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
+        cue_agents_updated_at_ms: 0,
       last_session_verified_at_ms: 0,
       last_auth_event: String::new(),
       keepalive_pinned: false,
@@ -56,6 +57,7 @@
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      prompt_templates_updated_at_ms: 0,
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
@@ -93,6 +95,7 @@
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      prompt_templates_updated_at_ms: 0,
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
@@ -490,6 +493,7 @@
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      prompt_templates_updated_at_ms: 0,
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
@@ -787,6 +791,7 @@
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      prompt_templates_updated_at_ms: 0,
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
@@ -1659,6 +1664,7 @@
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      prompt_templates_updated_at_ms: 0,
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
@@ -1804,6 +1810,7 @@
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      prompt_templates_updated_at_ms: 0,
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
@@ -2123,6 +2130,7 @@
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      prompt_templates_updated_at_ms: 0,
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
@@ -2806,6 +2814,7 @@
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      prompt_templates_updated_at_ms: 0,
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
@@ -3256,6 +3265,7 @@
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      prompt_templates_updated_at_ms: 0,
       notes: Vec::new(),
       cloud_account: crate::storage::CloudAccountSession::default(),
       settings: AppSettings::default(),
@@ -4440,6 +4450,7 @@
       &mut incoming,
       Some(&existing),
       |m| m != &missing,
+      &[],
     );
     assert_eq!(
       incoming.members,
@@ -4475,6 +4486,7 @@
       &mut incoming2,
       Some(&existing),
       |m| m != &missing,
+      &[],
     );
     assert_eq!(incoming2.member_roles[0].role, "新角色");
     assert_eq!(
@@ -4487,7 +4499,7 @@
     let mut fresh = make_group("g2", "新群", 200);
     fresh.members = vec![keep.clone(), missing.clone()];
     fresh.commander = Some(missing.clone());
-    SessionManager::reconcile_bundle_group_members(&mut fresh, None, |m| m != &missing);
+    SessionManager::reconcile_bundle_group_members(&mut fresh, None, |m| m != &missing, &[]);
     assert_eq!(fresh.members, vec![keep.clone()]);
     assert_eq!(fresh.commander, Some(keep));
   }
@@ -4661,3 +4673,344 @@
     assert_eq!(e.updated_at_ms, 0);
   }
 
+
+  #[test]
+  fn cue_role_and_template_lww_deletion_not_resurrected() {
+    let cue_profile = |uid: &str, name: &str| crate::storage::CueAgentProfile {
+      agent_uid: uid.to_string(),
+      session_uid: "s1".to_string(),
+      name: name.to_string(),
+      description: None,
+      avatar_url: None,
+      is_manus: false,
+      is_custom: true,
+      role_prompt: None,
+    };
+    // Local: custom role deleted at stamp 200, active moved.
+    let mut local = make_test_account(
+      ProviderId::cue(),
+      "00000000-0000-4000-8000-0000000000c1",
+      "cue",
+    );
+    local.cue_agents = vec![cue_profile("base", "基础")];
+    local.active_cue_agent_uid = Some("base".to_string());
+    local.cue_agents_updated_at_ms = 200;
+    // Older snapshot still has the deleted role: no resurrection.
+    let mut stale = local.clone();
+    stale.cue_agents.push(cue_profile("custom-role-x", "deleted-role"));
+    stale.active_cue_agent_uid = Some("custom-role-x".to_string());
+    stale.cue_agents_updated_at_ms = 100;
+    SessionManager::merge_cue_agents(&mut local, &stale);
+    assert_eq!(local.cue_agents.len(), 1);
+    assert_eq!(local.active_cue_agent_uid.as_deref(), Some("base"));
+    // Newer rename + selection propagates whole.
+    let mut newer = local.clone();
+    newer.cue_agents[0].name = "新名".to_string();
+    newer.cue_agents_updated_at_ms = 300;
+    SessionManager::merge_cue_agents(&mut local, &newer);
+    assert_eq!(local.cue_agents[0].name, "新名");
+    assert_eq!(local.cue_agents_updated_at_ms, 300);
+    // Legacy both-unstamped: union + fill active.
+    let mut legacy = make_test_account(
+      ProviderId::cue(),
+      "00000000-0000-4000-8000-0000000000c1",
+      "cue",
+    );
+    let mut legacy_in = legacy.clone();
+    legacy_in.cue_agents = vec![cue_profile("r1", "角色一")];
+    legacy_in.active_cue_agent_uid = Some("r1".to_string());
+    SessionManager::merge_cue_agents(&mut legacy, &legacy_in);
+    assert_eq!(legacy.cue_agents.len(), 1);
+    assert_eq!(legacy.active_cue_agent_uid.as_deref(), Some("r1"));
+
+    // Prompt templates: whole-list clock carries deletion.
+    let tpl = |id: &str, title: &str, ts: u64| PromptTemplate {
+      id: id.to_string(),
+      shortcut: id.to_string(),
+      title: title.to_string(),
+      content: "内容".to_string(),
+      updated_at_ms: ts,
+    };
+    let mut list = vec![tpl("keep", "保留", 100)];
+    let mut list_ts = 200u64; // "gone" deleted at 200
+    SessionManager::merge_prompt_templates(
+      &mut list,
+      &mut list_ts,
+      vec![tpl("keep", "保留", 100), tpl("gone", "已删", 100)],
+      100,
+    );
+    assert_eq!(list.len(), 1, "older snapshot must not resurrect deleted template");
+    assert_eq!(list_ts, 200);
+    // Newer list replaces whole (edit + delete propagate).
+    SessionManager::merge_prompt_templates(
+      &mut list,
+      &mut list_ts,
+      vec![tpl("keep", "renamed", 300)],
+      300,
+    );
+    assert_eq!(list[0].title, "renamed");
+    assert_eq!(list_ts, 300);
+    // Legacy union with per-item clock.
+    let mut legacy_list = vec![tpl("a", "旧", 10)];
+    let mut legacy_ts = 0u64;
+    SessionManager::merge_prompt_templates(
+      &mut legacy_list,
+      &mut legacy_ts,
+      vec![tpl("a", "new", 20), tpl("b", "乙", 0)],
+      0,
+    );
+    assert_eq!(legacy_list.len(), 2);
+    assert_eq!(legacy_list[0].title, "new");
+
+    // Relay templates: part of group metadata LWW.
+    let relay = |id: &str, ts: u64| GroupRelayTemplate {
+      id: id.to_string(),
+      name: id.to_string(),
+      description: String::new(),
+      steps: Vec::new(),
+      created_at_ms: 1,
+      updated_at_ms: ts,
+    };
+    let mut group = make_group("g1", "群", 200);
+    group.relay_templates = vec![relay("keep", 100)];
+    let mut stale_group = make_group("g1", "群", 100);
+    stale_group.relay_templates = vec![relay("keep", 100), relay("gone", 100)];
+    assert!(!SessionManager::merge_group_record(&mut group, stale_group));
+    assert_eq!(group.relay_templates.len(), 1, "deleted relay template stays deleted");
+    let mut newer_group = make_group("g1", "群", 300);
+    newer_group.relay_templates = Vec::new();
+    assert!(SessionManager::merge_group_record(&mut group, newer_group));
+    assert!(group.relay_templates.is_empty(), "newer whole list deletes relay templates");
+  }
+
+  #[test]
+  fn subset_export_filtered_members_refilled_commander_restored() {
+    let key = |n: u8| AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: format!("00000000-0000-4000-8000-00000000000{n}"),
+    };
+    let (keep, filtered, deleted) = (key(1), key(2), key(3));
+    let role = |m: &AccountKey, r: &str| GroupMemberRole {
+      member: m.clone(),
+      role: r.to_string(),
+      cue_agent_uid: None,
+      work_note: String::new(),
+      work_note_updated_at_ms: 0,
+    };
+    let mut existing = make_group("g1", "旧名", 100);
+    existing.members = vec![keep.clone(), filtered.clone(), deleted.clone()];
+    existing.member_roles = vec![role(&filtered, "指挥")];
+    existing.thread_bindings = vec![GroupThreadBinding {
+      member: filtered.clone(),
+      thread_url: "https://example.com/t/cmd".to_string(),
+      updated_at_ms: 0,
+    }];
+    existing.commander = Some(filtered.clone());
+
+    // Subset export at a NEWER stamp: filtered member omitted and
+    // commander rewritten to first kept member; deleted member
+    // genuinely removed by sender. Marker distinguishes them.
+    let mut incoming = make_group("g1", "新名", 200);
+    incoming.members = vec![keep.clone()];
+    incoming.commander = Some(keep.clone());
+    SessionManager::reconcile_bundle_group_members(
+      &mut incoming,
+      Some(&existing),
+      |_| true,
+      std::slice::from_ref(&filtered),
+    );
+    assert_eq!(incoming.members, vec![keep.clone(), filtered.clone()]);
+    assert_eq!(incoming.commander, Some(filtered.clone()), "commander restored");
+    assert_eq!(incoming.member_roles.len(), 1);
+    assert_eq!(incoming.thread_bindings.len(), 1);
+
+    let mut local = existing.clone();
+    assert!(SessionManager::merge_group_record(&mut local, incoming));
+    assert_eq!(local.name, "新名");
+    assert_eq!(local.members, vec![keep, filtered.clone()]);
+    assert_eq!(local.commander, Some(filtered));
+  }
+
+  #[test]
+  fn member_removal_stamps_group_metadata_all_delete_paths() {
+    let key = |pid: ProviderId, uuid: &str| AccountKey {
+      provider_id: pid,
+      uuid: uuid.to_string(),
+    };
+    let muse = key(ProviderId::muse(), "00000000-0000-4000-8000-000000000001");
+    let cue_role = key(
+      ProviderId::cue(),
+      "00000000-0000-4000-8000-000000000002#role_x",
+    );
+    let custom = key(
+      ProviderId::parse("custom-site1").unwrap_or_else(ProviderId::muse),
+      "00000000-0000-4000-8000-000000000003",
+    );
+    let survivor = key(ProviderId::hark(), "00000000-0000-4000-8000-000000000004");
+    let mk = || {
+      let mut g = make_group("g1", "群", 100);
+      g.members = vec![
+        muse.clone(),
+        cue_role.clone(),
+        custom.clone(),
+        survivor.clone(),
+      ];
+      g.commander = Some(muse.clone());
+      vec![g]
+    };
+    // Account deletion predicate (base key match).
+    let mut groups = mk();
+    assert_eq!(
+      SessionManager::remove_group_members_and_stamp(
+        &mut groups,
+        |m| base_account_key(m) == muse,
+        50
+      ),
+      1
+    );
+    assert_eq!(groups[0].metadata_updated_at_ms, 101, "monotonic stamp past old clock");
+    assert_eq!(groups[0].commander, Some(cue_role.clone()));
+    // Older snapshot cannot resurrect the removed member/commander.
+    let stale = mk().into_iter().next().unwrap();
+    assert!(!SessionManager::merge_group_record(&mut groups[0], stale));
+    assert!(!groups[0].members.contains(&muse));
+    // Cue role deletion predicate (exact role key).
+    let mut groups = mk();
+    SessionManager::remove_group_members_and_stamp(&mut groups, |m| m == &cue_role, 200);
+    assert!(!groups[0].members.contains(&cue_role));
+    assert_eq!(groups[0].metadata_updated_at_ms, 200);
+    // Custom-provider deletion predicate (provider match) + commander fix.
+    let mut groups = mk();
+    groups[0].commander = Some(custom.clone());
+    SessionManager::remove_group_members_and_stamp(
+      &mut groups,
+      |m| m.provider_id == custom.provider_id,
+      200,
+    );
+    assert!(!groups[0].members.contains(&custom));
+    assert_eq!(groups[0].commander, Some(muse.clone()));
+    assert_eq!(groups[0].metadata_updated_at_ms, 200);
+    // No-op removal does not stamp.
+    let mut groups = mk();
+    assert_eq!(
+      SessionManager::remove_group_members_and_stamp(&mut groups, |_| false, 999),
+      0
+    );
+    assert_eq!(groups[0].metadata_updated_at_ms, 100);
+  }
+
+  #[test]
+  fn external_local_host_display_copy_never_resurrects() {
+    let mk = |kind: ExternalAgentKind, key: &str, command: &str, host: Option<&str>| {
+      ExternalAgentRecord {
+        id: "00000000-0000-4000-8000-000000000002".to_string(),
+        kind,
+        name: "成员".to_string(),
+        base_url: "https://api.example.com".to_string(),
+        api_key: key.to_string(),
+        model: "m1".to_string(),
+        command: command.to_string(),
+        args: Vec::new(),
+        workdir: None,
+        created_at_ms: 1,
+        provider_preset: String::new(),
+        supports_vision: false,
+        enable_computer_use: false,
+        host_device_id: host.map(ToString::to_string),
+        host_device_name: None,
+        updated_at_ms: 200,
+      }
+    };
+    // Deleted host OpenAI member, peer display copy (host=us, empty key).
+    assert!(SessionManager::external_is_local_host_display_copy(
+      &mk(ExternalAgentKind::OpenaiApi, "", "", Some("dev-host")),
+      "dev-host"
+    ));
+    // Full restore copy (key present) may create.
+    assert!(!SessionManager::external_is_local_host_display_copy(
+      &mk(ExternalAgentKind::OpenaiApi, "k1", "", Some("dev-host")),
+      "dev-host"
+    ));
+    // Remote-hosted display copy is a normal remote member here.
+    assert!(!SessionManager::external_is_local_host_display_copy(
+      &mk(ExternalAgentKind::OpenaiApi, "", "", Some("dev-other")),
+      "dev-host"
+    ));
+    // CLI display copy (empty command, host=us).
+    assert!(SessionManager::external_is_local_host_display_copy(
+      &mk(ExternalAgentKind::LocalCli, "", "", Some("dev-host")),
+      "dev-host"
+    ));
+    assert!(!SessionManager::external_is_local_host_display_copy(
+      &mk(ExternalAgentKind::LocalCli, "", "claude", Some("dev-host")),
+      "dev-host"
+    ));
+    // No host binding: pure API member, empty key is legitimate.
+    assert!(!SessionManager::external_is_local_host_display_copy(
+      &mk(ExternalAgentKind::OpenaiApi, "", "", None),
+      "dev-host"
+    ));
+  }
+
+  #[test]
+  fn cue_listener_stop_and_generation_cleanup() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-cue-listener-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let uuid = "00000000-0000-4000-8000-0000000000c9";
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    mgr
+      .cue_listeners
+      .lock()
+      .unwrap()
+      .insert(uuid.to_string(), (7, tx));
+    assert!(mgr.stop_cue_realtime_listener(uuid));
+    assert!(*rx.borrow(), "old listener receives stop signal");
+    assert!(mgr.cue_listeners.lock().unwrap().is_empty());
+    assert!(!mgr.stop_cue_realtime_listener(uuid));
+    // Old generation cleanup must not delete the restarted listener.
+    let (tx2, _rx2) = tokio::sync::watch::channel(false);
+    let mut map = mgr.cue_listeners.lock().unwrap();
+    map.insert(uuid.to_string(), (8, tx2));
+    assert!(!SessionManager::remove_cue_listener_if_generation(&mut map, uuid, 7));
+    assert!(map.contains_key(uuid));
+    assert!(SessionManager::remove_cue_listener_if_generation(&mut map, uuid, 8));
+    assert!(map.is_empty());
+    drop(map);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn http_403_never_logout_gemini_xiaodou_dot_consistent() {
+    use crate::protocol_gemini::{
+      classify_gemini_app_response, classify_gemini_stream_response, GeminiAppResponseClass,
+      GeminiStreamResponseClass,
+    };
+    assert_eq!(
+      classify_gemini_app_response(403, "accounts.google.com", "/ServiceLogin"),
+      GeminiAppResponseClass::FallbackBlocked
+    );
+    assert_eq!(
+      classify_gemini_stream_response(403, "gemini.google.com", "/_/StreamGenerate"),
+      GeminiStreamResponseClass::Blocked
+    );
+    assert!(!crate::protocol_xiaodou::xiaodou_http_is_needs_auth(403));
+    assert!(crate::protocol_xiaodou::xiaodou_http_is_needs_auth(401));
+    assert!(!crate::protocol_dot::dot_http_is_needs_auth(403));
+    assert!(crate::protocol_dot::dot_http_is_needs_auth(401));
+    // Dot OAuth refresh: 403 never conclusive, even with a grant code.
+    assert!(!crate::protocol_dot::dot_oauth_refresh_is_conclusive(
+      403,
+      Some("invalid_grant")
+    ));
+    assert!(!crate::protocol_dot::dot_oauth_refresh_is_conclusive(429, None));
+    assert!(!crate::protocol_dot::dot_oauth_refresh_is_conclusive(500, None));
+    assert!(crate::protocol_dot::dot_oauth_refresh_is_conclusive(
+      400,
+      Some("invalid_grant")
+    ));
+    assert!(!crate::protocol_dot::dot_oauth_refresh_is_conclusive(
+      401,
+      Some("invalid_client")
+    ));
+  }

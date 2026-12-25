@@ -298,13 +298,18 @@ pub fn normalize_hark_cookie_specs(
     })
   }
   let mut out: Vec<crate::platform::ImportedCookieSpec> = Vec::new();
-  for c in specs {
-    if c.name.trim().is_empty() || c.value.trim().is_empty() || rank(&c.domain).is_none() {
+  for mut c in specs {
+    c.name = c.name.trim().to_string();
+    if c.name.is_empty() || c.value.trim().is_empty() || rank(&c.domain).is_none() {
       continue;
     }
-    if let Some(existing) = out.iter_mut().find(|x| x.name == c.name.trim()) {
-      if rank(&c.domain) >= rank(&existing.domain) {
-        *existing = c;
+    if let Some(pos) = out.iter().position(|x| x.name == c.name) {
+      if rank(&c.domain) >= rank(&out[pos].domain) {
+        // Winner moves to the end: export/header order reflects
+        // the winning (newest / highest-rank) occurrence, never
+        // the stale first copy's position.
+        out.remove(pos);
+        out.push(c);
       }
     } else {
       out.push(c);
@@ -3162,6 +3167,26 @@ mod tests {
       spec("app.hark.com", "new"),
     ]);
     assert_eq!(out[0].value, "new");
+    // Mobile export order: stale root-scope copy first, live
+    // app-scope later — winner value AND position move to the end.
+    let other = crate::platform::ImportedCookieSpec {
+      name: "theme".to_string(),
+      value: "dark".to_string(),
+      domain: "app.hark.com".to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: false,
+      same_site: None,
+      max_age_secs: None,
+    };
+    let out = normalize_hark_cookie_specs(vec![
+      spec(".hark.com", "stale"),
+      other,
+      spec("app.hark.com", "live"),
+    ]);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].name, "theme");
+    assert_eq!(out[1].value, "live");
   }
 
   #[test]

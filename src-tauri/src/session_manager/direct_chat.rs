@@ -715,6 +715,15 @@ impl SessionManager {
         .await?;
       return Ok(crate::protocol_muse::sanitize_muse_cookie_header(&header));
     }
+    if key.provider_id.is_hark() {
+      // Multi-host spec read + normalize_hark_cookie_specs
+      // (domain-rank, newest wins) on every platform. The generic
+      // single-URL header read below bypassed normalize and let
+      // Android/iOS duplicate scope copies replay a stale session.
+      return self
+        .read_multi_host_cookie_header(app, key, spec.cookie_hosts())
+        .await;
+    }
     if key.provider_id.is_gemini() {
       // Multi-host read so accounts-scope OSID/LSID are included,
       // then sanitize to the auth set with newest copy winning
@@ -740,6 +749,10 @@ impl SessionManager {
           .await
           .map(|(header, _)| header);
       }
+      // Fresh read is authoritative (macOS/iOS aligned): a
+      // successful empty read means no cookie now — drop the
+      // snapshot and return empty, never replay the stale login.
+      // Only a read error may fall back to a fresh-enough cache.
       if let Ok(ref header) = res {
         if !header.trim().is_empty() {
           if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
@@ -747,13 +760,15 @@ impl SessionManager {
           }
           return Ok(header.clone());
         }
+        if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+          cache.remove(key);
+        }
+        return res;
       }
       let now = now_ms();
       if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
-        if let Some((cached, ts)) = cache.get(key) {
-          if now.saturating_sub(*ts) < 600_000 && !cached.trim().is_empty() {
-            return Ok(cached.clone());
-          }
+        if let Some(header) = Self::cookie_read_fallback(&res, cache.get(key), now) {
+          return Ok(header);
         }
       }
       return res;
@@ -787,6 +802,10 @@ impl SessionManager {
           .await
           .map(|(header, _)| header);
       }
+      // Fresh read is authoritative (macOS/iOS aligned): a
+      // successful empty read means no cookie now — drop the
+      // snapshot and return empty, never replay the stale login.
+      // Only a read error may fall back to a fresh-enough cache.
       if let Ok(ref header) = res {
         if !header.trim().is_empty() {
           if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
@@ -794,13 +813,15 @@ impl SessionManager {
           }
           return Ok(header.clone());
         }
+        if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+          cache.remove(key);
+        }
+        return res;
       }
       let now = now_ms();
       if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
-        if let Some((cached, ts)) = cache.get(key) {
-          if now.saturating_sub(*ts) < 600_000 && !cached.trim().is_empty() {
-            return Ok(cached.clone());
-          }
+        if let Some(header) = Self::cookie_read_fallback(&res, cache.get(key), now) {
+          return Ok(header);
         }
       }
       return res;
@@ -883,6 +904,10 @@ impl SessionManager {
             .join("; ")
         });
       }
+      // Fresh read is authoritative (macOS/iOS aligned): a
+      // successful empty read means no cookie now — drop the
+      // snapshot and return empty, never replay the stale login.
+      // Only a read error may fall back to a fresh-enough cache.
       if let Ok(ref header) = res {
         if !header.trim().is_empty() {
           if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
@@ -890,13 +915,15 @@ impl SessionManager {
           }
           return Ok(header.clone());
         }
+        if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+          cache.remove(key);
+        }
+        return res;
       }
       let now = now_ms();
       if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
-        if let Some((cached, ts)) = cache.get(key) {
-          if now.saturating_sub(*ts) < 600_000 && !cached.trim().is_empty() {
-            return Ok(cached.clone());
-          }
+        if let Some(header) = Self::cookie_read_fallback(&res, cache.get(key), now) {
+          return Ok(header);
         }
       }
       return res;
@@ -5850,6 +5877,10 @@ impl SessionManager {
       }) {
         return Err(format!("快捷指令 /{shortcut} 已存在"));
       }
+      let stamp = Self::next_metadata_stamp(
+        locked.store.prompt_templates_updated_at_ms,
+        now_ms(),
+      );
       if let Some(target_id) = clean_id {
         if let Some(existing) = locked
           .store
@@ -5860,12 +5891,14 @@ impl SessionManager {
           existing.shortcut = shortcut;
           existing.title = title;
           existing.content = content;
+          existing.updated_at_ms = stamp;
         } else {
           locked.store.prompt_templates.push(PromptTemplate {
             id: target_id.to_string(),
             shortcut,
             title,
             content,
+            updated_at_ms: stamp,
           });
         }
       } else {
@@ -5874,8 +5907,10 @@ impl SessionManager {
           shortcut,
           title,
           content,
+          updated_at_ms: stamp,
         });
       }
+      locked.store.prompt_templates_updated_at_ms = stamp;
       locked.persist_metadata()?;
       self.mark_store_dirty();
       Self::snapshot_from_locked(&locked)
@@ -5895,6 +5930,10 @@ impl SessionManager {
       let before = locked.store.prompt_templates.len();
       locked.store.prompt_templates.retain(|t| t.id != clean_id);
       if locked.store.prompt_templates.len() != before {
+        locked.store.prompt_templates_updated_at_ms = Self::next_metadata_stamp(
+          locked.store.prompt_templates_updated_at_ms,
+          now_ms(),
+        );
         locked.persist_metadata()?;
         self.mark_store_dirty();
       }

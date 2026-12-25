@@ -234,6 +234,8 @@ impl SessionManager {
         // so the new import replaces all old copies wholesale.
         let specs = if provider_id.is_gemini() {
           crate::protocol_gemini::normalize_gemini_cookie_specs(specs)
+        } else if provider_id.is_hark() {
+          crate::protocol_hark::normalize_hark_cookie_specs(specs)
         } else {
           specs
         };
@@ -319,6 +321,7 @@ impl SessionManager {
         lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot(),
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
+        cue_agents_updated_at_ms: 0,
         last_session_verified_at_ms: 0,
         last_auth_event: String::new(),
         keepalive_pinned: false,
@@ -1857,6 +1860,8 @@ impl SessionManager {
         platform::read_macos_cookie_specs_for_hosts(app, uuid, spec.cookie_hosts()).await?;
       let specs = if provider_id.is_gemini() {
         crate::protocol_gemini::normalize_gemini_export_specs(specs)
+      } else if provider_id.is_hark() {
+        crate::protocol_hark::normalize_hark_cookie_specs(specs)
       } else {
         specs
       };
@@ -1880,6 +1885,8 @@ impl SessionManager {
       let specs = specs_res?;
       let specs = if provider_id.is_gemini() {
         crate::protocol_gemini::normalize_gemini_export_specs(specs)
+      } else if provider_id.is_hark() {
+        crate::protocol_hark::normalize_hark_cookie_specs(specs)
       } else {
         specs
       };
@@ -1926,6 +1933,8 @@ impl SessionManager {
       // .google.com copy per auth name, newest wins.
       let specs = if provider_id.is_gemini() {
         crate::protocol_gemini::normalize_gemini_export_specs(specs)
+      } else if provider_id.is_hark() {
+        crate::protocol_hark::normalize_hark_cookie_specs(specs)
       } else {
         specs
       };
@@ -2345,6 +2354,9 @@ impl SessionManager {
       &cookie_hosts,
       (now_ms() / 1000) as i64,
     )?;
+    if provider_id.is_hark() {
+      specs = crate::protocol_hark::normalize_hark_cookie_specs(specs);
+    }
     if provider_id.is_gemini() {
       crate::protocol_gemini::clear_gemini_pending_set_cookies(&uuid);
       // Newest import wins over every same-name old scope copy:
@@ -2574,7 +2586,12 @@ impl SessionManager {
       return Ok(snap);
     }
 
-    let win_cold_summary = self
+    if provider_id.is_cue() {
+      // Old session listener must not survive the cookie swap;
+      // refresh_cue_account_status below restarts it on success.
+      self.stop_cue_realtime_listener(&uuid);
+    }
+    let win_cold_summary = match self
       .write_imported_cookies_to_store(
         app,
         &key,
@@ -2584,7 +2601,16 @@ impl SessionManager {
         &specs,
         &cookie_hosts,
       )
-      .await?;
+      .await
+    {
+      Ok(summary) => summary,
+      Err(err) => {
+        if provider_id.is_cue() {
+          self.ensure_cue_realtime_listener(app, uuid.clone());
+        }
+        return Err(err);
+      }
+    };
     // Keep the seeded protocol cookie cache: first verification uses
     // the pasted specs directly, not profile read-back.
     Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
@@ -2780,20 +2806,11 @@ impl SessionManager {
       locked.store.cue_direct_chats.retain(|chat| {
         chat.account_uuid != uuid || chat.provider_id.as_ref().unwrap_or(&ProviderId::cue()) != &provider_id
       });
-      for group in &mut locked.store.group_chats {
-        group
-          .members
-          .retain(|m| base_account_key(m) != key);
-        group
-          .member_roles
-          .retain(|mr| base_account_key(&mr.member) != key);
-        group
-          .thread_bindings
-          .retain(|tb| base_account_key(&tb.member) != key);
-        if group.commander.as_ref().is_some_and(|c| base_account_key(c) == key) {
-          group.commander = group.members.first().cloned();
-        }
-      }
+      Self::remove_group_members_and_stamp(
+        &mut locked.store.group_chats,
+        |m| base_account_key(m) == key,
+        now_ms(),
+      );
       if locked.store.last_committed.as_ref() == Some(&key) {
         locked.store.last_committed = None;
       }

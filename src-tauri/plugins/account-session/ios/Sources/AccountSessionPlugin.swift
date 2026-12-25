@@ -203,28 +203,6 @@ public class AccountSessionPlugin: Plugin {
     }
   }
 
-  private static func mergeCookies(primary: [HTTPCookie], fallback: [HTTPCookie]) -> [HTTPCookie] {
-    if fallback.isEmpty { return primary }
-    if primary.isEmpty { return fallback }
-    var result: [HTTPCookie] = []
-    var seen = Set<String>()
-    for cookie in primary {
-      let key = "\(cookie.name)\u{0}\(cookie.domain.lowercased())\u{0}\(cookie.path)"
-      if seen.insert(key).inserted {
-        result.append(cookie)
-      }
-    }
-    let now = Date()
-    for cookie in fallback {
-      if let exp = cookie.expiresDate, exp <= now { continue }
-      let key = "\(cookie.name)\u{0}\(cookie.domain.lowercased())\u{0}\(cookie.path)"
-      if seen.insert(key).inserted {
-        result.append(cookie)
-      }
-    }
-    return result
-  }
-
   deinit {
     if let observer = orientationObserver {
       NotificationCenter.default.removeObserver(observer)
@@ -812,19 +790,15 @@ public class AccountSessionPlugin: Plugin {
             ?? WKWebsiteDataStore(forIdentifier: parsedUuid)
           store.httpCookieStore.getAllCookies { cookies in
             _ = store
-            if !cookies.isEmpty {
-              LegacyCookieVault.shared.saveCookies(uuid: normUuid, cookies: cookies)
-            }
-            let fallback = LegacyCookieVault.shared.loadCookies(uuid: normUuid)
-            finishCopy(Self.mergeCookies(primary: cookies, fallback: fallback))
+            // Live read authoritative: no stale vault fallback.
+            LegacyCookieVault.shared.replaceCookies(uuid: normUuid, cookies: cookies)
+            finishCopy(cookies)
           }
         } else if let activeWv = AccountSessionCoordinator.shared.activeWebViewIfMatching(uuid: normUuid) {
           activeWv.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
-            if !cookies.isEmpty {
-              LegacyCookieVault.shared.saveCookies(uuid: normUuid, cookies: cookies)
-            }
-            let fallback = LegacyCookieVault.shared.loadCookies(uuid: normUuid)
-            finishCopy(Self.mergeCookies(primary: cookies, fallback: fallback))
+            // Live read authoritative: no stale vault fallback.
+            LegacyCookieVault.shared.replaceCookies(uuid: normUuid, cookies: cookies)
+            finishCopy(cookies)
           }
         } else {
           finishCopy(LegacyCookieVault.shared.loadCookies(uuid: normUuid))
@@ -929,12 +903,11 @@ public class AccountSessionPlugin: Plugin {
         .filter { !$0.isEmpty }
       enqueueCookieOp { done in
         let finishExport: ([HTTPCookie]) -> Void = { liveCookies in
-          if !liveCookies.isEmpty {
-            LegacyCookieVault.shared.saveCookies(uuid: normUuid, cookies: liveCookies)
-          }
-          let fallback = LegacyCookieVault.shared.loadCookies(uuid: normUuid)
-          let merged = Self.mergeCookies(primary: liveCookies, fallback: fallback)
-          let exported = Self.buildExportCookieItems(from: merged, allowed: allowed)
+          // Successful live read is authoritative (macOS aligned):
+          // empty means no cookie now. Never merge the stale vault
+          // fallback over it; replace the vault with the live set.
+          LegacyCookieVault.shared.replaceCookies(uuid: normUuid, cookies: liveCookies)
+          let exported = Self.buildExportCookieItems(from: liveCookies, allowed: allowed)
           invoke.resolve(ExportProfileCookiesResult(cookies: exported))
           done()
         }

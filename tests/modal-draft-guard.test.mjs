@@ -111,7 +111,7 @@ test("modal draft guard rejects nearby-but-unbound listener/readback", () => {
   } catch (err) {
     out = String(err.stderr ?? "") + String(err.stdout ?? "");
   }
-  assert.match(out, /#x-name-input is bound to a Draft/);
+  assert.match(out, /#x-name-input is bound to draft\/modal state/);
   assert.doesNotMatch(out, /#modal-group-name-input needs/);
 });
 
@@ -137,4 +137,83 @@ test("brain pick switch is sequence-guarded with rollback and no save while load
   // Baseline fields update on successful switch.
   assert.match(handler, /updateBrainBaselineAfterPick\(cur\)/);
   assert.match(main, /function updateBrainBaselineAfterPick/);
+});
+
+
+test("modal draft guard covers select, modal.* fields and data-selector delegation", () => {
+  const dir = mkdtempSync(join(tmpdir(), "modal-guard-wide-"));
+  mkdirSync(join(dir, "src"));
+  const fixture = `
+    const html = \`
+      <input id="modal-group-name-input" value="\${m.nameDraft}" />
+      <select id="mode-select"><option value="a" \${m.modeDraft === "a" ? "selected" : ""}>A</option></select>
+      <input id="totp-input" value="\${escapeHtml(modal.totpCode ?? "")}" />
+      <input type="checkbox" data-sync-toggle="1" \${modal.relayEnabled ? "checked" : ""} />
+      <textarea id="note-input">\${m.noteDraft}</textarea>
+    \`;
+    document.querySelector("#modal-group-name-input")?.addEventListener("input", (ev) => {
+      modal.nameDraft = ev.currentTarget.value;
+    });
+    document.querySelector("#modal-group-name-input")?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") save();
+    });
+    const groupNameInput = document.querySelector("#modal-group-name-input");
+    if (groupNameInput) currentModal.nameDraft = groupNameInput.value;
+    document.querySelector("#mode-select")?.addEventListener("change", (ev) => {
+      modal.modeDraft = ev.currentTarget.value;
+    });
+    document.querySelector("#totp-input")?.addEventListener("input", (ev) => {
+      modal.totpCode = ev.currentTarget.value;
+    });
+    document.addEventListener("change", (ev) => {
+      const el = ev.target.closest("[data-sync-toggle]");
+      if (el) modal.relayEnabled = el.checked;
+    });
+    const note = document.querySelector("#note-input")?.value ?? "";
+  `;
+  writeFileSync(join(dir, "src/main.ts"), fixture);
+  cpSync(join(root, "package.json"), join(dir, "package.json"));
+  const out = execFileSync("node", [join(root, "scripts/check-modal-draft-inputs.mjs"), dir], {
+    encoding: "utf8",
+  });
+  assert.match(out, /passed \(5 draft controls\)/);
+});
+
+test("modal draft guard rejects unbound select and modal.* checkbox", () => {
+  const dir = mkdtempSync(join(tmpdir(), "modal-guard-wide-fp-"));
+  mkdirSync(join(dir, "src"));
+  const fixture = `
+    const html = \`
+      <input id="modal-group-name-input" value="\${m.nameDraft}" />
+      <select id="mode-select"><option value="a" \${m.modeDraft === "a" ? "selected" : ""}>A</option></select>
+      <input id="relay-toggle" type="checkbox" \${modal.relayEnabled ? "checked" : ""} />
+    \`;
+    document.querySelector("#modal-group-name-input")?.addEventListener("input", (ev) => {
+      modal.nameDraft = ev.currentTarget.value;
+    });
+    document.querySelector("#modal-group-name-input")?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") save();
+    });
+    const groupNameInput = document.querySelector("#modal-group-name-input");
+    if (groupNameInput) currentModal.nameDraft = groupNameInput.value;
+    document.querySelector("#other-select")?.addEventListener("change", () => {});
+    document.addEventListener("change", (ev) => {
+      const el = ev.target.closest("[data-other-toggle]");
+      if (el) modal.otherEnabled = el.checked;
+    });
+  `;
+  writeFileSync(join(dir, "src/main.ts"), fixture);
+  cpSync(join(root, "package.json"), join(dir, "package.json"));
+  let out = "";
+  try {
+    execFileSync("node", [join(root, "scripts/check-modal-draft-inputs.mjs"), dir], {
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+    assert.fail("guard must reject unbound select/checkbox");
+  } catch (err) {
+    out = String(err.stderr ?? "") + String(err.stdout ?? "");
+  }
+  assert.match(out, /#mode-select is bound to draft\/modal state/);
+  assert.match(out, /#relay-toggle is bound to draft\/modal state/);
 });

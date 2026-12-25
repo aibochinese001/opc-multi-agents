@@ -173,6 +173,16 @@ final class LegacyCookieVault {
     try data.write(to: fileUrl(for: uuid), options: .atomic)
   }
 
+  /// Authoritative replace from a successful live-store read:
+  /// the live set (even when empty) supersedes the vault, so a
+  /// logged-out / rotated-away cookie can never be resurrected
+  /// from the fallback on a later export.
+  func replaceCookies(uuid: String, cookies: [HTTPCookie]) {
+    lock.lock()
+    defer { lock.unlock() }
+    try? saveCookiesLocked(uuid: uuid, cookies: cookies)
+  }
+
   func mergeAndSaveCookies(
     uuid: String,
     incoming: [HTTPCookie],

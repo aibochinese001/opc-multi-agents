@@ -423,9 +423,10 @@ pub async fn fetch_account_status(
     if q_resp.status().is_success() {
       if let Ok(q_val) = q_resp.json::<Value>().await {
         let code = q_val.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-        if code == 710012001 {
-          return ProtocolOutcome::NeedsAuth("小豆会话已失效 (710012001)".to_string());
-        }
+        // Quota is auxiliary: account-info above already proved
+        // the login. A quota-side expiry/block code (incl. 403
+        // shapes) must never override it into a logout verdict.
+        let _ = code;
         if code == 0 {
           let (qt, qp, qd) = parse_quota_summary(&q_val);
           quota_text = qt;

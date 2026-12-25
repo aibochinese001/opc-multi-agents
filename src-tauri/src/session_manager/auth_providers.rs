@@ -1143,12 +1143,38 @@ impl SessionManager {
 
   pub(crate) fn stop_cue_realtime_listener(&self, uuid: &str) -> bool {
     if let Ok(mut map) = self.cue_listeners.lock() {
-      if let Some(tx) = map.remove(uuid) {
+      if let Some((_, tx)) = map.remove(uuid) {
         let _ = tx.send(true);
         return true;
       }
     }
     false
+  }
+
+  /// Stop any listener bound to the previous Cue session, then
+  /// start a fresh one that re-reads the current cookie. Used
+  /// after a sync/import cookie replacement so the old session's
+  /// listener never lingers alongside (or instead of) the new one.
+  pub(super) fn remove_cue_listener_if_generation(
+    map: &mut HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>,
+    uuid: &str,
+    generation: u64,
+  ) -> bool {
+    if map.get(uuid).is_some_and(|(gen, _)| *gen == generation) {
+      map.remove(uuid);
+      true
+    } else {
+      false
+    }
+  }
+
+  pub(crate) fn restart_cue_realtime_listener(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    uuid: &str,
+  ) {
+    self.stop_cue_realtime_listener(uuid);
+    self.ensure_cue_realtime_listener(app, uuid.to_string());
   }
 
   pub(crate) async fn acquire_cue_ws_turn(&self, raw_uuid: &str) -> tokio::sync::OwnedMutexGuard<()> {
@@ -1593,17 +1619,19 @@ impl SessionManager {
     {
       return;
     }
+    static NEXT_CUE_LISTENER_GEN: AtomicU64 = AtomicU64::new(1);
+    let generation = NEXT_CUE_LISTENER_GEN.fetch_add(1, Ordering::SeqCst);
     let cancel_rx = {
       let Ok(mut map) = self.cue_listeners.lock() else {
         return;
       };
-      if let Some(existing) = map.get(&uuid) {
+      if let Some((_, existing)) = map.get(&uuid) {
         if !existing.is_closed() && !*existing.borrow() {
           return;
         }
       }
       let (tx, rx) = tokio::sync::watch::channel(false);
-      map.insert(uuid.clone(), tx);
+      map.insert(uuid.clone(), (generation, tx));
       rx
     };
 
@@ -1736,10 +1764,12 @@ impl SessionManager {
           }
         }
       }
+      // Remove only our own generation: a restarted listener for
+      // the new session must not be deleted by this old task, and
+      // a task that exited on its own (auth/custom-role/no token)
+      // must not leave a stale entry blocking the next ensure.
       if let Ok(mut map) = mgr.cue_listeners.lock() {
-        if map.get(&uuid).is_some_and(|tx| *tx.borrow()) {
-          map.remove(&uuid);
-        }
+        Self::remove_cue_listener_if_generation(&mut map, &uuid, generation);
       }
     });
   }
@@ -1949,6 +1979,7 @@ impl SessionManager {
       } else {
         acc.cue_agents = next;
         acc.active_cue_agent_uid = next_active;
+        Self::stamp_cue_agents(acc, now_ms());
         locked.persist_or_notify(MessageWrites::Unchanged);
         self.mark_store_dirty();
         Some(Self::snapshot_from_locked(&locked))
@@ -2038,6 +2069,7 @@ impl SessionManager {
         .ok_or_else(|| "未找到目标 Cue Agent / 角色".to_string())?;
 
       locked.store.accounts[acc_idx].active_cue_agent_uid = Some(target_agent.agent_uid.clone());
+      Self::stamp_cue_agents(&mut locked.store.accounts[acc_idx], now_ms());
 
       let chat_pos = locked
         .store
@@ -2164,6 +2196,7 @@ impl SessionManager {
           role_prompt,
         });
       }
+      Self::stamp_cue_agents(acc, now_ms());
       locked.persist_metadata()?;
       self.mark_store_dirty();
       Self::snapshot_from_locked(&locked)
@@ -2190,7 +2223,14 @@ impl SessionManager {
         .find(|a| a.provider_id.is_cue() && a.uuid == uuid)
         .ok_or_else(|| "未找到对应的 Cue 账号".to_string())?;
       let was_active = acc.active_cue_agent_uid.as_deref() == Some(role_id);
+      let role_existed = acc
+        .cue_agents
+        .iter()
+        .any(|p| p.is_custom && p.agent_uid == role_id);
       acc.cue_agents.retain(|p| !(p.is_custom && p.agent_uid == role_id));
+      if role_existed || was_active {
+        Self::stamp_cue_agents(acc, now_ms());
+      }
       let next_active = if was_active {
         acc.active_cue_agent_uid = acc.cue_agents.first().map(|p| p.agent_uid.clone());
         acc.active_cue_agent_uid.clone()
@@ -2213,14 +2253,11 @@ impl SessionManager {
         provider_id: ProviderId::cue(),
         uuid: format_cue_role_uuid(&uuid, role_id),
       };
-      for group in &mut locked.store.group_chats {
-        group.members.retain(|m| m != &removed_role_key);
-        group.member_roles.retain(|mr| mr.member != removed_role_key);
-        group.thread_bindings.retain(|tb| tb.member != removed_role_key);
-        if group.commander.as_ref() == Some(&removed_role_key) {
-          group.commander = group.members.first().cloned();
-        }
-      }
+      Self::remove_group_members_and_stamp(
+        &mut locked.store.group_chats,
+        |m| m == &removed_role_key,
+        now_ms(),
+      );
       locked.persist_metadata()?;
       self.mark_store_dirty();
       (next_active, Self::snapshot_from_locked(&locked))
