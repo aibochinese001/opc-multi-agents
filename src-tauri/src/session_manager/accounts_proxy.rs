@@ -2491,7 +2491,8 @@ impl SessionManager {
             // Import is an explicit web-mode decision: stamp the
             // mode clock so receivers follow it even if their local
             // auth stamp was refreshed more recently by probes.
-            target.mode_updated_at_ms = now_ms();
+            target.mode_updated_at_ms =
+              Self::next_mode_stamp(target.mode_updated_at_ms, now_ms());
             target.auth_state = AuthState::Unknown;
             target.identity_mismatch = false;
             if let Some(slot) = verified_slot {

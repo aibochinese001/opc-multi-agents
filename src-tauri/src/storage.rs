@@ -1132,8 +1132,10 @@ pub struct AccountRecord {
   /// must never outrank a manual rename made on another device.
   #[serde(default, skip_serializing_if = "is_zero_u64")]
   pub profile_updated_at_ms: u64,
-  /// Last explicit Gemini web/protocol mode decision, for
-  /// last-writer-wins sync merge of `lightweight_chat` only.
+  /// Last explicit web/protocol mode decision (Gemini/Muse/Hark
+  /// merge newer-wins by it; Xiaodou/Dot stamp it too but keep
+  /// their local mode on merge), for last-writer-wins sync merge
+  /// of `lightweight_chat` only.
   /// Deliberately separate from `auth_updated_at_ms`: verification
   /// probes refresh the auth stamp constantly, and using it for the
   /// mode merge let a receiving device's local probe outrank the
