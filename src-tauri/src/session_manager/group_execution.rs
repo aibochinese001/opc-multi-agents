@@ -59,6 +59,106 @@ impl SessionManager {
     res
   }
 
+  /// Persist the Xiaodou submission state (unconfirmed marker +
+  /// receipt + submitted prompt) for one group reply task, rolling
+  /// back in memory when the disk write fails. Xiaodou counterpart
+  /// of `store_group_submission`, which only carries Dot/Muse
+  /// receipts; other providers' receipts are left untouched.
+  async fn store_group_xiaodou_submission(
+    &self,
+    group_id: &str,
+    msg_id: &str,
+    receipt: Option<crate::storage::XiaodouReceipt>,
+    unconfirmed: bool,
+    submitted_prompt: Option<&str>,
+  ) -> Result<(), String> {
+    let mut locked = self.inner.lock().await;
+    let group_index = locked.store.group_chats.iter().position(|group| group.id == group_id)
+      .ok_or_else(|| "未找到原任务".to_string())?;
+    let message_index = locked.store.group_chats[group_index].messages.iter()
+      .position(|message| message.id == msg_id)
+      .ok_or_else(|| "未找到原任务".to_string())?;
+    let task = locked.store.group_chats[group_index].messages[message_index].task.as_mut()
+      .ok_or_else(|| "未找到原任务".to_string())?;
+    if task.submission_unconfirmed == unconfirmed && task.xiaodou_receipt == receipt
+      && task.submitted_prompt.as_deref() == submitted_prompt
+    {
+      return Ok(());
+    }
+    let previous = (
+      std::mem::replace(&mut task.submission_unconfirmed, unconfirmed),
+      std::mem::replace(&mut task.xiaodou_receipt, receipt),
+      std::mem::replace(&mut task.submitted_prompt, submitted_prompt.map(str::to_owned)),
+    );
+    if let Err(error) = locked.persist_message(msg_id) {
+      if let Some(task) = locked.store.group_chats[group_index].messages[message_index].task.as_mut() {
+        (
+          task.submission_unconfirmed,
+          task.xiaodou_receipt,
+          task.submitted_prompt,
+        ) = previous;
+      }
+      return Err(error);
+    }
+    Ok(())
+  }
+
+  /// Persist a Hark group submission checkpoint: submission_unconfirmed
+  /// together with the HarkReceipt (cid + responseMessageId +
+  /// idempotency key), mirroring `store_group_submission` semantics
+  /// (no-op when unchanged, full rollback on persist failure) so a
+  /// reply lost to a poll timeout can be synced read-only by
+  /// responseMessageId instead of resent. `unconfirmed: false`
+  /// (definite server rejection) clears the receipt as well.
+  async fn store_hark_group_submission(
+    &self,
+    group_id: &str,
+    msg_id: &str,
+    submission: crate::protocol_hark::HarkSubmission,
+    prompt: &str,
+  ) -> Result<(), String> {
+    let unconfirmed = submission.unconfirmed;
+    let hark_receipt = submission.receipt;
+    let submitted_prompt = unconfirmed.then_some(prompt);
+    let mut locked = self.inner.lock().await;
+    let group_index = locked.store.group_chats.iter().position(|group| group.id == group_id)
+      .ok_or_else(|| "未找到原任务".to_string())?;
+    let message_index = locked.store.group_chats[group_index].messages.iter()
+      .position(|message| message.id == msg_id)
+      .ok_or_else(|| "未找到原任务".to_string())?;
+    let task = locked.store.group_chats[group_index].messages[message_index].task.as_mut()
+      .ok_or_else(|| "未找到原任务".to_string())?;
+    if task.submission_unconfirmed == unconfirmed && task.dot_receipt.is_none()
+      && task.muse_receipt.is_none() && task.hark_receipt == hark_receipt
+      && task.xiaodou_receipt.is_none()
+      && task.submitted_prompt.as_deref() == submitted_prompt
+    {
+      return Ok(());
+    }
+    let previous = (
+      std::mem::replace(&mut task.submission_unconfirmed, unconfirmed),
+      std::mem::replace(&mut task.dot_receipt, None),
+      std::mem::replace(&mut task.muse_receipt, None),
+      std::mem::replace(&mut task.hark_receipt, hark_receipt),
+      std::mem::replace(&mut task.xiaodou_receipt, None),
+      std::mem::replace(&mut task.submitted_prompt, submitted_prompt.map(str::to_owned)),
+    );
+    if let Err(error) = locked.persist_message(msg_id) {
+      if let Some(task) = locked.store.group_chats[group_index].messages[message_index].task.as_mut() {
+        (
+          task.submission_unconfirmed,
+          task.dot_receipt,
+          task.muse_receipt,
+          task.hark_receipt,
+          task.xiaodou_receipt,
+          task.submitted_prompt,
+        ) = previous;
+      }
+      return Err(error);
+    }
+    Ok(())
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn try_protocol_member_turn(
     self: &Arc<Self>,
@@ -538,7 +638,16 @@ impl SessionManager {
     };
     let outcome = loop {
     let initial_outcome = if member_key.provider_id.is_hark() {
-      crate::protocol_hark::send_and_poll_reply(
+      // Persist submission_unconfirmed together with the Hark
+      // receipt (cid + responseMessageId + idempotency key) at the
+      // pre-send checkpoint, so a reply lost to a poll timeout can
+      // be synced read-only by responseMessageId; checkpoint
+      // failure aborts before the POST, as before.
+      let hark_checkpoint = |submission: crate::protocol_hark::HarkSubmission|
+       -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(self.store_hark_group_submission(group_id, msg_id, submission, prompt.as_str()))
+      };
+      crate::protocol_hark::send_and_poll_reply_with_receipt(
         proxy_url.as_ref(),
         &cookie_header,
         timezone.as_deref(),
@@ -546,7 +655,7 @@ impl SessionManager {
         &user_uploads,
         bound_thread_url.as_deref(),
         Some(prog_tx.clone()),
-        Some(&checkpoint),
+        Some(&hark_checkpoint),
       )
       .await
     } else if member_key.provider_id.is_cue() {
@@ -588,13 +697,28 @@ impl SessionManager {
         },
       }
     } else if member_key.provider_id.is_xiaodou() {
-      crate::protocol_xiaodou::send_and_stream_reply(
+      // Persist submission_unconfirmed together with the Xiaodou
+      // receipt (local message id + conversation id, question id
+      // after the ACK) at the pre-send checkpoint, so a reply lost
+      // to a stream timeout can be synced read-only from recent
+      // history instead of resending.
+      let xiaodou_checkpoint = |submission: crate::protocol_xiaodou::XiaodouSubmission|
+       -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(self.store_group_xiaodou_submission(
+          group_id,
+          msg_id,
+          submission.receipt,
+          submission.unconfirmed,
+          submission.unconfirmed.then_some(prompt.as_str()),
+        ))
+      };
+      crate::protocol_xiaodou::send_and_stream_reply_with_receipt(
         proxy_url.as_ref(),
         &cookie_header,
         &prompt,
         false,
         Some(prog_tx.clone()),
-        Some(&checkpoint),
+        Some(&xiaodou_checkpoint),
       )
       .await
     } else if member_key.provider_id.is_gemini() {

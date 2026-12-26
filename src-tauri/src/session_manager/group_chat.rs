@@ -49,6 +49,25 @@ pub(super) fn merge_dot_receipt(
   }
 }
 
+/// Which persisted receipt a read-only protocol sync pulls by.
+/// Hark and Xiaodou share the sync flow in
+/// `sync_hark_xiaodou_group_message_reply`; only the protocol call
+/// (and its outcome type) differs per provider.
+enum ReceiptSyncKind {
+  Hark(crate::storage::HarkReceipt),
+  Xiaodou(crate::storage::XiaodouReceipt),
+}
+
+/// Provider-neutral outcome of a read-only Hark/Xiaodou history
+/// sync, mirroring `MuseHistorySyncOutcome`: `NotReady` surfaces
+/// with the `sync_not_ready:` prefix so the frontend auto-retries,
+/// `Failed` is a real failure.
+enum ReceiptSyncOutcome {
+  Completed(crate::protocol_client::ProtocolReply),
+  NotReady(String),
+  Failed(String),
+}
+
 impl SessionManager {
   /// Error contract shared by every group-reply sync path (Muse
   /// protocol history, Dot room poll, desktop WebView scrape):
@@ -3240,7 +3259,7 @@ impl SessionManager {
   }
 
   /// Escape hatch for an unconfirmed submission that left no sync
-  /// receipt at all (neither Dot nor Muse): after explicit user
+  /// receipt at all (Dot, Muse, Hark or Xiaodou): after explicit user
   /// confirmation, clear only the unconfirmed marker so the message
   /// can be retried manually. Never resends anything by itself, and
   /// refuses whenever a receipt exists (those must go through the
@@ -3270,11 +3289,19 @@ impl SessionManager {
         .filter(|task| task.submission_unconfirmed)
         .ok_or_else(|| "该请求不是待确认状态".to_string())?;
       // Empty-shell dot receipts (no ASB, blank room) cannot sync, so
-      // they must not block the abandon escape hatch either.
+      // they must not block the abandon escape hatch either. Same
+      // for Hark/Xiaodou shells (blank cid / local_msg_id), matching
+      // the filter the read-only sync path applies.
       let dot_receipt_usable = task.dot_receipt.as_ref()
         .map(|receipt| receipt.asb.is_some() || !receipt.room_id.trim().is_empty())
         .unwrap_or(false);
-      if dot_receipt_usable || task.muse_receipt.is_some() {
+      let hark_receipt_usable = task.hark_receipt.as_ref()
+        .is_some_and(|receipt| !receipt.cid.trim().is_empty());
+      let xiaodou_receipt_usable = task.xiaodou_receipt.as_ref()
+        .is_some_and(|receipt| !receipt.local_msg_id.trim().is_empty());
+      if dot_receipt_usable || task.muse_receipt.is_some()
+        || hark_receipt_usable || xiaodou_receipt_usable
+      {
         return Err("该请求已有同步回执，请使用同步回复，不能放弃".to_string());
       }
     }
@@ -3693,6 +3720,230 @@ impl SessionManager {
     Ok(Some(self.get_snapshot().await))
   }
 
+  /// Read-only Hark/Xiaodou reply sync via the persisted receipt
+  /// (Hark cid / Xiaodou local message id -> protocol history).
+  /// Returns Ok(None) when the message is not a Hark/Xiaodou reply
+  /// with a usable receipt, so the caller falls back to the legacy
+  /// path (desktop WebView sync; explicit notice on mobile). Works
+  /// on mobile: no WebView involved. Never resends the original
+  /// message and never touches sync credentials.
+  ///
+  /// Error contract matches the Muse sync: `sync_not_ready:`
+  /// prefix = reply not complete yet, frontend may auto-retry;
+  /// plain error = real failure (not logged in, network, task gone).
+  async fn sync_hark_xiaodou_group_message_reply(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+  ) -> Result<Option<ManagerSnapshot>, String> {
+    let (member, task, receipt, previous_status, member_lock, proxy) = {
+      let mut locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        return Err("存在 UUID 归属冲突，请先处理冲突后再同步".to_string());
+      }
+      let Some(message) = locked
+        .store
+        .group_chats
+        .iter()
+        .find(|group| group.id == group_id)
+        .and_then(|group| {
+          group
+            .messages
+            .iter()
+            .find(|message| message.id == msg_id && message.role == "assistant")
+        })
+      else {
+        return Err("未找到可同步的回复消息".to_string());
+      };
+      let Some(member) = message
+        .sender
+        .clone()
+        .filter(|m| m.provider_id.is_hark() || m.provider_id.is_xiaodou())
+      else {
+        return Ok(None);
+      };
+      let Some(task) = message.task.as_deref().cloned() else {
+        return Ok(None);
+      };
+      let receipt = if member.provider_id.is_hark() {
+        task
+          .hark_receipt
+          .clone()
+          .filter(|r| !r.cid.trim().is_empty())
+          .map(ReceiptSyncKind::Hark)
+      } else {
+        task
+          .xiaodou_receipt
+          .clone()
+          .filter(|r| !r.local_msg_id.trim().is_empty())
+          .map(ReceiptSyncKind::Xiaodou)
+      };
+      let Some(receipt) = receipt else {
+        return Ok(None);
+      };
+      if matches!(
+        message.status,
+        GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+      ) {
+        return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
+      }
+      if message.status == GroupReplyStatus::Done && !message.content.trim().is_empty() {
+        return Ok(Some(Self::snapshot_from_locked(&locked)));
+      }
+      let account = Self::find_group_member_account_locked(&locked, &member)
+        .filter(|acc| {
+          acc.auth_state != AuthState::LoggedOut
+            && resolve_provider(&acc.provider_id).is_some_and(|spec| spec.info.enabled)
+        })
+        .ok_or_else(|| "该成员当前未登录或配置不可用，请先检查成员状态".to_string())?;
+      let proxy = Self::resolve_account_effective_proxy(&locked.store, account)?;
+      let previous_status = message.status;
+      let member_lock = Arc::clone(
+        locked
+          .group_member_locks
+          .entry(base_account_key(&member))
+          .or_default(),
+      );
+      (member, task, receipt, previous_status, member_lock, proxy)
+    };
+
+    let _member_guard = member_lock
+      .try_lock()
+      .map_err(|_| "sync_not_ready:该成员正在处理其他任务，稍后自动同步".to_string())?;
+    let base_key = base_account_key(&member);
+    let cookie = self
+      .read_protocol_cookie_header_for_key(app, &base_key)
+      .await
+      .unwrap_or_default();
+    if cookie.trim().is_empty() {
+      return Err("该成员当前未登录，请先登录后再同步回复".to_string());
+    }
+
+    // Read-only protocol pull by receipt; mirrors the Muse call
+    // shape (proxy, cookie, receipt) -> Completed/NotReady/Failed.
+    let outcome = match &receipt {
+      ReceiptSyncKind::Hark(receipt) => {
+        match crate::protocol_hark::sync_hark_reply_from_history(
+          proxy.as_ref(),
+          &cookie,
+          receipt,
+        )
+        .await
+        {
+          crate::protocol_hark::HarkHistorySyncOutcome::Completed(reply) => {
+            ReceiptSyncOutcome::Completed(reply)
+          }
+          crate::protocol_hark::HarkHistorySyncOutcome::NotReady(reason) => {
+            ReceiptSyncOutcome::NotReady(reason)
+          }
+          crate::protocol_hark::HarkHistorySyncOutcome::Failed(reason) => {
+            ReceiptSyncOutcome::Failed(reason)
+          }
+        }
+      }
+      ReceiptSyncKind::Xiaodou(receipt) => {
+        match crate::protocol_xiaodou::sync_xiaodou_reply_from_history(
+          proxy.as_ref(),
+          &cookie,
+          receipt,
+        )
+        .await
+        {
+          crate::protocol_xiaodou::XiaodouHistorySyncOutcome::Completed(reply) => {
+            ReceiptSyncOutcome::Completed(reply)
+          }
+          crate::protocol_xiaodou::XiaodouHistorySyncOutcome::NotReady(reason) => {
+            ReceiptSyncOutcome::NotReady(reason)
+          }
+          crate::protocol_xiaodou::XiaodouHistorySyncOutcome::Failed(reason) => {
+            ReceiptSyncOutcome::Failed(reason)
+          }
+        }
+      }
+    };
+    let reply = match outcome {
+      ReceiptSyncOutcome::Completed(reply) => reply,
+      ReceiptSyncOutcome::NotReady(reason) => {
+        return Err(format!("sync_not_ready:{reason}"));
+      }
+      ReceiptSyncOutcome::Failed(reason) => {
+        return Err(reason);
+      }
+    };
+    if task.await_dispatch && !crate::group_orchestrator::has_complete_dispatch(&reply.text) {
+      return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
+    }
+    let (clean_text, cached_media) = self
+      .process_reply_text_and_media(
+        reply.text,
+        reply.media,
+        &member.provider_id,
+        proxy.as_ref(),
+        &cookie,
+      )
+      .await;
+    if clean_text.trim().is_empty() && cached_media.is_empty() {
+      return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
+    }
+
+    {
+      let mut locked = self.inner.lock().await;
+      let message = locked
+        .store
+        .group_chats
+        .iter_mut()
+        .find(|group| group.id == group_id)
+        .and_then(|group| {
+          group
+            .messages
+            .iter_mut()
+            .find(|message| message.id == msg_id && message.role == "assistant")
+        })
+        .ok_or_else(|| "未找到可同步的回复消息".to_string())?;
+      if message.status == GroupReplyStatus::Done && !message.content.trim().is_empty() {
+        return Ok(Some(Self::snapshot_from_locked(&locked)));
+      }
+      if message.status != previous_status
+        || message.sender.as_ref() != Some(&member)
+        || message.task.as_deref() != Some(&task)
+      {
+        return Err("任务状态已更新，请刷新后再同步".to_string());
+      }
+      if previous_status != GroupReplyStatus::Done {
+        message.status = GroupReplyStatus::Streaming;
+      }
+    }
+    if !cached_media.is_empty() {
+      self
+        .update_group_message_media(app, group_id, msg_id, cached_media)
+        .await;
+    }
+    // Done clears submission_unconfirmed + hark/xiaodou receipt and
+    // persists (with receipt rollback on persist failure).
+    let updated = self
+      .update_group_message_state(
+        app,
+        group_id,
+        msg_id,
+        GroupReplyStatus::Done,
+        Some(clean_text),
+        Some(None),
+        true,
+      )
+      .await;
+    if !updated {
+      return Err("同步回复落盘失败，请稍后重试同步".to_string());
+    }
+    drop(_member_guard);
+    if previous_status != GroupReplyStatus::Done {
+      self
+        .resume_group_workflow_after_recovery(app, group_id, msg_id)
+        .await;
+    }
+    Ok(Some(self.get_snapshot().await))
+  }
+
   pub async fn sync_group_message_reply(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -3726,6 +3977,15 @@ impl SessionManager {
     // receipt-less legacy messages fall through to WebView sync.
     if let Some(snapshot) = self
       .sync_muse_group_message_reply(app, &group_id, &msg_id)
+      .await?
+    {
+      return Ok(snapshot);
+    }
+    // Same read-only protocol sync for Hark/Xiaodou replies that
+    // carry a persisted receipt; receipt-less legacy messages keep
+    // the existing fallback (desktop WebView, mobile notice).
+    if let Some(snapshot) = self
+      .sync_hark_xiaodou_group_message_reply(app, &group_id, &msg_id)
       .await?
     {
       return Ok(snapshot);
@@ -3987,6 +4247,8 @@ impl SessionManager {
           (
             task.dot_receipt.clone(),
             task.muse_receipt.clone(),
+            task.hark_receipt.clone(),
+            task.xiaodou_receipt.clone(),
             task.submitted_prompt.clone(),
           )
         })
@@ -3998,6 +4260,8 @@ impl SessionManager {
           task.submission_unconfirmed = false;
           task.dot_receipt = None;
           task.muse_receipt = None;
+          task.hark_receipt = None;
+          task.xiaodou_receipt = None;
           task.submitted_prompt = None;
           task.has_dispatch = has_dispatch;
         }
@@ -4050,9 +4314,18 @@ impl SessionManager {
           message.error = Some(error.clone());
           if let Some(task) = message.task.as_mut() {
             task.submission_unconfirmed |= status == GroupReplyStatus::Done;
-            if let Some((dot_receipt, muse_receipt, submitted_prompt)) = prev_receipts {
+            if let Some((
+              dot_receipt,
+              muse_receipt,
+              hark_receipt,
+              xiaodou_receipt,
+              submitted_prompt,
+            )) = prev_receipts
+            {
               task.dot_receipt = dot_receipt;
               task.muse_receipt = muse_receipt;
+              task.hark_receipt = hark_receipt;
+              task.xiaodou_receipt = xiaodou_receipt;
               task.submitted_prompt = submitted_prompt;
             }
           }

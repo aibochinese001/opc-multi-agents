@@ -1595,6 +1595,44 @@ pub struct MuseReceipt {
   pub submitted_at_ms: u64,
 }
 
+/// Durable receipt for a Hark group-chat protocol submission: the
+/// conversation id the prompt was submitted to, plus the response
+/// message id / idempotency key when the submit response carried
+/// them. Persisted at the pre-send checkpoint together with
+/// `submission_unconfirmed`, so a reply lost to a poll timeout can
+/// later be recovered read-only from the conversation history by
+/// cid (never by resending). Old records simply lack the field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarkReceipt {
+  pub cid: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub response_message_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub idempotency_key: Option<String>,
+  #[serde(default)]
+  pub submitted_at_ms: u64,
+}
+
+/// Durable receipt for a Xiaodou （豆包） group-chat protocol
+/// submission: the client-generated local message id, plus the
+/// conversation / question ids when known. Persisted at the
+/// pre-send checkpoint together with `submission_unconfirmed`, so a
+/// reply lost to a stream timeout can later be recovered read-only
+/// from the conversation history (never by resending). Old records
+/// simply lack the field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XiaodouReceipt {
+  pub local_msg_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub conversation_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub question_id: Option<String>,
+  #[serde(default)]
+  pub submitted_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupReplyTask {
@@ -1612,6 +1650,10 @@ pub struct GroupReplyTask {
   pub dot_receipt: Option<crate::protocol_dot::DotFollowupMeta>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub muse_receipt: Option<MuseReceipt>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub hark_receipt: Option<HarkReceipt>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub xiaodou_receipt: Option<XiaodouReceipt>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub submitted_prompt: Option<String>,
   #[serde(default)]
@@ -1639,6 +1681,8 @@ impl GroupReplyTask {
       attachment: None,
       dot_receipt: None,
       muse_receipt: None,
+      hark_receipt: None,
+      xiaodou_receipt: None,
       submitted_prompt: None,
       submission_unconfirmed: false,
       await_dispatch: false,

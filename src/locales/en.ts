@@ -999,6 +999,11 @@ export const english = {
   "发送后页面仍在发送中，原请求可能已提交，请点击「同步回复」确认结果或前往该账号页面检查": "The page is still sending after submission; the original request may already have been submitted. Use Sync reply to confirm the result, or check the account page.",
   "（复核未确认登录过期，未判定登出）；原请求可能已提交，请点击「同步回复」或等待自动同步，不要重发": " (recheck did not confirm sign-out); the original request may already have been submitted. Use Sync reply or wait for automatic sync instead of resending.",
   "同步回复落盘失败，请稍后重试同步": "Failed to save the synced reply. Please try syncing again later.",
+  "未找到可同步的回复消息": "No reply message available to sync",
+  "该成员当前未登录或配置不可用，请先检查成员状态": "This member is not signed in or its configuration is unavailable. Check the member status first.",
+  "任务状态已更新，请刷新后再同步": "The task state has changed. Refresh, then sync again.",
+  "存在 UUID 归属冲突，请先处理冲突后再同步": "There is a UUID ownership conflict. Resolve it before syncing.",
+  "该回复没有可用的协议同步回执，移动端无法从页面同步，请在桌面端点击「同步回复」或前往原会话查看": "This reply has no protocol sync receipt, so it cannot be synced from the page on mobile. Tap \u201cSync reply\u201d on desktop or open the original conversation.",
   "前往该账号授权 →": "Open account to approve →",
   "检查配置": "Check settings",
   "前往查看": "View",
@@ -2300,6 +2305,13 @@ export const english = {
   "未判定登录过期": "not judged as expired",
   "登录态不完整：缺少关键会话 Cookie（不是登录过期），请在已登录设备重新同步登录态，或在本机重新导入 Cookie": "login state is incomplete: the key session cookie is missing (not expired). Re-sync the login state from a signed-in device, or re-import the cookie here",
   "（复核未确认登录过期，未判定登出），请稍后重试或切网页确认": " (recheck did not confirm expiry; not judged as signed out). Retry later or confirm on the web page",
+  "别轮回复": "reply from another turn",
+  "串会话": "wrong conversation",
+  "同一回复": "same reply",
+  "问题一": "question one",
+  "好的": "OK",
+  "问题二": "question two",
+  "归档回复": "archived reply",
 } as const;
 
 // gemini webview login

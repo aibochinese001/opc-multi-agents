@@ -8792,14 +8792,15 @@ interface UnconfirmedSyncCapability {
   // WebView-only members stay desktop-only and get desktop copy instead.
   syncOnMobile: boolean;
   // Task field holding the submission receipt, if the provider has one.
-  receiptKey: "dotReceipt" | "museReceipt" | null;
-  // Auto-sync only when a receipt is held (Dot); Muse without a receipt
-  // still gets a bounded, silent try so older unconfirmed messages are
-  // not stranded.
+  receiptKey: "dotReceipt" | "museReceipt" | "harkReceipt" | "xiaodouReceipt" | null;
+  // Auto-sync only when a receipt is held (Dot/Hark/Xiaodou, whose
+  // protocol sync would fail deterministically without one); Muse
+  // without a receipt still gets a bounded, silent try so older
+  // unconfirmed messages are not stranded.
   autoSyncRequiresReceipt: boolean;
   // Manual sync button rules, preserving each provider's shipped
-  // behaviour: Dot needs receipt + unconfirmed, Muse syncs when either
-  // is present and also from desktop once settled.
+  // behaviour: Dot/Hark/Xiaodou need receipt + unconfirmed, Muse syncs
+  // when either is present and also from desktop once settled.
   manualSyncRequiresUnconfirmed: boolean;
   manualSyncRequiresReceipt: boolean;
   manualSyncOnDesktopWhenSettled: boolean;
@@ -8819,6 +8820,24 @@ const AUTO_SYNC_PROVIDERS: Record<string, UnconfirmedSyncCapability> = {
     autoSync: true,
     syncOnMobile: true,
     receiptKey: "dotReceipt",
+    autoSyncRequiresReceipt: true,
+    manualSyncRequiresUnconfirmed: true,
+    manualSyncRequiresReceipt: true,
+    manualSyncOnDesktopWhenSettled: false,
+  },
+  hark: {
+    autoSync: true,
+    syncOnMobile: true,
+    receiptKey: "harkReceipt",
+    autoSyncRequiresReceipt: true,
+    manualSyncRequiresUnconfirmed: true,
+    manualSyncRequiresReceipt: true,
+    manualSyncOnDesktopWhenSettled: false,
+  },
+  xiaodou: {
+    autoSync: true,
+    syncOnMobile: true,
+    receiptKey: "xiaodouReceipt",
     autoSyncRequiresReceipt: true,
     manualSyncRequiresUnconfirmed: true,
     manualSyncRequiresReceipt: true,
@@ -8862,6 +8881,10 @@ function isUnconfirmedAutoSyncEligible(msg: GroupChatMessage): boolean {
   ) {
     return false;
   }
+  // Providers flagged autoSyncRequiresReceipt (Dot/Hark/Xiaodou) can
+  // only pull back a reply they hold a receipt for (same rule as the
+  // manual button); without one the protocol sync would fail
+  // deterministically, so do not spin the backoff poll.
   if (cap.autoSyncRequiresReceipt && !hasUnconfirmedSyncReceipt(msg, cap)) {
     return false;
   }
@@ -15330,9 +15353,10 @@ function renderGroupMessagesHtml(
               : "";
             // Escape hatch for an unconfirmed reply with no receipt to pull
             // back: receipt presence is read from AUTO_SYNC_PROVIDERS
-            // (receiptKey), so a registered provider (Dot/Muse) holding a
-            // receipt must sync instead, while a receipt-less Dot reply
-            // and unregistered providers keep this human-only unlock, via
+            // (receiptKey), so a registered provider (Dot/Muse/Hark/
+            // Xiaodou) holding a receipt must sync instead, while a
+            // receipt-less registered-provider reply and unregistered
+            // providers keep this human-only unlock, via
             // the confirm modal. Never auto-unlock, never auto-resend.
             const abandonCap = unconfirmedSyncCapability(senderKey?.providerId);
             const canAbandonUnconfirmed = Boolean(

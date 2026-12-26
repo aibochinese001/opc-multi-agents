@@ -2,7 +2,9 @@ use crate::protocol_client::{
   build_protocol_http_client, fetch_media_as_data_url, DirectUploadAttachment, ProtocolOutcome,
   ProtocolReply, SubmissionCheckpoint,
 };
-use crate::storage::{DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, QuotaDetail};
+use crate::storage::{
+  DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, HarkReceipt, QuotaDetail,
+};
 use base64::Engine as _;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -1635,13 +1637,14 @@ fn hark_send_rejection_message(status: u16, detail: &str) -> String {
   }
 }
 
-/// Latest payload (text + raw media items) among this turn's candidates,
-/// for returning a substantial partial on timeout.
-fn hark_latest_partial(
-  messages: &HashMap<String, HarkMsgState>,
+/// This turn's assistant candidates: new messages only, narrowed to
+/// the echoed responseMessageId when the server echoes it (same
+/// attribution as `evaluate_hark_poll_state_inner`).
+fn hark_turn_candidates<'a>(
+  messages: &'a HashMap<String, HarkMsgState>,
   before_ids: &HashSet<String>,
   expected_response_id: Option<&str>,
-) -> (String, Vec<Value>) {
+) -> Vec<&'a HarkMsgState> {
   let mut candidates: Vec<&HarkMsgState> = messages
     .values()
     .filter(|m| m.role.eq_ignore_ascii_case("assistant") && !before_ids.contains(&m.id))
@@ -1657,6 +1660,39 @@ fn hark_latest_partial(
     }
   }
   candidates.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+  candidates
+}
+
+/// True while any of this turn's candidates is demonstrably still
+/// generating (streaming, a known-active jobStatus, or waiting on
+/// approval) — the same signals that block completion in
+/// `evaluate_hark_poll_state_inner`. Unknown/empty jobStatus with
+/// isStreaming=false does not count: that state completes via the
+/// content-settle path in the live poll.
+fn hark_partial_still_generating(
+  messages: &HashMap<String, HarkMsgState>,
+  before_ids: &HashSet<String>,
+  expected_response_id: Option<&str>,
+) -> bool {
+  hark_turn_candidates(messages, before_ids, expected_response_id)
+    .iter()
+    .any(|m| {
+      let low = m.job_status.to_ascii_lowercase();
+      m.is_streaming
+        || is_hark_known_active_status(&low)
+        || is_hark_approval_status(&low)
+        || m.pending_approval.is_some()
+    })
+}
+
+/// Latest payload (text + raw media items) among this turn's candidates,
+/// for returning a substantial partial on timeout.
+fn hark_latest_partial(
+  messages: &HashMap<String, HarkMsgState>,
+  before_ids: &HashSet<String>,
+  expected_response_id: Option<&str>,
+) -> (String, Vec<Value>) {
+  let candidates = hark_turn_candidates(messages, before_ids, expected_response_id);
   let text = candidates
     .iter()
     .rev()
@@ -1975,9 +2011,25 @@ async fn poll_hark_reply(
     .await;
   }
 
-  // Timeout: a substantial partial is worth more than an error.
+  // Timeout: a substantial partial is worth more than an error — but
+  // only when generation is not demonstrably still running. A partial
+  // whose message is still streaming / known-active / awaiting
+  // approval is truncated, not done: keep the submission unconfirmed
+  // (group chat persists the HarkReceipt at the pre-send checkpoint)
+  // so the reply can be synced read-only later instead of being
+  // frozen as a complete Done reply. Unknown/empty jobStatus with
+  // isStreaming=false keeps the legacy partial return.
   let (partial_text, media_items) =
     hark_latest_partial(&messages, before_ids, expected_response_id);
+  if (partial_text.trim().chars().count() >= 50 || !media_items.is_empty())
+    && hark_partial_still_generating(&messages, before_ids, expected_response_id)
+  {
+    eprintln!("[hark-poll] timeout while reply still generating; keeping submission unconfirmed for read-only sync");
+    return ProtocolOutcome::FallbackWebView(
+      "Hark 回复仍在生成中（协议轮询超时），原请求已保留，请稍后点击「同步回复」拉取，不要重复发送"
+        .to_string(),
+    );
+  }
   if partial_text.trim().chars().count() >= 50 || !media_items.is_empty() {
     let media = resolve_hark_media_items(client, proxy_url, cookie_header, &media_items).await;
     if partial_text.trim().chars().count() >= 50 || !media.is_empty() {
@@ -2033,6 +2085,52 @@ async fn fetch_hark_pre_send_snapshot(
   Ok((messages, before_ids))
 }
 
+fn hark_now_ms() -> u64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_millis() as u64)
+    .unwrap_or(0)
+}
+
+/// Pre-send checkpoint payload for Hark protocol sends. `unconfirmed`
+/// mirrors the legacy bool checkpoint (true = the request is about to
+/// be submitted and its outcome is not yet confirmed; false = the
+/// server definitely rejected it, clear the marker); `receipt`
+/// carries this exact turn's cid + client-generated
+/// responseMessageId + idempotency key — all known before the POST —
+/// so group chat can persist it and later recover the reply
+/// read-only by responseMessageId instead of resending. Receipt is
+/// `None` exactly when `unconfirmed` is false. If the send ACK echoes
+/// a different responseMessageId, the checkpoint fires again with
+/// `unconfirmed: true` and the adopted id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarkSubmission {
+  pub unconfirmed: bool,
+  pub receipt: Option<HarkReceipt>,
+}
+
+pub type HarkSubmissionCheckpoint<'a> = SubmissionCheckpoint<'a, HarkSubmission>;
+
+/// Internal checkpoint union: legacy bool callers (direct/IM/notes
+/// chat) keep their exact previous behaviour and simply discard the
+/// receipt; group chat uses the receipt-carrying variant.
+#[derive(Clone, Copy)]
+enum HarkCheckpoint<'a> {
+  Bool(Option<SubmissionCheckpoint<'a, bool>>),
+  Receipt(Option<HarkSubmissionCheckpoint<'a>>),
+}
+
+impl HarkCheckpoint<'_> {
+  async fn call(self, submission: HarkSubmission) -> Result<(), String> {
+    match self {
+      HarkCheckpoint::Bool(Some(cp)) => cp(submission.unconfirmed).await,
+      HarkCheckpoint::Receipt(Some(cp)) => cp(submission).await,
+      HarkCheckpoint::Bool(None) | HarkCheckpoint::Receipt(None) => Ok(()),
+    }
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn send_and_poll_reply(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -2042,6 +2140,58 @@ pub async fn send_and_poll_reply(
   bound_thread_url: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  send_and_poll_reply_inner(
+    proxy_url,
+    cookie_header,
+    timezone,
+    prompt,
+    attachments,
+    bound_thread_url,
+    progress_tx,
+    HarkCheckpoint::Bool(checkpoint),
+  )
+  .await
+}
+
+/// Group-chat send whose pre-send checkpoint also receives the
+/// HarkReceipt (cid + responseMessageId + idempotency key + submit
+/// time) for durable storage; see HarkSubmission. Checkpoint
+/// failure aborts before the POST, exactly like the bool variant.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_and_poll_reply_with_receipt(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  timezone: Option<&str>,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  bound_thread_url: Option<&str>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  checkpoint: Option<HarkSubmissionCheckpoint<'_>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  send_and_poll_reply_inner(
+    proxy_url,
+    cookie_header,
+    timezone,
+    prompt,
+    attachments,
+    bound_thread_url,
+    progress_tx,
+    HarkCheckpoint::Receipt(checkpoint),
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_and_poll_reply_inner(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  timezone: Option<&str>,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  bound_thread_url: Option<&str>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  checkpoint: HarkCheckpoint<'_>,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Hark 登录 Cookie".to_string());
@@ -2146,10 +2296,25 @@ pub async fn send_and_poll_reply(
       send_body["attachments"] = Value::Array(uploaded_atts);
     }
 
-    if let Some(checkpoint) = checkpoint {
-      if let Err(error) = checkpoint(true).await {
-        return ProtocolOutcome::FallbackWebView(error);
-      }
+    // Persist submission_unconfirmed together with this turn's
+    // receipt BEFORE the POST: cid, the client-generated
+    // responseMessageId and the idempotency key are all known here,
+    // so a reply lost to a poll timeout can later be recovered
+    // read-only by responseMessageId. Checkpoint failure = no send.
+    let mut receipt = HarkReceipt {
+      cid: cid.clone(),
+      response_message_id: Some(response_message_id.clone()),
+      idempotency_key: Some(idempotency_key.clone()),
+      submitted_at_ms: hark_now_ms(),
+    };
+    if let Err(error) = checkpoint
+      .call(HarkSubmission {
+        unconfirmed: true,
+        receipt: Some(receipt.clone()),
+      })
+      .await
+    {
+      return ProtocolOutcome::FallbackWebView(error);
     }
     let send_resp = match client
       .post(format!("{HARK_API_BASE}/messages/send"))
@@ -2171,10 +2336,14 @@ pub async fn send_and_poll_reply(
     if matches!(status, 400 | 401 | 402 | 403 | 404 | 422 | 429)
       || ((200..300).contains(&status) && body_error.is_some())
     {
-      if let Some(checkpoint) = checkpoint {
-        if let Err(error) = checkpoint(false).await {
-          return ProtocolOutcome::FallbackWebView(error);
-        }
+      if let Err(error) = checkpoint
+        .call(HarkSubmission {
+          unconfirmed: false,
+          receipt: None,
+        })
+        .await
+      {
+        return ProtocolOutcome::FallbackWebView(error);
       }
     }
     if hark_http_is_needs_auth(status) {
@@ -2226,6 +2395,21 @@ pub async fn send_and_poll_reply(
       {
         eprintln!("[hark-poll] send response echoed a different responseMessageId; adopting it");
         response_message_id = echoed.to_string();
+        // The submission already succeeded server-side, so a receipt
+        // update failure must not fail the turn (the reply is still
+        // polled below); log it — read-only sync then stays
+        // not-ready on the stale id rather than claiming another
+        // turn's reply.
+        receipt.response_message_id = Some(response_message_id.clone());
+        if let Err(error) = checkpoint
+          .call(HarkSubmission {
+            unconfirmed: true,
+            receipt: Some(receipt.clone()),
+          })
+          .await
+        {
+          eprintln!("[hark-poll] failed to persist adopted responseMessageId receipt: {error}");
+        }
       }
       if is_main_cid {
         // 发送成功刷新主会话缓存的 TTL。
@@ -2266,6 +2450,284 @@ pub async fn send_and_poll_reply(
     Some(&response_message_id),
   )
   .await
+}
+
+/// Outcome of a read-only Hark group-reply history sync.
+/// `NotReady` means the turn is still generating (or waiting on
+/// approval) and a later sync may succeed; `Failed` is a real
+/// failure (auth, network, bad receipt). Callers surface NotReady
+/// with the `sync_not_ready:` prefix so the frontend can auto-retry
+/// only that case.
+pub enum HarkHistorySyncOutcome {
+  Completed(ProtocolReply),
+  NotReady(String),
+  Failed(String),
+}
+
+enum HarkHistoryLookup {
+  Completed {
+    text: String,
+    media_items: Vec<Value>,
+  },
+  /// Payload present but no terminal flag yet (unknown/empty
+  /// jobStatus, not streaming): completion needs the same 2s
+  /// content-settle proof the live poll uses, so the caller
+  /// re-polls once and compares signatures.
+  NeedsSettle {
+    text: String,
+    media_items: Vec<Value>,
+    signature: Vec<(String, String, String, bool, usize, usize)>,
+  },
+  NotReady(String),
+  Failed(String),
+}
+
+/// Pure history lookup for one submitted turn, matched STRICTLY by
+/// responseMessageId (the assistant message id itself, or a
+/// response/parent id field echoing it). Deliberately NO
+/// latest-message / before_ids fallback: without an ID match there
+/// is no proof a reply belongs to this turn, so it stays NotReady
+/// rather than claiming another turn's reply. Completion mirrors
+/// `evaluate_hark_poll_state_inner`: terminal-success jobStatus, or
+/// (via NeedsSettle) unchanged content with no streaming /
+/// known-active / approval signal.
+fn lookup_hark_history_reply(
+  messages: &HashMap<String, HarkMsgState>,
+  response_message_id: &str,
+) -> HarkHistoryLookup {
+  let mut matched: Vec<&HarkMsgState> = messages
+    .values()
+    .filter(|m| {
+      m.role.eq_ignore_ascii_case("assistant")
+        && (m.id == response_message_id
+          || m.echoed_response_id.as_deref() == Some(response_message_id))
+    })
+    .collect();
+  if matched.is_empty() {
+    return HarkHistoryLookup::NotReady(
+      "原会话中暂未查到该请求的回复，回复可能还在生成中，稍后自动同步".to_string(),
+    );
+  }
+  matched.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+  if matched.iter().any(|m| m.pending_approval.is_some()) {
+    return HarkHistoryLookup::NotReady(
+      "回复等待审批确认，请在原会话处理审批后自动同步".to_string(),
+    );
+  }
+  let latest = *matched.last().expect("matched non-empty");
+  let latest_payload = matched
+    .iter()
+    .rev()
+    .find(|m| !m.content.trim().is_empty() || !m.artifacts.is_empty() || !m.attachments.is_empty())
+    .copied();
+  let still_generating = matched.iter().any(|m| {
+    let low = m.job_status.to_ascii_lowercase();
+    m.is_streaming || is_hark_known_active_status(&low) || is_hark_approval_status(&low)
+  });
+  if still_generating {
+    return HarkHistoryLookup::NotReady("回复还在生成中，稍后自动同步".to_string());
+  }
+  let latest_low = latest.job_status.to_ascii_lowercase();
+  if is_hark_terminal_error_status(&latest_low) && !latest.is_streaming {
+    return HarkHistoryLookup::Failed(
+      normalize_hark_error(latest.error.as_deref())
+        .unwrap_or_else(|| format!("Hark 任务状态异常: {}", latest.job_status)),
+    );
+  }
+  let Some(best) = latest_payload else {
+    return HarkHistoryLookup::NotReady("回复还在生成中，稍后自动同步".to_string());
+  };
+  let mut media_items = Vec::new();
+  for m in &matched {
+    media_items.extend(m.artifacts.iter().cloned());
+    media_items.extend(m.attachments.iter().cloned());
+  }
+  let best_terminal = !best.is_streaming
+    && is_hark_terminal_success_status(&best.job_status.to_ascii_lowercase());
+  if best_terminal {
+    return HarkHistoryLookup::Completed {
+      text: best.content.clone(),
+      media_items,
+    };
+  }
+  let signature = matched
+    .iter()
+    .map(|m| {
+      (
+        m.id.clone(),
+        m.content.clone(),
+        m.job_status.to_ascii_lowercase(),
+        m.is_streaming,
+        m.artifacts.len(),
+        m.attachments.len(),
+      )
+    })
+    .collect();
+  HarkHistoryLookup::NeedsSettle {
+    text: best.content.clone(),
+    media_items,
+    signature,
+  }
+}
+
+/// One read-only /sync/poll fetch for the sync path, accumulating
+/// frames into `messages` exactly like the live poll loop. Never
+/// sends the original prompt.
+async fn fetch_hark_sync_snapshot(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  cid: &str,
+  manager_id: &str,
+  messages: &mut HashMap<String, HarkMsgState>,
+) -> Result<(), HarkHistorySyncOutcome> {
+  let resp = client
+    .get(format!("{HARK_API_BASE}/sync/poll"))
+    .query(&[
+      ("conversationId", cid),
+      ("manager", manager_id),
+      ("v", "2"),
+      ("mode", "in_tab"),
+      ("dial", "initial"),
+      ("first", "1"),
+    ])
+    .headers(hark_headers(cookie_header))
+    .send()
+    .await
+    .map_err(|e| {
+      HarkHistorySyncOutcome::Failed(format!("查询 Hark 会话历史失败: {e}"))
+    })?;
+  let status = resp.status().as_u16();
+  if hark_http_is_needs_auth(status) {
+    return Err(HarkHistorySyncOutcome::Failed(
+      "Hark 登录已过期，请先重新登录该成员账号".to_string(),
+    ));
+  }
+  if status == 403 {
+    return Err(HarkHistorySyncOutcome::Failed(hark_blocked_message(
+      "查询会话历史",
+    )));
+  }
+  if status == 429 {
+    return Err(HarkHistorySyncOutcome::Failed(hark_rate_limit_message(
+      hark_retry_after_hint(&resp),
+    )));
+  }
+  if !resp.status().is_success() {
+    return Err(HarkHistorySyncOutcome::Failed(format!(
+      "查询 Hark 会话历史返回 HTTP {status}，请稍后重试同步"
+    )));
+  }
+  let json = resp.json::<Value>().await.map_err(|e| {
+    HarkHistorySyncOutcome::Failed(format!("查询 Hark 会话历史失败: {e}"))
+  })?;
+  let Some(frames) = json.get("frames").and_then(|v| v.as_array()) else {
+    return Err(HarkHistorySyncOutcome::Failed(
+      "查询 Hark 会话历史失败: 响应缺少 frames".to_string(),
+    ));
+  };
+  let ignored_ids = HashSet::new();
+  for fr in frames {
+    if let Some(raw_str) = fr.as_str() {
+      apply_hark_frame_with_ctx(raw_str, cid, &ignored_ids, messages);
+    } else if fr.is_object() {
+      apply_hark_frame_val_with_ctx(fr, cid, &ignored_ids, messages);
+    }
+  }
+  Ok(())
+}
+
+/// Read-only recovery of a Hark group reply from the conversation
+/// history using the persisted receipt (cid + responseMessageId).
+/// Never resends the original message and never touches sync
+/// credentials. The reply is claimed only on a strict
+/// responseMessageId match; anything else is NotReady/Failed.
+pub async fn sync_hark_reply_from_history(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  receipt: &HarkReceipt,
+) -> HarkHistorySyncOutcome {
+  if cookie_header.trim().is_empty() {
+    return HarkHistorySyncOutcome::Failed(
+      "该成员当前未登录，请先登录后再同步回复".to_string(),
+    );
+  }
+  let cid = receipt.cid.trim();
+  if cid.is_empty() {
+    return HarkHistorySyncOutcome::Failed(
+      "原请求缺少 Hark 会话回执，无法同步回复".to_string(),
+    );
+  }
+  let Some(response_message_id) = receipt
+    .response_message_id
+    .as_deref()
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
+  else {
+    // Without the response id there is no strict ID match to make;
+    // never fall back to the latest reply in the conversation.
+    return HarkHistorySyncOutcome::Failed(
+      "原请求回执缺少 responseMessageId，无法按 ID 核实回复，请前往原会话查看".to_string(),
+    );
+  };
+  let client = match build_protocol_http_client(proxy_url, 35) {
+    Ok(c) => c,
+    Err(e) => return HarkHistorySyncOutcome::Failed(e),
+  };
+  let manager_id = Uuid::new_v4().hyphenated().to_string();
+  let mut messages: HashMap<String, HarkMsgState> = HashMap::new();
+  if let Err(outcome) =
+    fetch_hark_sync_snapshot(&client, cookie_header, cid, &manager_id, &mut messages).await
+  {
+    return outcome;
+  }
+  let (text, media_items) = match lookup_hark_history_reply(&messages, response_message_id) {
+    HarkHistoryLookup::Completed { text, media_items } => (text, media_items),
+    HarkHistoryLookup::NeedsSettle { signature, .. } => {
+      // No terminal flag: prove the content settled (unchanged
+      // across a re-poll, still no generating signal), mirroring
+      // the live poll's 2s settle, before claiming completion.
+      tokio::time::sleep(Duration::from_millis(2_500)).await;
+      if let Err(outcome) =
+        fetch_hark_sync_snapshot(&client, cookie_header, cid, &manager_id, &mut messages).await
+      {
+        return outcome;
+      }
+      match lookup_hark_history_reply(&messages, response_message_id) {
+        HarkHistoryLookup::Completed { text, media_items } => (text, media_items),
+        HarkHistoryLookup::NeedsSettle {
+          text,
+          media_items,
+          signature: signature2,
+        } if signature2 == signature => (text, media_items),
+        HarkHistoryLookup::NeedsSettle { .. } => {
+          return HarkHistorySyncOutcome::NotReady(
+            "回复还在生成中，稍后自动同步".to_string(),
+          );
+        }
+        HarkHistoryLookup::NotReady(reason) => {
+          return HarkHistorySyncOutcome::NotReady(reason);
+        }
+        HarkHistoryLookup::Failed(reason) => {
+          return HarkHistorySyncOutcome::Failed(reason);
+        }
+      }
+    }
+    HarkHistoryLookup::NotReady(reason) => {
+      return HarkHistorySyncOutcome::NotReady(reason);
+    }
+    HarkHistoryLookup::Failed(reason) => {
+      return HarkHistorySyncOutcome::Failed(reason);
+    }
+  };
+  let media = resolve_hark_media_items(&client, proxy_url, cookie_header, &media_items).await;
+  if text.trim().is_empty() && media.is_empty() {
+    return HarkHistorySyncOutcome::NotReady("回复还在生成中，稍后自动同步".to_string());
+  }
+  HarkHistorySyncOutcome::Completed(ProtocolReply {
+    text,
+    media,
+    thread_url: Some(format!("https://app.hark.com/chat/{cid}")),
+  })
 }
 
 pub async fn resolve_approval_and_resume(
@@ -3764,6 +4226,125 @@ mod tests {
     let mut tracker = HarkPollTracker::new(Some("resp-123"));
     let res = eval_at(&msgs, &mut tracker, Instant::now());
     assert!(matches!(res, Some(HarkPollDecision::Complete(ref txt, _)) if txt == "my reply"));
+  }
+
+
+  #[test]
+  fn hark_history_lookup_matches_strictly_by_response_id() {
+    // Another turn's completed reply, even the latest, is never
+    // claimed without an ID match.
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "other".to_string(),
+      hark_test_msg("other", 9, "someone else's reply", "completed", None),
+    );
+    assert!(matches!(
+      lookup_hark_history_reply(&msgs, "resp-mine"),
+      HarkHistoryLookup::NotReady(_)
+    ));
+
+    // Match by message id.
+    msgs.insert(
+      "resp-mine".to_string(),
+      hark_test_msg("resp-mine", 2, "my reply", "completed", None),
+    );
+    match lookup_hark_history_reply(&msgs, "resp-mine") {
+      HarkHistoryLookup::Completed { text, .. } => assert_eq!(text, "my reply"),
+      _ => panic!("expected Completed by message id"),
+    }
+
+    // Match by echoed response/parent id.
+    let mut msgs = HashMap::new();
+    let mut mine = hark_test_msg("srv-1", 1, "echoed reply", "completed", None);
+    mine.echoed_response_id = Some("resp-mine".to_string());
+    msgs.insert("srv-1".to_string(), mine);
+    match lookup_hark_history_reply(&msgs, "resp-mine") {
+      HarkHistoryLookup::Completed { text, .. } => assert_eq!(text, "echoed reply"),
+      _ => panic!("expected Completed by echoed id"),
+    }
+  }
+
+  #[test]
+  fn hark_history_lookup_distinguishes_not_ready_from_failed() {
+    // Still generating (known-active / streaming) -> NotReady.
+    let mut msgs = HashMap::new();
+    let mut m = hark_test_msg("resp-1", 1, "partial", "running", None);
+    m.is_streaming = true;
+    msgs.insert("resp-1".to_string(), m);
+    assert!(matches!(
+      lookup_hark_history_reply(&msgs, "resp-1"),
+      HarkHistoryLookup::NotReady(_)
+    ));
+
+    // Payload with unknown status and no streaming is not proof of
+    // completion: it needs the settle re-poll, never Completed.
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "resp-1".to_string(),
+      hark_test_msg("resp-1", 1, "maybe done", "", None),
+    );
+    assert!(matches!(
+      lookup_hark_history_reply(&msgs, "resp-1"),
+      HarkHistoryLookup::NeedsSettle { .. }
+    ));
+
+    // Terminal error on the matched message -> Failed, not NotReady.
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "resp-1".to_string(),
+      hark_test_msg("resp-1", 1, "", "failed", Some("quota exhausted")),
+    );
+    match lookup_hark_history_reply(&msgs, "resp-1") {
+      HarkHistoryLookup::Failed(reason) => assert!(reason.contains("quota")),
+      _ => panic!("expected Failed for terminal error"),
+    }
+  }
+
+  #[test]
+  fn hark_partial_still_generating_guard() {
+    let mut msgs = HashMap::new();
+    let mut m = hark_test_msg(
+      "resp-1",
+      1,
+      "a substantial partial that is still being written by the model",
+      "running",
+      None,
+    );
+    m.is_streaming = true;
+    msgs.insert("resp-1".to_string(), m);
+    assert!(hark_partial_still_generating(
+      &msgs,
+      &HashSet::new(),
+      Some("resp-1")
+    ));
+
+    // Completed / unknown-status non-streaming partials keep the
+    // legacy timeout return.
+    msgs.get_mut("resp-1").unwrap().is_streaming = false;
+    msgs.get_mut("resp-1").unwrap().job_status = "completed".to_string();
+    assert!(!hark_partial_still_generating(
+      &msgs,
+      &HashSet::new(),
+      Some("resp-1")
+    ));
+    msgs.get_mut("resp-1").unwrap().job_status = String::new();
+    assert!(!hark_partial_still_generating(
+      &msgs,
+      &HashSet::new(),
+      Some("resp-1")
+    ));
+
+    // A still-running message from another turn does not block this
+    // turn's matched, completed partial.
+    let mut other = hark_test_msg("other", 2, "other partial", "running", None);
+    other.is_streaming = true;
+    msgs.insert("other".to_string(), other);
+    msgs.get_mut("resp-1").unwrap().job_status = "completed".to_string();
+    assert!(!hark_partial_still_generating(
+      &msgs,
+      &HashSet::new(),
+      Some("resp-1")
+    ));
   }
 
   #[test]

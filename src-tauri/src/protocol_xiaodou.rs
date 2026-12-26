@@ -1156,6 +1156,74 @@ fn find_assistant_reply_in_recent(
   None
 }
 
+/// Group-chat submission state handed to the checkpoint: the
+/// unconfirmed marker plus the durable receipt (local message id,
+/// conversation id when known before sending, question id filled in
+/// after the SSE ACK). Mirrors `MuseSubmission`.
+pub struct XiaodouSubmission {
+  pub unconfirmed: bool,
+  pub receipt: Option<crate::storage::XiaodouReceipt>,
+}
+
+pub type XiaodouSubmissionCheckpoint<'a> =
+  crate::protocol_client::SubmissionCheckpoint<'a, XiaodouSubmission>;
+
+/// Internal checkpoint union: legacy bool callers (direct/bridge
+/// chat) keep their exact previous behaviour and simply discard the
+/// receipt; group chat uses the receipt-carrying variant so the
+/// receipt is persisted before sending and completed after the ACK.
+#[derive(Clone, Copy)]
+enum XiaodouCheckpoint<'a> {
+  Bool(Option<crate::protocol_client::SubmissionCheckpoint<'a, bool>>),
+  Receipt(Option<XiaodouSubmissionCheckpoint<'a>>),
+}
+
+impl XiaodouCheckpoint<'_> {
+  fn is_receipt_mode(&self) -> bool {
+    matches!(self, XiaodouCheckpoint::Receipt(Some(_)))
+  }
+
+  async fn call(
+    &self,
+    unconfirmed: bool,
+    receipt: Option<crate::storage::XiaodouReceipt>,
+  ) -> Result<(), String> {
+    match self {
+      XiaodouCheckpoint::Bool(Some(checkpoint)) => checkpoint(unconfirmed).await,
+      XiaodouCheckpoint::Receipt(Some(checkpoint)) => {
+        checkpoint(XiaodouSubmission {
+          unconfirmed,
+          receipt,
+        })
+        .await
+      }
+      _ => Ok(()),
+    }
+  }
+}
+
+/// Merge ACK ids into the pre-send receipt. Ids already known are
+/// never overwritten by empty values; `submitted_at_ms` and
+/// `local_msg_id` stay as persisted before sending.
+fn merge_ack_receipt(
+  receipt: &crate::storage::XiaodouReceipt,
+  question_id: Option<&str>,
+  conversation_id: Option<&str>,
+) -> crate::storage::XiaodouReceipt {
+  let clean = |value: Option<&str>| {
+    value
+      .map(str::trim)
+      .filter(|v| !v.is_empty() && *v != "0")
+      .map(ToString::to_string)
+  };
+  crate::storage::XiaodouReceipt {
+    local_msg_id: receipt.local_msg_id.clone(),
+    conversation_id: clean(conversation_id).or_else(|| receipt.conversation_id.clone()),
+    question_id: clean(question_id).or_else(|| receipt.question_id.clone()),
+    submitted_at_ms: receipt.submitted_at_ms,
+  }
+}
+
 pub async fn send_and_stream_reply(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -1163,6 +1231,50 @@ pub async fn send_and_stream_reply(
   clear_context: bool,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  send_and_stream_reply_inner(
+    proxy_url,
+    cookie_header,
+    prompt,
+    clear_context,
+    progress_tx,
+    XiaodouCheckpoint::Bool(checkpoint),
+  )
+  .await
+}
+
+/// Group-chat variant: the checkpoint persists `submission_unconfirmed`
+/// together with the receipt before the message is sent (a persist
+/// failure aborts the send), and the receipt is completed with the
+/// question id once the SSE ACK arrives, so a reply lost to a stream
+/// timeout can later be synced read-only by
+/// `sync_xiaodou_reply_from_history` instead of resending.
+pub async fn send_and_stream_reply_with_receipt(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  clear_context: bool,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  checkpoint: Option<XiaodouSubmissionCheckpoint<'_>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  send_and_stream_reply_inner(
+    proxy_url,
+    cookie_header,
+    prompt,
+    clear_context,
+    progress_tx,
+    XiaodouCheckpoint::Receipt(checkpoint),
+  )
+  .await
+}
+
+async fn send_and_stream_reply_inner(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  clear_context: bool,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  checkpoint: XiaodouCheckpoint<'_>,
 ) -> ProtocolOutcome<ProtocolReply> {
   if extract_xiaodou_session(cookie_header).is_none() {
     return ProtocolOutcome::NeedsAuth("缺少小豆（豆包）登录 Cookie".to_string());
@@ -1244,10 +1356,23 @@ pub async fn send_and_stream_reply(
   let chat_url = format!(
     "{XIAODOU_API_ORIGIN}/chat/completion?aid={XIAODOU_AID}&device_platform=android&version_code={XIAODOU_VERSION_CODE}"
   );
-  if let Some(checkpoint) = checkpoint {
-    if let Err(error) = checkpoint(true).await {
-      return ProtocolOutcome::FallbackWebView(error);
-    }
+  // Pre-send checkpoint: persist the unconfirmed marker together
+  // with the receipt (local message id + conversation id when the
+  // conversation already exists; question id only exists after the
+  // SSE ACK). If persisting fails the message must not be sent,
+  // otherwise a lost reply could never be synced read-only.
+  let mut receipt_state = crate::storage::XiaodouReceipt {
+    local_msg_id: local_msg_id.clone(),
+    conversation_id: (!conv.conversation_id.is_empty()).then(|| conv.conversation_id.clone()),
+    question_id: None,
+    submitted_at_ms: now_ms.max(0) as u64,
+  };
+  let mut receipt_persisted = receipt_state.clone();
+  if let Err(error) = checkpoint
+    .call(true, Some(receipt_state.clone()))
+    .await
+  {
+    return ProtocolOutcome::FallbackWebView(error);
   }
   let mut resp = match client
     .post(chat_url)
@@ -1262,11 +1387,10 @@ pub async fn send_and_stream_reply(
 
   let status = resp.status().as_u16();
   if matches!(status, 400 | 401 | 403 | 404 | 422 | 429) {
-    if let Some(checkpoint) = checkpoint {
-      if let Err(error) = checkpoint(false).await {
-        return ProtocolOutcome::FallbackWebView(error);
-      }
+    if let Err(error) = checkpoint.call(false, None).await {
+      return ProtocolOutcome::FallbackWebView(error);
     }
+    receipt_persisted.question_id = None;
   }
   if xiaodou_http_is_needs_auth(status) {
     return ProtocolOutcome::NeedsAuth(format!("小豆登录已过期 (HTTP {status})"));
@@ -1336,6 +1460,28 @@ pub async fn send_and_stream_reply(
             line_buf.clear();
           }
         }
+        // SSE ACK carries question_id / conversation_id: complete
+        // the persisted receipt as soon as they appear. The message
+        // is already submitted, so a persist failure here cannot
+        // unsend it; keep streaming (the pre-send receipt still
+        // allows the conservative local-id sync) and retry on the
+        // next chunk.
+        if checkpoint.is_receipt_mode() {
+          let updated = merge_ack_receipt(
+            &receipt_state,
+            acc.question_id.as_deref(),
+            acc.conversation_id.as_deref(),
+          );
+          if updated != receipt_persisted {
+            match checkpoint.call(true, Some(updated.clone())).await {
+              Ok(()) => receipt_persisted = updated.clone(),
+              Err(error) => {
+                eprintln!("[protocol] xiaodou ACK receipt persist failed: {error}");
+              }
+            }
+            receipt_state = updated;
+          }
+        }
         if acc.finished {
           break;
         }
@@ -1356,6 +1502,22 @@ pub async fn send_and_stream_reply(
     }
   }
   flush_frame(&mut cur_event, &mut cur_data_lines, &mut acc, &progress_tx);
+  if checkpoint.is_receipt_mode() {
+    let updated = merge_ack_receipt(
+      &receipt_state,
+      acc.question_id.as_deref(),
+      acc.conversation_id.as_deref(),
+    );
+    if updated != receipt_persisted {
+      match checkpoint.call(true, Some(updated.clone())).await {
+        Ok(()) => receipt_persisted = updated.clone(),
+        Err(error) => {
+          eprintln!("[protocol] xiaodou ACK receipt persist failed: {error}");
+        }
+      }
+      receipt_state = updated;
+    }
+  }
 
   if let Some(code) = acc.error_code {
     if code == 710012001 || code == 710012002 {
@@ -1368,15 +1530,31 @@ pub async fn send_and_stream_reply(
     }
   }
 
+  // `finished` is only set by SSE_REPLY_END (or a stream error).
+  // In group receipt mode a partial reply without the end marker
+  // must not land as Done: keep the unconfirmed marker + receipt
+  // and let the read-only sync recover the complete reply. Legacy
+  // bool callers (direct/bridge chat) keep the previous behaviour.
+  let stream_complete =
+    acc.finished && acc.error_msg.is_none() && acc.error_code.is_none();
   let mut final_text = acc.combined_text();
   let mut collected_media = acc.media;
   if final_text.is_empty() {
     for _ in 0..3 {
       tokio::time::sleep(Duration::from_secs(1)).await;
       if let ProtocolOutcome::Ok(snap) = pull_recent_conv(&client, cookie_header, 6).await {
-        if let Some((found_txt, found_media)) =
+        // Receipt mode matches strictly by receipt (question id, or
+        // the local-id chain); the time-window fallback is only for
+        // legacy callers and could otherwise pick another turn.
+        let found = if checkpoint.is_receipt_mode() {
+          match find_xiaodou_sync_reply(&snap.messages, &receipt_state, receipt_state.submitted_at_ms) {
+            XiaodouHistorySyncOutcome::Completed(reply) => Some((reply.text, reply.media)),
+            _ => None,
+          }
+        } else {
           find_assistant_reply_in_recent(&snap.messages, acc.question_id.as_deref(), started_sec)
-        {
+        };
+        if let Some((found_txt, found_media)) = found {
           if !found_txt.is_empty() {
             final_text = found_txt;
           }
@@ -1389,6 +1567,16 @@ pub async fn send_and_stream_reply(
         }
       }
     }
+  }
+
+  if checkpoint.is_receipt_mode()
+    && !stream_complete
+    && (!final_text.trim().is_empty() || !collected_media.is_empty())
+  {
+    return ProtocolOutcome::FallbackWebView(
+      "小豆回复未确认完整（流中断或未收到结束标志），原请求已提交，请点击「同步回复」只读补拉，切勿直接重发"
+        .to_string(),
+    );
   }
 
   for item in extract_markdown_media(&final_text) {
@@ -1416,6 +1604,223 @@ pub async fn send_and_stream_reply(
     media: collected_media,
     thread_url,
   })
+}
+
+/// Outcome of a read-only Xiaodou reply sync from recent
+/// conversation history. Mirrors `MuseHistorySyncOutcome`:
+/// `NotReady` = reply not generated/visible yet (caller wraps it
+/// with the `sync_not_ready:` prefix so the frontend auto-retries),
+/// `Failed` = real failure (not logged in, receipt unusable).
+#[derive(Debug)]
+pub enum XiaodouHistorySyncOutcome {
+  Completed(ProtocolReply),
+  NotReady(String),
+  Failed(String),
+}
+
+fn xiaodou_msg_str<'a>(msg: &'a Value, keys: &[&str]) -> Option<&'a str> {
+  keys.iter().find_map(|key| {
+    msg.get(key)
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|v| !v.is_empty() && *v != "0")
+  })
+}
+
+/// Conversation guard: when both the receipt and the history message
+/// carry a conversation id they must agree, so a reply from another
+/// conversation can never be picked up for this turn.
+fn xiaodou_conv_matches(msg: &Value, receipt: &crate::storage::XiaodouReceipt) -> bool {
+  match (
+    receipt
+      .conversation_id
+      .as_deref()
+      .map(str::trim)
+      .filter(|v| !v.is_empty()),
+    xiaodou_msg_str(msg, &["conversation_id"]),
+  ) {
+    (Some(expected), Some(actual)) => expected == actual,
+    _ => true,
+  }
+}
+
+fn xiaodou_assistant_reply(
+  msg: &Value,
+  receipt: &crate::storage::XiaodouReceipt,
+) -> Option<ProtocolReply> {
+  let text = extract_text_from_message_obj(msg).trim().to_string();
+  let mut media = Vec::new();
+  collect_xiaodou_media_from_value(msg, &mut media, 0);
+  for item in extract_markdown_media(&text) {
+    if !media.iter().any(|m| m.url == item.url) {
+      media.push(item);
+    }
+  }
+  if text.is_empty() && media.is_empty() {
+    return None;
+  }
+  let conv_id = xiaodou_msg_str(msg, &["conversation_id"])
+    .map(ToString::to_string)
+    .or_else(|| receipt.conversation_id.clone());
+  Some(ProtocolReply {
+    text,
+    media,
+    thread_url: conv_id
+      .filter(|c| !c.trim().is_empty())
+      .map(|c| format!("{XIAODOU_WEB_ORIGIN}/chat/{c}")),
+  })
+}
+
+/// Strictly match this turn's assistant reply in a recent-history
+/// snapshot. Never falls back to a time window: another turn's reply
+/// must not be returned for this receipt.
+///
+/// - `question_id` known (normal ACK path): assistant message with
+///   `reply_id == question_id` (plus the conversation guard). No
+///   match yet -> `NotReady`.
+/// - `question_id` missing (ACK lost): only the exact local-id chain
+///   is accepted — the user message carrying our `local_msg_id`
+///   (`local_message_id` / `unique_key`), then the assistant message
+///   whose `reply_id` points at that user message's server id. If
+///   the user message is not in recent history shortly after
+///   submitting it may simply not be visible yet (`NotReady`); long
+///   after submitting it means the submission cannot be confirmed
+///   from history (crash before send, or pushed out of the recent
+///   window), which is an explicit `Failed` — never a resend.
+fn find_xiaodou_sync_reply(
+  messages: &[Value],
+  receipt: &crate::storage::XiaodouReceipt,
+  now_ms: u64,
+) -> XiaodouHistorySyncOutcome {
+  let question_id = receipt
+    .question_id
+    .as_deref()
+    .map(str::trim)
+    .filter(|v| !v.is_empty());
+  let local_msg_id = receipt.local_msg_id.trim();
+  if question_id.is_none() && local_msg_id.is_empty() {
+    return XiaodouHistorySyncOutcome::Failed(
+      "原请求回执缺少 question_id 与 local_msg_id，无法确认原请求，请前往原会话查看，切勿直接重发"
+        .to_string(),
+    );
+  }
+
+  // Server ids of this turn's user message, resolved via the exact
+  // local id when the question id is missing.
+  let mut user_server_ids: Vec<String> = Vec::new();
+  let mut user_message_found = false;
+  if question_id.is_none() {
+    for msg in messages {
+      if msg.get("user_type").and_then(|v| v.as_i64()) != Some(1) {
+        continue;
+      }
+      let local_hit = xiaodou_msg_str(msg, &["local_message_id", "unique_key", "local_msg_id"])
+        .is_some_and(|v| v == local_msg_id)
+        || msg
+          .get("ext")
+          .and_then(|ext| xiaodou_msg_str(ext, &["unique_key", "local_message_id"]))
+          .is_some_and(|v| v == local_msg_id);
+      if !local_hit || !xiaodou_conv_matches(msg, receipt) {
+        continue;
+      }
+      user_message_found = true;
+      for key in ["message_id", "id", "question_id", "msg_id"] {
+        if let Some(id) = xiaodou_msg_str(msg, &[key]) {
+          if id != local_msg_id && !user_server_ids.iter().any(|seen| seen == id) {
+            user_server_ids.push(id.to_string());
+          }
+        }
+      }
+    }
+  }
+
+  let mut best: Option<(i64, ProtocolReply)> = None;
+  for msg in messages {
+    if msg.get("user_type").and_then(|v| v.as_i64()) != Some(2) {
+      continue;
+    }
+    let Some(reply_id) = xiaodou_msg_str(msg, &["reply_id"]) else {
+      continue;
+    };
+    let matches_turn = match question_id {
+      Some(qid) => reply_id == qid,
+      None => user_server_ids.iter().any(|id| id == reply_id),
+    };
+    if !matches_turn || !xiaodou_conv_matches(msg, receipt) {
+      continue;
+    }
+    let Some(reply) = xiaodou_assistant_reply(msg, receipt) else {
+      continue;
+    };
+    let create_time = msg.get("create_time").and_then(|v| v.as_i64()).unwrap_or(0);
+    if best
+      .as_ref()
+      .is_none_or(|(best_time, _)| create_time >= *best_time)
+    {
+      best = Some((create_time, reply));
+    }
+  }
+  if let Some((_, reply)) = best {
+    return XiaodouHistorySyncOutcome::Completed(reply);
+  }
+
+  if question_id.is_some() || user_message_found {
+    return XiaodouHistorySyncOutcome::NotReady(
+      "小豆回复还在生成中或尚未同步到会话记录，稍后自动同步".to_string(),
+    );
+  }
+  // No question id and our user message is not in recent history.
+  const CONFIRM_WINDOW_MS: u64 = 10 * 60 * 1000;
+  if receipt.submitted_at_ms > 0
+    && now_ms.saturating_sub(receipt.submitted_at_ms) > CONFIRM_WINDOW_MS
+  {
+    return XiaodouHistorySyncOutcome::Failed(
+      "未能在最近会话记录中确认原请求（可能未真正提交或已超出可同步范围），请前往原会话确认，切勿直接重发"
+        .to_string(),
+    );
+  }
+  XiaodouHistorySyncOutcome::NotReady(
+    "原请求尚未出现在会话记录中，稍后自动同步".to_string(),
+  )
+}
+
+/// Read-only sync of a submitted Xiaodou group reply from recent
+/// conversation history, matched strictly by the persisted receipt.
+/// Never resends the original message.
+pub async fn sync_xiaodou_reply_from_history(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  receipt: &crate::storage::XiaodouReceipt,
+) -> XiaodouHistorySyncOutcome {
+  if extract_xiaodou_session(cookie_header).is_none() {
+    return XiaodouHistorySyncOutcome::Failed(
+      "该成员当前未登录，请先登录后再同步回复".to_string(),
+    );
+  }
+  let client = match build_protocol_http_client(proxy_url, 30) {
+    Ok(c) => c,
+    Err(e) => return XiaodouHistorySyncOutcome::Failed(e),
+  };
+  let snap = match pull_recent_conv(&client, cookie_header, 30).await {
+    ProtocolOutcome::Ok(snap) => snap,
+    ProtocolOutcome::NeedsAuth(msg) => return XiaodouHistorySyncOutcome::Failed(msg),
+    // Transient pull failures (network, 403 block, parse) may clear
+    // on the frontend's bounded auto-retry; auth expiry above is
+    // the conclusive failure.
+    ProtocolOutcome::FallbackWebView(err) => {
+      return XiaodouHistorySyncOutcome::NotReady(format!(
+        "暂时无法拉取小豆会话记录（{err}），稍后自动同步"
+      ));
+    }
+    ProtocolOutcome::NeedsApproval { .. } => {
+      return XiaodouHistorySyncOutcome::Failed("意外的审批状态".to_string());
+    }
+  };
+  let now_ms = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_millis() as u64)
+    .unwrap_or(0);
+  find_xiaodou_sync_reply(&snap.messages, receipt, now_ms)
 }
 
 #[derive(Debug, Clone)]
@@ -2595,5 +3000,134 @@ mod tests {
 
     let normalized = normalize_xiaodou_web_cookies(input);
     assert_eq!(normalized.len(), 8);
+  }
+
+  fn sync_receipt(
+    question_id: Option<&str>,
+    conversation_id: Option<&str>,
+    submitted_at_ms: u64,
+  ) -> crate::storage::XiaodouReceipt {
+    crate::storage::XiaodouReceipt {
+      local_msg_id: "LOCAL-1".to_string(),
+      conversation_id: conversation_id.map(ToString::to_string),
+      question_id: question_id.map(ToString::to_string),
+      submitted_at_ms,
+    }
+  }
+
+  fn assistant_msg(reply_id: &str, conv: &str, create_time: i64, text: &str) -> Value {
+    json!({
+      "user_type": 2,
+      "reply_id": reply_id,
+      "conversation_id": conv,
+      "create_time": create_time,
+      "content_block": [{
+        "block_id": "b1",
+        "block_type": 10000,
+        "content": { "text_block": { "text": text } }
+      }]
+    })
+  }
+
+  #[test]
+  fn xiaodou_sync_matches_strictly_by_question_id() {
+    let receipt = sync_receipt(Some("q1"), Some("c1"), 1_000_000);
+    // A newer reply from another turn must never be picked, even
+    // though it is inside any time window.
+    let messages = vec![
+      assistant_msg("q-other", "c1", 9_999, "别轮回复"),
+      assistant_msg("q1", "c1", 1_001, "本轮回复"),
+    ];
+    match find_xiaodou_sync_reply(&messages, &receipt, 1_060_000) {
+      XiaodouHistorySyncOutcome::Completed(reply) => {
+        assert_eq!(reply.text, "本轮回复");
+        assert_eq!(
+          reply.thread_url.as_deref(),
+          Some("https://www.doubao.com/chat/c1")
+        );
+      }
+      other => panic!("expected Completed, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn xiaodou_sync_not_ready_without_question_match() {
+    let receipt = sync_receipt(Some("q1"), Some("c1"), 1_000_000);
+    let messages = vec![assistant_msg("q-other", "c1", 9_999, "别轮回复")];
+    assert!(matches!(
+      find_xiaodou_sync_reply(&messages, &receipt, 1_060_000),
+      XiaodouHistorySyncOutcome::NotReady(_)
+    ));
+    // Same question id but another conversation: not this turn.
+    let messages = vec![assistant_msg("q1", "c-other", 1_001, "串会话")];
+    assert!(matches!(
+      find_xiaodou_sync_reply(&messages, &receipt, 1_060_000),
+      XiaodouHistorySyncOutcome::NotReady(_)
+    ));
+  }
+
+  #[test]
+  fn xiaodou_sync_without_question_id_uses_local_id_chain() {
+    let receipt = sync_receipt(None, Some("c1"), 1_000_000);
+    let messages = vec![
+      json!({
+        "user_type": 1,
+        "local_message_id": "LOCAL-1",
+        "message_id": "srv-user-1",
+        "conversation_id": "c1",
+        "create_time": 1_000
+      }),
+      assistant_msg("srv-user-1", "c1", 1_005, "链路回复"),
+      assistant_msg("q-other", "c1", 9_999, "别轮回复"),
+    ];
+    match find_xiaodou_sync_reply(&messages, &receipt, 1_060_000) {
+      XiaodouHistorySyncOutcome::Completed(reply) => assert_eq!(reply.text, "链路回复"),
+      other => panic!("expected Completed, got {other:?}"),
+    }
+
+    // User message visible but assistant not generated yet.
+    let messages = vec![json!({
+      "user_type": 1,
+      "unique_key": "LOCAL-1",
+      "message_id": "srv-user-1",
+      "conversation_id": "c1",
+      "create_time": 1_000
+    })];
+    assert!(matches!(
+      find_xiaodou_sync_reply(&messages, &receipt, 9_999_999),
+      XiaodouHistorySyncOutcome::NotReady(_)
+    ));
+  }
+
+  #[test]
+  fn xiaodou_sync_without_question_id_unconfirmed_submission() {
+    let receipt = sync_receipt(None, Some("c1"), 1_000_000);
+    let messages = vec![assistant_msg("q-other", "c1", 9_999, "别轮回复")];
+    // Shortly after submitting: may not be visible yet.
+    assert!(matches!(
+      find_xiaodou_sync_reply(&messages, &receipt, 1_060_000),
+      XiaodouHistorySyncOutcome::NotReady(_)
+    ));
+    // Long after submitting with no trace of our user message:
+    // explicit failure, never a time-window guess or a resend.
+    assert!(matches!(
+      find_xiaodou_sync_reply(&messages, &receipt, 1_000_000 + 11 * 60 * 1000),
+      XiaodouHistorySyncOutcome::Failed(_)
+    ));
+  }
+
+  #[test]
+  fn merge_ack_receipt_fills_ids_without_losing_pre_send_fields() {
+    let receipt = sync_receipt(None, Some("c1"), 1_000_000);
+    let merged = merge_ack_receipt(&receipt, Some("q1"), None);
+    assert_eq!(merged.local_msg_id, "LOCAL-1");
+    assert_eq!(merged.conversation_id.as_deref(), Some("c1"));
+    assert_eq!(merged.question_id.as_deref(), Some("q1"));
+    assert_eq!(merged.submitted_at_ms, 1_000_000);
+    // New conversation created by this submission: ACK conv wins.
+    let fresh = sync_receipt(None, None, 1_000_000);
+    let merged = merge_ack_receipt(&fresh, Some(" q2 "), Some("c2"));
+    assert_eq!(merged.question_id.as_deref(), Some("q2"));
+    assert_eq!(merged.conversation_id.as_deref(), Some("c2"));
   }
 }
