@@ -25,6 +25,8 @@ export const english = {
   "跟随": "System",
   "关闭提示": "Dismiss notice",
   "异常": "Error",
+  "有新消息": "New messages",
+  "有异常需处理": "Needs attention",
   "需重登": "Signed out",
   "已限额": "Rate limited",
   "偏低": "Quota low",
