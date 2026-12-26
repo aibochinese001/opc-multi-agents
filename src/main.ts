@@ -5,6 +5,12 @@ import licenseText from "../LICENSE?raw";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, getLanguagePreference, setLanguagePreference, t, tBackend, tHtml, type LanguagePreference } from "./i18n";
 import { accountPresenceKind, accountPresenceLabelKey } from "./accountPresence";
+import {
+  chatFilterDotKind,
+  chatFilterDotLabelKey,
+  isPendingAttentionKind,
+  type ChatFilterDotKind,
+} from "./chatFilterDot";
 import { CUE_AGENT_COLLAPSED_LIMIT, visibleCueAgents } from "./cueAgentBar";
 
 // Shared cookie-import guidance, shown above every paste box so the
@@ -4285,49 +4291,79 @@ function patchDesktopUnreadBadgesInDom(state: ManagerSnapshot | null): void {
   if (!splitActive && railExtTab && desktopTab === railExtTab.id) return;
   const unreadTotal = totalUnreadCount();
   const aiPills = buildChatPlatformFilterPills(state);
+  const effectiveAiFilter = resolveEffectiveChatFilter(aiPills);
   for (const p of aiPills) {
-    const btn = document.querySelector<HTMLElement>(
-      `.wx-desktop .wx-rail-btn[data-chat-filter="${CSS.escape(p.id)}"] .wx-rail-icon`
+    const button = document.querySelector<HTMLElement>(
+      `.wx-desktop .wx-rail-btn[data-chat-filter="${CSS.escape(p.id)}"]`
     );
-    if (!btn) continue;
+    const btn = button?.querySelector<HTMLElement>(".wx-rail-icon");
+    if (!button || !btn) continue;
+    const active = desktopTab === "chats" && effectiveAiFilter === p.id;
     if (p.id === "all") {
-      const curDot = btn.querySelector<HTMLElement>(".wx-badge-dot");
+      const curBadge = btn.querySelector<HTMLElement>(".wx-badge-dot");
+      const curAlert = btn.querySelector<HTMLElement>(".lg-dock-dot.alert");
       if (unreadTotal > 0) {
+        curAlert?.remove();
         const txt = unreadTotal > 99 ? "99+" : String(unreadTotal);
-        if (curDot) {
-          curDot.textContent = txt;
+        if (curBadge) {
+          curBadge.textContent = txt;
         } else {
           const span = document.createElement("span");
           span.className = "wx-badge-dot";
           span.textContent = txt;
           btn.appendChild(span);
         }
-      } else if (curDot) {
-        curDot.remove();
+      } else if (p.hasAlert) {
+        curBadge?.remove();
+        if (!curAlert) {
+          const dot = document.createElement("span");
+          dot.className = "lg-dock-dot alert";
+          dot.setAttribute("aria-hidden", "true");
+          btn.appendChild(dot);
+        }
+      } else {
+        curBadge?.remove();
+        curAlert?.remove();
       }
+      const tip = chatFilterPillTip(
+        p.label,
+        p.count,
+        false,
+        unreadTotal > 0 ? "unread" : p.hasAlert ? "alert" : null
+      );
+      button.title = tip;
+      button.setAttribute("aria-label", tip);
       continue;
     }
-    const curUnread = btn.querySelector<HTMLElement>(".lg-dock-dot.unread");
-    const curAlert = btn.querySelector<HTMLElement>(".lg-dock-dot.alert");
-    if (p.hasUnread) {
-      if (curAlert) curAlert.remove();
-      if (!curUnread) {
-        const dot = document.createElement("span");
-        dot.className = "lg-dock-dot unread";
-        dot.setAttribute("aria-hidden", "true");
-        btn.appendChild(dot);
-      }
+    const kind = chatFilterDotKind({
+      hasUnread: p.hasUnread,
+      hasAlert: p.hasAlert,
+      active,
+    });
+    const dots = btn.querySelectorAll<HTMLElement>(
+      ".lg-dock-dot.unread, .lg-dock-dot.alert"
+    );
+    if (!kind) {
+      dots.forEach((dot) => dot.remove());
+    } else if (dots.length > 0) {
+      dots[0].className = `lg-dock-dot ${kind}`;
+      dots.forEach((dot, idx) => {
+        if (idx > 0) dot.remove();
+      });
     } else {
-      if (curUnread) curUnread.remove();
-      if (p.hasAlert && !curAlert) {
-        const dot = document.createElement("span");
-        dot.className = "lg-dock-dot alert";
-        dot.setAttribute("aria-hidden", "true");
-        btn.appendChild(dot);
-      } else if (!p.hasAlert && curAlert) {
-        curAlert.remove();
-      }
+      const dot = document.createElement("span");
+      dot.className = `lg-dock-dot ${kind}`;
+      dot.setAttribute("aria-hidden", "true");
+      btn.appendChild(dot);
     }
+    const tip = chatFilterPillTip(
+      p.label,
+      p.count,
+      isUnsupportedProviderId(p.id, state),
+      kind
+    );
+    button.title = tip;
+    button.setAttribute("aria-label", tip);
   }
 }
 
@@ -5239,10 +5275,11 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
   const navAriaLabel = showingExtRail
     ? railExtTab!.railAriaLabel?.(extCtx) || railExtTab!.label(extCtx)
     : t("AI 助手子分类");
-  type DockNavEntry = { html: string; hasAlert: boolean };
+  type DockNavEntry = { html: string; hasUnread: boolean; hasAlert: boolean };
   const dockEntries: DockNavEntry[] = showingExtRail
     ? (railExtTab!.renderRailItems?.(extCtx) ?? []).map((item) => ({
         html: item.html,
+        hasUnread: false,
         hasAlert: Boolean(item.hasAlert),
       }))
     : aiPills.map((p) => {
@@ -5252,23 +5289,45 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         ? state.providers.find((x) => x.id === p.id)
         : undefined;
     const unsupported = Boolean(prov && isUnsupportedProvider(prov));
-    const baseTip = p.count > 0 ? `${p.label} (${p.count})` : p.label;
-    const tip = unsupported ? `${baseTip} · ${t("暂未支持")}` : baseTip;
+    // Green = unread, red = alert, red wins; selected hides green
+    // only. Unsupported categories keep their dot as before.
+    const dotKind = chatFilterDotKind({
+      hasUnread: p.hasUnread,
+      hasAlert: p.hasAlert,
+      active,
+    });
+    const dotHtml = dotKind
+      ? `<span class="lg-dock-dot ${dotKind}" aria-hidden="true"></span>`
+      : "";
+    // "all" shows the green unread count instead of a green dot; the
+    // red dot appears only when there is no count to show.
+    const tip = chatFilterPillTip(
+      p.label,
+      p.count,
+      unsupported,
+      p.id === "all"
+        ? unreadTotal > 0
+          ? "unread"
+          : p.hasAlert
+            ? "alert"
+            : null
+        : dotKind
+    );
     let iconInner = "";
     if (p.id === "all") {
       iconInner = `
         ${ICON_CHAT_BUBBLE}
-        ${unreadTotal > 0 ? `<span class="wx-badge-dot">${unreadTotal > 99 ? "99+" : unreadTotal}</span>` : ""}
+        ${unreadTotal > 0 ? `<span class="wx-badge-dot">${unreadTotal > 99 ? "99+" : unreadTotal}</span>` : p.hasAlert ? `<span class="lg-dock-dot alert" aria-hidden="true"></span>` : ""}
       `;
     } else if (p.id === "group") {
       iconInner = `
         ${ICON_GROUP}
-        ${p.hasUnread ? `<span class="lg-dock-dot unread" aria-hidden="true"></span>` : p.hasAlert ? `<span class="lg-dock-dot alert" aria-hidden="true"></span>` : ""}
+        ${dotHtml}
       `;
     } else if (p.id === "external") {
       iconInner = `
         <span class="lg-dock-app-tile ext-api">API</span>
-        ${p.hasUnread ? `<span class="lg-dock-dot unread" aria-hidden="true"></span>` : p.hasAlert ? `<span class="lg-dock-dot alert" aria-hidden="true"></span>` : ""}
+        ${dotHtml}
       `;
     } else {
       const logoHtml = prov
@@ -5276,13 +5335,14 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         : `<span class="lg-dock-provider-fallback">${escapeHtml(Array.from(p.label.trim())[0] ?? "A")}</span>`;
       iconInner = `
         <span class="lg-dock-app-tile ai-prov ${unsupported ? "is-unsupported" : ""}">${logoHtml}</span>
-        ${p.hasUnread ? `<span class="lg-dock-dot unread" aria-hidden="true"></span>` : p.hasAlert ? `<span class="lg-dock-dot alert" aria-hidden="true"></span>` : ""}
+        ${dotHtml}
       `;
     }
     return {
-      hasAlert: Boolean(p.hasUnread || p.hasAlert || (p.id === "all" && unreadTotal > 0)),
+      hasUnread: Boolean(p.hasUnread || (p.id === "all" && unreadTotal > 0)),
+      hasAlert: p.hasAlert,
       html: `
-        <button class="wx-rail-btn ${active ? "active" : ""} ${unsupported ? "is-unsupported" : ""}" data-chat-filter="${escapeHtml(p.id)}" title="${escapeHtml(tip)}" type="button" ${unsupported ? `disabled aria-disabled="true"` : ""}>
+        <button class="wx-rail-btn ${active ? "active" : ""} ${unsupported ? "is-unsupported" : ""}" data-chat-filter="${escapeHtml(p.id)}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}" type="button" ${unsupported ? `disabled aria-disabled="true"` : ""}>
           <span class="wx-rail-icon">${iconInner}</span>
         </button>
       `,
@@ -5323,18 +5383,24 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
     const start = curPage * pageSize;
     const end = start + pageSize;
     visibleEntries = dockEntries.slice(start, end);
-    const otherPageHasAlert = dockEntries.some(
-      (entry, idx) => (idx < start || idx >= end) && entry.hasAlert
-    );
+    const otherPageDotKind = chatFilterDotKind({
+      hasUnread: dockEntries.some(
+        (entry, idx) => (idx < start || idx >= end) && entry.hasUnread
+      ),
+      hasAlert: dockEntries.some(
+        (entry, idx) => (idx < start || idx >= end) && entry.hasAlert
+      ),
+    });
+    const pagerTip = chatFilterPagerTip(curPage + 1, totalPages, otherPageDotKind);
     const isLastPage = curPage >= totalPages - 1;
     const chevronSvg = isLastPage
       ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>`
       : `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
     pagerHtml = `
-      <button id="dock-rail-pager-btn" class="lg-dock-pager-btn" data-dock-pager-total="${totalPages}" title="${tHtml("切换平台页（第 {0}/{1} 页，点击翻页）", curPage + 1, totalPages)}" type="button">
+      <button id="dock-rail-pager-btn" class="lg-dock-pager-btn" data-dock-pager-total="${totalPages}" title="${escapeHtml(pagerTip)}" aria-label="${escapeHtml(pagerTip)}" type="button">
         ${chevronSvg}
         <span class="lg-dock-pager-text">${curPage + 1}/${totalPages}</span>
-        ${otherPageHasAlert ? `<span class="lg-dock-dot unread" aria-hidden="true"></span>` : ""}
+        ${otherPageDotKind ? `<span class="lg-dock-dot ${otherPageDotKind}" aria-hidden="true"></span>` : ""}
       </button>
     `;
   } else {
@@ -5384,6 +5450,7 @@ function renderDesktopSplitRightRail(
 ): string {
   const dockEntries = (socialExtTab.renderRailItems?.(splitExtCtx) ?? []).map((item) => ({
     html: item.html,
+    hasUnread: false,
     hasAlert: Boolean(item.hasAlert),
   }));
   const availNavH = computeDockNavAvailableHeight(".wx-split-right-rail.lg-dock-rail");
@@ -5398,18 +5465,24 @@ function renderDesktopSplitRightRail(
     const start = curPage * pageSize;
     const end = start + pageSize;
     visibleEntries = dockEntries.slice(start, end);
-    const otherPageHasAlert = dockEntries.some(
-      (entry, idx) => (idx < start || idx >= end) && entry.hasAlert
-    );
+    const otherPageDotKind = chatFilterDotKind({
+      hasUnread: dockEntries.some(
+        (entry, idx) => (idx < start || idx >= end) && entry.hasUnread
+      ),
+      hasAlert: dockEntries.some(
+        (entry, idx) => (idx < start || idx >= end) && entry.hasAlert
+      ),
+    });
+    const pagerTip = chatFilterPagerTip(curPage + 1, totalPages, otherPageDotKind);
     const isLastPage = curPage >= totalPages - 1;
     const chevronSvg = isLastPage
       ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>`
       : `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
     pagerHtml = `
-      <button id="dock-split-right-pager-btn" class="lg-dock-pager-btn" data-split-pager-total="${totalPages}" title="${tHtml("切换平台页（第 {0}/{1} 页，点击翻页）", curPage + 1, totalPages)}" type="button">
+      <button id="dock-split-right-pager-btn" class="lg-dock-pager-btn" data-split-pager-total="${totalPages}" title="${escapeHtml(pagerTip)}" aria-label="${escapeHtml(pagerTip)}" type="button">
         ${chevronSvg}
         <span class="lg-dock-pager-text">${curPage + 1}/${totalPages}</span>
-        ${otherPageHasAlert ? `<span class="lg-dock-dot unread" aria-hidden="true"></span>` : ""}
+        ${otherPageDotKind ? `<span class="lg-dock-dot ${otherPageDotKind}" aria-hidden="true"></span>` : ""}
       </button>
     `;
   } else {
@@ -5714,6 +5787,48 @@ type ChatFilterPill = {
   hasAlert: boolean;
 };
 
+// Title / aria-label for a category pill: label (+ count, unsupported
+// note) plus what its dot means, so the color is never the only
+// signal. Shared by the mobile top bar, desktop rail and DOM patch.
+function chatFilterPillTip(
+  label: string,
+  count: number,
+  unsupported: boolean,
+  dotKind: ChatFilterDotKind
+): string {
+  const base = count > 0 ? `${label} (${count})` : label;
+  const withUnsupported = unsupported ? `${base} · ${t("暂未支持")}` : base;
+  const dotLabelKey = chatFilterDotLabelKey(dotKind);
+  return dotLabelKey ? `${withUnsupported} · ${t(dotLabelKey)}` : withUnsupported;
+}
+
+function chatFilterPagerTip(
+  page: number,
+  totalPages: number,
+  dotKind: ChatFilterDotKind
+): string {
+  const base = t("切换平台页（第 {0}/{1} 页，点击翻页）", page, totalPages);
+  const dotLabelKey = chatFilterDotLabelKey(dotKind);
+  return dotLabelKey ? `${base} · ${t(dotLabelKey)}` : base;
+}
+
+// A message that still needs the user: submission-unconfirmed or
+// waiting for approval, judged by the same display kind as the
+// in-chat pill (so a still-running unconfirmed reply does not count
+// yet). Plain errors are excluded (see isPendingAttentionKind). The
+// cheap status/marker prefilter keeps this off the hot path for the
+// vast majority of settled messages.
+function messageNeedsAttention(msg: GroupChatMessage): boolean {
+  if (msg.status !== "waiting_approval" && !msg.task?.submissionUnconfirmed) {
+    return false;
+  }
+  return isPendingAttentionKind(groupMessageDisplayState(msg).kind);
+}
+
+function messagesNeedAttention(messages: GroupChatMessage[]): boolean {
+  return messages.some(messageNeedsAttention);
+}
+
 function buildDefaultChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] {
   const pills: ChatFilterPill[] = [];
   if (state.groupChats.length > 0) {
@@ -5722,15 +5837,39 @@ function buildDefaultChatPlatformFilterPills(state: ManagerSnapshot): ChatFilter
       label: t("群聊"),
       count: state.groupChats.length,
       hasUnread: state.groupChats.some((g) => getUnreadCount(unreadKeyForGroup(g.id)) > 0),
-      hasAlert: state.groupChats.some((g) => groupHasNeedsAuth(g)),
+      // Needs-auth members, plus any member reply still awaiting
+      // submission/approval confirmation.
+      hasAlert: state.groupChats.some(
+        (g) => groupHasNeedsAuth(g) || messagesNeedAttention(g.messages)
+      ),
     });
   }
-  pills.push({ id: "all", label: t("全部"), count: 0, hasUnread: false, hasAlert: false });
+  const allPill: ChatFilterPill = {
+    id: "all",
+    label: t("全部"),
+    count: 0,
+    hasUnread: false,
+    hasAlert: false,
+  };
+  pills.push(allPill);
   const byProvider = new Map<string, AccountRecord[]>();
   for (const acc of state.accounts) {
     const arr = byProvider.get(acc.providerId);
     if (arr) arr.push(acc);
     else byProvider.set(acc.providerId, [acc]);
+  }
+  // Direct (single) chats awaiting submission/approval confirmation,
+  // by provider. cueDirectChats also carries api/cli direct chats;
+  // those have no category pill, so they simply never match below.
+  const directPendingProviders = new Set<string>();
+  for (const dc of state.cueDirectChats ?? []) {
+    const providerId = dc.providerId ?? "cue";
+    if (
+      !directPendingProviders.has(providerId) &&
+      messagesNeedAttention(dc.messages)
+    ) {
+      directPendingProviders.add(providerId);
+    }
   }
   for (const prov of state.providers) {
     if (!prov.enabled) continue;
@@ -5741,12 +5880,20 @@ function buildDefaultChatPlatformFilterPills(state: ManagerSnapshot): ChatFilter
       label: localizeProviderShortName(prov),
       count: accs.length,
       hasUnread: accs.some((a) => getUnreadCount(unreadKeyForAccount(a.providerId, a.uuid)) > 0),
-      hasAlert: accs.some((a) => {
-        const p = resolveAccountPresence(state, a);
-        return p.state === "offline" || p.state === "limited";
-      }),
+      hasAlert:
+        directPendingProviders.has(prov.id) ||
+        accs.some((a) => {
+          const p = resolveAccountPresence(state, a);
+          return (
+            p.state === "offline" || p.state === "limited" || p.state === "mismatch"
+          );
+        }),
     });
   }
+  // "all" aggregates every other category (including ones the user
+  // hid from the bar: their conversations still appear under "all").
+  allPill.hasUnread = pills.some((p) => p !== allPill && p.hasUnread);
+  allPill.hasAlert = pills.some((p) => p !== allPill && p.hasAlert);
   return pills;
 }
 
@@ -5806,13 +5953,17 @@ function renderChatPlatformFilterBar(state: ManagerSnapshot, variant: "desktop" 
         .map((p) => {
           const unsupported = isUnsupportedProviderId(p.id, state);
           const active = !unsupported && p.id === activeId;
-          const dotHtml =
-            !active && !unsupported && p.hasUnread
-              ? `<span class="wx-filter-dot unread"></span>`
-              : !active && !unsupported && p.hasAlert
-                ? `<span class="wx-filter-dot alert"></span>`
-                : "";
-          return `<button class="wx-chat-filter-pill ${active ? "active" : ""} ${unsupported ? "is-unsupported" : ""}" data-chat-filter="${escapeHtml(p.id)}" role="tab" aria-selected="${active}" type="button" ${unsupported ? `disabled aria-disabled="true" title="${tHtml("暂未支持")}"` : ""}>${escapeHtml(p.label)}${dotHtml}</button>`;
+          const dotKind = chatFilterDotKind({
+            hasUnread: p.hasUnread,
+            hasAlert: p.hasAlert,
+            active,
+            unsupported,
+          });
+          const dotHtml = dotKind
+            ? `<span class="wx-filter-dot ${dotKind}" aria-hidden="true"></span>`
+            : "";
+          const tip = chatFilterPillTip(p.label, 0, unsupported, dotKind);
+          return `<button class="wx-chat-filter-pill ${active ? "active" : ""} ${unsupported ? "is-unsupported" : ""}" data-chat-filter="${escapeHtml(p.id)}" role="tab" aria-selected="${active}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}" type="button" ${unsupported ? `disabled aria-disabled="true"` : ""}>${escapeHtml(p.label)}${dotHtml}</button>`;
         })
         .join("")}
       <button class="chat-filter-config-btn wx-chat-filter-config-btn" type="button" title="${tHtml("自定义显示与排序")}" aria-label="${tHtml("自定义显示与排序")}">${ICON_SETTINGS}</button>
@@ -16436,10 +16587,21 @@ function render(): void {
   const provider = currentProvider(snapshot);
   const isMobile = isMobilePlatform(snapshot.platform);
   const isGroupsView = viewMode === "groups";
-  const anyGroupNeedsAuth = snapshot.groupChats.some(groupHasNeedsAuth);
+  const anyChatAlert = isMobile
+    ? Boolean(
+        buildChatPlatformFilterPills(snapshot).find((p) => p.id === "all")
+          ?.hasAlert
+      )
+    : false;
   const unreadTotal = totalUnreadCount();
+  const messagesNavTip =
+    unreadTotal > 0
+      ? `${t("消息")} · ${t("有新消息")}`
+      : anyChatAlert
+        ? `${t("消息")} · ${t("有异常需处理")}`
+        : t("消息");
   if (isMobile) {
-    const unreadSignal = unreadTotal + (anyGroupNeedsAuth ? 100000 : 0);
+    const unreadSignal = unreadTotal + (anyChatAlert ? 100000 : 0);
     if (
       mobileBottomNavHidden &&
       mobileBottomNavLastUnreadSignal >= 0 &&
@@ -16490,8 +16652,8 @@ function render(): void {
           </div>
           <div class="mobile-im-body">${mobileBodyHtml}</div>
           <nav class="mobile-bottom-nav ${mobileBottomNavHidden || mobileBottomNavKeyboardHidden ? "is-scroll-hidden" : ""}" data-lg-lens-axis="x" aria-label="${tHtml("主导航")}">
-            <button class="mobile-nav-item ${mobileTab === "messages" ? "active" : ""}" data-mobile-tab="messages" type="button">
-              <span class="mobile-nav-icon">${ICON_CHAT_BUBBLE}${unreadTotal > 0 ? renderUnreadBadgeHtml(unreadTotal, "wx-unread-badge mobile-nav-badge") : anyGroupNeedsAuth ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}</span>
+            <button class="mobile-nav-item ${mobileTab === "messages" ? "active" : ""}" data-mobile-tab="messages" title="${escapeHtml(messagesNavTip)}" aria-label="${escapeHtml(messagesNavTip)}" type="button">
+              <span class="mobile-nav-icon">${ICON_CHAT_BUBBLE}${unreadTotal > 0 ? renderUnreadBadgeHtml(unreadTotal, "wx-unread-badge mobile-nav-badge") : anyChatAlert ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}</span>
               <span class="mobile-nav-label">${tHtml("消息")}</span>
             </button>
             <button class="mobile-nav-item ${mobileTab === "contacts" ? "active" : ""}" data-mobile-tab="contacts" type="button">

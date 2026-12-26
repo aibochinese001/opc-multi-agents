@@ -7661,6 +7661,11 @@ body,
   box-shadow: 0 0 0 1.5px var(--list-bg);
 }
 
+/* Bottom-nav messages alert dot: red, matching the category dot. */
+.mobile-nav-icon .warn-dot {
+  background: #ef4444;
+}
+
 .mobile-nav-label {
   max-width: 100%;
   font-size: 11px;
@@ -7933,7 +7938,8 @@ body,
   height: 15px;
   padding: 0 4px;
   border-radius: 999px;
-  background: #fa5151;
+  /* Unread count badge: green, matching the category unread dot. */
+  background: #07c160;
   color: #ffffff;
   font-size: 9px;
   font-weight: 700;
@@ -8123,12 +8129,14 @@ body,
   flex-shrink: 0;
 }
 
+/* Category dot semantics: green = new messages, red = needs
+   attention (red wins when both; see src/chatFilterDot.ts). */
 .wx-filter-dot.unread {
-  background: #fa5151;
+  background: #07c160;
 }
 
 .wx-filter-dot.alert {
-  background: #f59e0b;
+  background: #ef4444;
 }
 
 .wx-chat-filter-config-btn {
@@ -11181,7 +11189,8 @@ body.wx-col-resizing * {
   height: 16px;
   padding: 0 4px;
   border-radius: 999px;
-  background: #fa5151;
+  /* Unread count badge: green (presence dots keep their colors). */
+  background: #07c160;
   color: #ffffff;
   font-size: 10px;
   font-weight: 700;
@@ -14009,8 +14018,9 @@ body.wx-col-resizing * {
   border-radius: 999px;
   border: 1.5px solid var(--wx-card-bg);
 }
+/* Same semantics as .wx-filter-dot: green = unread, red = alert. */
 .lg-dock-dot.unread {
-  background: var(--primary);
+  background: #07c160;
 }
 .lg-dock-dot.alert {
   background: #ef4444;
