@@ -322,7 +322,11 @@ async fn backend_api_json(
         .or_else(|| parsed.get("message")),
     )
     .unwrap_or_else(|| "ChatGPT Dot 鉴权已过期，请重新登录".to_string());
-    return ProtocolOutcome::NeedsAuth(msg);
+    // Carry the status in our anchored suffix format so the
+    // definite-unsubmitted classifier can prove a submission
+    // POST rejected with 401 was never processed (and the
+    // unconfirmed marker can be cleared instead of deadlocking).
+    return ProtocolOutcome::NeedsAuth(format!("{msg} (HTTP 401)"));
   }
   if status.as_u16() == 403 {
     let msg = non_empty_str(
@@ -332,7 +336,7 @@ async fn backend_api_json(
         .or_else(|| parsed.get("message")),
     )
     .unwrap_or_else(|| "当前账号暂无 Dot 权限或需要 Plus / Pro 订阅".to_string());
-    return ProtocolOutcome::FallbackWebView(msg);
+    return ProtocolOutcome::FallbackWebView(format!("{msg} (HTTP 403)"));
   }
   if !status.is_success() {
     let snip: String = raw.trim().chars().take(180).collect();
@@ -1511,11 +1515,26 @@ pub struct DotRoomMessage {
 /// `client_user_message_id` identifies the turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DotAsbReceipt {
+  #[serde(
+    default,
+    deserialize_with = "crate::storage::de_tolerant_string"
+  )]
   pub thread_id: String,
+  #[serde(
+    default,
+    deserialize_with = "crate::storage::de_tolerant_string"
+  )]
   pub client_user_message_id: String,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::storage::de_tolerant_option_string"
+  )]
   pub turn_id: Option<String>,
-  #[serde(default)]
+  #[serde(
+    default,
+    deserialize_with = "crate::storage::de_tolerant_u64"
+  )]
   pub submitted_at_ms: u64,
 }
 
@@ -1523,18 +1542,41 @@ pub struct DotAsbReceipt {
 pub struct DotFollowupMeta {
   // Defaulted so an ASB-only receipt (empty room fields) and receipts
   // persisted by older builds deserialize without the room keys.
-  #[serde(default)]
+  #[serde(
+    default,
+    deserialize_with = "crate::storage::de_tolerant_string"
+  )]
   pub room_id: String,
+  #[serde(
+    default,
+    deserialize_with = "crate::storage::de_tolerant_option_string"
+  )]
   pub sent_msg_id: Option<String>,
-  #[serde(default)]
+  #[serde(
+    default,
+    deserialize_with = "crate::storage::de_tolerant_string"
+  )]
   pub sent_req_id: String,
-  #[serde(default)]
+  #[serde(
+    default,
+    deserialize_with = "crate::storage::de_tolerant_string_set"
+  )]
   pub dot_member_user_ids: HashSet<String>,
-  #[serde(default)]
+  #[serde(
+    default,
+    deserialize_with = "crate::storage::de_tolerant_string_set"
+  )]
   pub baseline_msg_ids: HashSet<String>,
-  #[serde(default)]
+  #[serde(
+    default,
+    deserialize_with = "crate::storage::de_tolerant_string_vec"
+  )]
   pub initial_remote_ids: Vec<String>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::storage::de_tolerant_option"
+  )]
   pub asb: Option<DotAsbReceipt>,
 }
 
@@ -1542,95 +1584,227 @@ pub struct DotFollowupMeta {
 /// resend (room -> ASB fallback, clearing the unconfirmed marker)
 /// cannot duplicate a message the server already accepted.
 ///
-/// Whitelist, deliberately narrow:
-/// - pre-submit local failures (room/thread not located, ASB stream
-///   subscription failed before AddUserMessage);
-/// - an explicit HTTP 4xx rejection (except 408, whose server-side
-///   outcome is unknown; 429 stays definite: rate-limited requests
-///   are rejected before processing);
-/// - connection-never-established transport failures: DNS, TLS,
-///   the specific 网络连接失败 hint from `format_reqwest_error`
-///   (reqwest `is_connect`), proxy tunnel / proxy auth failures,
-///   connection refused / unreachable.
+/// Structured whitelist, deliberately narrow. Free-text substrings
+/// alone never prove anything: a server error body can contain any
+/// wording, so every entry below is anchored to a shape only our
+/// own layers produce, or to a parsed HTTP status code:
 ///
-/// Everything ambiguous is NOT definite: timeouts, HTTP 5xx,
-/// 风控/验证页 (a challenge page may be served after processing),
-/// connection reset/closed/aborted, broken pipe, and broad
-/// "proxy"/"connect" wording. Ambiguous markers win over the
-/// whitelist when both appear, except the pre-submit phrases above
-/// which by construction happen before any submission.
+/// - exact pre-submit local failures (room/thread not located, ASB
+///   stream subscription failed before AddUserMessage, protocol
+///   client/proxy construction failed before any request exists);
+/// - anchored transport hints from `format_reqwest_error`
+///   (网络连接失败 is reqwest `is_connect` and not a timeout; proxy
+///   tunnel/auth failures never reached the origin);
+/// - an explicit HTTP status in one of our anchored formats
+///   ("... 返回 HTTP NNN[: body]" or a trailing "(HTTP NNN)"),
+///   restricted to pre-processing rejection codes
+///   (400/401/403/404/405/409/410/411/413/414/415/422/431).
+///   408/425/429 are NOT definite: the server may have accepted
+///   the request before timing out / asking for a retry, so they
+///   stay possibly-submitted like 5xx;
+/// - raw reqwest transport errors ("error sending request ...")
+///   whose connect-phase tokens (dns/tls/tunnel/refused/...) match
+///   on word boundaries.
+///
+/// Everything ambiguous is NOT definite: timeouts, HTTP 5xx and
+/// non-whitelisted 4xx, 风控/验证页 (a challenge page may be
+/// served after processing; it overrides even a whitelisted
+/// status), connection reset/closed/aborted, broken pipe, and
+/// whitelist wording appearing inside a server body or any other
+/// unanchored position. An anchored HTTP status decides over
+/// body wording (the response was received and rejected), except
+/// the 风控/验证页 override above.
 pub fn dot_definite_unsubmitted(err: &str) -> bool {
+  let err = err.trim();
   // A 待确认 marker means a previous layer already judged the
   // submission possibly-accepted; never override that here.
   if err.contains("待确认") {
     return false;
   }
-  // Pre-submit: locating the room/thread and establishing the ASB
-  // Attach subscription both happen before any message is sent.
-  if err.contains("未能定位") || err.contains("流式订阅失败") {
+  // Anchored pre-submit failures: exact strings / prefixes only
+  // our code produces, all before any message is sent. The inner
+  // transport wording (reset/timeout) cannot undo that.
+  if matches!(
+    err,
+    "未能定位当前 Dot 助手的聊天房间"
+      | "未能创建或定位 ChatGPT Dot 会话线程"
+      | "未能获取 Dot 聊天房间 ID"
+      | "创建 Dot 助手后未返回有效配置"
+  ) || err.starts_with("建立 Dot 流式订阅失败:")
+    || err.starts_with("构造协议代理失败:")
+    || err.starts_with("初始化协议 HTTP 客户端失败:")
+  {
     return true;
   }
-  let low = err.to_ascii_lowercase();
-  // Possibly-submitted markers win over every whitelist entry below.
+  let core = strip_dot_error_wrapper(err);
+  // Anchored transport hints: `format_reqwest_error` puts the hint
+  // first (after our wrapper), before the parenthesised chain.
+  // 网络连接失败 is only produced for `is_connect` non-timeout
+  // failures, and proxy tunnel/auth failures never reached the
+  // origin, so the chain wording cannot undo them either.
+  if core.starts_with("代理隧道不可用")
+    || core.starts_with("代理认证失败")
+    || core.starts_with("网络连接失败")
+    || core.starts_with("连接被拒绝")
+  {
+    return true;
+  }
+  // An explicit anchored HTTP status decides before any free-text
+  // wording, so a 5xx/429 body mentioning dns/tls/未能定位 cannot
+  // leak in, and a 4xx body mentioning timeout cannot block a
+  // proven rejection. 风控/验证页 still wins: a challenge may be
+  // served with a whitelisted status after processing.
+  if let Some(code) = extract_http_status_code(err) {
+    if err.contains("风控") || err.contains("验证页") {
+      return false;
+    }
+    return matches!(
+      code,
+      400 | 401 | 403 | 404 | 405 | 409 | 410 | 411 | 413 | 414 | 415 | 422 | 431
+    );
+  }
+  let low = core.to_ascii_lowercase();
+  // Possibly-submitted markers win over the raw-transport tokens.
   if low.contains("timeout")
     || low.contains("timed out")
-    || err.contains("连接超时")
-    || err.contains("风控")
-    || err.contains("验证页")
+    || core.contains("连接超时")
+    || core.contains("风控")
+    || core.contains("验证页")
     || low.contains("connection reset")
     || low.contains("connection closed")
     || low.contains("connection aborted")
     || low.contains("reset by peer")
     || low.contains("broken pipe")
-    || err.contains("连接被重置")
+    || core.contains("连接被重置")
   {
     return false;
   }
-  // Proxy tunnel/auth hints are only produced by the transport
-  // classifier (CONNECT never reached the origin), and client
-  // construction failures happen before any request exists.
-  if err.contains("代理隧道")
-    || err.contains("代理认证失败")
-    || err.contains("构造协议代理失败")
-    || err.contains("初始化协议 HTTP 客户端失败")
-  {
-    return true;
+  // Raw reqwest transport shape only (ASB unary RPC errors are not
+  // run through `format_reqwest_error`): connect-phase tokens on
+  // word boundaries, so "dnsx"/"mydns" or a server message that
+  // merely mentions dns/tls/tunnel cannot qualify.
+  if !low.starts_with("error sending request") {
+    return false;
   }
-  // An explicit HTTP status decides before free-text transport
-  // wording, so a 5xx body mentioning dns/tls/tunnel cannot leak in.
-  if let Some(code) = extract_http_status_code(&low) {
-    return (400..=499).contains(&code) && code != 408;
-  }
-  err.contains("网络连接失败")
-    || err.contains("连接被拒绝")
-    || low.contains("dns")
-    || low.contains("tls")
-    || low.contains("tunnel")
-    || low.contains("failed to lookup")
-    || low.contains("name or service not known")
-    || low.contains("connection refused")
-    || low.contains("network is unreachable")
-    || low.contains("no route to host")
-    || low.contains("host unreachable")
+  [
+    "dns",
+    "tls",
+    "tunnel",
+    "failed to lookup",
+    "name or service not known",
+    "connection refused",
+    "network is unreachable",
+    "no route to host",
+    "host unreachable",
+  ]
+  .iter()
+  .any(|phrase| contains_word_phrase(&low, phrase))
 }
 
-/// First `HTTP <3 digits>` status in a lowercased error string.
-/// Our error formats put the real status first
-/// ("... 返回 HTTP 400: <body snippet>"), before any body text.
-fn extract_http_status_code(low: &str) -> Option<u16> {
-  let mut rest = low;
-  while let Some(pos) = rest.find("http ") {
-    let tail = &rest[pos + 5..];
-    let digits: String = tail.chars().take(3).collect();
-    if digits.len() == 3
-      && digits.bytes().all(|b| b.is_ascii_digit())
-      && !tail.chars().nth(3).is_some_and(|c| c.is_ascii_digit())
-    {
-      return digits.parse().ok();
+/// Whether a Dot NeedsAuth outcome may clear the persisted
+/// unconfirmed marker + receipt. A receipt carrying a room
+/// sent_msg_id or an ASB turn_id proves submission and is never
+/// clearable. Without such an id, clearing is allowed when the
+/// marker was never set (pre-submission auth failure, stale
+/// receipt) or when `reason` proves the submission POST itself
+/// was rejected before processing (e.g. its 401): keeping the
+/// marker then deadlocks the reply, because read-only sync polls
+/// for a message that was never submitted and the abandon escape
+/// hatch refuses usable receipts. Clearing never resends; the
+/// user retries manually after re-login.
+pub fn dot_needs_auth_clearable(
+  reason: &str,
+  submission_unconfirmed: bool,
+  receipt_has_submitted_id: bool,
+) -> bool {
+  !receipt_has_submitted_id
+    && (!submission_unconfirmed || dot_definite_unsubmitted(reason))
+}
+
+/// Strip the wrapper prefixes our Dot layers put in front of a
+/// transport error, so hint/token anchoring sees the core error.
+/// Only exact known prefixes at the very start are stripped; a
+/// server body cannot reach the anchored position this way
+/// because body-carrying formats start with "Dot 接口"/"Dot RPC"
+/// and are decided by their anchored HTTP status instead.
+fn strip_dot_error_wrapper(err: &str) -> &str {
+  for prefix in ["请求 Dot 接口失败: ", "请求 ChatGPT 会话失败: "] {
+    if let Some(rest) = err.strip_prefix(prefix) {
+      return rest;
     }
-    rest = &rest[pos + 5..];
+  }
+  // "Dot <Method> 请求失败: <raw reqwest error>" (ASB unary RPC).
+  if let Some(rest) = err.strip_prefix("Dot ") {
+    if let Some(pos) = rest.find(" 请求失败: ") {
+      if !rest[..pos].contains(char::is_whitespace) {
+        return &rest[pos + " 请求失败: ".len()..];
+      }
+    }
+  }
+  err
+}
+
+/// Word-boundary phrase search on a lowercased string: the bytes
+/// around the match must not be ASCII alphanumeric or `_`, so
+/// "dns" does not match inside "dnsx"/"mydns"/"dns_error".
+fn contains_word_phrase(low: &str, phrase: &str) -> bool {
+  let bytes = low.as_bytes();
+  let mut start = 0;
+  while let Some(rel) = low[start..].find(phrase) {
+    let pos = start + rel;
+    let before_ok = pos == 0
+      || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+    let after = pos + phrase.len();
+    let after_ok = after >= bytes.len()
+      || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+    if before_ok && after_ok {
+      return true;
+    }
+    start = pos + 1;
+    if start >= low.len() {
+      break;
+    }
+  }
+  false
+}
+
+/// Anchored HTTP status from our own error formats only:
+/// "Dot 接口 <path> 返回 HTTP NNN[: body]" and
+/// "Dot RPC 返回 HTTP NNN[: body]" (the status precedes any body
+/// snippet, so body text cannot spoof it), or a trailing
+/// "(HTTP NNN)"/"（HTTP NNN）" suffix we append ourselves.
+/// A bare "HTTP NNN" anywhere else is not trusted.
+fn extract_http_status_code(err: &str) -> Option<u16> {
+  let low = err.to_ascii_lowercase();
+  if low.starts_with("dot 接口 ") || low.starts_with("dot rpc ") {
+    if let Some(pos) = low.find("返回 http ") {
+      return parse_status_digits(&low[pos + "返回 http ".len()..]);
+    }
+    return None;
+  }
+  for (open, close) in [("(http ", ")"), ("（http ", "）")] {
+    if let Some(stripped) = low.strip_suffix(close) {
+      if let Some(pos) = stripped.rfind(open) {
+        let digits = &stripped[pos + open.len()..];
+        if digits.len() == 3 {
+          return parse_status_digits(digits);
+        }
+      }
+    }
   }
   None
+}
+
+fn parse_status_digits(tail: &str) -> Option<u16> {
+  let digits: String = tail.chars().take(3).collect();
+  if digits.len() == 3
+    && digits.bytes().all(|b| b.is_ascii_digit())
+    && !tail.chars().nth(3).is_some_and(|c| c.is_ascii_digit())
+  {
+    digits.parse().ok()
+  } else {
+    None
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -3761,23 +3935,24 @@ fn map_asb_error<T>(status_code: u16, body: &Value, raw_text: &str) -> ProtocolO
     .filter(|s| !s.is_empty())
     .map(ToString::to_string);
   if status_code == 401 || code == Some(16) {
-    return ProtocolOutcome::NeedsAuth(
-      msg.unwrap_or_else(|| "ChatGPT Dot 鉴权已过期，请重新登录".to_string()),
-    );
+    let msg = msg.unwrap_or_else(|| "ChatGPT Dot 鉴权已过期，请重新登录".to_string());
+    return ProtocolOutcome::NeedsAuth(format!("{msg} (HTTP {status_code})"));
   }
   if status_code == 403 || code == Some(7) {
-    return ProtocolOutcome::FallbackWebView(
-      msg.unwrap_or_else(|| "当前账号暂无 Dot 权限或需要 Plus / Pro 订阅".to_string()),
-    );
+    let msg =
+      msg.unwrap_or_else(|| "当前账号暂无 Dot 权限或需要 Plus / Pro 订阅".to_string());
+    return ProtocolOutcome::FallbackWebView(format!("{msg} (HTTP {status_code})"));
   }
-  let detail = msg.unwrap_or_else(|| {
-    let snip: String = raw_text.trim().chars().take(180).collect();
-    if snip.is_empty() {
-      format!("Dot RPC 返回 HTTP {status_code}")
-    } else {
-      format!("Dot RPC 返回 HTTP {status_code}: {snip}")
-    }
-  });
+  let detail = msg
+    .map(|msg| format!("{msg} (HTTP {status_code})"))
+    .unwrap_or_else(|| {
+      let snip: String = raw_text.trim().chars().take(180).collect();
+      if snip.is_empty() {
+        format!("Dot RPC 返回 HTTP {status_code}")
+      } else {
+        format!("Dot RPC 返回 HTTP {status_code}: {snip}")
+      }
+    });
   ProtocolOutcome::FallbackWebView(detail)
 }
 
@@ -4306,7 +4481,15 @@ async fn send_and_stream_via_asb(
             if belongs_to_turn(turn_id.as_deref()) {
               let joined = assemble_asb_turn_text(&completed_items, &current_delta);
               if let Some(err_msg) = error {
-                if group_checkpoint.is_some() || joined.trim().is_empty() {
+                if group_checkpoint.is_some() {
+                  // The turn was submitted; server wording must
+                  // never classify as definite-unsubmitted and
+                  // clear the receipt. Keep it for read-only sync.
+                  return ProtocolOutcome::FallbackWebView(format!(
+                    "Dot 回复待确认（生成出错，请点击「同步回复」确认）: {err_msg}"
+                  ));
+                }
+                if joined.trim().is_empty() {
                   return ProtocolOutcome::FallbackWebView(err_msg);
                 }
               }
@@ -4314,12 +4497,22 @@ async fn send_and_stream_via_asb(
             }
           }
           DotAttachEvent::AuthError(m) if group_checkpoint.is_some() => {
-            return ProtocolOutcome::FallbackWebView(m);
+            // Submitted already; mirror room polling: surface as
+            // 待确认 for read-only sync after re-login, never as a
+            // definite-unsubmitted error that clears the receipt.
+            return ProtocolOutcome::FallbackWebView(format!(
+              "Dot 回复待确认（登录状态已失效，请重新登录后同步回复）: {m}"
+            ));
           }
           DotAttachEvent::AuthError(m) => return ProtocolOutcome::NeedsAuth(m),
           DotAttachEvent::Error(m) => {
             let joined = assemble_asb_turn_text(&completed_items, &current_delta);
             if joined.trim().is_empty() {
+              if group_checkpoint.is_some() {
+                return ProtocolOutcome::FallbackWebView(format!(
+                  "Dot 回复待确认（生成出错，请点击「同步回复」确认）: {m}"
+                ));
+              }
               return ProtocolOutcome::FallbackWebView(m);
             }
             return ProtocolOutcome::Ok(ok_result(joined, false));
@@ -5456,41 +5649,149 @@ mod tests {
 
   #[test]
   fn dot_definite_unsubmitted_whitelist() {
-    // Definite: explicit 4xx rejection (incl. 429), pre-submit and
-    // connection-never-established failures.
+    // Definite: whitelisted pre-processing HTTP rejections,
+    // anchored pre-submit failures, anchored transport hints and
+    // raw connect-phase transport errors.
     for err in [
       "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 400: bad request",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 401: unauthorized",
       "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 403: forbidden",
-      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 429: slow down",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 404: not found",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 405: method not allowed",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 409: conflict",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 410: gone",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 413: payload too large",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 422: unprocessable",
       "Dot RPC 返回 HTTP 404",
+      // Anchored status decides over body wording.
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 400: timeout dns 未能定位",
+      // Trailing anchored suffix we append ourselves.
+      "ChatGPT Dot 鉴权已过期，请重新登录 (HTTP 401)",
+      "当前账号暂无 Dot 权限或需要 Plus / Pro 订阅 (HTTP 403)",
+      "ChatGPT 登录已失效 (HTTP 401)",
+      "ChatGPT 会话请求被拦截或无权限（HTTP 403）",
+      // Anchored pre-submit failures.
       "未能定位当前 Dot 助手的聊天房间",
+      "未能创建或定位 ChatGPT Dot 会话线程",
+      "未能获取 Dot 聊天房间 ID",
       "建立 Dot 流式订阅失败: connection reset by peer",
+      "构造协议代理失败: bad proxy",
+      "初始化协议 HTTP 客户端失败: bad config",
+      // Anchored transport hints.
       "请求 Dot 接口失败: 网络连接失败，请检查代理或网络 (error sending request: dns error: failed to lookup address information)",
       "请求 Dot 接口失败: 网络连接失败，请检查代理或网络 (tls handshake eof)",
       "请求 Dot 接口失败: 代理隧道不可用，请检查账号代理或系统代理节点 (tunnel error)",
       "请求 Dot 接口失败: 代理认证失败 (HTTP 407)",
       "请求 Dot 接口失败: 网络连接失败，请检查代理或网络 (tcp connect error: Connection refused (os error 111))",
+      // Raw reqwest shape (ASB unary RPC), word-boundary tokens.
+      "Dot AddUserMessage 请求失败: error sending request for url (https://chatgpt.com/x): client error (Connect): dns error: failed to lookup address information",
+      "Dot AddUserMessage 请求失败: error sending request for url (https://chatgpt.com/x): client error (Connect): tcp connect error: Connection refused (os error 111)",
+      "error sending request: tls handshake eof",
     ] {
       assert!(dot_definite_unsubmitted(err), "expected definite: {err}");
     }
-    // Not definite: possibly submitted / ambiguous.
+    // Not definite: possibly submitted / ambiguous / unanchored.
     for err in [
+      // 408/425/429 may have been accepted before the retry ask.
       "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 408: request timeout",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 425: too early",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 429: slow down",
+      "slow down (HTTP 429)",
+      // Non-whitelisted 4xx and 5xx.
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 402: payment required",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 406: not acceptable",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 407: proxy auth",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 418: teapot",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 451: unavailable",
       "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 500: internal error",
       "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 503: tunnel unavailable",
+      // Body wording cannot spoof an anchored status or hint.
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 500: 未能定位 网络连接失败 dns tls",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 500: oops (HTTP 401)",
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 429: 建立 Dot 流式订阅失败: x",
+      // Challenge wording overrides even a whitelisted status.
+      "Dot 接口 /messaging/rooms/r1/messages 返回 HTTP 403: 风控验证",
       "Dot 接口触发风控验证，请稍后重试",
       "Dot 接口返回验证页，请切回网页端处理",
+      // Transport ambiguity.
       "请求 Dot 接口失败: 连接超时 (error sending request: operation timed out)",
       "请求 Dot 接口失败: 请求发送失败（连接被重置），请确认 VPN/代理节点可访问目标站点后重试 (connection reset by peer)",
       "请求 Dot 接口失败: error sending request: connection closed before message completed",
       "请求 Dot 接口失败: error sending request for url: client error (Connect)",
+      "Dot AddUserMessage 请求失败: error sending request: operation timed out: dns error",
+      // Unanchored / substring-only wording.
       "请检查代理或网络后重试",
+      "服务器说：未能定位当前 Dot 助手的聊天房间",
+      "dns tls tunnel connection refused",
+      "error sending request: dnsx error",
+      "error sending request: mydns lookup failed",
       "Dot 聊天房间暂未返回回复，请稍后重试",
       "Dot 回复待确认（登录状态已失效，请重新登录后同步回复）: HTTP 401",
+      "Dot 回复待确认（生成出错，请点击「同步回复」确认）: dns error",
+      // No anchored status: bare permission wording proves nothing.
       "当前账号暂无 Dot 权限或需要 Plus / Pro 订阅",
+      "ChatGPT Dot 鉴权已过期，请重新登录",
     ] {
       assert!(!dot_definite_unsubmitted(err), "expected not definite: {err}");
     }
+  }
+
+  #[test]
+  fn dot_needs_auth_clearable_matrix() {
+    let definite_401 = "ChatGPT Dot 鉴权已过期，请重新登录 (HTTP 401)";
+    let ambiguous = "ChatGPT Dot 鉴权已过期，请重新登录";
+    // Pre-submission NeedsAuth (marker never set): stale receipt
+    // without a submitted id is clearable either way.
+    assert!(dot_needs_auth_clearable(definite_401, false, false));
+    assert!(dot_needs_auth_clearable(ambiguous, false, false));
+    // Marker set + submission POST proven rejected (401): clear
+    // instead of deadlocking sync/abandon on a never-submitted
+    // message.
+    assert!(dot_needs_auth_clearable(definite_401, true, false));
+    // Marker set + ambiguous auth failure: keep for read-only sync.
+    assert!(!dot_needs_auth_clearable(ambiguous, true, false));
+    assert!(!dot_needs_auth_clearable(
+      "Dot 回复待确认（登录状态已失效，请重新登录后同步回复）: x (HTTP 401)",
+      true,
+      false
+    ));
+    // A sent_msg_id / turn_id proves submission: never clear.
+    assert!(!dot_needs_auth_clearable(definite_401, true, true));
+    assert!(!dot_needs_auth_clearable(definite_401, false, true));
+  }
+
+  #[test]
+  fn dot_asb_error_carries_anchored_http_status() {
+    // 401/403 classify definite only via the real HTTP status;
+    // a gRPC auth/permission code riding a 5xx stays ambiguous.
+    let ProtocolOutcome::NeedsAuth(m) =
+      map_asb_error::<()>(401, &serde_json::json!({}), "")
+    else {
+      panic!("401 must be NeedsAuth");
+    };
+    assert!(dot_definite_unsubmitted(&m), "{m}");
+    let ProtocolOutcome::NeedsAuth(m) = map_asb_error::<()>(
+      500,
+      &serde_json::json!({"code": 16, "message": "unauthenticated"}),
+      "",
+    ) else {
+      panic!("code 16 must be NeedsAuth");
+    };
+    assert!(!dot_definite_unsubmitted(&m), "{m}");
+    let ProtocolOutcome::FallbackWebView(m) =
+      map_asb_error::<()>(403, &serde_json::json!({}), "")
+    else {
+      panic!("403 must be Fallback");
+    };
+    assert!(dot_definite_unsubmitted(&m), "{m}");
+    let ProtocolOutcome::FallbackWebView(m) = map_asb_error::<()>(
+      429,
+      &serde_json::json!({"message": "slow down"}),
+      "",
+    ) else {
+      panic!("429 must be Fallback");
+    };
+    assert!(!dot_definite_unsubmitted(&m), "{m}");
   }
 
   #[test]
@@ -5541,6 +5842,59 @@ mod tests {
     assert_eq!(asb.submitted_at_ms, 0);
     assert_eq!(partial.room_id, "");
     assert_eq!(partial.sent_req_id, "");
+  }
+
+  #[test]
+  fn dot_receipt_inner_fields_missing_or_mistyped_degrade_not_fail() {
+    // Empty receipt object: all inner fields default (sent_msg_id
+    // used to be required-present, so a missing key failed the
+    // whole task).
+    let empty: DotFollowupMeta =
+      serde_json::from_value(serde_json::json!({})).expect("empty dot receipt");
+    assert_eq!(empty.room_id, "");
+    assert_eq!(empty.sent_msg_id, None);
+    assert_eq!(empty.asb, None);
+
+    // Mistyped inner fields, including a damaged ASB sub-receipt:
+    // numeric ids stringify, null / object degrade, string
+    // timestamps parse, id collections keep their usable entries.
+    let meta: DotFollowupMeta = serde_json::from_value(serde_json::json!({
+      "room_id": 7,
+      "sent_msg_id": 42,
+      "sent_req_id": null,
+      "dot_member_user_ids": "au_dot",
+      "baseline_msg_ids": [1, null, "msg_old"],
+      "initial_remote_ids": {"bad": true},
+      "asb": {
+        "thread_id": 9,
+        "client_user_message_id": null,
+        "turn_id": {"bad": true},
+        "submitted_at_ms": "1700000000000"
+      }
+    }))
+    .expect("mistyped dot receipt");
+    assert_eq!(meta.room_id, "7");
+    assert_eq!(meta.sent_msg_id.as_deref(), Some("42"));
+    assert_eq!(meta.sent_req_id, "");
+    assert!(meta.dot_member_user_ids.contains("au_dot"));
+    assert!(meta.baseline_msg_ids.contains("1"));
+    assert!(meta.baseline_msg_ids.contains("msg_old"));
+    assert!(meta.initial_remote_ids.is_empty());
+    let asb = meta.asb.expect("asb kept");
+    assert_eq!(asb.thread_id, "9");
+    assert_eq!(asb.client_user_message_id, "");
+    assert_eq!(asb.turn_id, None);
+    assert_eq!(asb.submitted_at_ms, 1_700_000_000_000);
+
+    // A non-object `asb` degrades to None; the room receipt stays.
+    let meta: DotFollowupMeta = serde_json::from_value(serde_json::json!({
+      "room_id": "room_1",
+      "sent_msg_id": "msg_1",
+      "asb": [1, 2, 3]
+    }))
+    .expect("dot receipt with non-object asb");
+    assert_eq!(meta.room_id, "room_1");
+    assert_eq!(meta.asb, None);
   }
 
   fn asb_receipt(turn_id: Option<&str>) -> DotAsbReceipt {

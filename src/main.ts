@@ -8933,6 +8933,160 @@ function canManuallySyncGroupReply(
   return cap.syncOnMobile || !isMobilePlatform(platform);
 }
 
+// Single derivation for every group-message status surface (message pill,
+// hint card under the bubble, round-status badge/counts), so one message
+// can never say A in the pill and B in the hint. Priority is explicit:
+// running (queued/sending/streaming) > waiting_approval (its approval card
+// is the actionable surface) > settled submission-unconfirmed > needs_auth
+// > error > done. Unconfirmed therefore wins over needs_auth/error once
+// settled: the pill reads 提交待确认 and needsAuth only adds the
+// provider-specific auth suffix/action, never a competing pill. Gemini and
+// external (API/CLI) members get their own needs_auth label/action instead
+// of the generic re-login copy (external members have no login to redo).
+type GroupMessageDisplayKind =
+  | "queued"
+  | "sending"
+  | "streaming"
+  | "waiting_approval"
+  | "unconfirmed"
+  | "needs_auth"
+  | "error"
+  | "done";
+
+interface GroupMessageDisplayState {
+  kind: GroupMessageDisplayKind;
+  // Settled unconfirmed is the primary kind; needsAuth stays visible as a
+  // secondary flag so the hint/action can still point at re-auth.
+  needsAuth: boolean;
+  isExternal: boolean;
+  isGemini: boolean;
+  pillClass: string;
+  // Raw (Chinese) label key; pillLabel is its translation. Kept so the
+  // stage pill can suppress an exact duplicate of the status pill.
+  pillLabelKey: string;
+  pillLabel: string;
+}
+
+function groupMessageDisplayState(
+  msg: GroupChatMessage,
+  waitingDispatch = false
+): GroupMessageDisplayState {
+  const providerId = msg.sender?.providerId;
+  const isExternal = providerId ? isExternalProviderId(providerId) : false;
+  const isGemini = providerId === "gemini";
+  const needsAuth = msg.status === "needs_auth";
+  const running =
+    msg.status === "queued" || msg.status === "sending" || msg.status === "streaming";
+  const kind: GroupMessageDisplayKind = running
+    ? msg.status
+    : msg.status === "waiting_approval"
+      ? "waiting_approval"
+      : msg.task?.submissionUnconfirmed
+        ? "unconfirmed"
+        : needsAuth
+          ? "needs_auth"
+          : msg.status === "error"
+            ? "error"
+            : "done";
+  const pill =
+    kind === "queued"
+      ? { pillClass: "queued", pillLabelKey: "排队中" }
+      : kind === "sending"
+        ? { pillClass: "sending", pillLabelKey: "思考中…" }
+        : kind === "streaming"
+          ? {
+              pillClass: "streaming",
+              pillLabelKey: waitingDispatch ? "等待派单" : "输入中…",
+            }
+          : kind === "waiting_approval"
+            ? { pillClass: "warn", pillLabelKey: "待交互确认" }
+            : kind === "unconfirmed"
+              ? // Colour keeps the underlying severity (needs_auth = warn,
+                // error/done = err); the label is unified either way.
+                { pillClass: needsAuth ? "warn" : "err", pillLabelKey: "提交待确认" }
+              : kind === "needs_auth"
+                ? {
+                    pillClass: "warn",
+                    pillLabelKey: isGemini
+                      ? "需导入 Cookie"
+                      : isExternal
+                        ? "需检查配置"
+                        : "需重新登录",
+                  }
+                : kind === "error"
+                  ? { pillClass: "err", pillLabelKey: "发送受阻" }
+                  : { pillClass: "", pillLabelKey: "" };
+  return {
+    kind,
+    needsAuth,
+    isExternal,
+    isGemini,
+    ...pill,
+    pillLabel: pill.pillLabelKey ? t(pill.pillLabelKey) : "",
+  };
+}
+
+// The re-auth action matching the needs_auth pill above: Gemini imports a
+// cookie, external members open their config, everyone else goes to the
+// account to approve/sign in again.
+function groupNeedsAuthActionLabel(display: GroupMessageDisplayState): string {
+  return display.isGemini
+    ? t("导入 Cookie →")
+    : display.isExternal
+      ? t("检查配置")
+      : t("前往该账号授权 →");
+}
+
+// Hint text matching the needs_auth pill. Backend detail wins when present
+// (it names the concrete failure); the fallback is provider-specific so it
+// never contradicts the pill (no 安全授权弹窗 copy for Gemini/external).
+function groupNeedsAuthHint(
+  msg: GroupChatMessage,
+  display: GroupMessageDisplayState
+): string {
+  if (msg.error) return tBackend(msg.error);
+  if (display.isGemini) return t("Gemini 登录已失效，请导入 Cookie 后重试");
+  if (display.isExternal) {
+    return t("该成员的配置或凭据可能已失效，请检查配置后重试");
+  }
+  return t("检测到安全授权弹窗，请切到该账号确认后重试");
+}
+
+// Jump to a member's native session page (group avatar / 前往查看 buttons
+// and the abandon-unconfirmed dialog). Callers close any open modal first:
+// the in-message jump buttons are inert while a modal is open.
+async function jumpToMemberNativeSession(
+  state: ManagerSnapshot,
+  providerId: string,
+  rawUuid: string
+): Promise<void> {
+  const uuid = providerId === "cue" ? parseCueRoleUuid(rawUuid).baseUuid : rawUuid;
+  syncGeminiPasteVisibilityForOpen(
+    state.accounts.find((a) => a.providerId === providerId && a.uuid === uuid)
+  );
+  viewMode = "provider";
+  const alreadyWarm = state.warmAccounts.some(
+    (k) => k.providerId === providerId && k.uuid === uuid
+  );
+  const ok = await callCommand(
+    "switch_account",
+    { providerId, uuid },
+    alreadyWarm ? null : { providerId: providerId as ProviderId, uuid }
+  );
+  if (ok && isMobilePlatform(state.platform)) {
+    const refreshed = snapshot?.accounts.find(
+      (a) => a.providerId === providerId && a.uuid === uuid
+    );
+    if (usesNativeDirectStage(refreshed)) {
+      await setModal({
+        kind: "cue-auth",
+        providerId: providerId as ProviderId,
+        uuid,
+      });
+    }
+  }
+}
+
 // Unconfirmed copy always points at syncing the original reply (or
 // waiting for the automatic pull), never at a retry/resend button that
 // is hidden in this state. Backend error text is not shown here: it may
@@ -8960,8 +9114,18 @@ function unconfirmedReplyHint(
   } else {
     hint = t("原请求可能已提交，提交状态待确认。暂时无法在此同步回复，请稍后再查看，不要重发，以免重复提问。");
   }
-  if (msg.status === "needs_auth") {
-    hint += " " + t("如需授权，请先前往该账号完成授权。");
+  // Secondary needs_auth under the primary unconfirmed state: same
+  // provider split as the pill/action, and never a bare 重试 promise while
+  // the original submission is still unconfirmed.
+  const display = groupMessageDisplayState(msg);
+  if (display.needsAuth) {
+    hint +=
+      " " +
+      (display.isGemini
+        ? t("该账号登录已失效，请先导入 Cookie，再同步回复。")
+        : display.isExternal
+          ? t("该成员的配置或凭据可能已失效，请先检查配置。")
+          : t("如需授权，请先前往该账号完成授权。"));
   }
   return hint;
 }
@@ -10935,14 +11099,21 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   if (modal.kind === "abandon-unconfirmed") {
     const aModal = modal;
     const saving = Boolean(aModal.saving);
+    const abandonSender = state.groupChats
+      .find((g) => g.id === aModal.groupId)
+      ?.messages.find((m) => m.id === aModal.msgId)?.sender;
+    const abandonExternal = abandonSender
+      ? isExternalProviderId(abandonSender.providerId)
+      : false;
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
           <div class="modal-title">${tHtml("放弃等待这条回复？")}</div>
-          <div class="modal-desc">${tHtml("请先点「前往查看」核对该成员的原生会话，确认这条请求没有在执行、也没有已经回复，再放弃等待。放弃后将解除「提交待确认」，这条回复可以重试；但如果原请求其实已经执行，重发可能造成重复执行。")}</div>
+          <div class="modal-desc">${abandonExternal ? tHtml("外部成员没有原生会话可核对，请先确认这条请求没有在执行、也没有已经回复，再放弃等待。放弃后将解除「提交待确认」，这条回复可以重试；但如果原请求其实已经执行，重发可能造成重复执行。") : tHtml("请先点「前往查看」核对该成员的原生会话，确认这条请求没有在执行、也没有已经回复，再放弃等待。放弃后将解除「提交待确认」，这条回复可以重试；但如果原请求其实已经执行，重发可能造成重复执行。")}</div>
           ${aModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.error))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
+            ${abandonSender ? `<button id="abandon-view-native-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml(abandonExternal ? "检查配置" : "前往查看")}</button>` : ""}
             <button id="modal-confirm-btn" class="btn danger" type="button" ${saving ? "disabled" : ""}>${saving ? t("处理中...") : t("我已核对，放弃等待")}</button>
           </div>
         </div>
@@ -13229,7 +13400,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                     : msg.status === "waiting_approval"
                       ? `<span class="group-status-pill warn">${tHtml("待授权确认")}</span>`
                       : msg.status === "needs_auth"
-                        ? `<span class="group-status-pill warn">${tHtml("需重新授权")}</span>`
+                        ? `<span class="group-status-pill warn">${tHtml(cfg.providerId === "gemini" ? "需导入 Cookie" : "需重新授权")}</span>`
                         : msg.status === "error"
                           ? `<span class="group-status-pill err">${tHtml("发送失败")}</span>`
                           : "";
@@ -13271,7 +13442,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               const errHtml =
                 msg.status === "error" || msg.status === "needs_auth"
                   ? `<div class="group-error-box">
-                      ${msg.error ? `<span>${escapeHtml(tBackend(msg.error))}</span>` : ""}
+                      ${msg.error ? `<span>${escapeHtml(tBackend(msg.error))}</span>` : cfg.providerId === "gemini" && msg.status === "needs_auth" ? `<span>${tHtml("Gemini 登录已失效，请导入 Cookie 后重试")}</span>` : ""}
                       <div class="direct-error-inline-actions">
                         <button class="btn mini-test-btn" data-direct-retry-msg-id="${escapeHtml(msg.id)}" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重试")}</button>
                         ${cfg.providerId === "gemini" && msg.status === "needs_auth" ? `<button id="gemini-toggle-paste-btn" data-gemini-open-paste="1" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("导入 Cookie")}</button>` : cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("切回网页端处理")}</button>` : ""}
@@ -15130,21 +15301,30 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
   const chipsHtml = visible
     .map((m) => {
       const name = resolveGroupMessageSenderName(state, m);
+      // Same derivation as the message pill/hint: unconfirmed and
+      // needs_auth (incl. Gemini/external labels) read identically here.
+      const display = groupMessageDisplayState(m);
       let cls = "done";
       let badge = t("已说完");
-      if (m.status === "queued") {
+      if (display.kind === "queued") {
         cls = "active queued";
         badge = t("候场中");
-      } else if (m.status === "sending") {
+      } else if (display.kind === "sending") {
         cls = "active";
         badge = t("思考中");
-      } else if (m.status === "streaming") {
+      } else if (display.kind === "streaming") {
         cls = "active";
         badge = t("输入中");
-      } else if (m.status === "waiting_approval" || m.status === "needs_auth") {
+      } else if (display.kind === "waiting_approval") {
         cls = "warn";
         badge = t("待确认");
-      } else if (m.status === "error") {
+      } else if (display.kind === "unconfirmed") {
+        cls = display.needsAuth ? "warn" : "err";
+        badge = display.pillLabel;
+      } else if (display.kind === "needs_auth") {
+        cls = "warn";
+        badge = display.pillLabel;
+      } else if (display.kind === "error") {
         const stopped = m.stageLabel === "已手动停止" || Boolean(m.error?.includes("停止"));
         cls = "err";
         badge = stopped ? t("已停止") : t("受阻");
@@ -15157,9 +15337,20 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
     .join("");
   const quickStop = renderGroupStopButtonHtml(group, true);
   if (isMobilePlatform(state.platform)) {
-    const activeN = entries.filter((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued").length;
-    const warnN = entries.filter((m) => m.status === "waiting_approval" || m.status === "needs_auth" || m.stageLabel === "已拦截空转").length;
-    const errN = entries.filter((m) => m.status === "error").length;
+    const displays = entries.map((m) => groupMessageDisplayState(m));
+    const activeN = displays.filter(
+      (d) => d.kind === "sending" || d.kind === "streaming" || d.kind === "queued"
+    ).length;
+    const warnN = entries.filter(
+      (m, i) =>
+        displays[i].kind === "waiting_approval" ||
+        displays[i].kind === "needs_auth" ||
+        (displays[i].kind === "unconfirmed" && displays[i].needsAuth) ||
+        (displays[i].kind === "done" && m.stageLabel === "已拦截空转")
+    ).length;
+    const errN = displays.filter(
+      (d) => d.kind === "error" || (d.kind === "unconfirmed" && !d.needsAuth)
+    ).length;
     const doneN = entries.length - activeN - warnN - errN;
     const parts = [
       activeN > 0 ? `<span class="group-round-sum active">${escapeHtml(t("{0} 进行中", activeN))}</span>` : "",
@@ -15294,8 +15485,9 @@ function renderGroupMessagesHtml(
             const senderDisplayName = resolveGroupMessageSenderName(state, msg);
             const isRunning = (message: GroupChatMessage) =>
               message.status === "queued" || message.status === "sending" || message.status === "streaming";
-            const unconfirmed = Boolean(msg.task?.submissionUnconfirmed);
             const waitingDispatch = msg.task?.awaitDispatch && isRunning(msg);
+            const display = groupMessageDisplayState(msg, Boolean(waitingDispatch));
+            const unconfirmed = display.kind === "unconfirmed";
             const isCommanderSummary = msg.task?.kind === "commander_summary";
             const canContinueCommander = msg.status === "done" && msg.task?.hasDispatch &&
               !activeGroup.messages.some((other) =>
@@ -15313,23 +15505,14 @@ function renderGroupMessagesHtml(
                 ? `data-open-ext-agent-id="${escapeHtml(senderKey.uuid)}"`
                 : `data-jump-provider="${escapeHtml(senderKey.providerId)}" data-jump-uuid="${escapeHtml(senderKey.uuid)}"`
               : "";
-            const statusPill =
-              msg.status === "queued"
-                ? `<span class="group-status-pill queued">${tHtml("排队中")}</span>`
-                : msg.status === "sending"
-                  ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
-                  : msg.status === "streaming"
-                    ? `<span class="group-status-pill streaming">${waitingDispatch ? tHtml("等待派单") : tHtml("输入中…")}</span>`
-                    : msg.status === "waiting_approval"
-                      ? `<span class="group-status-pill warn">${tHtml("待交互确认")}</span>`
-                      : msg.status === "needs_auth"
-                        ? `<span class="group-status-pill warn">${tHtml(senderKey?.providerId === "gemini" ? "需导入 Cookie" : "需重新登录")}</span>`
-                        : msg.status === "error"
-                          ? `<span class="group-status-pill err">${unconfirmed ? tHtml("提交待确认") : tHtml("发送受阻")}</span>`
-                          : "";
-            const stagePill = msg.stageLabel
-              ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
+            const statusPill = display.pillLabel
+              ? `<span class="group-status-pill ${display.pillClass}">${escapeHtml(display.pillLabel)}</span>`
               : "";
+            // Suppress a stage pill that merely repeats the status pill.
+            const stagePill =
+              msg.stageLabel && msg.stageLabel !== display.pillLabelKey
+                ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
+                : "";
 
             const mediaItems = msg.media ?? [];
             const mediaHtml = renderMessageMediaHtml(mediaItems);
@@ -15370,12 +15553,13 @@ function renderGroupMessagesHtml(
             const abandonCap = unconfirmedSyncCapability(senderKey?.providerId);
             const canAbandonUnconfirmed = Boolean(
               unconfirmed &&
-                !(abandonCap && hasUnconfirmedSyncReceipt(msg, abandonCap)) &&
-                !isRunning(msg) &&
-                msg.status !== "waiting_approval"
+                !(abandonCap && hasUnconfirmedSyncReceipt(msg, abandonCap))
             );
+            // Entry copy must not claim the check already happened: it
+            // points at checking first; only the confirm dialog's button
+            // (after 前往查看) asserts 我已核对.
             const abandonBtnHtml = canAbandonUnconfirmed
-              ? `<button class="mini-btn" data-abandon-unconfirmed-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("我已核对，放弃等待")}</button>`
+              ? `<button class="mini-btn" data-abandon-unconfirmed-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("核对后放弃等待")}</button>`
               : "";
             const isSyncing = syncingMsgIds.has(msg.id);
             const syncBtnHtml = canSyncReply
@@ -15427,32 +15611,36 @@ function renderGroupMessagesHtml(
                   })()
                 : "";
 
-            const authCard =
-              msg.status === "needs_auth"
+            // One hint card for the settled problem states, text and
+            // actions derived from the same display state as the pill:
+            // unconfirmed (hint + sync/abandon, never retry), needs_auth
+            // (provider-specific hint/action), error (backend detail, or
+            // 发送失败 when the backend left no detail, so a 发送受阻 pill
+            // never stands without its hint/actions).
+            const statusCard =
+              display.kind === "unconfirmed" ||
+              display.kind === "needs_auth" ||
+              display.kind === "error"
                 ? `
-                  <div class="group-auth-card">
-                    <span>${escapeHtml(unconfirmed ? unconfirmedHint : msg.error ? tBackend(msg.error) : senderKey?.providerId === "gemini" ? t("Gemini 登录已失效，请导入 Cookie 后重试") : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
+                  <div class="${display.needsAuth ? "group-auth-card" : "group-error-box"}">
+                    <span>${escapeHtml(
+                      display.kind === "unconfirmed"
+                        ? unconfirmedHint
+                        : display.kind === "needs_auth"
+                          ? groupNeedsAuthHint(msg, display)
+                          : msg.error
+                            ? tBackend(msg.error)
+                            : t("发送失败")
+                    )}</span>
                     <div class="group-error-ops">
-                      ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
+                      ${display.kind !== "unconfirmed" ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
                       ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
-                      ${senderKey ? `<button class="mini-btn warn-btn" type="button" ${jumpAttrs}>${tHtml(senderKey.providerId === "gemini" ? "导入 Cookie →" : "前往该账号授权 →")}</button>` : ""}
+                      ${senderKey ? `<button class="mini-btn ${display.needsAuth ? "warn-btn" : ""}" type="button" ${jumpAttrs}>${escapeHtml(display.needsAuth ? groupNeedsAuthActionLabel(display) : meta?.isExternal ? t("检查配置") : t("前往查看"))}</button>` : ""}
                       ${abandonBtnHtml}
                     </div>
                   </div>
                 `
-                : msg.status === "error" && (msg.error || unconfirmed)
-                  ? `
-                    <div class="group-error-box">
-                      <span>${escapeHtml(unconfirmed ? unconfirmedHint : tBackend(msg.error ?? ""))}</span>
-                      <div class="group-error-ops">
-                        ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
-                        ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
-                        ${senderKey ? `<button class="mini-btn" type="button" ${jumpAttrs}>${meta?.isExternal ? t("检查配置") : t("前往查看")}</button>` : ""}
-                        ${abandonBtnHtml}
-                      </div>
-                    </div>
-                  `
-                  : "";
+                : "";
 
             return `
               ${timeDividerHtml}
@@ -15468,11 +15656,11 @@ function renderGroupMessagesHtml(
                     ${stagePill}
                     ${statusPill}
                   </div>
-                  <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
+                  <div class="group-bubble assistant ${display.kind === "needs_auth" || display.kind === "waiting_approval" || (display.kind === "unconfirmed" && display.needsAuth) ? "needs-auth" : display.kind === "error" || display.kind === "unconfirmed" ? "has-error" : ""}">
                     ${bodyContent}
                     ${noteActionsHtml}
                     ${groupApprovalCard}
-                    ${authCard}
+                    ${statusCard}
                     ${canContinueCommander || canSummarizeAgain ? `<div class="group-error-ops">
                       ${canContinueCommander ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" data-continue-commander type="button">${tHtml("继续指挥")}</button>` : ""}
                       ${canSummarizeAgain ? `<button class="mini-btn" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重新汇总")}</button>` : ""}
@@ -16623,7 +16811,13 @@ function bindGroupMessageRegionEvents(
 
   scopeRoot.querySelectorAll<HTMLButtonElement>("[data-sync-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      if (modal.kind !== "none" || !state.activeGroupId || busy) return;
+      if (modal.kind !== "none" || !state.activeGroupId) return;
+      if (busy) {
+        // Never swallow a manual sync tap silently while another
+        // operation is in flight.
+        showInlineNotice(t("正在处理上一项操作，请稍后再试"));
+        return;
+      }
       const msgId = btn.dataset.syncMsgId;
       if (!msgId) return;
       await syncGroupMessageReply(state.activeGroupId, msgId, true);
@@ -16722,27 +16916,7 @@ function bindGroupMessageRegionEvents(
       const pid = btn.dataset.jumpProvider;
       const rawUuid = btn.dataset.jumpUuid;
       if (!pid || !rawUuid) return;
-      const uuid = pid === "cue" ? parseCueRoleUuid(rawUuid).baseUuid : rawUuid;
-      syncGeminiPasteVisibilityForOpen(
-        state.accounts.find((a) => a.providerId === pid && a.uuid === uuid)
-      );
-      viewMode = "provider";
-      const alreadyWarm = state.warmAccounts.some(
-        (k) => k.providerId === pid && k.uuid === uuid
-      );
-      const ok = await callCommand(
-        "switch_account",
-        { providerId: pid, uuid },
-        alreadyWarm ? null : { providerId: pid, uuid }
-      );
-      if (ok && isMobilePlatform(state.platform)) {
-        const refreshed = snapshot?.accounts.find(
-          (a) => a.providerId === pid && a.uuid === uuid
-        );
-        if (usesNativeDirectStage(refreshed)) {
-          await setModal({ kind: "cue-auth", providerId: pid as ProviderId, uuid });
-        }
-      }
+      await jumpToMemberNativeSession(state, pid, rawUuid);
     });
   });
 
@@ -18869,7 +19043,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelectorAll<HTMLButtonElement>("[data-sync-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      if (modal.kind !== "none" || !state.activeGroupId || busy) return;
+      if (modal.kind !== "none" || !state.activeGroupId) return;
+      if (busy) {
+        // Never swallow a manual sync tap silently while another
+        // operation is in flight.
+        showInlineNotice(t("正在处理上一项操作，请稍后再试"));
+        return;
+      }
       const msgId = btn.dataset.syncMsgId;
       if (!msgId) return;
       await syncGroupMessageReply(state.activeGroupId, msgId, true);
@@ -19174,27 +19354,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const pid = btn.dataset.jumpProvider;
       const rawUuid = btn.dataset.jumpUuid;
       if (!pid || !rawUuid) return;
-      const uuid = pid === "cue" ? parseCueRoleUuid(rawUuid).baseUuid : rawUuid;
-      syncGeminiPasteVisibilityForOpen(
-        state.accounts.find((a) => a.providerId === pid && a.uuid === uuid)
-      );
-      viewMode = "provider";
-      const alreadyWarm = state.warmAccounts.some(
-        (k) => k.providerId === pid && k.uuid === uuid
-      );
-      const ok = await callCommand(
-        "switch_account",
-        { providerId: pid, uuid },
-        alreadyWarm ? null : { providerId: pid, uuid }
-      );
-      if (ok && isMobilePlatform(state.platform)) {
-        const refreshed = snapshot?.accounts.find(
-          (a) => a.providerId === pid && a.uuid === uuid
-        );
-        if (usesNativeDirectStage(refreshed)) {
-          await setModal({ kind: "cue-auth", providerId: pid as ProviderId, uuid });
-        }
-      }
+      await jumpToMemberNativeSession(state, pid, rawUuid);
     });
   });
 
@@ -26327,6 +26487,25 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     const { groupId, msgId } = modal;
     await setModal({ kind: "none" });
     await syncUnconfirmedRepliesForUserMessage(groupId, msgId);
+  });
+
+  document.querySelector("#abandon-view-native-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "abandon-unconfirmed" || modal.saving) return;
+    const { groupId, msgId } = modal;
+    const sender = state.groupChats
+      .find((g) => g.id === groupId)
+      ?.messages.find((m) => m.id === msgId)?.sender;
+    if (!sender) return;
+    // Close first: the jump/editor entries are inert while a modal is
+    // open, and landing on the native session to check it is the point.
+    // Default focus stays on 取消 when the dialog is (re)opened, so this
+    // never becomes an accidental confirm path.
+    await setModal({ kind: "none" });
+    if (isExternalProviderId(sender.providerId)) {
+      await openExternalAgentEditorById(sender.uuid);
+      return;
+    }
+    await jumpToMemberNativeSession(state, sender.providerId, sender.uuid);
   });
 
   document.querySelector("#open-custom-provider-btn")?.addEventListener("click", () => {

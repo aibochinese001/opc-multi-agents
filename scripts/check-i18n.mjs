@@ -13,6 +13,14 @@
 //     below (internal matching strings, never rendered as-is)
 //   - single-character key whose translation is longer than 2 chars
 //     (presence pips and other 1-glyph slots cannot fit words)
+//   - sync_not_ready detail (sync_not_ready_error("..."), a NotReady
+//     literal, or a "...稍后自动同步" literal) with no en.ts entry for
+//     the detail itself; the "sync_not_ready:" prefix is stripped by a
+//     BACKEND_PATTERN_RULES rule, so prefixed copies are not required
+//
+// Rust test code (#[cfg(test)] items and tests.rs files) is excluded
+// from the backend scan: unit-test fixture strings are never rendered
+// and must not be registered in the production dictionary.
 //
 // Warnings (do not fail the build):
 //   - translation much longer than its key (layout risk)
@@ -214,9 +222,97 @@ function rustFiles(dir) {
 
 const UI_CONTEXT =
   /Err\(|format!\(|ok_or|notice|label|status|error|message|detail|hint|title|bail|anyhow|map_err|return\s+"|=>\s*"|Some\("|push\(|insert\(/;
+// Remove #[cfg(test)] items (test modules and test-only helpers) so
+// fixture strings do not count as backend UI strings. Brace counting
+// ignores string/char literals; a `mod tests;` style item ends at ';'.
+function stripRustTestItems(source) {
+  const out = [];
+  let skipping = false;
+  let depth = 0;
+  let seenBrace = false;
+  for (const line of source.split("\n")) {
+    if (!skipping) {
+      if (/^\s*#\[cfg\(test\)\]/.test(line)) {
+        skipping = true;
+        depth = 0;
+        seenBrace = false;
+        continue;
+      }
+      out.push(line);
+      continue;
+    }
+    const code = line
+      .replace(/"(?:[^"\\]|\\.)*"/g, '""')
+      .replace(/'(?:[^'\\]|\\.)'/g, "''");
+    for (const ch of code) {
+      if (ch === "{") {
+        depth += 1;
+        seenBrace = true;
+      } else if (ch === "}") {
+        depth -= 1;
+      }
+    }
+    if ((seenBrace && depth <= 0) || (!seenBrace && code.includes(";"))) {
+      skipping = false;
+    }
+  }
+  return out.join("\n");
+}
+
 const backendStrings = new Map();
+const syncNotReadyDetails = new Map(); // detail -> first file
+const syncNotReadyDynamic = []; // format! templates needing a pattern
 for (const file of rustFiles(join(repoRoot, "src-tauri/src"))) {
-  for (const line of readFileSync(file, "utf8").split("\n")) {
+  // tests.rs is pulled in via #[cfg(test)] mod tests; it has no
+  // cfg marker of its own.
+  if (/(^|\/)tests\.rs$/.test(file) || file.endsWith("_tests.rs")) continue;
+  const source = stripRustTestItems(readFileSync(file, "utf8"));
+  const rel = file.slice(repoRoot.length + 1);
+  for (const m of source.matchAll(
+    /(?:sync_not_ready_error|NotReady)\(\s*"(?:[^"\\]|\\.)*"|"(?:[^"\\]|\\.)*稍后自动同步(?:[^"\\]|\\.)*"/g
+  )) {
+    const literal = m[0].match(/"((?:[^"\\]|\\.)*)"/);
+    if (!literal) continue;
+    let value;
+    try {
+      value = JSON.parse(`"${literal[1]}"`);
+    } catch {
+      continue;
+    }
+    const detail = value.replace(/^sync_not_ready:/, "");
+    if (!CJK.test(detail) || detail.includes("{")) continue;
+    if (!syncNotReadyDetails.has(detail)) syncNotReadyDetails.set(detail, rel);
+  }
+  // Match-arm literals feeding sync_not_ready_error(err_hint): the arm
+  // strings themselves become the detail (or map to one), so they need
+  // entries too.
+  for (const m of source.matchAll(
+    /((?:"(?:[^"\\]|\\.)*"\s*(?:\|\s*)?)+)=>\s*\{?\s*(?:Self::)?sync_not_ready_error\(/g
+  )) {
+    for (const lit of m[1].matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
+      let value;
+      try {
+        value = JSON.parse(`"${lit[1]}"`);
+      } catch {
+        continue;
+      }
+      if (CJK.test(value) && !value.includes("{") && !syncNotReadyDetails.has(value)) {
+        syncNotReadyDetails.set(value, rel);
+      }
+    }
+  }
+  for (const m of source.matchAll(
+    /(?:sync_not_ready_error|NotReady)\(\s*format!\(\s*"((?:[^"\\]|\\.)*)"/g
+  )) {
+    let value;
+    try {
+      value = JSON.parse(`"${m[1]}"`);
+    } catch {
+      continue;
+    }
+    if (CJK.test(value)) syncNotReadyDynamic.push([value, rel]);
+  }
+  for (const line of source.split("\n")) {
     if (line.trim().startsWith("//") || !UI_CONTEXT.test(line)) continue;
     for (const m of line.matchAll(/"((?:[^"\\\n]|\\.)*)"/g)) {
       let value;
@@ -229,6 +325,32 @@ for (const file of rustFiles(join(repoRoot, "src-tauri/src"))) {
       if (/aria-label|^(button|textarea|input)\[/.test(value)) continue;
       backendStrings.set(value, (backendStrings.get(value) ?? 0) + 1);
     }
+  }
+}
+
+for (const [detail, rel] of syncNotReadyDetails) {
+  if (!en.has(detail) && !backendExact.has(detail)) {
+    errors.push(
+      `${rel}: sync_not_ready detail missing from en.ts: ${JSON.stringify(detail)}`
+    );
+  }
+}
+if (syncNotReadyDetails.size > 0) {
+  const sample = `sync_not_ready:${[...syncNotReadyDetails.keys()][0]}`;
+  const prefixHandled =
+    en.has(sample) || patternRegexes.some((re) => re.test(sample));
+  if (!prefixHandled) {
+    errors.push(
+      "i18n.ts: no BACKEND_PATTERN_RULES rule strips the sync_not_ready: prefix"
+    );
+  }
+}
+for (const [template, rel] of syncNotReadyDynamic) {
+  const sample = template.replace(/\{[^}]*\}/g, "x");
+  if (!patternRegexes.some((re) => re.test(sample))) {
+    errors.push(
+      `${rel}: dynamic sync_not_ready detail has no pattern rule: ${JSON.stringify(template)}`
+    );
   }
 }
 
@@ -281,5 +403,6 @@ if (errors.length > 0) {
 console.log(
   `check-i18n: ok (${en.size} en entries, ${literalKeys} t()/tHtml() literals, ` +
     `${backendExact.size} backend exact, ${fragments.length} fragments, ` +
-    `${backendStrings.size} backend UI strings, ${backendResidual} residual)`
+    `${backendStrings.size} backend UI strings, ${backendResidual} residual, ` +
+    `${syncNotReadyDetails.size} sync_not_ready details)`
 );

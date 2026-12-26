@@ -7781,37 +7781,6 @@ fn attach_muse_thread_url(
   }
 }
 
-/// Legacy bool-checkpoint entry; group chat now uses the
-/// receipt-carrying variant below.
-#[allow(dead_code)]
-#[allow(clippy::too_many_arguments)]
-pub async fn send_group_session_stream_reply(
-  account_uuid: &str,
-  group_title: &str,
-  bound_thread_url: Option<&str>,
-  proxy_url: Option<&url::Url>,
-  cookie_header: &str,
-  prompt: &str,
-  attachments: &[DirectUploadAttachment],
-  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
-  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
-) -> ProtocolOutcome<ProtocolReply> {
-  send_group_session_stream_reply_inner(
-    account_uuid,
-    group_title,
-    bound_thread_url,
-    proxy_url,
-    cookie_header,
-    prompt,
-    attachments,
-    progress_tx,
-    auto_approve,
-    MuseCheckpoint::Bool(checkpoint),
-  )
-  .await
-}
-
 /// Group-session send whose pre-send checkpoint also receives the
 /// MuseReceipt (session id + node id + submit time) for durable
 /// storage; see MuseSubmission.

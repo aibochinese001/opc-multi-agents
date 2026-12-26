@@ -68,6 +68,56 @@ enum ReceiptSyncOutcome {
     Failed(String),
 }
 
+/// Which read-only recovery path an unconfirmed group reply takes,
+/// by provider. `recover_unconfirmed_group_reply` is called
+/// unconditionally from the retry entry point, so it must dispatch
+/// per provider instead of assuming Dot: Muse/Hark/Xiaodou/Cue pull
+/// by their own persisted receipts, Dot by its room/ASB receipt, and
+/// anything else has no receipt recovery at all (the caller then
+/// reports the generic do-not-resend guard, never a Dot receipt
+/// error for a non-Dot reply).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnconfirmedRecoverRoute {
+    Muse,
+    HarkXiaodou,
+    Cue,
+    Dot,
+    Unsupported,
+}
+
+fn unconfirmed_recover_route(provider: &ProviderId) -> UnconfirmedRecoverRoute {
+    if provider.is_muse() {
+        UnconfirmedRecoverRoute::Muse
+    } else if provider.is_hark() || provider.is_xiaodou() {
+        UnconfirmedRecoverRoute::HarkXiaodou
+    } else if provider.is_cue() {
+        UnconfirmedRecoverRoute::Cue
+    } else if provider.is_dot() {
+        UnconfirmedRecoverRoute::Dot
+    } else {
+        UnconfirmedRecoverRoute::Unsupported
+    }
+}
+
+/// In-memory state after a group-reply persist failure. A completed
+/// (Done) reply whose persist failed stays Done and is NOT marked
+/// submission-unconfirmed: the reply demonstrably arrived, so
+/// flagging it 待确认 would invite a sync/resend cycle for a reply
+/// already in hand. The failure is surfaced via notice + the false
+/// return, and persist is retried (immediately, then via the desktop
+/// pending-persist flush). Other statuses keep the previous
+/// behaviour: Error, unconfirmed marker exactly as it was.
+fn persist_failure_state(
+    status: GroupReplyStatus,
+    previous_unconfirmed: bool,
+) -> (GroupReplyStatus, bool) {
+    if status == GroupReplyStatus::Done {
+        (GroupReplyStatus::Done, false)
+    } else {
+        (GroupReplyStatus::Error, previous_unconfirmed)
+    }
+}
+
 impl SessionManager {
     /// Error contract shared by every group-reply sync path (Muse
     /// protocol history, Dot room poll, desktop WebView scrape):
@@ -3328,12 +3378,52 @@ impl SessionManager {
         let Some((task, member, app_data_dir)) = recovery else {
             return Ok(None);
         };
-        if member.provider_id.is_cue() {
-            // Cue turns recover read-only via the persisted receipt;
-            // never fall through to the Dot-only error or a resend.
-            return self
-                .sync_cue_group_message_reply(app, group_id, msg_id)
-                .await;
+        // Dispatch by provider: each of the five protocol providers
+        // recovers read-only via its own persisted receipt. This
+        // entry point is reached unconditionally from retry, so a
+        // non-Dot reply must never fall through to the Dot receipt
+        // handling below (which misreported Muse/Hark/Xiaodou
+        // replies as having no usable sync receipt). A provider sync
+        // returning Ok(None) here means the unconfirmed reply has no
+        // usable receipt: plain error, nothing may be resent.
+        match unconfirmed_recover_route(&member.provider_id) {
+            UnconfirmedRecoverRoute::Muse => {
+                return match self
+                    .sync_muse_group_message_reply(app, group_id, msg_id)
+                    .await?
+                {
+                    Some(snapshot) => Ok(Some(snapshot)),
+                    None => Err(
+                        "原请求可能已提交，但没有可用的同步回执，请先在原会话确认执行结果"
+                            .to_string(),
+                    ),
+                };
+            }
+            UnconfirmedRecoverRoute::HarkXiaodou => {
+                return match self
+                    .sync_hark_xiaodou_group_message_reply(app, group_id, msg_id)
+                    .await?
+                {
+                    Some(snapshot) => Ok(Some(snapshot)),
+                    None => Err(
+                        "原请求可能已提交，但没有可用的同步回执，请先在原会话确认执行结果"
+                            .to_string(),
+                    ),
+                };
+            }
+            UnconfirmedRecoverRoute::Cue => {
+                return self
+                    .sync_cue_group_message_reply(app, group_id, msg_id)
+                    .await;
+            }
+            UnconfirmedRecoverRoute::Unsupported => {
+                // No receipt recovery for this provider; let the
+                // caller's submission-unconfirmed guard report the
+                // generic do-not-resend error instead of a Dot
+                // receipt error.
+                return Ok(None);
+            }
+            UnconfirmedRecoverRoute::Dot => {}
         }
         // No usable receipt (neither room nor ASB): plain error, the
         // frontend must not auto-retry and nothing may be resent.
@@ -4938,13 +5028,33 @@ impl SessionManager {
                 None
             };
             if persist {
-                if let Err(error) = locked.persist_message(msg_id) {
+                // A completed reply gets immediate persist retries:
+                // a transient write failure must not demote a Done
+                // reply that is already in hand.
+                let mut persist_result = locked.persist_message(msg_id);
+                if status == GroupReplyStatus::Done {
+                    for _ in 0..2 {
+                        if persist_result.is_ok() {
+                            break;
+                        }
+                        persist_result = locked.persist_message(msg_id);
+                    }
+                }
+                if let Err(error) = persist_result {
                     let message =
                         &mut locked.store.group_chats[group_index].messages[message_index];
-                    message.status = GroupReplyStatus::Error;
-                    message.error = Some(error.clone());
+                    let previous_unconfirmed = message
+                        .task
+                        .as_ref()
+                        .is_some_and(|task| task.submission_unconfirmed);
+                    let (kept_status, kept_unconfirmed) =
+                        persist_failure_state(status, previous_unconfirmed);
+                    message.status = kept_status;
+                    if kept_status != GroupReplyStatus::Done {
+                        message.error = Some(error.clone());
+                    }
                     if let Some(task) = message.task.as_mut() {
-                        task.submission_unconfirmed |= status == GroupReplyStatus::Done;
+                        task.submission_unconfirmed = kept_unconfirmed;
                         if let Some((
                             dot_receipt,
                             muse_receipt,
@@ -4962,7 +5072,23 @@ impl SessionManager {
                             task.submitted_prompt = submitted_prompt;
                         }
                     }
-                    locked.notice = Some(error);
+                    if kept_status == GroupReplyStatus::Done {
+                        // Reply stays Done in memory with its content;
+                        // only durability failed. Keep it pending so
+                        // the desktop background flush retries the
+                        // save, and say so plainly instead of marking
+                        // the completed reply submission-unconfirmed.
+                        #[cfg(desktop)]
+                        {
+                            locked.pending_persist = true;
+                            locked.pending_persist_all = true;
+                        }
+                        locked.notice = Some(format!(
+                            "回复已完成，但落盘失败：{error}；已保留完成状态并将重试保存"
+                        ));
+                    } else {
+                        locked.notice = Some(error);
+                    }
                     let snapshot = Self::snapshot_from_locked(&locked);
                     drop(locked);
                     self.emit_snapshot(app, &snapshot);
@@ -6408,6 +6534,60 @@ mod sync_not_ready_contract_tests {
         assert_eq!(
             SessionManager::sync_not_ready_detail("该成员当前未登录"),
             None
+        );
+    }
+
+    #[test]
+    fn unconfirmed_recover_dispatches_by_provider() {
+        let route = |id: &str| {
+            super::unconfirmed_recover_route(
+                &ProviderId::parse(id).expect("known provider"),
+            )
+        };
+        assert_eq!(route("muse"), super::UnconfirmedRecoverRoute::Muse);
+        assert_eq!(
+            route("hark"),
+            super::UnconfirmedRecoverRoute::HarkXiaodou
+        );
+        assert_eq!(
+            route("xiaodou"),
+            super::UnconfirmedRecoverRoute::HarkXiaodou
+        );
+        assert_eq!(route("cue"), super::UnconfirmedRecoverRoute::Cue);
+        assert_eq!(route("dot"), super::UnconfirmedRecoverRoute::Dot);
+        // Non-receipt providers never fall into the Dot path.
+        assert_eq!(
+            route("gemini"),
+            super::UnconfirmedRecoverRoute::Unsupported
+        );
+        assert_eq!(
+            route("api"),
+            super::UnconfirmedRecoverRoute::Unsupported
+        );
+    }
+
+    #[test]
+    fn done_persist_failure_keeps_done_without_unconfirmed_marker() {
+        // Completed reply, persist failed: stays Done, never flagged
+        // submission-unconfirmed (no fake 待确认), whatever the
+        // marker was before completion cleared it.
+        assert_eq!(
+            super::persist_failure_state(GroupReplyStatus::Done, false),
+            (GroupReplyStatus::Done, false)
+        );
+        assert_eq!(
+            super::persist_failure_state(GroupReplyStatus::Done, true),
+            (GroupReplyStatus::Done, false)
+        );
+        // Other statuses keep the previous Error behaviour and the
+        // marker exactly as it was.
+        assert_eq!(
+            super::persist_failure_state(GroupReplyStatus::Streaming, true),
+            (GroupReplyStatus::Error, true)
+        );
+        assert_eq!(
+            super::persist_failure_state(GroupReplyStatus::Error, false),
+            (GroupReplyStatus::Error, false)
         );
     }
 

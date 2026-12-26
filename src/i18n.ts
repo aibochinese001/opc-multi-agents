@@ -655,6 +655,14 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
 };
 
 const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[]) => string]> = [
+  // sync_not_ready contract prefix: strip it and translate the detail
+  // (each detail has its own en.ts entry), instead of registering a
+  // prefixed copy of every detail.
+  [/^sync_not_ready:(.+)$/, (_, detail) => tBackend(detail)],
+  // Retry entry point surfaces "<detail>，请点击「同步回复」或等待自动同步".
+  [/^(.+)，请点击「同步回复」或等待自动同步$/, (_, detail) => `${tBackend(detail)}; use Sync reply or wait for automatic sync`],
+  // Dynamic Xiaodou NotReady detail with the transient pull error inside.
+  [/^暂时无法拉取小豆会话记录（(.+)），稍后自动同步$/, (_, err) => `Could not pull the Xiaodou conversation history yet (${tBackend(err)}); it will sync automatically shortly`],
   [/^仅智能组织引擎主界面可以(.+)$/, (_, action) => { const a = tBackend(action); return `Only the Smart Organization Engine main window can ${a.charAt(0).toLowerCase()}${a.slice(1)}`; }],
   [/^身份不一致[:：]\s*(.*)$/, (_, rest) => `Identity mismatch: ${tBackend(rest)}`],
   [/^Gemini 请求被 Google 安全验证拦截（HTTP 403），访问 \/app 时被拦截（([^）]+)），Cookie 已导入保留，请稍后重试校验，仍无法登录再重新导入 Cookie$/, (_, host) => `Gemini request blocked by Google security verification (HTTP 403) while loading /app (${host}). The cookie was imported and kept; retry verification later, and re-import the cookie if sign-in still fails.`],
