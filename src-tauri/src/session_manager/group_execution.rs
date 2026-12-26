@@ -61,8 +61,9 @@ impl SessionManager {
   /// Persist the Xiaodou submission state (unconfirmed marker +
   /// receipt + submitted prompt) for one group reply task, rolling
   /// back in memory when the disk write fails. Xiaodou counterpart
-  /// of `store_group_submission`, which only carries Dot/Muse
-  /// receipts; other providers' receipts are left untouched.
+  /// of `store_group_submission`; the external receipt is cleared
+  /// (receipts are mutually exclusive), other providers' receipts
+  /// are left untouched.
   async fn store_group_xiaodou_submission(
     &self,
     group_id: &str,
@@ -80,6 +81,7 @@ impl SessionManager {
     let task = locked.store.group_chats[group_index].messages[message_index].task.as_mut()
       .ok_or_else(|| "未找到原任务".to_string())?;
     if task.submission_unconfirmed == unconfirmed && task.xiaodou_receipt == receipt
+      && task.external_receipt.is_none()
       && task.submitted_prompt.as_deref() == submitted_prompt
     {
       return Ok(());
@@ -87,6 +89,7 @@ impl SessionManager {
     let previous = (
       std::mem::replace(&mut task.submission_unconfirmed, unconfirmed),
       std::mem::replace(&mut task.xiaodou_receipt, receipt),
+      std::mem::replace(&mut task.external_receipt, None),
       std::mem::replace(&mut task.submitted_prompt, submitted_prompt.map(str::to_owned)),
     );
     if let Err(error) = locked.persist_message(msg_id) {
@@ -94,6 +97,7 @@ impl SessionManager {
         (
           task.submission_unconfirmed,
           task.xiaodou_receipt,
+          task.external_receipt,
           task.submitted_prompt,
         ) = previous;
       }
@@ -130,6 +134,7 @@ impl SessionManager {
     if task.submission_unconfirmed == unconfirmed && task.dot_receipt.is_none()
       && task.muse_receipt.is_none() && task.hark_receipt == hark_receipt
       && task.xiaodou_receipt.is_none() && task.cue_receipt.is_none()
+      && task.external_receipt.is_none()
       && task.submitted_prompt.as_deref() == submitted_prompt
     {
       return Ok(());
@@ -141,6 +146,7 @@ impl SessionManager {
       std::mem::replace(&mut task.hark_receipt, hark_receipt),
       std::mem::replace(&mut task.xiaodou_receipt, None),
       std::mem::replace(&mut task.cue_receipt, None),
+      std::mem::replace(&mut task.external_receipt, None),
       std::mem::replace(&mut task.submitted_prompt, submitted_prompt.map(str::to_owned)),
     );
     if let Err(error) = locked.persist_message(msg_id) {
@@ -152,6 +158,7 @@ impl SessionManager {
           task.hark_receipt,
           task.xiaodou_receipt,
           task.cue_receipt,
+          task.external_receipt,
           task.submitted_prompt,
         ) = previous;
       }
@@ -634,7 +641,7 @@ impl SessionManager {
     let mut dot_complete = true;
     let checkpoint = |unconfirmed: bool| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
       Box::pin(self.store_group_submission(
-        group_id, msg_id, None, None, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
+        group_id, msg_id, None, None, None, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
       ))
     };
     let outcome = loop {
@@ -673,6 +680,7 @@ impl SessionManager {
           None,
           None,
           submission.receipt,
+          None,
           submission.unconfirmed,
           submission.unconfirmed.then_some(prompt.as_str()),
         ))
@@ -764,7 +772,7 @@ impl SessionManager {
         prompt.clone()
       };
       let checkpoint = |receipt| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
-        Box::pin(self.store_group_submission(group_id, msg_id, receipt, None, None, true, None))
+        Box::pin(self.store_group_submission(group_id, msg_id, receipt, None, None, None, true, None))
       };
       let result = crate::protocol_dot::send_and_stream_reply_with_meta(
         &dot_profile_dir,
@@ -811,6 +819,7 @@ impl SessionManager {
           msg_id,
           None,
           submission.receipt,
+          None,
           None,
           submission.unconfirmed,
           submission.unconfirmed.then_some(prompt.as_str()),
@@ -1106,7 +1115,7 @@ impl SessionManager {
             submission_unconfirmed,
             dot_receipt_has_submitted_id,
           ) {
-            let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
+            let _ = self.store_group_submission(group_id, msg_id, None, None, None, None, false, None).await;
             submission_unconfirmed = false;
           }
         }
@@ -1123,7 +1132,7 @@ impl SessionManager {
               .is_some_and(|task| task.cue_receipt.is_some())
           };
           if !cue_submitted {
-            let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
+            let _ = self.store_group_submission(group_id, msg_id, None, None, None, None, false, None).await;
             submission_unconfirmed = false;
           }
         }
@@ -1302,14 +1311,14 @@ impl SessionManager {
         // (session/WS setup or checkpoint persist): definitely
         // unsubmitted, clear the stale marker instead of deadlock.
         if member_key.provider_id.is_cue() && submission_unconfirmed && !cue_receipt_present {
-          let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
+          let _ = self.store_group_submission(group_id, msg_id, None, None, None, None, false, None).await;
           submission_unconfirmed = false;
         }
         let definite_dot_unsubmitted = member_key.provider_id.is_dot()
           && !dot_receipt_has_id
           && crate::protocol_dot::dot_definite_unsubmitted(&reason);
         if definite_dot_unsubmitted {
-          let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
+          let _ = self.store_group_submission(group_id, msg_id, None, None, None, None, false, None).await;
           submission_unconfirmed = false;
         }
         let reason = if member_key.provider_id.is_cue()
@@ -1992,6 +2001,87 @@ impl SessionManager {
       return None;
     }
 
+    // External members (OpenAI API / local CLI; the built-in brain
+    // rides this same path, no brain-specific branch) are stateless:
+    // the full system+user prompt is sent every round and fingerprint
+    // skipping never applies to them. Persist the unconfirmed marker
+    // + external receipt BEFORE the transport call, so a lost
+    // response (timeout / crash / disconnect) is never blindly
+    // resent -- the original request may already have executed and
+    // been billed. The idempotency key is handed to the transport so
+    // a provider that honours it can dedupe. submitted_prompt stays
+    // None: external members have no read-only sync to recover from,
+    // and the full system prompt must not be persisted. Done clears
+    // marker + receipt (update_group_message_state); definite and
+    // empty-reply outcomes clear them explicitly below; ambiguous
+    // outcomes keep them.
+    #[cfg(not(desktop))]
+    if matches!(agent.kind, ExternalAgentKind::LocalCli) {
+      // Definite and pre-submission: a mobile local-CLI turn cannot
+      // even start, so never set the unconfirmed marker for it.
+      self
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          GroupReplyStatus::Error,
+          None,
+          Some(Some("移动端暂不支持本地 CLI 成员".to_string())),
+          true,
+        )
+        .await;
+      return None;
+    }
+    let request_id = Uuid::new_v4().hyphenated().to_string();
+    let idempotency_key = Uuid::new_v4().hyphenated().to_string();
+    let external_receipt = crate::storage::ExternalReceipt {
+      kind: match agent.kind {
+        ExternalAgentKind::OpenaiApi => "openai_api".to_string(),
+        ExternalAgentKind::LocalCli => "local_cli".to_string(),
+      },
+      request_id: Some(request_id),
+      idempotency_key: Some(idempotency_key.clone()),
+      submitted_at_ms: now_ms(),
+    };
+    if let Err(error) = self
+      .store_group_submission(
+        group_id,
+        msg_id,
+        None,
+        None,
+        None,
+        Some(external_receipt),
+        true,
+        None,
+      )
+      .await
+    {
+      // Checkpoint persist failed: nothing was sent. Abort
+      // deterministically instead of sending without a durable
+      // marker. A pre-existing marker, if one survived the rollback,
+      // still blocks any resend invitation.
+      let still_unconfirmed = self.group_submission_unconfirmed(group_id, msg_id).await;
+      let msg = if still_unconfirmed {
+        format!(
+          "提交前待确认标记落盘失败，已中止发送（本次未发出请求）：{error}；原待确认标记仍保留，请不要重发，核对后放弃等待"
+        )
+      } else {
+        format!("提交前待确认标记落盘失败，已中止发送（未发出请求）：{error}，请点击重试")
+      };
+      self
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          GroupReplyStatus::Error,
+          None,
+          Some(Some(msg)),
+          true,
+        )
+        .await;
+      return None;
+    }
+
     let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mgr_prog = Arc::clone(self);
     let app_prog = app.clone();
@@ -2170,13 +2260,18 @@ impl SessionManager {
                 target_name: String::new(),
               },
             );
-            loop_res
+            // Slim build: this tool loop is disabled by the constant
+            // flags above. If it ever runs, a failure may already
+            // have executed tools / billed, so fail safe as ambiguous
+            // (marker retained, never blindly resent).
+            loop_res.map_err(group_transport::ExternalTurnError::Ambiguous)
           } else {
-            group_transport::execute_openai_api_turn_with_attachments(
+            group_transport::execute_openai_api_turn_with_submission(
               agent,
               &system_section,
               &user_section,
               &uploads_only,
+              Some(idempotency_key.as_str()),
               |partial| {
                 let _ = prog_tx.send(partial);
               },
@@ -2187,11 +2282,12 @@ impl SessionManager {
         #[cfg(not(desktop))]
         {
           let _ = (&cu_settings, &mcp_servers);
-          group_transport::execute_openai_api_turn_with_attachments(
+          group_transport::execute_openai_api_turn_with_submission(
             agent,
             &system_section,
             &user_section,
             &uploads_only,
+            Some(idempotency_key.as_str()),
             |partial| {
               let _ = prog_tx.send(partial);
             },
@@ -2219,15 +2315,24 @@ impl SessionManager {
               .join("\n");
             format!("{full_prompt}\n\n{file_notes}")
           };
-          group_transport::execute_local_cli_turn(agent, &cli_prompt, |partial| {
-            let _ = prog_tx.send(partial);
-          })
+          group_transport::execute_local_cli_turn_with_submission(
+            agent,
+            &cli_prompt,
+            Some(idempotency_key.as_str()),
+            |partial| {
+              let _ = prog_tx.send(partial);
+            },
+          )
           .await
         }
         #[cfg(not(desktop))]
         {
           let _ = (&full_prompt, &user_uploads_with_paths);
-          Err("移动端暂不支持本地 CLI 成员".to_string())
+          // Unreachable: mobile local CLI returns definite before
+          // the checkpoint above; kept as a typed guard.
+          Err(group_transport::ExternalTurnError::Definite(
+            "移动端暂不支持本地 CLI 成员".to_string(),
+          ))
         }
       }
     };
@@ -2247,6 +2352,20 @@ impl SessionManager {
             .await;
         }
         if clean_text.trim().is_empty() && ext_media.is_empty() {
+          // A received (empty) reply is a definite completion:
+          // clear marker + receipt before surfacing Error so retry
+          // and failover are not blocked by a stale unconfirmed
+          // marker. If clearing fails the marker stays (fail-safe)
+          // and the copy must not invite a resend.
+          let empty_reply_msg = match self
+            .store_group_submission(group_id, msg_id, None, None, None, None, false, None)
+            .await
+          {
+            Ok(()) => "成员返回了空回复，请点击重试".to_string(),
+            Err(error) => format!(
+              "成员返回了空回复，但待确认标记清除失败（{error}）；原请求可能已执行/计费，请不要重发，核对后放弃等待"
+            ),
+          };
           self
             .update_group_message_state(
               app,
@@ -2254,7 +2373,7 @@ impl SessionManager {
               msg_id,
               GroupReplyStatus::Error,
               Some(clean_text),
-              Some(Some("成员返回了空回复，请点击重试".to_string())),
+              Some(Some(empty_reply_msg)),
               true,
             )
             .await;
@@ -2277,7 +2396,44 @@ impl SessionManager {
           None
         }
       }
-      Err(err_msg) => {
+      Err(group_transport::ExternalTurnError::Definite(err_msg)) => {
+        // Definite = transport proves the request was not executed
+        // or was conclusively rejected. Clear marker + receipt
+        // BEFORE writing Error and returning, so the caller's
+        // failover gate (which refuses unconfirmed tasks) and the
+        // retry UI already see the cleared state. A clear failure
+        // keeps the marker (fail-safe): no failover, and the copy
+        // must not invite a resend.
+        let err_msg = match self
+          .store_group_submission(group_id, msg_id, None, None, None, None, false, None)
+          .await
+        {
+          Ok(()) => err_msg,
+          Err(error) => format!(
+            "{err_msg}（待确认标记清除失败：{error}；标记仍保留，请不要重发，核对后放弃等待）"
+          ),
+        };
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            None,
+            Some(Some(err_msg)),
+            true,
+          )
+          .await;
+        None
+      }
+      Err(group_transport::ExternalTurnError::Ambiguous(err_msg)) => {
+        // Ambiguous = the response was lost after the request may
+        // already have executed / been billed. Keep marker +
+        // receipt (retry and failover stay blocked) and point at
+        // manual verification, then abandon-wait -- never a resend.
+        let err_msg = format!(
+          "{err_msg}（原请求可能已执行/计费，请不要重发；请先核对服务商账单或本地 CLI 执行记录，确认后再放弃等待）"
+        );
         self
           .update_group_message_state(
             app,
@@ -2671,7 +2827,7 @@ impl SessionManager {
       }
 
       if let Err(error) = self.store_group_submission(
-        group_id, msg_id, None, None, None, true, Some(&effective_prompt_text),
+        group_id, msg_id, None, None, None, None, true, Some(&effective_prompt_text),
       ).await {
         self.update_group_message_state(
           app, group_id, msg_id, GroupReplyStatus::Error, None, Some(Some(error)), true,
@@ -2706,7 +2862,7 @@ impl SessionManager {
       if let Some(send_res) = send_res_opt.filter(|result| result.get("ok").and_then(|v| v.as_bool()) != Some(true)) {
         let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
         if matches!(status_str, "no_composer" | "logged_out" | "needs_auth" | "page_error") {
-          let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
+          let _ = self.store_group_submission(group_id, msg_id, None, None, None, None, false, None).await;
         }
         let err_msg = send_res
           .get("error")
