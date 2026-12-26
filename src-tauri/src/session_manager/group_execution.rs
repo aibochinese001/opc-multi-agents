@@ -86,11 +86,27 @@ impl SessionManager {
     {
       return Ok(());
     }
+    // Stamp discipline: only an actual change writes stamps (the
+    // no-op above returns first). The stamp is monotonic against
+    // both previous stamps so same-ms writes and clock rollback
+    // still order after any earlier clear; clearing the marker
+    // (true -> false) records the same stamp as the clear time.
+    let stamp = Self::next_metadata_stamp(
+      task.task_updated_at_ms.max(task.submission_cleared_at_ms),
+      now_ms(),
+    );
+    let cleared_at_ms = if task.submission_unconfirmed && !unconfirmed {
+      stamp
+    } else {
+      task.submission_cleared_at_ms
+    };
     let previous = (
       std::mem::replace(&mut task.submission_unconfirmed, unconfirmed),
       std::mem::replace(&mut task.xiaodou_receipt, receipt),
       std::mem::replace(&mut task.external_receipt, None),
       std::mem::replace(&mut task.submitted_prompt, submitted_prompt.map(str::to_owned)),
+      std::mem::replace(&mut task.task_updated_at_ms, stamp),
+      std::mem::replace(&mut task.submission_cleared_at_ms, cleared_at_ms),
     );
     if let Err(error) = locked.persist_message(msg_id) {
       if let Some(task) = locked.store.group_chats[group_index].messages[message_index].task.as_mut() {
@@ -99,10 +115,15 @@ impl SessionManager {
           task.xiaodou_receipt,
           task.external_receipt,
           task.submitted_prompt,
+          task.task_updated_at_ms,
+          task.submission_cleared_at_ms,
         ) = previous;
       }
       return Err(error);
     }
+    // Checkpoint landed: schedule a cloud push so other devices
+    // see the receipt/marker without waiting for a later write.
+    self.mark_store_dirty();
     Ok(())
   }
 
@@ -139,6 +160,18 @@ impl SessionManager {
     {
       return Ok(());
     }
+    // Stamp discipline as in `store_group_xiaodou_submission`:
+    // actual changes only (no-op returned above), monotonic
+    // against both previous stamps, clear records the same stamp.
+    let stamp = Self::next_metadata_stamp(
+      task.task_updated_at_ms.max(task.submission_cleared_at_ms),
+      now_ms(),
+    );
+    let cleared_at_ms = if task.submission_unconfirmed && !unconfirmed {
+      stamp
+    } else {
+      task.submission_cleared_at_ms
+    };
     let previous = (
       std::mem::replace(&mut task.submission_unconfirmed, unconfirmed),
       std::mem::replace(&mut task.dot_receipt, None),
@@ -148,6 +181,8 @@ impl SessionManager {
       std::mem::replace(&mut task.cue_receipt, None),
       std::mem::replace(&mut task.external_receipt, None),
       std::mem::replace(&mut task.submitted_prompt, submitted_prompt.map(str::to_owned)),
+      std::mem::replace(&mut task.task_updated_at_ms, stamp),
+      std::mem::replace(&mut task.submission_cleared_at_ms, cleared_at_ms),
     );
     if let Err(error) = locked.persist_message(msg_id) {
       if let Some(task) = locked.store.group_chats[group_index].messages[message_index].task.as_mut() {
@@ -160,10 +195,13 @@ impl SessionManager {
           task.cue_receipt,
           task.external_receipt,
           task.submitted_prompt,
+          task.task_updated_at_ms,
+          task.submission_cleared_at_ms,
         ) = previous;
       }
       return Err(error);
     }
+    self.mark_store_dirty();
     Ok(())
   }
 
@@ -4332,6 +4370,7 @@ impl SessionManager {
             note_actions: Vec::new(),
             reply_to_id: None,
             task: Some(Box::new(next_task)),
+            extra: Default::default(),
           });
           spawned.push((target_key, reply_msg_id, relay_prompt.clone(), Some(next_hop)));
         }
@@ -4642,6 +4681,7 @@ impl SessionManager {
             note_actions: Vec::new(),
             reply_to_id: None,
             task: Some(Box::new(reply_task)),
+            extra: Default::default(),
           });
           created.push((task.target_member, w_msg_id, inst));
         }
@@ -4728,6 +4768,7 @@ impl SessionManager {
           note_actions: Vec::new(),
           reply_to_id: None,
           task: Some(Box::new(task)),
+          extra: Default::default(),
         });
         if locked.persist_metadata().is_err() {
           locked.store.group_chats[g_idx].messages.pop();

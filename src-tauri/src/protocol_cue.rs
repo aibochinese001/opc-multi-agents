@@ -1754,6 +1754,7 @@ pub async fn send_and_stream_reply_with_meta(
         session_uid: session_uid.clone(),
         user_msg_id: msg_id.clone(),
         submitted_at_ms: sent_at_ms,
+        extra: Default::default(),
       }),
     };
     if let Err(error) = checkpoint(submission).await {

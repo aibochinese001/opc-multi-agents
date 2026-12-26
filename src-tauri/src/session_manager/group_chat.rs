@@ -810,6 +810,7 @@ impl SessionManager {
                 relay_templates: Vec::new(),
                 automation: Default::default(),
                 metadata_updated_at_ms: now_ms(),
+                extra: Default::default(),
             };
             let new_id = record.id.clone();
             let group_payload = Self::group_metadata_event_payload(&record);
@@ -2592,6 +2593,7 @@ impl SessionManager {
                 note_actions: Vec::new(),
                 reply_to_id: valid_reply_to_id,
                 task: None,
+                extra: Default::default(),
             };
             let sync_user_msg = Self::sanitize_sync_message_for_event(&user_msg);
             locked.store.group_chats[g_idx].messages.push(user_msg);
@@ -2673,6 +2675,7 @@ impl SessionManager {
                         note_actions: Vec::new(),
                         reply_to_id: None,
                         task: Some(Box::new(task_obj)),
+                        extra: Default::default(),
                     });
                 jobs.push((offset, member_key, reply_msg_id, stage_label, auto_ch));
             }
@@ -2703,6 +2706,7 @@ impl SessionManager {
                             &effective_raw_content,
                             GroupTaskKind::Reply,
                         ))),
+                        extra: Default::default(),
                     });
             }
 
@@ -3114,25 +3118,51 @@ impl SessionManager {
         // While unconfirmed, never let a checkpoint destroy the stored
         // Dot receipt (room and/or ASB); see merge_dot_receipt.
         let receipt = merge_dot_receipt(task.dot_receipt.clone(), receipt, unconfirmed);
+        // Hark/Xiaodou receipts are cleared as well: this is the
+        // path `abandon_unconfirmed_group_reply` takes, and its
+        // empty-shell Hark/Xiaodou receipts must not survive the
+        // abandon (a task is one member's turn, so a foreign
+        // receipt here is always a stale shell).
         if task.submission_unconfirmed == unconfirmed
             && task.dot_receipt == receipt
             && task.muse_receipt == muse_receipt
+            && task.hark_receipt.is_none()
+            && task.xiaodou_receipt.is_none()
             && task.cue_receipt == cue_receipt
             && task.external_receipt == external_receipt
             && task.submitted_prompt.as_deref() == submitted_prompt
         {
             return Ok(());
         }
+        // Stamp discipline: only an actual change writes stamps
+        // (the no-op above returns first). The stamp is monotonic
+        // against both previous stamps so same-ms writes and
+        // clock rollback still order after any earlier clear;
+        // clearing the marker (true -> false) records the same
+        // stamp as the clear time.
+        let stamp = Self::next_metadata_stamp(
+            task.task_updated_at_ms.max(task.submission_cleared_at_ms),
+            now_ms(),
+        );
+        let cleared_at_ms = if task.submission_unconfirmed && !unconfirmed {
+            stamp
+        } else {
+            task.submission_cleared_at_ms
+        };
         let previous = (
             std::mem::replace(&mut task.submission_unconfirmed, unconfirmed),
             std::mem::replace(&mut task.dot_receipt, receipt),
             std::mem::replace(&mut task.muse_receipt, muse_receipt),
+            std::mem::replace(&mut task.hark_receipt, None),
+            std::mem::replace(&mut task.xiaodou_receipt, None),
             std::mem::replace(&mut task.cue_receipt, cue_receipt),
             std::mem::replace(&mut task.external_receipt, external_receipt),
             std::mem::replace(
                 &mut task.submitted_prompt,
                 submitted_prompt.map(str::to_owned),
             ),
+            std::mem::replace(&mut task.task_updated_at_ms, stamp),
+            std::mem::replace(&mut task.submission_cleared_at_ms, cleared_at_ms),
         );
         if let Err(error) = locked.persist_message(msg_id) {
             if let Some(task) = locked.store.group_chats[group_index].messages[message_index]
@@ -3143,13 +3173,21 @@ impl SessionManager {
                     task.submission_unconfirmed,
                     task.dot_receipt,
                     task.muse_receipt,
+                    task.hark_receipt,
+                    task.xiaodou_receipt,
                     task.cue_receipt,
                     task.external_receipt,
                     task.submitted_prompt,
+                    task.task_updated_at_ms,
+                    task.submission_cleared_at_ms,
                 ) = previous;
             }
             return Err(error);
         }
+        // Checkpoint landed: schedule a cloud push so other
+        // devices see the receipt/marker without waiting for a
+        // later write.
+        self.mark_store_dirty();
         Ok(())
     }
 
@@ -5139,6 +5177,8 @@ impl SessionManager {
                         task.cue_receipt.clone(),
                         task.external_receipt.clone(),
                         task.submitted_prompt.clone(),
+                        task.task_updated_at_ms,
+                        task.submission_cleared_at_ms,
                     )
                 })
             } else {
@@ -5146,6 +5186,27 @@ impl SessionManager {
             };
             if status == GroupReplyStatus::Done {
                 if let Some(task) = m.task.as_mut() {
+                    // Same stamp discipline as the checkpoint
+                    // stores: only an actual cleanup writes both
+                    // stamps, monotonic against the previous
+                    // pair, so a repeated Done cannot out-stamp a
+                    // newer unconfirmed retry from another device.
+                    if task.submission_unconfirmed
+                        || task.dot_receipt.is_some()
+                        || task.muse_receipt.is_some()
+                        || task.hark_receipt.is_some()
+                        || task.xiaodou_receipt.is_some()
+                        || task.cue_receipt.is_some()
+                        || task.submitted_prompt.is_some()
+                    {
+                        let stamp = Self::next_metadata_stamp(
+                            task.task_updated_at_ms
+                                .max(task.submission_cleared_at_ms),
+                            now_ms(),
+                        );
+                        task.task_updated_at_ms = stamp;
+                        task.submission_cleared_at_ms = stamp;
+                    }
                     task.submission_unconfirmed = false;
                     task.dot_receipt = None;
                     task.muse_receipt = None;
@@ -5198,7 +5259,21 @@ impl SessionManager {
             } else {
                 None
             };
-            let group_sync_msg = if persist && status == GroupReplyStatus::Done {
+            // Terminal states sync immediately: Done as before,
+            // plus Error/NeedsAuth while the submission is still
+            // unconfirmed, so other devices learn the marker +
+            // receipt state instead of resurrecting a resend.
+            // Streaming checkpoints never emit a group event.
+            let group_sync_msg = if persist
+                && (status == GroupReplyStatus::Done
+                    || (matches!(
+                        status,
+                        GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+                    ) && m
+                        .task
+                        .as_ref()
+                        .is_some_and(|task| task.submission_unconfirmed)))
+            {
                 Some(Self::sanitize_sync_message_for_event(m))
             } else {
                 None
@@ -5239,6 +5314,8 @@ impl SessionManager {
                             cue_receipt,
                             external_receipt,
                             submitted_prompt,
+                            task_updated_at_ms,
+                            submission_cleared_at_ms,
                         )) = prev_receipts
                         {
                             task.dot_receipt = dot_receipt;
@@ -5248,6 +5325,8 @@ impl SessionManager {
                             task.cue_receipt = cue_receipt;
                             task.external_receipt = external_receipt;
                             task.submitted_prompt = submitted_prompt;
+                            task.task_updated_at_ms = task_updated_at_ms;
+                            task.submission_cleared_at_ms = submission_cleared_at_ms;
                         }
                     }
                     if kept_status == GroupReplyStatus::Done {
@@ -6998,6 +7077,7 @@ mod merge_dot_receipt_tests {
             client_user_message_id: "client-msg-1".to_string(),
             turn_id: turn_id.map(str::to_owned),
             submitted_at_ms: 1_700_000_000_000,
+            extra: Default::default(),
         }
     }
 
@@ -7010,6 +7090,8 @@ mod merge_dot_receipt_tests {
             baseline_msg_ids: Default::default(),
             initial_remote_ids: Vec::new(),
             asb: None,
+            submitted_at_ms: 0,
+            extra: Default::default(),
         }
     }
 
@@ -7022,6 +7104,8 @@ mod merge_dot_receipt_tests {
             baseline_msg_ids: Default::default(),
             initial_remote_ids: Vec::new(),
             asb: Some(asb(Some("turn-1"))),
+            submitted_at_ms: 0,
+            extra: Default::default(),
         }
     }
 

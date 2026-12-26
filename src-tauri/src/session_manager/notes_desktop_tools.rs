@@ -1048,6 +1048,7 @@ impl SessionManager {
         note_actions: Vec::new(),
         reply_to_id: None,
         task: None,
+        extra: Default::default(),
       };
       let (bound_thread_url, last_remote_event_id) = if chat.messages.iter().any(|m| m.id == assistant_msg_id) {
         chat.messages.push(new_msg);
@@ -1352,6 +1353,7 @@ impl SessionManager {
         note_actions: Vec::new(),
         reply_to_id: Some(parent_msg_id.to_string()),
         task: None,
+        extra: Default::default(),
       });
       if locked.persist().is_err() {
         locked.store.group_chats[g_idx].messages.pop();
@@ -1963,6 +1965,7 @@ impl SessionManager {
         note_actions: Vec::new(),
         reply_to_id: None,
         task: None,
+        extra: Default::default(),
       };
       let keep_ctx_history = key.provider_id.is_muse() || crate::storage::is_local_brain_channel_key(&key);
       let (bound_thread_url, last_remote_event_id, muse_ctx_msgs, section_topic_id) =
@@ -2388,6 +2391,7 @@ impl SessionManager {
         note_actions: Vec::new(),
         reply_to_id: Some(parent_msg_id.to_string()),
         task: None,
+        extra: Default::default(),
       });
       if locked.persist().is_err() {
         locked.store.group_chats[g_idx].messages.pop();

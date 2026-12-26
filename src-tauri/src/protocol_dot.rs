@@ -1513,7 +1513,7 @@ pub struct DotRoomMessage {
 /// resending. `turn_id` is filled in by a second checkpoint once the
 /// AddUserMessage response returns it; until then the pre-generated
 /// `client_user_message_id` identifies the turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DotAsbReceipt {
   #[serde(
     default,
@@ -1536,9 +1536,11 @@ pub struct DotAsbReceipt {
     deserialize_with = "crate::storage::de_tolerant_u64"
   )]
   pub submitted_at_ms: u64,
+  #[serde(default, flatten)]
+  pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DotFollowupMeta {
   // Defaulted so an ASB-only receipt (empty room fields) and receipts
   // persisted by older builds deserialize without the room keys.
@@ -1578,6 +1580,10 @@ pub struct DotFollowupMeta {
     deserialize_with = "crate::storage::de_tolerant_option"
   )]
   pub asb: Option<DotAsbReceipt>,
+  #[serde(default, skip_serializing_if = "crate::storage::is_zero_u64")]
+  pub submitted_at_ms: u64,
+  #[serde(default, flatten)]
+  pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// True only when `err` proves the request was never submitted, so a
@@ -2121,6 +2127,8 @@ async fn send_and_receive_via_messaging_room(
     baseline_msg_ids: room_info.baseline_msg_ids,
     initial_remote_ids: Vec::new(),
     asb: None,
+    submitted_at_ms: now_ms(),
+    extra: Default::default(),
   };
   if let Some(checkpoint) = group_checkpoint {
     if let Err(error) = checkpoint(Some(receipt.clone())).await {
@@ -4366,7 +4374,10 @@ async fn send_and_stream_via_asb(
       client_user_message_id: client_user_message_id.clone(),
       turn_id: None,
       submitted_at_ms: now_ms(),
+      extra: Default::default(),
     }),
+    submitted_at_ms: now_ms(),
+    extra: Default::default(),
   };
   if let Some(checkpoint) = group_checkpoint {
     if let Err(error) = checkpoint(Some(asb_receipt_meta.clone())).await {
@@ -5503,6 +5514,8 @@ mod tests {
       baseline_msg_ids: baseline.clone(),
       initial_remote_ids: Vec::new(),
       asb: None,
+      submitted_at_ms: 0,
+      extra: Default::default(),
     };
     let snap = extract_confirmed_room_reply(&items_no_role, &meta_no_sent, true);
     assert_eq!(snap.text, "Dot 已完成检查");
@@ -5518,6 +5531,8 @@ mod tests {
       baseline_msg_ids: baseline,
       initial_remote_ids: Vec::new(),
       asb: None,
+      submitted_at_ms: 0,
+      extra: Default::default(),
     };
     let snap_fallback = extract_confirmed_room_reply(&items_no_role, &meta_with_sent, false);
     assert_eq!(snap_fallback.text, "Dot 已完成检查");
@@ -5593,6 +5608,8 @@ mod tests {
       baseline_msg_ids: HashSet::new(),
       initial_remote_ids: Vec::new(),
       asb: None,
+      submitted_at_ms: 0,
+      extra: Default::default(),
     };
     let snap = extract_confirmed_room_reply(&items, &meta, true);
     assert_eq!(snap.text, "我在");
@@ -5825,7 +5842,10 @@ mod tests {
         client_user_message_id: "client_1".into(),
         turn_id: Some("turn_1".into()),
         submitted_at_ms: 1_700_000_000_000,
+        extra: Default::default(),
       }),
+      submitted_at_ms: 0,
+      extra: Default::default(),
     };
     let json = serde_json::to_string(&meta).expect("serialize asb receipt");
     let back: DotFollowupMeta = serde_json::from_str(&json).expect("deserialize asb receipt");
@@ -5903,6 +5923,7 @@ mod tests {
       client_user_message_id: "client_1".into(),
       turn_id: turn_id.map(str::to_string),
       submitted_at_ms: 1_700_000_000_000,
+      extra: Default::default(),
     }
   }
 

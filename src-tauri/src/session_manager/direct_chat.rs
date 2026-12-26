@@ -1668,6 +1668,7 @@ impl SessionManager {
                       active_topic_title: None,
                       archived_topics: Vec::new(),
                       messages: Vec::new(),
+                      extra: Default::default(),
                     });
                     store_dirty = true;
                   }
@@ -1795,6 +1796,7 @@ impl SessionManager {
                       active_topic_title: None,
                       archived_topics: Vec::new(),
                       messages: Vec::new(),
+                      extra: Default::default(),
                     });
                   }
                 }
@@ -2284,6 +2286,7 @@ impl SessionManager {
         note_actions: Vec::new(),
         reply_to_id: None,
         task: None,
+        extra: Default::default(),
       };
       let assistant_id = Uuid::new_v4().hyphenated().to_string();
       let assistant_msg = GroupChatMessage {
@@ -2309,6 +2312,7 @@ impl SessionManager {
         note_actions: Vec::new(),
         reply_to_id: None,
         task: None,
+        extra: Default::default(),
       };
 
       let pos = locked
@@ -2333,6 +2337,7 @@ impl SessionManager {
             active_topic_title: None,
             archived_topics: Vec::new(),
             messages: Vec::new(),
+            extra: Default::default(),
           });
           locked.store.cue_direct_chats.len() - 1
         });
@@ -5698,6 +5703,7 @@ impl SessionManager {
       last_remote_event_id: chat.last_remote_event_id.take(),
       updated_at_ms: now_ms(),
       messages: std::mem::take(&mut chat.messages),
+      extra: Default::default(),
     };
     chat.archived_topics.retain(|t| t.id != topic_id);
     chat.archived_topics.insert(0, archived);

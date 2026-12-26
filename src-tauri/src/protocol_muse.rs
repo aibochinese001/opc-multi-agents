@@ -7422,7 +7422,7 @@ pub async fn send_and_stream_reply(
 /// group chat can persist it and later recover the reply read-only
 /// from /chat/history instead of resending. Receipt is `None` only
 /// for session-less sends.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MuseSubmission {
   pub unconfirmed: bool,
   pub receipt: Option<MuseReceipt>,
@@ -8356,6 +8356,7 @@ async fn send_on_connected_muse(
           .duration_since(UNIX_EPOCH)
           .map(|d| d.as_millis() as u64)
           .unwrap_or(0),
+        extra: Default::default(),
       }),
     };
     if let Err(error) = checkpoint.call(submission).await {

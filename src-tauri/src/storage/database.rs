@@ -128,6 +128,7 @@ fn group_head(group: &GroupChatRecord) -> GroupChatRecord {
     relay_templates: group.relay_templates.clone(),
     automation: group.automation.clone(),
     metadata_updated_at_ms: group.metadata_updated_at_ms,
+    extra: group.extra.clone(),
     members: Vec::new(), messages: Vec::new(),
   }
 }
@@ -137,6 +138,7 @@ fn chat_head(chat: &CueDirectChatRecord) -> CueDirectChatRecord {
     provider_id: chat.provider_id.clone(), account_uuid: chat.account_uuid.clone(),
     thread_url: chat.thread_url.clone(), last_remote_event_id: chat.last_remote_event_id.clone(),
     active_topic_id: chat.active_topic_id.clone(), active_topic_title: chat.active_topic_title.clone(),
+    extra: chat.extra.clone(),
     archived_topics: Vec::new(), messages: Vec::new(),
   }
 }
@@ -145,6 +147,7 @@ fn topic_head(topic: &DirectChatTopic) -> DirectChatTopic {
   DirectChatTopic {
     id: topic.id.clone(), title: topic.title.clone(), thread_url: topic.thread_url.clone(),
     last_remote_event_id: topic.last_remote_event_id.clone(), updated_at_ms: topic.updated_at_ms,
+    extra: topic.extra.clone(),
     messages: Vec::new(),
   }
 }
@@ -978,6 +981,7 @@ mod tests {
       note_actions: Vec::new(),
       reply_to_id: None,
       task: None,
+      extra: Default::default(),
     }
   }
 
@@ -1002,6 +1006,7 @@ mod tests {
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: 0,
+      extra: Default::default(),
     }
   }
 

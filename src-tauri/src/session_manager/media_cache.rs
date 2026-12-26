@@ -1379,6 +1379,7 @@ impl SessionManager {
                   note_actions: Vec::new(),
                   reply_to_id: None,
                   task: None,
+                  extra: Default::default(),
                 };
                 updated_action_msgs.push((msg_id.clone(), clean_text.clone()));
                 if notify_info.is_none() {
@@ -1692,6 +1693,7 @@ impl SessionManager {
                   note_actions: Vec::new(),
                   reply_to_id: Some(initial_msg_id.clone()),
                   task: None,
+                  extra: Default::default(),
                 };
                 updated_action_msgs.push((msg_id.clone(), clean_text));
                 push_events.push((
@@ -2070,6 +2072,7 @@ impl SessionManager {
                           note_actions: Vec::new(),
                           reply_to_id: None,
                           task: None,
+                          extra: Default::default(),
                         });
                         mutated = true;
                       }

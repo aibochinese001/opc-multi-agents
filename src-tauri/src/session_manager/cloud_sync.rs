@@ -1185,7 +1185,7 @@ impl SessionManager {
   /// Returns whether metadata was applied.
   pub(super) fn merge_group_record(
     existing: &mut GroupChatRecord,
-    incoming: GroupChatRecord,
+    mut incoming: GroupChatRecord,
   ) -> bool {
     let local_ts = existing.metadata_updated_at_ms;
     let incoming_ts = incoming.metadata_updated_at_ms;
@@ -1259,7 +1259,25 @@ impl SessionManager {
         }
       }
     }
-    Self::merge_chat_messages(&mut existing.messages, incoming.messages);
+    // Unknown fields union: authoritative only when the metadata
+    // group applied, otherwise fill-missing so a stale snapshot
+    // cannot overwrite newer unknown fields.
+    if apply {
+      Self::merge_extra_overwrite(&mut existing.extra, &incoming.extra);
+    } else {
+      Self::merge_extra_fill_missing(&mut existing.extra, &incoming.extra);
+    }
+    // Group snapshots normalize in-flight copies exactly like
+    // direct snapshots; the rewritten-Error flag feeds the echo
+    // guard so a snapshot echo cannot kill a local live stream.
+    let incoming_messages = std::mem::take(&mut incoming.messages)
+      .into_iter()
+      .map(|mut message| {
+        let rewritten_error = Self::normalize_incoming_message(&mut message);
+        (message, rewritten_error)
+      })
+      .collect();
+    Self::merge_chat_messages_incoming(&mut existing.messages, incoming_messages);
     apply
   }
 
@@ -1487,11 +1505,568 @@ impl SessionManager {
     a.role == b.role && (a.sender.is_none() || b.sender.is_none() || a.sender == b.sender)
   }
 
+  /// Unknown-field (`extra`, serde-flattened) union, fill-missing
+  /// only: keys already present locally are never overwritten.
+  /// Used for group/topic/direct records, where no per-record
+  /// stamp orders the unknown fields.
+  fn merge_extra_fill_missing(
+    dst: &mut serde_json::Map<String, serde_json::Value>,
+    src: &serde_json::Map<String, serde_json::Value>,
+  ) {
+    for (key, value) in src {
+      if !dst.contains_key(key) {
+        dst.insert(key.clone(), value.clone());
+      }
+    }
+  }
+
+  /// Unknown-field union where the source side is authoritative
+  /// (group metadata apply): source keys overwrite, local-only
+  /// keys are retained so a newer client never drops fields an
+  /// older peer still carries.
+  fn merge_extra_overwrite(
+    dst: &mut serde_json::Map<String, serde_json::Value>,
+    src: &serde_json::Map<String, serde_json::Value>,
+  ) {
+    for (key, value) in src {
+      dst.insert(key.clone(), value.clone());
+    }
+  }
+
+  /// Unknown-field union ordered by a stamp (task/receipt/message
+  /// task stamp): the larger stamp's value wins per key; equal
+  /// stamps (including both-zero legacy) tie-break on the
+  /// serialized value so both merge directions converge.
+  fn merge_extra_by_stamp(
+    dst: &mut serde_json::Map<String, serde_json::Value>,
+    dst_stamp: u64,
+    src: &serde_json::Map<String, serde_json::Value>,
+    src_stamp: u64,
+  ) {
+    for (key, value) in src {
+      let take = match dst.get(key) {
+        None => true,
+        Some(existing) => {
+          src_stamp > dst_stamp
+            || (src_stamp == dst_stamp && value.to_string() > existing.to_string())
+        }
+      };
+      if take {
+        dst.insert(key.clone(), value.clone());
+      }
+    }
+  }
+
+  fn task_stamp(task: &Option<Box<GroupReplyTask>>) -> u64 {
+    task.as_ref().map_or(0, |task| task.task_updated_at_ms)
+  }
+
+  /// String field merge: empty fills from the other side, the
+  /// larger stamp wins a real conflict, equal stamps tie-break
+  /// deterministically (lexicographic max) for commutativity.
+  fn merged_string(local: &str, incoming: &str, local_stamp: u64, incoming_stamp: u64) -> String {
+    if local.is_empty() {
+      incoming.to_string()
+    } else if incoming.is_empty() || local == incoming {
+      local.to_string()
+    } else if incoming_stamp > local_stamp {
+      incoming.to_string()
+    } else if local_stamp > incoming_stamp {
+      local.to_string()
+    } else if incoming > local {
+      incoming.to_string()
+    } else {
+      local.to_string()
+    }
+  }
+
+  fn merged_option_string(
+    local: &Option<String>,
+    incoming: &Option<String>,
+    local_stamp: u64,
+    incoming_stamp: u64,
+  ) -> Option<String> {
+    let local = local.as_deref().filter(|value| !value.is_empty());
+    let incoming = incoming.as_deref().filter(|value| !value.is_empty());
+    match (local, incoming) {
+      (None, None) => None,
+      (Some(value), None) => Some(value.to_string()),
+      (None, Some(value)) => Some(value.to_string()),
+      (Some(a), Some(b)) => Some(Self::merged_string(a, b, local_stamp, incoming_stamp)),
+    }
+  }
+
+  fn merged_option<T: Clone + std::fmt::Debug>(
+    local: &Option<T>,
+    incoming: &Option<T>,
+    local_stamp: u64,
+    incoming_stamp: u64,
+  ) -> Option<T> {
+    match (local, incoming) {
+      (None, other) => other.clone(),
+      (other, None) => other.clone(),
+      (Some(a), Some(b)) => {
+        if incoming_stamp > local_stamp
+          || (incoming_stamp == local_stamp && format!("{b:?}") > format!("{a:?}"))
+        {
+          incoming.clone()
+        } else {
+          local.clone()
+        }
+      }
+    }
+  }
+
+  /// A receipt submitted at or before the abandon/clear tombstone
+  /// is dead: it must never resurrect through a stale copy. A
+  /// zero submitted stamp (legacy receipt) is also dead once a
+  /// tombstone exists; with no tombstone it is kept as before.
+  fn receipt_survives_tombstone(submitted_at_ms: u64, cleared_at_ms: u64) -> bool {
+    cleared_at_ms == 0 || submitted_at_ms > cleared_at_ms
+  }
+
+  fn merge_muse_receipt(
+    local: Option<crate::storage::MuseReceipt>,
+    incoming: Option<crate::storage::MuseReceipt>,
+    cleared_at_ms: u64,
+  ) -> Option<crate::storage::MuseReceipt> {
+    let local = local.filter(|r| Self::receipt_survives_tombstone(r.submitted_at_ms, cleared_at_ms));
+    let incoming =
+      incoming.filter(|r| Self::receipt_survives_tombstone(r.submitted_at_ms, cleared_at_ms));
+    match (local, incoming) {
+      (None, other) => other,
+      (other, None) => other,
+      (Some(a), Some(b)) => {
+        let mut extra = a.extra.clone();
+        Self::merge_extra_by_stamp(&mut extra, a.submitted_at_ms, &b.extra, b.submitted_at_ms);
+        Some(crate::storage::MuseReceipt {
+          session_id: Self::merged_string(
+            &a.session_id,
+            &b.session_id,
+            a.submitted_at_ms,
+            b.submitted_at_ms,
+          ),
+          node_id: Self::merged_string(&a.node_id, &b.node_id, a.submitted_at_ms, b.submitted_at_ms),
+          submitted_at_ms: a.submitted_at_ms.max(b.submitted_at_ms),
+          extra,
+        })
+      }
+    }
+  }
+
+  fn merge_hark_receipt(
+    local: Option<crate::storage::HarkReceipt>,
+    incoming: Option<crate::storage::HarkReceipt>,
+    cleared_at_ms: u64,
+  ) -> Option<crate::storage::HarkReceipt> {
+    let local = local.filter(|r| Self::receipt_survives_tombstone(r.submitted_at_ms, cleared_at_ms));
+    let incoming =
+      incoming.filter(|r| Self::receipt_survives_tombstone(r.submitted_at_ms, cleared_at_ms));
+    match (local, incoming) {
+      (None, other) => other,
+      (other, None) => other,
+      (Some(a), Some(b)) => {
+        let mut extra = a.extra.clone();
+        Self::merge_extra_by_stamp(&mut extra, a.submitted_at_ms, &b.extra, b.submitted_at_ms);
+        Some(crate::storage::HarkReceipt {
+          cid: Self::merged_string(&a.cid, &b.cid, a.submitted_at_ms, b.submitted_at_ms),
+          response_message_id: Self::merged_option_string(
+            &a.response_message_id,
+            &b.response_message_id,
+            a.submitted_at_ms,
+            b.submitted_at_ms,
+          ),
+          idempotency_key: Self::merged_option_string(
+            &a.idempotency_key,
+            &b.idempotency_key,
+            a.submitted_at_ms,
+            b.submitted_at_ms,
+          ),
+          submitted_at_ms: a.submitted_at_ms.max(b.submitted_at_ms),
+          extra,
+        })
+      }
+    }
+  }
+
+  fn merge_xiaodou_receipt(
+    local: Option<crate::storage::XiaodouReceipt>,
+    incoming: Option<crate::storage::XiaodouReceipt>,
+    cleared_at_ms: u64,
+  ) -> Option<crate::storage::XiaodouReceipt> {
+    let local = local.filter(|r| Self::receipt_survives_tombstone(r.submitted_at_ms, cleared_at_ms));
+    let incoming =
+      incoming.filter(|r| Self::receipt_survives_tombstone(r.submitted_at_ms, cleared_at_ms));
+    match (local, incoming) {
+      (None, other) => other,
+      (other, None) => other,
+      (Some(a), Some(b)) => {
+        let mut extra = a.extra.clone();
+        Self::merge_extra_by_stamp(&mut extra, a.submitted_at_ms, &b.extra, b.submitted_at_ms);
+        Some(crate::storage::XiaodouReceipt {
+          local_msg_id: Self::merged_string(
+            &a.local_msg_id,
+            &b.local_msg_id,
+            a.submitted_at_ms,
+            b.submitted_at_ms,
+          ),
+          conversation_id: Self::merged_option_string(
+            &a.conversation_id,
+            &b.conversation_id,
+            a.submitted_at_ms,
+            b.submitted_at_ms,
+          ),
+          question_id: Self::merged_option_string(
+            &a.question_id,
+            &b.question_id,
+            a.submitted_at_ms,
+            b.submitted_at_ms,
+          ),
+          submitted_at_ms: a.submitted_at_ms.max(b.submitted_at_ms),
+          extra,
+        })
+      }
+    }
+  }
+
+  fn merge_cue_receipt(
+    local: Option<crate::storage::CueReceipt>,
+    incoming: Option<crate::storage::CueReceipt>,
+    cleared_at_ms: u64,
+  ) -> Option<crate::storage::CueReceipt> {
+    let local = local.filter(|r| Self::receipt_survives_tombstone(r.submitted_at_ms, cleared_at_ms));
+    let incoming =
+      incoming.filter(|r| Self::receipt_survives_tombstone(r.submitted_at_ms, cleared_at_ms));
+    match (local, incoming) {
+      (None, other) => other,
+      (other, None) => other,
+      (Some(a), Some(b)) => {
+        let mut extra = a.extra.clone();
+        Self::merge_extra_by_stamp(&mut extra, a.submitted_at_ms, &b.extra, b.submitted_at_ms);
+        Some(crate::storage::CueReceipt {
+          session_uid: Self::merged_string(
+            &a.session_uid,
+            &b.session_uid,
+            a.submitted_at_ms,
+            b.submitted_at_ms,
+          ),
+          user_msg_id: Self::merged_string(
+            &a.user_msg_id,
+            &b.user_msg_id,
+            a.submitted_at_ms,
+            b.submitted_at_ms,
+          ),
+          submitted_at_ms: a.submitted_at_ms.max(b.submitted_at_ms),
+          extra,
+        })
+      }
+    }
+  }
+
+  /// Drop the tombstoned parts of one Dot receipt. The room part
+  /// is ordered by the meta stamp, the ASB part by its own stamp:
+  /// a post-abandon ASB retry (meta unstamped on an old build)
+  /// keeps the ASB receipt without resurrecting the dead room,
+  /// and a post-abandon room retry drops a dead ASB part.
+  fn sanitize_dot_receipt(
+    mut receipt: crate::protocol_dot::DotFollowupMeta,
+    cleared_at_ms: u64,
+  ) -> Option<crate::protocol_dot::DotFollowupMeta> {
+    if cleared_at_ms == 0 {
+      return Some(receipt);
+    }
+    let room_alive = receipt.submitted_at_ms > cleared_at_ms;
+    let asb_alive = receipt
+      .asb
+      .as_ref()
+      .is_some_and(|asb| asb.submitted_at_ms > cleared_at_ms);
+    if !room_alive && !asb_alive {
+      return None;
+    }
+    if !room_alive {
+      receipt.room_id.clear();
+      receipt.sent_msg_id = None;
+      receipt.sent_req_id.clear();
+      receipt.dot_member_user_ids.clear();
+      receipt.baseline_msg_ids.clear();
+      receipt.initial_remote_ids.clear();
+    }
+    if !asb_alive {
+      receipt.asb = None;
+    }
+    Some(receipt)
+  }
+
+  fn merge_dot_asb_receipt(
+    local: Option<crate::protocol_dot::DotAsbReceipt>,
+    incoming: Option<crate::protocol_dot::DotAsbReceipt>,
+  ) -> Option<crate::protocol_dot::DotAsbReceipt> {
+    match (local, incoming) {
+      (None, other) => other,
+      (other, None) => other,
+      (Some(a), Some(b)) => {
+        let mut extra = a.extra.clone();
+        Self::merge_extra_by_stamp(&mut extra, a.submitted_at_ms, &b.extra, b.submitted_at_ms);
+        Some(crate::protocol_dot::DotAsbReceipt {
+        thread_id: Self::merged_string(
+          &a.thread_id,
+          &b.thread_id,
+          a.submitted_at_ms,
+          b.submitted_at_ms,
+        ),
+        client_user_message_id: Self::merged_string(
+          &a.client_user_message_id,
+          &b.client_user_message_id,
+          a.submitted_at_ms,
+          b.submitted_at_ms,
+        ),
+        turn_id: Self::merged_option_string(
+          &a.turn_id,
+          &b.turn_id,
+          a.submitted_at_ms,
+          b.submitted_at_ms,
+        ),
+        submitted_at_ms: a.submitted_at_ms.max(b.submitted_at_ms),
+        extra,
+        })
+      }
+    }
+  }
+
+  fn merge_dot_receipt(
+    local: Option<crate::protocol_dot::DotFollowupMeta>,
+    incoming: Option<crate::protocol_dot::DotFollowupMeta>,
+    cleared_at_ms: u64,
+  ) -> Option<crate::protocol_dot::DotFollowupMeta> {
+    let local = local.and_then(|r| Self::sanitize_dot_receipt(r, cleared_at_ms));
+    let incoming = incoming.and_then(|r| Self::sanitize_dot_receipt(r, cleared_at_ms));
+    match (local, incoming) {
+      (None, other) => other,
+      (other, None) => other,
+      (Some(a), Some(b)) => {
+        // Room and ASB parts union instead of one side winning
+        // whole: a room receipt on one device and an ASB receipt
+        // on the other both survive, sets union.
+        let stamp_a = a
+          .submitted_at_ms
+          .max(a.asb.as_ref().map_or(0, |asb| asb.submitted_at_ms));
+        let stamp_b = b
+          .submitted_at_ms
+          .max(b.asb.as_ref().map_or(0, |asb| asb.submitted_at_ms));
+        let mut extra = a.extra.clone();
+        Self::merge_extra_by_stamp(&mut extra, stamp_a, &b.extra, stamp_b);
+        let mut initial_remote_ids: Vec<String> = a
+          .initial_remote_ids
+          .iter()
+          .chain(b.initial_remote_ids.iter())
+          .cloned()
+          .collect();
+        initial_remote_ids.sort();
+        initial_remote_ids.dedup();
+        Some(crate::protocol_dot::DotFollowupMeta {
+          room_id: Self::merged_string(&a.room_id, &b.room_id, stamp_a, stamp_b),
+          sent_msg_id: Self::merged_option_string(&a.sent_msg_id, &b.sent_msg_id, stamp_a, stamp_b),
+          sent_req_id: Self::merged_string(&a.sent_req_id, &b.sent_req_id, stamp_a, stamp_b),
+          dot_member_user_ids: a
+            .dot_member_user_ids
+            .union(&b.dot_member_user_ids)
+            .cloned()
+            .collect(),
+          baseline_msg_ids: a.baseline_msg_ids.union(&b.baseline_msg_ids).cloned().collect(),
+          initial_remote_ids,
+          asb: Self::merge_dot_asb_receipt(a.asb, b.asb),
+          submitted_at_ms: a.submitted_at_ms.max(b.submitted_at_ms),
+          extra,
+        })
+      }
+    }
+  }
+
+  fn group_task_kind_rank(kind: GroupTaskKind) -> u8 {
+    match kind {
+      GroupTaskKind::Reply => 0,
+      GroupTaskKind::A2aRelay => 1,
+      GroupTaskKind::CommanderPlan => 2,
+      GroupTaskKind::CommanderWorker => 3,
+      GroupTaskKind::CommanderSummary => 4,
+    }
+  }
+
+  /// Field-level merge of two copies of a reply task, decoupled
+  /// from which copy wins the message content/status. This is
+  /// what makes abandon （放弃同步回复） propagate: the cleared
+  /// tombstone and the newer task stamp travel even when the
+  /// abandoning copy loses the content merge, and a stale
+  /// receipt at/before the tombstone is dropped instead of
+  /// resurrecting the unconfirmed marker. A retry after abandon
+  /// carries a newer stamp and a post-tombstone receipt, both of
+  /// which survive. Equal stamps (including both-zero legacy)
+  /// enrich by OR/union so old clients keep working. The merge
+  /// is commutative and idempotent.
+  fn merge_task_pair(
+    local: &mut Option<Box<GroupReplyTask>>,
+    incoming: Option<Box<GroupReplyTask>>,
+  ) {
+    let (a, b) = match (local.take(), incoming) {
+      (Some(a), Some(b)) => (a, b),
+      (only_a, only_b) => {
+        // One side only: take it, but still apply its own
+        // tombstone to any stale receipt it carries.
+        let mut only = only_a.or(only_b);
+        if let Some(task) = only.as_deref_mut() {
+          let cleared = task.submission_cleared_at_ms;
+          task.dot_receipt = Self::merge_dot_receipt(task.dot_receipt.take(), None, cleared);
+          task.muse_receipt = Self::merge_muse_receipt(task.muse_receipt.take(), None, cleared);
+          task.hark_receipt = Self::merge_hark_receipt(task.hark_receipt.take(), None, cleared);
+          task.xiaodou_receipt =
+            Self::merge_xiaodou_receipt(task.xiaodou_receipt.take(), None, cleared);
+          task.cue_receipt = Self::merge_cue_receipt(task.cue_receipt.take(), None, cleared);
+        }
+        *local = only;
+        return;
+      }
+    };
+    let a = *a;
+    let b = *b;
+    let stamp_a = a.task_updated_at_ms;
+    let stamp_b = b.task_updated_at_ms;
+    let cleared = a.submission_cleared_at_ms.max(b.submission_cleared_at_ms);
+    // Flag + submitted prompt are decided by the larger task
+    // stamp whole (an abandon clears both; a retry sets both),
+    // never filled from the older side. Equal stamps enrich.
+    let (submission_unconfirmed, submitted_prompt) = if stamp_b > stamp_a {
+      (b.submission_unconfirmed, b.submitted_prompt.clone())
+    } else if stamp_a > stamp_b {
+      (a.submission_unconfirmed, a.submitted_prompt.clone())
+    } else {
+      (
+        a.submission_unconfirmed || b.submission_unconfirmed,
+        Self::merged_option_string(&a.submitted_prompt, &b.submitted_prompt, 0, 0),
+      )
+    };
+    let kind = if stamp_b > stamp_a {
+      b.kind
+    } else if stamp_a > stamp_b {
+      a.kind
+    } else if Self::group_task_kind_rank(b.kind) > Self::group_task_kind_rank(a.kind) {
+      b.kind
+    } else {
+      a.kind
+    };
+    let await_dispatch = if stamp_b > stamp_a {
+      b.await_dispatch
+    } else if stamp_a > stamp_b {
+      a.await_dispatch
+    } else {
+      a.await_dispatch || b.await_dispatch
+    };
+    let mut extra = a.extra.clone();
+    Self::merge_extra_by_stamp(&mut extra, stamp_a, &b.extra, stamp_b);
+    *local = Some(Box::new(GroupReplyTask {
+      user_msg_id: Self::merged_string(&a.user_msg_id, &b.user_msg_id, stamp_a, stamp_b),
+      prompt: Self::merged_string(&a.prompt, &b.prompt, stamp_a, stamp_b),
+      kind,
+      instruction: Self::merged_option_string(&a.instruction, &b.instruction, stamp_a, stamp_b),
+      fallback_instruction: Self::merged_option_string(
+        &a.fallback_instruction,
+        &b.fallback_instruction,
+        stamp_a,
+        stamp_b,
+      ),
+      attachment: Self::merged_option(&a.attachment, &b.attachment, stamp_a, stamp_b),
+      dot_receipt: Self::merge_dot_receipt(a.dot_receipt, b.dot_receipt, cleared),
+      muse_receipt: Self::merge_muse_receipt(a.muse_receipt, b.muse_receipt, cleared),
+      hark_receipt: Self::merge_hark_receipt(a.hark_receipt, b.hark_receipt, cleared),
+      xiaodou_receipt: Self::merge_xiaodou_receipt(a.xiaodou_receipt, b.xiaodou_receipt, cleared),
+      cue_receipt: Self::merge_cue_receipt(a.cue_receipt, b.cue_receipt, cleared),
+      submitted_prompt,
+      submission_unconfirmed,
+      await_dispatch,
+      commander_round_limit: Self::merged_option(
+        &a.commander_round_limit,
+        &b.commander_round_limit,
+        stamp_a,
+        stamp_b,
+      ),
+      has_dispatch: a.has_dispatch || b.has_dispatch,
+      worker_label: Self::merged_option(&a.worker_label, &b.worker_label, stamp_a, stamp_b),
+      task_card_id: Self::merged_option_string(&a.task_card_id, &b.task_card_id, stamp_a, stamp_b),
+      task_updated_at_ms: stamp_a.max(stamp_b),
+      submission_cleared_at_ms: cleared,
+      extra,
+    }));
+  }
+
+  /// A Done reply is final: no unconfirmed marker, no receipts
+  /// or submitted prompt left to recover, and the cleared
+  /// tombstone advances to at least the Done side's task stamp
+  /// so stale receipts cannot resurrect afterwards.
+  fn finalize_done_message(message: &mut GroupChatMessage, done_task_stamp: u64) {
+    message.error = None;
+    message.pending_approval = None;
+    if let Some(task) = message.task.as_deref_mut() {
+      task.submission_unconfirmed = false;
+      task.submitted_prompt = None;
+      task.dot_receipt = None;
+      task.muse_receipt = None;
+      task.hark_receipt = None;
+      task.xiaodou_receipt = None;
+      task.cue_receipt = None;
+      task.submission_cleared_at_ms = task
+        .submission_cleared_at_ms
+        .max(done_task_stamp);
+    }
+  }
+
+  /// Normalize an inbound (synced) message. An in-flight copy
+  /// from another device is not live here: with content and no
+  /// unconfirmed submission it is a finished reply (Done); empty
+  /// or submission-unconfirmed it becomes Error retaining its
+  /// content and receipt, so 同步回复 can still recover it
+  /// read-only instead of a partial stream being marked Done.
+  /// Returns true when the copy was rewritten to Error (the
+  /// echo guard in the pair merge keys on this).
+  fn normalize_incoming_message(message: &mut GroupChatMessage) -> bool {
+    let mut rewritten_error = false;
+    if matches!(
+      message.status,
+      GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+    ) {
+      message.stage_label = None;
+      let unconfirmed = message
+        .task
+        .as_ref()
+        .is_some_and(|task| task.submission_unconfirmed);
+      if unconfirmed || message.content.trim().is_empty() {
+        message.status = GroupReplyStatus::Error;
+        message
+          .error
+          .get_or_insert_with(|| "同步时上轮回复未完成".to_string());
+        rewritten_error = true;
+      } else {
+        message.status = GroupReplyStatus::Done;
+      }
+    }
+    if message.status == GroupReplyStatus::Done {
+      let stamp = Self::task_stamp(&message.task);
+      Self::finalize_done_message(message, stamp);
+    } else {
+      // Apply the task's own abandon tombstone to stale
+      // receipts even when this copy has no local pair.
+      Self::merge_task_pair(&mut message.task, None);
+    }
+    rewritten_error
+  }
+
   /// Fold identity/attachment metadata from the losing copy into the
   /// winning one. The local id stays stable (reply references and the
   /// rendered bubble keep pointing at it) and a bound remote_id is
   /// never flushed back to None by a winning copy that lacks it.
+  /// The task and unknown fields merge unconditionally, decoupled
+  /// from the content/status outcome.
   fn absorb_message_metadata(winner: &mut GroupChatMessage, loser: &GroupChatMessage) {
+    let winner_stamp = Self::task_stamp(&winner.task);
+    let loser_stamp = Self::task_stamp(&loser.task);
     winner.id = loser.id.clone();
     if Self::normalized_remote_id(winner).is_none() {
       winner.remote_id = loser.remote_id.clone();
@@ -1514,9 +2089,22 @@ impl SessionManager {
     if winner.note_actions.is_empty() {
       winner.note_actions = loser.note_actions.clone();
     }
-    if winner.task.is_none() {
-      winner.task = loser.task.clone();
+    // Fill only where the winner's status can still use them: a
+    // Done/Streaming winner must not regain an approval card or
+    // an error banner from the losing copy.
+    if winner.pending_approval.is_none() && winner.status == GroupReplyStatus::WaitingApproval {
+      winner.pending_approval = loser.pending_approval.clone();
     }
+    if winner.error.is_none()
+      && matches!(
+        winner.status,
+        GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+      )
+    {
+      winner.error = loser.error.clone();
+    }
+    Self::merge_extra_by_stamp(&mut winner.extra, winner_stamp, &loser.extra, loser_stamp);
+    Self::merge_task_pair(&mut winner.task, loser.task.clone());
     // Media blobs from both sides are preserved.
     let loser_media = GroupChatMessage {
       media: loser.media.clone(),
@@ -1537,30 +2125,81 @@ impl SessionManager {
   }
 
   /// Merge two copies of the same message (matched by id or by
-  /// remote_id) into `local`, keeping the Done/more complete copy.
+  /// remote_id) into `local`. Rank decides content/status first
+  /// (Done is never overwritten by Error), then the task stamp,
+  /// then content length. Task/extra/metadata absorption runs
+  /// unconditionally either way, so an abandon tombstone or a
+  /// receipt on the losing copy still lands.
   fn merge_message_pair(local: &mut GroupChatMessage, message: GroupChatMessage) {
+    Self::merge_message_pair_incoming(local, message, false);
+  }
+
+  fn merge_message_pair_incoming(
+    local: &mut GroupChatMessage,
+    message: GroupChatMessage,
+    incoming_rewritten_error: bool,
+  ) {
+    let local_id = local.id.clone();
+    let local_stamp = Self::task_stamp(&local.task);
+    let incoming_stamp = Self::task_stamp(&message.task);
+    let done_stamp = [local.status, message.status]
+      .iter()
+      .zip([local_stamp, incoming_stamp])
+      .filter(|(status, _)| **status == GroupReplyStatus::Done)
+      .map(|(_, stamp)| stamp)
+      .max()
+      .unwrap_or(0);
+    // Echo guard: a rewritten-Error copy whose content is a
+    // prefix of the local live stream is an echo of this very
+    // reply, not a failure. Keep the local status/content and
+    // only absorb task/extra/metadata from it.
+    let echo_guard = incoming_rewritten_error
+      && message.status == GroupReplyStatus::Error
+      && matches!(
+        local.status,
+        GroupReplyStatus::Queued
+          | GroupReplyStatus::Sending
+          | GroupReplyStatus::Streaming
+          | GroupReplyStatus::WaitingApproval
+      )
+      && local.content.starts_with(message.content.as_str());
+    if echo_guard {
+      Self::absorb_message_metadata(local, &message);
+      local.id = local_id;
+      return;
+    }
     let local_rank = Self::message_status_rank(local.status);
     let incoming_rank = Self::message_status_rank(message.status);
-    let replace = incoming_rank > local_rank
-      || (incoming_rank == local_rank && message.content.len() > local.content.len())
-      || (local.content.trim().is_empty()
-        && !message.content.trim().is_empty()
-        && incoming_rank >= 2);
-    if replace {
-      // Content/status come from the winning copy; identity, the
-      // remote binding and media from both sides are preserved.
+    let incoming_wins = if incoming_rank != local_rank {
+      incoming_rank > local_rank
+    } else if incoming_stamp != local_stamp {
+      incoming_stamp > local_stamp
+    } else if message.content.len() != local.content.len() {
+      message.content.len() > local.content.len()
+    } else {
+      // Deterministic tie-break so both directions converge.
+      message.content > local.content
+    };
+    if incoming_wins {
+      let loser_content = local.content.clone();
       let mut winner = message;
       Self::absorb_message_metadata(&mut winner, local);
+      // An empty winner (e.g. Done with no text) absorbs the
+      // losing copy's text but keeps its own status.
+      if winner.content.trim().is_empty() && !loser_content.trim().is_empty() {
+        winner.content = loser_content;
+      }
       *local = winner;
     } else {
-      Self::merge_message_media_sync_blobs(local, &message);
-      // A losing copy may still carry the remote binding the kept
-      // copy lacks; adopting it prevents a later duplicate import.
-      if Self::normalized_remote_id(local).is_none()
-        && Self::normalized_remote_id(&message).is_some()
-      {
-        local.remote_id = message.remote_id.clone();
+      let loser_content = message.content.clone();
+      Self::absorb_message_metadata(local, &message);
+      if local.content.trim().is_empty() && !loser_content.trim().is_empty() {
+        local.content = loser_content;
       }
+    }
+    local.id = local_id;
+    if local.status == GroupReplyStatus::Done {
+      Self::finalize_done_message(local, done_stamp);
     }
   }
 
@@ -1604,11 +2243,11 @@ impl SessionManager {
     true
   }
 
-  /// Locate the copy a direct-message upsert should update: exact id
+  /// Locate the copy a message upsert should update: exact id
   /// first, then a non-empty remote_id within the same conversation
   /// (the caller scopes `messages` to one chat) with a compatible
   /// role/sender. Unbound messages never match by remote_id.
-  fn find_direct_message_upsert_index(
+  fn find_message_upsert_index(
     messages: &[GroupChatMessage],
     message: &GroupChatMessage,
   ) -> Option<usize> {
@@ -1622,7 +2261,28 @@ impl SessionManager {
     })
   }
 
+  #[allow(dead_code)] // kept for tests / non-normalized callers
+  fn find_direct_message_upsert_index(
+    messages: &[GroupChatMessage],
+    message: &GroupChatMessage,
+  ) -> Option<usize> {
+    Self::find_message_upsert_index(messages, message)
+  }
+
+  #[allow(dead_code)] // kept for tests / non-normalized callers
   fn merge_chat_messages(local: &mut Vec<GroupChatMessage>, incoming: Vec<GroupChatMessage>) {
+    Self::merge_chat_messages_incoming(
+      local,
+      incoming.into_iter().map(|message| (message, false)).collect(),
+    );
+  }
+
+  /// Snapshot merge where each incoming copy carries whether it
+  /// was rewritten to Error by normalization (echo guard).
+  fn merge_chat_messages_incoming(
+    local: &mut Vec<GroupChatMessage>,
+    incoming: Vec<(GroupChatMessage, bool)>,
+  ) {
     // Heal duplicates already stored locally (UUID placeholder with
     // remote_id=R next to its cue-{R} import) before merging, so a
     // snapshot sync collapses them instead of preserving both.
@@ -1667,7 +2327,7 @@ impl SessionManager {
       }
     }
     let mut needs_sort = collapsed;
-    for message in incoming {
+    for (message, rewritten_error) in incoming {
       // Exact id first; otherwise a non-empty remote_id identifies
       // the same remote message under a different local id (UUID
       // placeholder vs cue-{remote} import). Different role/sender
@@ -1684,7 +2344,7 @@ impl SessionManager {
           })
       });
       if let Some(index) = matched_index {
-        Self::merge_message_pair(&mut local[index], message);
+        Self::merge_message_pair_incoming(&mut local[index], message, rewritten_error);
         // The merge may have adopted a remote binding; index it so a
         // later copy in this same batch matches instead of pushing.
         if let Some(remote_id) = Self::normalized_remote_id(&local[index]) {
@@ -1847,12 +2507,24 @@ impl SessionManager {
       || err.contains("尚未绑定 GitHub Gist ID")
   }
 
-  fn merge_chat_topic(chat: &mut CueDirectChatRecord, topic: DirectChatTopic) {
+  fn merge_chat_topic(chat: &mut CueDirectChatRecord, mut topic: DirectChatTopic) {
+    let incoming_messages = std::mem::take(&mut topic.messages)
+      .into_iter()
+      .map(|mut message| {
+        let rewritten_error = Self::normalize_incoming_message(&mut message);
+        (message, rewritten_error)
+      })
+      .collect();
     if chat.active_topic_id.as_ref() == Some(&topic.id) {
-      Self::merge_chat_messages(&mut chat.messages, topic.messages);
+      // The active topic has no stored topic record; its unknown
+      // fields land on the chat record, fill-missing only.
+      Self::merge_extra_fill_missing(&mut chat.extra, &topic.extra);
+      Self::merge_chat_messages_incoming(&mut chat.messages, incoming_messages);
     } else if let Some(local) = chat.archived_topics.iter_mut().find(|item| item.id == topic.id) {
-      Self::merge_chat_messages(&mut local.messages, topic.messages);
+      Self::merge_extra_fill_missing(&mut local.extra, &topic.extra);
+      Self::merge_chat_messages_incoming(&mut local.messages, incoming_messages);
     } else {
+      topic.messages = incoming_messages.into_iter().map(|(message, _)| message).collect();
       chat.archived_topics.push(topic);
     }
   }
@@ -2792,6 +3464,9 @@ impl SessionManager {
         if let Some(existing) = locked.store.group_chats.iter_mut().find(|g| g.id == grp.id) {
           Self::merge_group_record(existing, grp);
         } else if !grp.members.is_empty() {
+          for message in &mut grp.messages {
+            Self::normalize_incoming_message(message);
+          }
           locked.store.group_chats.push(grp);
           merged_groups += 1;
         }
@@ -2835,24 +3510,11 @@ impl SessionManager {
         } else {
           Some(target_pid.clone())
         };
-        for m in &mut dc.messages {
-          if matches!(
-            m.status,
-            GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
-          ) {
-            m.stage_label = None;
-            if m.content.trim().is_empty() {
-              m.status = GroupReplyStatus::Error;
-              m.error.get_or_insert_with(|| "同步时上轮回复未完成".to_string());
-            } else {
-              m.status = GroupReplyStatus::Done;
-            }
-          }
-        }
         if let Some(existing) = locked.store.cue_direct_chats.iter_mut().find(|c| {
           c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &target_pid
             && c.account_uuid == norm_uuid
         }) {
+          Self::merge_extra_fill_missing(&mut existing.extra, &dc.extra);
           if existing.messages.is_empty() && existing.active_topic_id.is_none() {
             existing.active_topic_id = dc.active_topic_id.clone().filter(|id| {
               !existing.archived_topics.iter().any(|topic| &topic.id == id)
@@ -2872,7 +3534,14 @@ impl SessionManager {
             if existing.thread_url.is_none() {
               existing.thread_url = dc.thread_url;
             }
-            Self::merge_chat_messages(&mut existing.messages, dc.messages);
+            let incoming_messages = std::mem::take(&mut dc.messages)
+              .into_iter()
+              .map(|mut message| {
+                let rewritten_error = Self::normalize_incoming_message(&mut message);
+                (message, rewritten_error)
+              })
+              .collect();
+            Self::merge_chat_messages_incoming(&mut existing.messages, incoming_messages);
           }
           for topic in dc.archived_topics {
             Self::merge_chat_topic(existing, topic);
@@ -2881,6 +3550,14 @@ impl SessionManager {
             existing.archived_topics.truncate(30);
           }
         } else {
+          for message in &mut dc.messages {
+            Self::normalize_incoming_message(message);
+          }
+          for topic in &mut dc.archived_topics {
+            for message in &mut topic.messages {
+              Self::normalize_incoming_message(message);
+            }
+          }
           locked.store.cue_direct_chats.push(dc);
         }
       }
@@ -5317,52 +5994,57 @@ impl SessionManager {
               Self::merge_group_record(existing, group);
               changed = true;
             } else {
+              for message in &mut group.messages {
+                Self::normalize_incoming_message(message);
+              }
               group.messages.sort_by_key(|m| m.created_at_ms);
               locked.store.group_chats.push(group);
               changed = true;
             }
           }
           crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert { group_id, mut message } => {
-            if matches!(
-              message.status,
-              GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
-            ) {
-              message.stage_label = None;
-              if message.content.trim().is_empty() {
-                message.status = GroupReplyStatus::Error;
-                message
-                  .error
-                  .get_or_insert_with(|| "同步时上轮回复未完成".to_string());
-              } else {
-                message.status = GroupReplyStatus::Done;
-              }
-            }
+            let rewritten_error = Self::normalize_incoming_message(&mut message);
             if let Some(existing_grp) = locked
               .store
               .group_chats
               .iter_mut()
               .find(|g| g.id == group_id)
             {
-              if let Some(existing_msg) = existing_grp
-                .messages
-                .iter_mut()
-                .find(|m| m.id == message.id)
-              {
-                let media_merged = Self::merge_message_media_sync_blobs(existing_msg, &message);
-                let incoming_rank = Self::message_status_rank(message.status);
-                let existing_rank = Self::message_status_rank(existing_msg.status);
-                let should_update = incoming_rank > existing_rank
-                  || (incoming_rank == existing_rank
-                    && message.content.len() > existing_msg.content.len())
-                  || (existing_msg.content.trim().is_empty()
-                    && !message.content.trim().is_empty()
-                    && incoming_rank >= 2)
-                  || (existing_msg.media.is_empty() && !message.media.is_empty()
-                    && incoming_rank >= existing_rank);
-                if should_update {
-                  *existing_msg = message;
+              // Same healing + matching as direct upserts: collapse
+              // a pre-existing remote_id duplicate pair, match by
+              // id else remote_id, then pair-merge instead of
+              // replacing whole (a bound remote_id, the local id,
+              // media and the task tombstone/receipts all survive
+              // whichever copy wins the content).
+              let collapse_target = Self::normalized_remote_id(&message)
+                .map(|remote_id| (remote_id.to_string(), message.role.clone()))
+                .or_else(|| {
+                  existing_grp
+                    .messages
+                    .iter()
+                    .find(|m| m.id == message.id)
+                    .and_then(|existing| {
+                      Self::normalized_remote_id(existing)
+                        .map(|remote_id| (remote_id.to_string(), existing.role.clone()))
+                    })
+                });
+              if let Some((remote_id, role)) = collapse_target {
+                if Self::collapse_remote_id_duplicates(&mut existing_grp.messages, &remote_id, &role)
+                {
                   changed = true;
-                } else if media_merged {
+                  existing_grp.messages.sort_by_key(|m| m.created_at_ms);
+                }
+              }
+              let existing_index =
+                Self::find_message_upsert_index(&existing_grp.messages, &message);
+              if let Some(existing_index) = existing_index {
+                let before = existing_grp.messages[existing_index].clone();
+                Self::merge_message_pair_incoming(
+                  &mut existing_grp.messages[existing_index],
+                  message,
+                  rewritten_error,
+                );
+                if existing_grp.messages[existing_index] != before {
                   changed = true;
                 }
               } else {
@@ -5424,21 +6106,11 @@ impl SessionManager {
                   && Self::resolve_remote_target_for_external(&locked, e).is_some()
               });
             let is_recent_msg = now_ms().saturating_sub(message.created_at_ms) <= 180_000;
-            if matches!(
-              message.status,
-              GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
-            ) && !(is_remote_hosted && is_recent_msg)
-            {
-              message.stage_label = None;
-              if message.content.trim().is_empty() {
-                message.status = GroupReplyStatus::Error;
-                message
-                  .error
-                  .get_or_insert_with(|| "同步时上轮回复未完成".to_string());
-              } else {
-                message.status = GroupReplyStatus::Done;
-              }
-            }
+            let rewritten_error = if is_remote_hosted && is_recent_msg {
+              false
+            } else {
+              Self::normalize_incoming_message(&mut message)
+            };
             let pos = locked
               .store
               .cue_direct_chats
@@ -5461,6 +6133,7 @@ impl SessionManager {
                   active_topic_title: None,
                   archived_topics: Vec::new(),
                   messages: Vec::new(),
+                  extra: Default::default(),
                 });
                 locked.store.cue_direct_chats.len() - 1
               });
@@ -5507,7 +6180,22 @@ impl SessionManager {
                 message.status,
                 GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
               );
-              let should_update = if existing_terminal && !incoming_terminal {
+              // Echo guard, same as the pair merge: a rewritten
+              // Error that is a prefix of the local live stream
+              // must not kill it; task/extra still absorb below.
+              let echo_guard = rewritten_error
+                && message.status == GroupReplyStatus::Error
+                && matches!(
+                  existing_msg.status,
+                  GroupReplyStatus::Queued
+                    | GroupReplyStatus::Sending
+                    | GroupReplyStatus::Streaming
+                    | GroupReplyStatus::WaitingApproval
+                )
+                && existing_msg.content.starts_with(message.content.as_str());
+              let should_update = if echo_guard {
+                false
+              } else if existing_terminal && !incoming_terminal {
                 false
               } else if existing_msg.status == GroupReplyStatus::WaitingApproval
                 && matches!(message.status, GroupReplyStatus::Sending | GroupReplyStatus::Streaming)
@@ -5532,21 +6220,43 @@ impl SessionManager {
               if should_update {
                 // Winning copy takes over content/status, but the
                 // local id and a bound remote_id are never flushed.
+                // absorb merges task/extra unconditionally.
+                let done_stamp = [
+                  (existing_msg.status, Self::task_stamp(&existing_msg.task)),
+                  (message.status, Self::task_stamp(&message.task)),
+                ]
+                .iter()
+                .filter(|(status, _)| *status == GroupReplyStatus::Done)
+                .map(|(_, stamp)| *stamp)
+                .max()
+                .unwrap_or(0);
                 let loser = existing_msg.clone();
                 let mut winner = message;
                 Self::absorb_message_metadata(&mut winner, &loser);
+                if winner.status == GroupReplyStatus::Done
+                  && winner.content.trim().is_empty()
+                  && !loser.content.trim().is_empty()
+                {
+                  winner.content = loser.content.clone();
+                }
+                if winner.status == GroupReplyStatus::Done {
+                  Self::finalize_done_message(&mut winner, done_stamp);
+                }
                 *existing_msg = winner;
                 changed = true;
               } else {
-                // Keep the remote binding even when the incoming
-                // copy does not win the content merge.
-                if Self::normalized_remote_id(existing_msg).is_none()
-                  && Self::normalized_remote_id(&message).is_some()
-                {
-                  existing_msg.remote_id = message.remote_id.clone();
-                  changed = true;
+                // Content/status stay local, but task (abandon
+                // tombstone, receipts), unknown fields, the remote
+                // binding and media absorb unconditionally.
+                let before = existing_msg.clone();
+                let local_id = existing_msg.id.clone();
+                Self::absorb_message_metadata(existing_msg, &message);
+                existing_msg.id = local_id;
+                if existing_msg.status == GroupReplyStatus::Done {
+                  let done_stamp = Self::task_stamp(&before.task);
+                  Self::finalize_done_message(existing_msg, done_stamp);
                 }
-                if media_merged {
+                if *existing_msg != before || media_merged {
                   changed = true;
                 }
               }
@@ -5715,6 +6425,7 @@ impl SessionManager {
                 note_actions: Vec::new(),
                 reply_to_id: None,
                 task: None,
+                extra: Default::default(),
               };
               Self::spawn_self_hosted_event_push(
                 app,
@@ -5771,6 +6482,7 @@ impl SessionManager {
                   active_topic_title: None,
                   archived_topics: Vec::new(),
                   messages: Vec::new(),
+                  extra: Default::default(),
                 });
                 locked.store.cue_direct_chats.len() - 1
               });
@@ -5848,6 +6560,7 @@ impl SessionManager {
               note_actions: Vec::new(),
               reply_to_id: None,
               task: None,
+              extra: Default::default(),
             };
             let assistant_msg = GroupChatMessage {
               id: assistant_msg_id.clone(),
@@ -5868,6 +6581,7 @@ impl SessionManager {
               note_actions: Vec::new(),
               reply_to_id: None,
               task: None,
+              extra: Default::default(),
             };
             let msgs = &mut locked.store.cue_direct_chats[pos].messages;
             msgs.push(user_msg);
@@ -7697,6 +8411,7 @@ mod sync_safety_tests {
       note_actions: Vec::new(),
       reply_to_id: None,
       task: None,
+      extra: Default::default(),
     }
   }
 
@@ -8080,4 +8795,496 @@ mod sync_safety_tests {
       "远端 WebDAV 备份文件为空"
     ));
   }
+
+  fn muse_receipt(submitted_at_ms: u64) -> crate::storage::MuseReceipt {
+    crate::storage::MuseReceipt {
+      session_id: "sess-1".to_string(),
+      node_id: "node-1".to_string(),
+      submitted_at_ms,
+      extra: Default::default(),
+    }
+  }
+
+  fn task(
+    task_updated_at_ms: u64,
+    submission_cleared_at_ms: u64,
+    submission_unconfirmed: bool,
+    muse_submitted_at_ms: Option<u64>,
+  ) -> Box<GroupReplyTask> {
+    Box::new(GroupReplyTask {
+      user_msg_id: "u1".to_string(),
+      prompt: "prompt".to_string(),
+      kind: GroupTaskKind::Reply,
+      instruction: None,
+      fallback_instruction: None,
+      attachment: None,
+      dot_receipt: None,
+      muse_receipt: muse_submitted_at_ms.map(muse_receipt),
+      hark_receipt: None,
+      xiaodou_receipt: None,
+      cue_receipt: None,
+      submitted_prompt: submission_unconfirmed.then(|| "submitted".to_string()),
+      submission_unconfirmed,
+      await_dispatch: false,
+      commander_round_limit: None,
+      has_dispatch: false,
+      worker_label: None,
+      task_card_id: None,
+      task_updated_at_ms,
+      submission_cleared_at_ms,
+      extra: Default::default(),
+    })
+  }
+
+  fn msg_task(
+    id: &str,
+    status: GroupReplyStatus,
+    content: &str,
+    task: Box<GroupReplyTask>,
+  ) -> GroupChatMessage {
+    let mut message = msg(id, status, content);
+    message.task = Some(task);
+    message
+  }
+
+  #[test]
+  fn abandon_propagates_both_directions_without_resurrecting() {
+    // Stale copy: unconfirmed with a receipt submitted at 100.
+    let stale = msg_task(
+      "m1",
+      GroupReplyStatus::Error,
+      "partial",
+      task(100, 0, true, Some(100)),
+    );
+    // Abandoning copy: newer stamp, cleared tombstone at 200,
+    // flag/prompt/receipt cleared.
+    let abandoned = msg_task(
+      "m1",
+      GroupReplyStatus::Error,
+      "partial",
+      task(200, 200, false, None),
+    );
+    for (mut local, incoming) in [
+      (stale.clone(), abandoned.clone()),
+      (abandoned.clone(), stale.clone()),
+    ] {
+      SessionManager::merge_message_pair(&mut local, incoming);
+      let merged = local.task.as_ref().unwrap();
+      assert!(!merged.submission_unconfirmed);
+      assert!(merged.submitted_prompt.is_none());
+      assert!(merged.muse_receipt.is_none(), "stale receipt must not resurrect");
+      assert_eq!(merged.submission_cleared_at_ms, 200);
+      assert_eq!(merged.task_updated_at_ms, 200);
+    }
+    // A legacy zero-stamp receipt is also dead once a tombstone
+    // exists, even though it predates stamping entirely.
+    let legacy = msg_task("m1", GroupReplyStatus::Error, "partial", task(0, 0, true, Some(0)));
+    let mut local = abandoned;
+    SessionManager::merge_message_pair(&mut local, legacy);
+    let merged = local.task.as_ref().unwrap();
+    assert!(!merged.submission_unconfirmed);
+    assert!(merged.muse_receipt.is_none());
+  }
+
+  #[test]
+  fn retry_after_abandon_keeps_new_receipt() {
+    let stale = msg_task(
+      "m1",
+      GroupReplyStatus::Error,
+      "partial",
+      task(100, 0, true, Some(100)),
+    );
+    let abandoned = msg_task(
+      "m1",
+      GroupReplyStatus::Error,
+      "partial",
+      task(200, 200, false, None),
+    );
+    // Retry after abandon: newer stamp, tombstone retained, new
+    // receipt submitted after the tombstone.
+    let mut retry_task = task(300, 200, true, Some(300));
+    retry_task.submitted_prompt = Some("retry prompt".to_string());
+    let retry = msg_task("m1", GroupReplyStatus::Error, "partial", retry_task);
+    for other in [stale, abandoned] {
+      for (mut local, incoming) in [(retry.clone(), other.clone()), (other, retry.clone())] {
+        SessionManager::merge_message_pair(&mut local, incoming);
+        let merged = local.task.as_ref().unwrap();
+        assert!(merged.submission_unconfirmed);
+        assert_eq!(merged.submitted_prompt.as_deref(), Some("retry prompt"));
+        assert_eq!(
+          merged.muse_receipt.as_ref().map(|r| r.submitted_at_ms),
+          Some(300),
+          "post-tombstone receipt survives, pre-tombstone does not"
+        );
+        assert_eq!(merged.submission_cleared_at_ms, 200);
+      }
+    }
+  }
+
+  #[test]
+  fn equal_length_error_keeps_receipt_from_losing_copy() {
+    // Same rank, same stamp, same content length: content keeps
+    // the deterministic winner, but the receipt still absorbs.
+    let mut local = msg_task("m1", GroupReplyStatus::Error, "zzzz", task(100, 0, false, None));
+    let incoming = msg_task(
+      "m1",
+      GroupReplyStatus::Error,
+      "aaaa",
+      task(100, 0, true, Some(100)),
+    );
+    SessionManager::merge_message_pair(&mut local, incoming);
+    assert_eq!(local.content, "zzzz");
+    let merged = local.task.as_ref().unwrap();
+    assert!(merged.muse_receipt.is_some());
+    assert!(merged.submission_unconfirmed, "equal stamps OR-enrich the flag");
+  }
+
+  #[test]
+  fn done_empty_absorbs_error_text_but_done_never_downgrades() {
+    let done_empty = msg_task("m1", GroupReplyStatus::Done, "", task(100, 0, false, None));
+    let mut error_long = msg_task(
+      "m1",
+      GroupReplyStatus::Error,
+      "a much longer partial reply",
+      task(50, 0, true, Some(50)),
+    );
+    error_long.error = Some("stream died".to_string());
+    for (mut local, incoming) in [
+      (done_empty.clone(), error_long.clone()),
+      (error_long.clone(), done_empty.clone()),
+    ] {
+      SessionManager::merge_message_pair(&mut local, incoming);
+      assert_eq!(local.status, GroupReplyStatus::Done);
+      assert_eq!(local.content, "a much longer partial reply");
+      assert!(local.error.is_none());
+      let merged = local.task.as_ref().unwrap();
+      assert!(!merged.submission_unconfirmed);
+      assert!(merged.muse_receipt.is_none());
+      assert!(merged.submitted_prompt.is_none());
+      assert_eq!(merged.submission_cleared_at_ms, 100);
+    }
+    // Done with text keeps its text against a longer Error.
+    let mut local = msg_task("m1", GroupReplyStatus::Done, "final", task(100, 0, false, None));
+    SessionManager::merge_message_pair(&mut local, error_long);
+    assert_eq!(local.status, GroupReplyStatus::Done);
+    assert_eq!(local.content, "final");
+  }
+
+  #[test]
+  fn same_rank_task_stamp_beats_content_length() {
+    let mut local = msg_task(
+      "m1",
+      GroupReplyStatus::Error,
+      "old longer partial",
+      task(100, 0, true, Some(100)),
+    );
+    let incoming = msg_task("m1", GroupReplyStatus::Error, "new", task(200, 0, true, Some(200)));
+    SessionManager::merge_message_pair(&mut local, incoming);
+    assert_eq!(local.content, "new");
+    assert_eq!(
+      local.task.as_ref().unwrap().muse_receipt.as_ref().map(|r| r.submitted_at_ms),
+      Some(200)
+    );
+  }
+
+  #[test]
+  fn legacy_unstamped_copies_or_enrich() {
+    let with_receipt = msg_task("m1", GroupReplyStatus::Error, "partial", task(0, 0, true, Some(0)));
+    let plain = msg_task("m1", GroupReplyStatus::Error, "partial", task(0, 0, false, None));
+    for (mut local, incoming) in [
+      (with_receipt.clone(), plain.clone()),
+      (plain, with_receipt),
+    ] {
+      SessionManager::merge_message_pair(&mut local, incoming);
+      let merged = local.task.as_ref().unwrap();
+      assert!(merged.submission_unconfirmed);
+      assert!(merged.muse_receipt.is_some(), "no tombstone: legacy receipt kept");
+      assert_eq!(merged.submitted_prompt.as_deref(), Some("submitted"));
+    }
+  }
+
+  #[test]
+  fn task_merge_is_commutative_and_idempotent() {
+    let mut a_task = task(100, 0, true, Some(100));
+    a_task.extra.insert("fromA".to_string(), serde_json::json!(1));
+    a_task.extra.insert("shared".to_string(), serde_json::json!("a"));
+    a_task.dot_receipt = Some(crate::protocol_dot::DotFollowupMeta {
+      room_id: "room-1".to_string(),
+      sent_msg_id: Some("sent-1".to_string()),
+      sent_req_id: "req-1".to_string(),
+      dot_member_user_ids: ["member-a".to_string()].into_iter().collect(),
+      baseline_msg_ids: ["base-a".to_string()].into_iter().collect(),
+      initial_remote_ids: vec!["init-b".to_string()],
+      asb: None,
+      submitted_at_ms: 100,
+      extra: Default::default(),
+    });
+    let mut b_task = task(120, 0, true, None);
+    b_task.hark_receipt = Some(crate::storage::HarkReceipt {
+      cid: "cid-1".to_string(),
+      response_message_id: None,
+      idempotency_key: Some("idem-1".to_string()),
+      submitted_at_ms: 120,
+      extra: Default::default(),
+    });
+    b_task.extra.insert("fromB".to_string(), serde_json::json!(2));
+    b_task.extra.insert("shared".to_string(), serde_json::json!("b"));
+    b_task.dot_receipt = Some(crate::protocol_dot::DotFollowupMeta {
+      room_id: String::new(),
+      sent_msg_id: None,
+      sent_req_id: String::new(),
+      dot_member_user_ids: ["member-b".to_string()].into_iter().collect(),
+      baseline_msg_ids: ["base-b".to_string()].into_iter().collect(),
+      initial_remote_ids: vec!["init-a".to_string()],
+      asb: Some(crate::protocol_dot::DotAsbReceipt {
+        thread_id: "thread-1".to_string(),
+        client_user_message_id: "client-1".to_string(),
+        turn_id: None,
+        submitted_at_ms: 120,
+        extra: Default::default(),
+      }),
+      submitted_at_ms: 120,
+      extra: Default::default(),
+    });
+    let a = msg_task("m1", GroupReplyStatus::Error, "partial", a_task);
+    let b = msg_task("m1", GroupReplyStatus::Error, "partial", b_task);
+
+    let mut ab = a.clone();
+    SessionManager::merge_message_pair(&mut ab, b.clone());
+    let mut ba = b.clone();
+    SessionManager::merge_message_pair(&mut ba, a.clone());
+    assert_eq!(ab, ba, "merge direction must not matter");
+
+    let merged = ab.task.as_ref().unwrap();
+    assert!(merged.muse_receipt.is_some());
+    assert!(merged.hark_receipt.is_some());
+    let dot = merged.dot_receipt.as_ref().unwrap();
+    assert_eq!(dot.room_id, "room-1", "room part unions with ASB part");
+    assert!(dot.asb.is_some());
+    assert_eq!(dot.dot_member_user_ids.len(), 2);
+    assert_eq!(dot.baseline_msg_ids.len(), 2);
+    assert_eq!(dot.initial_remote_ids, vec!["init-a".to_string(), "init-b".to_string()]);
+    assert_eq!(merged.extra.get("shared"), Some(&serde_json::json!("b")));
+    assert!(merged.extra.contains_key("fromA"));
+    assert!(merged.extra.contains_key("fromB"));
+
+    // Idempotent: merging either side (or itself) again is a no-op.
+    let mut again = ab.clone();
+    SessionManager::merge_message_pair(&mut again, b);
+    assert_eq!(again, ab);
+    let mut itself = ab.clone();
+    SessionManager::merge_message_pair(&mut itself, ab.clone());
+    assert_eq!(itself, ab);
+  }
+
+  #[test]
+  fn unknown_extra_fields_survive_merge() {
+    let mut local = msg_task("m1", GroupReplyStatus::Error, "partial", task(100, 0, true, Some(100)));
+    local.extra.insert("futureMessageField".to_string(), serde_json::json!({"x": 1}));
+    local
+      .task
+      .as_deref_mut()
+      .unwrap()
+      .extra
+      .insert("futureTaskField".to_string(), serde_json::json!(true));
+    let mut incoming = msg_task("m1", GroupReplyStatus::Error, "partial", task(100, 0, true, Some(100)));
+    incoming.extra.insert("otherFutureField".to_string(), serde_json::json!("y"));
+    incoming
+      .task
+      .as_deref_mut()
+      .unwrap()
+      .muse_receipt
+      .as_mut()
+      .unwrap()
+      .extra
+      .insert("futureReceiptField".to_string(), serde_json::json!(3));
+    SessionManager::merge_message_pair(&mut local, incoming);
+    assert!(local.extra.contains_key("futureMessageField"));
+    assert!(local.extra.contains_key("otherFutureField"));
+    let merged = local.task.as_ref().unwrap();
+    assert!(merged.extra.contains_key("futureTaskField"));
+    assert!(
+      merged
+        .muse_receipt
+        .as_ref()
+        .unwrap()
+        .extra
+        .contains_key("futureReceiptField")
+    );
+    // And they serialize back out through the flattened extra.
+    let json = serde_json::to_string(&local).unwrap();
+    assert!(json.contains("futureMessageField"));
+    assert!(json.contains("futureTaskField"));
+    assert!(json.contains("futureReceiptField"));
+  }
+
+  fn group_record(metadata_updated_at_ms: u64) -> GroupChatRecord {
+    GroupChatRecord {
+      id: "g1".to_string(),
+      name: "group".to_string(),
+      members: Vec::new(),
+      created_at_ms: 1,
+      messages: Vec::new(),
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      commander: None,
+      thread_bindings: Vec::new(),
+      cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: Vec::new(),
+      relay_templates: Vec::new(),
+      automation: Default::default(),
+      metadata_updated_at_ms,
+      extra: Default::default(),
+    }
+  }
+
+  #[test]
+  fn group_and_topic_extra_union_rules() {
+    // Metadata not applied (stale snapshot): fill-missing only.
+    let mut local = group_record(200);
+    local.extra.insert("shared".to_string(), serde_json::json!("local"));
+    let mut stale = group_record(100);
+    stale.extra.insert("shared".to_string(), serde_json::json!("stale"));
+    stale.extra.insert("onlyStale".to_string(), serde_json::json!(1));
+    assert!(!SessionManager::merge_group_record(&mut local, stale));
+    assert_eq!(local.extra.get("shared"), Some(&serde_json::json!("local")));
+    assert!(local.extra.contains_key("onlyStale"));
+
+    // Metadata applied (newer snapshot): incoming keys overwrite,
+    // local-only keys are retained.
+    let mut newer = group_record(300);
+    newer.extra.insert("shared".to_string(), serde_json::json!("newer"));
+    assert!(SessionManager::merge_group_record(&mut local, newer));
+    assert_eq!(local.extra.get("shared"), Some(&serde_json::json!("newer")));
+    assert!(local.extra.contains_key("onlyStale"));
+
+    // Archived topic extra: fill-missing only.
+    let mut chat = CueDirectChatRecord {
+      provider_id: None,
+      account_uuid: "11111111-1111-4111-8111-111111111111".to_string(),
+      thread_url: None,
+      last_remote_event_id: None,
+      active_topic_id: None,
+      active_topic_title: None,
+      archived_topics: vec![DirectChatTopic {
+        id: "t1".to_string(),
+        title: "topic".to_string(),
+        thread_url: None,
+        last_remote_event_id: None,
+        updated_at_ms: 100,
+        messages: Vec::new(),
+        extra: [("shared".to_string(), serde_json::json!("local"))]
+          .into_iter()
+          .collect(),
+      }],
+      messages: Vec::new(),
+      extra: Default::default(),
+    };
+    SessionManager::merge_chat_topic(
+      &mut chat,
+      DirectChatTopic {
+        id: "t1".to_string(),
+        title: "topic".to_string(),
+        thread_url: None,
+        last_remote_event_id: None,
+        updated_at_ms: 200,
+        messages: Vec::new(),
+        extra: [
+          ("shared".to_string(), serde_json::json!("incoming")),
+          ("onlyIncoming".to_string(), serde_json::json!(2)),
+        ]
+        .into_iter()
+        .collect(),
+      },
+    );
+    let topic = &chat.archived_topics[0];
+    assert_eq!(topic.extra.get("shared"), Some(&serde_json::json!("local")));
+    assert!(topic.extra.contains_key("onlyIncoming"));
+  }
+
+  #[test]
+  fn group_snapshot_normalizes_and_echo_guard_protects_live_stream() {
+    // Unconfirmed streaming snapshot copy becomes Error with its
+    // content and receipt retained (not Done).
+    let mut local = group_record(100);
+    let mut incoming = group_record(100);
+    incoming.messages = vec![msg_task(
+      "m1",
+      GroupReplyStatus::Streaming,
+      "partial reply",
+      task(100, 0, true, Some(100)),
+    )];
+    SessionManager::merge_group_record(&mut local, incoming);
+    assert_eq!(local.messages[0].status, GroupReplyStatus::Error);
+    assert_eq!(local.messages[0].content, "partial reply");
+    assert!(local.messages[0].task.as_ref().unwrap().submission_unconfirmed);
+    assert!(local.messages[0].task.as_ref().unwrap().muse_receipt.is_some());
+
+    // Confirmed streaming snapshot copy with content becomes Done
+    // and its task is finalized.
+    let mut local = group_record(100);
+    let mut incoming = group_record(100);
+    incoming.messages = vec![msg_task(
+      "m1",
+      GroupReplyStatus::Streaming,
+      "finished reply",
+      task(100, 0, false, Some(100)),
+    )];
+    SessionManager::merge_group_record(&mut local, incoming);
+    assert_eq!(local.messages[0].status, GroupReplyStatus::Done);
+    assert!(local.messages[0].task.as_ref().unwrap().muse_receipt.is_none());
+
+    // Echo guard: local live stream, incoming snapshot echo is a
+    // prefix of it. The local stream must not be killed, but the
+    // receipt still absorbs.
+    let mut local = group_record(100);
+    local.messages = vec![msg_task(
+      "m1",
+      GroupReplyStatus::Streaming,
+      "hello world, still going",
+      task(100, 0, true, None),
+    )];
+    let mut incoming = group_record(100);
+    incoming.messages = vec![msg_task(
+      "m1",
+      GroupReplyStatus::Streaming,
+      "hello world",
+      task(100, 0, true, Some(100)),
+    )];
+    SessionManager::merge_group_record(&mut local, incoming);
+    assert_eq!(local.messages[0].status, GroupReplyStatus::Streaming);
+    assert_eq!(local.messages[0].content, "hello world, still going");
+    assert!(local.messages[0].task.as_ref().unwrap().muse_receipt.is_some());
+  }
+
+  #[test]
+  fn group_message_upsert_merge_keeps_remote_id() {
+    // The upsert path matches by id else remote_id and pair-merges;
+    // a winning copy without a binding never flushes remote_id.
+    let mut messages = vec![msg_remote("m1", GroupReplyStatus::Streaming, "partial", Some("R"))];
+    let incoming = msg("m1", GroupReplyStatus::Done, "final answer");
+    let index = SessionManager::find_message_upsert_index(&messages, &incoming).unwrap();
+    SessionManager::merge_message_pair(&mut messages[index], incoming);
+    assert_eq!(messages[0].id, "m1");
+    assert_eq!(messages[0].status, GroupReplyStatus::Done);
+    assert_eq!(messages[0].remote_id.as_deref(), Some("R"));
+
+    // Same remote message under a different local id updates the
+    // existing bubble instead of pushing a second one.
+    let incoming = msg_remote("cue-R", GroupReplyStatus::Done, "final answer", Some("R"));
+    assert_eq!(
+      SessionManager::find_message_upsert_index(&messages, &incoming),
+      Some(0)
+    );
+    SessionManager::merge_message_pair(&mut messages[0], incoming);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].id, "m1");
+    assert_eq!(messages[0].remote_id.as_deref(), Some("R"));
+  }
+
 }

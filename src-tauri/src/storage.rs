@@ -1707,7 +1707,7 @@ where
 /// `submission_unconfirmed`, so a reply lost to a long-connection
 /// timeout can later be recovered read-only from /chat/history by
 /// node id (never by resending). Old records simply lack the field.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MuseReceipt {
   #[serde(default, deserialize_with = "de_tolerant_string")]
@@ -1716,6 +1716,8 @@ pub struct MuseReceipt {
   pub node_id: String,
   #[serde(default, deserialize_with = "de_tolerant_u64")]
   pub submitted_at_ms: u64,
+  #[serde(default, flatten)]
+  pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Durable receipt for a Hark group-chat protocol submission: the
@@ -1725,7 +1727,7 @@ pub struct MuseReceipt {
 /// `submission_unconfirmed`, so a reply lost to a poll timeout can
 /// later be recovered read-only from the conversation history by
 /// cid (never by resending). Old records simply lack the field.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarkReceipt {
   #[serde(default, deserialize_with = "de_tolerant_string")]
@@ -1744,6 +1746,8 @@ pub struct HarkReceipt {
   pub idempotency_key: Option<String>,
   #[serde(default, deserialize_with = "de_tolerant_u64")]
   pub submitted_at_ms: u64,
+  #[serde(default, flatten)]
+  pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Durable receipt for a Xiaodou （豆包） group-chat protocol
@@ -1753,7 +1757,7 @@ pub struct HarkReceipt {
 /// reply lost to a stream timeout can later be recovered read-only
 /// from the conversation history (never by resending). Old records
 /// simply lack the field.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct XiaodouReceipt {
   #[serde(default, deserialize_with = "de_tolerant_string")]
@@ -1772,6 +1776,8 @@ pub struct XiaodouReceipt {
   pub question_id: Option<String>,
   #[serde(default, deserialize_with = "de_tolerant_u64")]
   pub submitted_at_ms: u64,
+  #[serde(default, flatten)]
+  pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Durable receipt for a Cue group-chat protocol submission: the
@@ -1781,7 +1787,7 @@ pub struct XiaodouReceipt {
 /// later be recovered read-only from getSessionView by anchoring on
 /// the user message id (never by resending). Old records simply
 /// lack the field.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CueReceipt {
   #[serde(default, deserialize_with = "de_tolerant_string")]
@@ -1822,9 +1828,11 @@ pub struct ExternalReceipt {
   pub idempotency_key: Option<String>,
   #[serde(default, deserialize_with = "de_tolerant_u64")]
   pub submitted_at_ms: u64,
+  #[serde(default, flatten)]
+  pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupReplyTask {
   pub user_msg_id: String,
@@ -1887,6 +1895,12 @@ pub struct GroupReplyTask {
   pub worker_label: Option<(String, String)>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub task_card_id: Option<String>,
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub task_updated_at_ms: u64,
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub submission_cleared_at_ms: u64,
+  #[serde(default, flatten)]
+  pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl GroupReplyTask {
@@ -1911,11 +1925,14 @@ impl GroupReplyTask {
       has_dispatch: false,
       worker_label: None,
       task_card_id: None,
+      task_updated_at_ms: 0,
+      submission_cleared_at_ms: 0,
+      extra: Default::default(),
     }
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatMessage {
   pub id: String,
@@ -1952,9 +1969,11 @@ pub struct GroupChatMessage {
   pub reply_to_id: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub task: Option<Box<GroupReplyTask>>,
+  #[serde(default, flatten)]
+  pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatRecord {
   pub id: String,
@@ -1997,6 +2016,8 @@ pub struct GroupChatRecord {
   /// 0 = legacy record never stamped by a metadata write.
   #[serde(default, skip_serializing_if = "is_zero_u64")]
   pub metadata_updated_at_ms: u64,
+  #[serde(default, flatten)]
+  pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Deletion tombstone for a group chat, propagated through sync bundles so
@@ -2043,7 +2064,7 @@ pub struct NoteRecord {
   pub updated_at_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectChatTopic {
   pub id: String,
@@ -2056,6 +2077,8 @@ pub struct DirectChatTopic {
   pub updated_at_ms: u64,
   #[serde(default)]
   pub messages: Vec<GroupChatMessage>,
+  #[serde(default, flatten)]
+  pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2120,7 +2143,7 @@ pub struct CustomProviderRecord {
   pub created_at_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CueDirectChatRecord {
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2138,6 +2161,8 @@ pub struct CueDirectChatRecord {
   pub archived_topics: Vec<DirectChatTopic>,
   #[serde(default)]
   pub messages: Vec<GroupChatMessage>,
+  #[serde(default, flatten)]
+  pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// One third-party (OAuth) identity bound to the cloud account, as
@@ -2302,7 +2327,7 @@ impl CloudAccountSession {
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountsStoreFile {
   pub version: u32,
@@ -3557,6 +3582,19 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
     let k = ext.account_key();
     valid_account_keys.insert((k.provider_id, k.uuid));
   }
+  // Preserve unknown keys through the hand-written group/message
+  // reconstruction below: anything not a known field (camelCase wire
+  // name or legacy snake_case alias) lands in the flatten `extra` map,
+  // so fields written by a newer build survive a round-trip through
+  // this build instead of being silently dropped.
+  let unknown_extra = |obj: &serde_json::Map<String, Value>,
+                       known: &[&str]|
+   -> serde_json::Map<String, Value> {
+    obj.iter()
+      .filter(|(key, _)| !known.contains(&key.as_str()))
+      .map(|(key, value)| (key.clone(), value.clone()))
+      .collect()
+  };
   let mut group_chats = Vec::new();
   let mut seen_group_ids = HashSet::new();
   if let Some(arr) = obj
@@ -3783,6 +3821,17 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
             note_actions,
             reply_to_id,
             task,
+            extra: unknown_extra(
+              msg_obj,
+              &[
+                "id", "role", "sender", "senderName", "sender_name", "content",
+                "createdAtMs", "created_at_ms", "status", "targets", "error",
+                "stageLabel", "stage_label", "hopDepth", "hop_depth",
+                "autoRoutedChannel", "auto_routed_channel", "media",
+                "pendingApproval", "pending_approval", "remoteId", "remote_id",
+                "noteActions", "note_actions", "replyToId", "reply_to_id", "task",
+              ],
+            ),
           });
         }
       }
@@ -4050,6 +4099,24 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
           .or_else(|| item_obj.get("metadata_updated_at_ms"))
           .and_then(|v| v.as_u64())
           .unwrap_or(0),
+        // memberModels/member_models is listed as known on purpose: the
+        // migration above deliberately drops that legacy field, so it
+        // must not be resurrected through `extra`.
+        extra: unknown_extra(
+          item_obj,
+          &[
+            "id", "name", "members", "createdAtMs", "created_at_ms", "messages",
+            "sharedContext", "shared_context", "sharedSkills", "shared_skills",
+            "memberRoles", "member_roles", "workflowMode", "workflow_mode",
+            "maxRelayHops", "max_relay_hops", "commander", "threadBindings",
+            "thread_bindings", "crossMemberContext", "cross_member_context",
+            "allowRelayReturn", "allow_relay_return", "maxRevisitsPerMember",
+            "max_revisits_per_member", "taskCards", "task_cards",
+            "relayTemplates", "relay_templates", "automation",
+            "metadataUpdatedAtMs", "metadata_updated_at_ms", "memberModels",
+            "member_models",
+          ],
+        ),
       });
     }
   }
