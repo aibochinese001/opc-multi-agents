@@ -99,6 +99,94 @@ impl SessionManager {
         error.strip_prefix(Self::SYNC_NOT_READY_PREFIX)
     }
 
+    /// Strip the sync-not-ready contract prefix for callers that
+    /// surface the error outside the sync UI (which strips it
+    /// itself); plain errors pass through unchanged.
+    pub(super) fn strip_sync_not_ready_prefix(error: String) -> String {
+        Self::sync_not_ready_detail(&error)
+            .map(str::to_owned)
+            .unwrap_or(error)
+    }
+
+    /// Precise definition of a *usable* sync receipt, shared by the
+    /// abandon guard and (by alignment) the frontend: a receipt is
+    /// usable only when the key id(s) its read-only sync path
+    /// actually pulls by are present and non-blank. A receipt object
+    /// whose key ids are all blank/missing is an empty shell: it
+    /// cannot sync and must not block abandoning. Secondary ids
+    /// alone never make a receipt usable.
+    /// - Dot: `asb` present, or `room_id` non-blank
+    ///   (`sent_msg_id`/`sent_req_id` alone are not usable).
+    /// - Muse: `session_id` AND `node_id` both non-blank.
+    /// - Hark: `cid` non-blank (`response_message_id` /
+    ///   `idempotency_key` alone are not usable).
+    /// - Xiaodou: `local_msg_id` non-blank (`conversation_id` /
+    ///   `question_id` alone are not usable).
+    /// - Cue: `session_uid` AND `user_msg_id` both non-blank.
+    pub(super) fn task_has_usable_sync_receipt(task: &GroupReplyTask) -> bool {
+        let dot_usable = task
+            .dot_receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.asb.is_some() || !receipt.room_id.trim().is_empty());
+        let muse_usable = task.muse_receipt.as_ref().is_some_and(|receipt| {
+            !receipt.session_id.trim().is_empty() && !receipt.node_id.trim().is_empty()
+        });
+        let hark_usable = task
+            .hark_receipt
+            .as_ref()
+            .is_some_and(|receipt| !receipt.cid.trim().is_empty());
+        let xiaodou_usable = task
+            .xiaodou_receipt
+            .as_ref()
+            .is_some_and(|receipt| !receipt.local_msg_id.trim().is_empty());
+        let cue_usable = task.cue_receipt.as_ref().is_some_and(|receipt| {
+            !receipt.session_uid.trim().is_empty() && !receipt.user_msg_id.trim().is_empty()
+        });
+        dot_usable || muse_usable || hark_usable || xiaodou_usable || cue_usable
+    }
+
+    /// Guard for abandoning an unconfirmed submission. Pure decision
+    /// only; the caller must evaluate it and perform the clear
+    /// under the same lock (see `abandon_unconfirmed_group_reply`)
+    /// so a concurrent sync/checkpoint cannot slip a usable
+    /// receipt in between the check and the clear.
+    pub(super) fn abandon_unconfirmed_guard(
+        status: GroupReplyStatus,
+        task: Option<&GroupReplyTask>,
+        confirmed: bool,
+    ) -> Result<(), String> {
+        if !confirmed {
+            return Err("请先确认放弃该待确认请求".to_string());
+        }
+        if !matches!(
+            status,
+            GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+        ) {
+            return Err("仅失败或待登录的待确认请求可以放弃".to_string());
+        }
+        let task = task
+            .filter(|task| task.submission_unconfirmed)
+            .ok_or_else(|| "该请求不是待确认状态".to_string())?;
+        if Self::task_has_usable_sync_receipt(task) {
+            return Err("该请求已有同步回执，请使用同步回复，不能放弃".to_string());
+        }
+        Ok(())
+    }
+
+    /// Full clear for an abandoned unconfirmed submission: the
+    /// marker, all five provider receipts (empty shells included,
+    /// so no stale shell survives into a later retry) and the
+    /// submitted prompt. Never resends anything.
+    pub(super) fn clear_abandoned_unconfirmed_task(task: &mut GroupReplyTask) {
+        task.submission_unconfirmed = false;
+        task.dot_receipt = None;
+        task.muse_receipt = None;
+        task.hark_receipt = None;
+        task.xiaodou_receipt = None;
+        task.cue_receipt = None;
+        task.submitted_prompt = None;
+    }
+
     /// Whether a NeedsAuth outcome may be resent once with a fresh
     /// cookie header. `submission_unconfirmed` is the 判定依据: it is
     /// persisted at the pre-send checkpoint and cleared only when a
@@ -3056,6 +3144,37 @@ impl SessionManager {
             }) else {
                 continue;
             };
+            // A worker whose submission is still unconfirmed may
+            // already be running (and billing) server-side; treating
+            // it as an ordinary failure would let the commander
+            // re-dispatch the same work. Block the synthesis until
+            // the reply is pulled back read-only. Follow-up replies
+            // chained to the worker count too. Ordinary failures
+            // (marker clear) still summarize as failures below.
+            let mut chain_ids = vec![message.id.as_str()];
+            let mut chain_next = 0;
+            let mut chain_unconfirmed = task.submission_unconfirmed;
+            while let Some(chain_id) = chain_ids.get(chain_next).copied() {
+                for followup in group
+                    .messages
+                    .iter()
+                    .filter(|followup| followup.reply_to_id.as_deref() == Some(chain_id))
+                {
+                    chain_unconfirmed |= followup
+                        .task
+                        .as_ref()
+                        .is_some_and(|followup_task| followup_task.submission_unconfirmed);
+                    if !chain_ids.contains(&followup.id.as_str()) {
+                        chain_ids.push(followup.id.as_str());
+                    }
+                }
+                chain_next += 1;
+            }
+            if chain_unconfirmed {
+                return Err(Self::sync_not_ready_error(
+                    "成员回复待确认，请先同步回复或等待自动同步，不要重新派单",
+                ));
+            }
             let text = Self::completed_group_reply_text(group, message)
                 .ok_or_else(|| "本轮仍有成员在执行或待确认，请处理后再汇总".to_string())?;
             let result = if message.status == GroupReplyStatus::Done {
@@ -3122,7 +3241,10 @@ impl SessionManager {
                 return Err("下一轮已有汇总记录，请从该记录继续".to_string());
             }
             if next_round_tasks.any(|task| task.kind == GroupTaskKind::CommanderWorker) {
-                Self::commander_worker_results(group, &task.user_msg_id, next_round)?;
+                // User-facing entry point: strip the sync-not-ready
+                // contract prefix (the sync UI strips it itself).
+                Self::commander_worker_results(group, &task.user_msg_id, next_round)
+                    .map_err(Self::strip_sync_not_ready_prefix)?;
             }
             (
                 task.clone(),
@@ -3498,11 +3620,13 @@ impl SessionManager {
         Ok(Some(self.get_snapshot().await))
     }
 
-    /// Escape hatch for an unconfirmed submission that left no sync
-    /// receipt at all (Dot, Muse, Hark, Xiaodou or Cue): after explicit user
-    /// confirmation, clear only the unconfirmed marker so the message
-    /// can be retried manually. Never resends anything by itself, and
-    /// refuses whenever a receipt exists (those must go through the
+    /// Escape hatch for an unconfirmed submission that left no
+    /// usable sync receipt (Dot, Muse, Hark, Xiaodou or Cue; empty
+    /// shells do not count, see `task_has_usable_sync_receipt`):
+    /// after explicit user confirmation, clear the unconfirmed
+    /// marker and all five receipts so the message can be retried
+    /// manually. Never resends anything by itself, and refuses
+    /// whenever a usable receipt exists (those must go through the
     /// read-only sync path instead).
     pub async fn abandon_unconfirmed_group_reply(
         self: &Arc<Self>,
@@ -3514,62 +3638,54 @@ impl SessionManager {
         if !confirmed {
             return Err("请先确认放弃该待确认请求".to_string());
         }
-        {
-            let locked = self.inner.lock().await;
+        // Guard, clear and persist happen under one lock hold: a
+        // concurrent sync or checkpoint cannot land a usable
+        // receipt (or flip the status) between the guard check and
+        // the clear, and a persist failure rolls the message back
+        // to its exact prior task/error instead of leaving a
+        // half-cleared marker behind.
+        let snapshot = {
+            let mut locked = self.inner.lock().await;
             if !locked.conflicts.is_empty() {
                 return Err("存在 UUID 归属冲突，请先处理冲突后再放弃".to_string());
             }
-            let message = locked
+            let group_index = locked
                 .store
                 .group_chats
                 .iter()
-                .find(|group| group.id == group_id)
-                .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+                .position(|group| group.id == group_id)
                 .ok_or_else(|| "未找到原任务".to_string())?;
-            if !matches!(
+            let message_index = locked.store.group_chats[group_index]
+                .messages
+                .iter()
+                .position(|message| message.id == msg_id)
+                .ok_or_else(|| "未找到原任务".to_string())?;
+            let message = &locked.store.group_chats[group_index].messages[message_index];
+            Self::abandon_unconfirmed_guard(
                 message.status,
-                GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
-            ) {
-                return Err("仅失败或待登录的待确认请求可以放弃".to_string());
+                message.task.as_deref(),
+                confirmed,
+            )?;
+            let previous_task = message.task.clone();
+            let previous_error = message.error.clone();
+            let message = &mut locked.store.group_chats[group_index].messages[message_index];
+            if let Some(task) = message.task.as_mut() {
+                Self::clear_abandoned_unconfirmed_task(task);
             }
-            let task = message
-                .task
-                .as_deref()
-                .filter(|task| task.submission_unconfirmed)
-                .ok_or_else(|| "该请求不是待确认状态".to_string())?;
-            // Empty-shell dot receipts (no ASB, blank room) cannot sync, so
-            // they must not block the abandon escape hatch either. Same
-            // for Hark/Xiaodou/Cue shells (blank cid / local_msg_id /
-            // session_uid or user_msg_id), matching the filter the
-            // read-only sync path applies.
-            let dot_receipt_usable = task
-                .dot_receipt
-                .as_ref()
-                .map(|receipt| receipt.asb.is_some() || !receipt.room_id.trim().is_empty())
-                .unwrap_or(false);
-            let hark_receipt_usable = task
-                .hark_receipt
-                .as_ref()
-                .is_some_and(|receipt| !receipt.cid.trim().is_empty());
-            let xiaodou_receipt_usable = task
-                .xiaodou_receipt
-                .as_ref()
-                .is_some_and(|receipt| !receipt.local_msg_id.trim().is_empty());
-            let cue_receipt_usable = task.cue_receipt.as_ref().is_some_and(|receipt| {
-                !receipt.session_uid.trim().is_empty() && !receipt.user_msg_id.trim().is_empty()
-            });
-            if dot_receipt_usable
-                || task.muse_receipt.is_some()
-                || hark_receipt_usable
-                || xiaodou_receipt_usable
-                || cue_receipt_usable
-            {
-                return Err("该请求已有同步回执，请使用同步回复，不能放弃".to_string());
+            // Replace the stale unconfirmed-era error wording so the
+            // bubble does not keep telling the user to sync a reply
+            // they just abandoned; status stays Error/NeedsAuth so
+            // manual retry remains available.
+            message.error = Some("已放弃待确认请求，可手动重试".to_string());
+            if let Err(error) = locked.persist_message(&msg_id) {
+                let message =
+                    &mut locked.store.group_chats[group_index].messages[message_index];
+                message.task = previous_task;
+                message.error = previous_error;
+                return Err(error);
             }
-        }
-        self.store_group_submission(&group_id, &msg_id, None, None, None, false, None)
-            .await?;
-        let snapshot = self.get_snapshot().await;
+            Self::snapshot_from_locked(&locked)
+        };
         self.emit_snapshot(app, &snapshot);
         Ok(snapshot)
     }
@@ -3733,7 +3849,8 @@ impl SessionManager {
                 }) {
                     return Err("该轮已在重新汇总".to_string());
                 }
-                let results = Self::commander_worker_results(group, &task.user_msg_id, hop_depth)?;
+                let results = Self::commander_worker_results(group, &task.user_msg_id, hop_depth)
+                    .map_err(Self::strip_sync_not_ready_prefix)?;
                 task.instruction = Some(
                     crate::group_orchestrator::build_commander_synthesis_instruction(
                         hop_depth,
@@ -6428,6 +6545,197 @@ mod sync_not_ready_contract_tests {
         assert!(!SessionManager::fresh_cookie_resend_allowed(
             false, false, false
         ));
+    }
+
+    fn commander_group(workers_json: &str) -> GroupChatRecord {
+        serde_json::from_str(&format!(
+            r#"{{"id":"g1","name":"g","messages":[{workers_json}]}}"#
+        ))
+        .expect("group json")
+    }
+
+    fn worker_json(id: &str, status: &str, unconfirmed: bool, content: &str, error: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","role":"assistant","senderName":"{id}","content":"{content}","status":"{status}","error":{error},"hopDepth":1,"task":{{"userMsgId":"u1","prompt":"p","kind":"commander_worker","submissionUnconfirmed":{unconfirmed},"workerLabel":["A","{id}"]}}}}"#
+        )
+    }
+
+    #[test]
+    fn commander_summary_blocked_by_unconfirmed_worker() {
+        // Unconfirmed worker (Error) + finished worker: synthesis
+        // must be blocked, not summarized as an ordinary failure
+        // the commander could re-dispatch.
+        let group = commander_group(&format!(
+            "{},{}",
+            worker_json("w1", "error", true, "", r#""待确认""#),
+            worker_json("w2", "done", false, "结果", "null"),
+        ));
+        let error = SessionManager::commander_worker_results(&group, "u1", 1)
+            .expect_err("unconfirmed worker blocks synthesis");
+        assert!(SessionManager::is_sync_not_ready_error(&error), "{error}");
+        assert!(error.contains("不要重新派单"), "{error}");
+        assert!(error.contains("同步回复"), "{error}");
+        // User-facing callers strip the contract prefix.
+        let shown = SessionManager::strip_sync_not_ready_prefix(error);
+        assert!(!shown.starts_with("sync_not_ready:"), "{shown}");
+        assert!(shown.contains("不要重新派单"), "{shown}");
+    }
+
+    #[test]
+    fn commander_summary_keeps_ordinary_failures() {
+        // Marker-clear failure still summarizes as a failure result.
+        let group = commander_group(&format!(
+            "{},{}",
+            worker_json("w1", "error", false, "", r#""成员失败""#),
+            worker_json("w2", "done", false, "结果", "null"),
+        ));
+        let results = SessionManager::commander_worker_results(&group, "u1", 1)
+            .expect("ordinary failure summarizes");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].2, Err("成员失败".to_string()));
+        assert_eq!(results[1].2, Ok("结果".to_string()));
+    }
+
+    fn shell_task() -> GroupReplyTask {
+        let mut task = GroupReplyTask::new("u1", "p", GroupTaskKind::Reply);
+        task.submission_unconfirmed = true;
+        task.submitted_prompt = Some("p".to_string());
+        task.dot_receipt = Some(crate::protocol_dot::DotFollowupMeta {
+            room_id: "  ".to_string(),
+            sent_msg_id: Some("sent-1".to_string()),
+            sent_req_id: "req-1".to_string(),
+            dot_member_user_ids: Default::default(),
+            baseline_msg_ids: Default::default(),
+            initial_remote_ids: Vec::new(),
+            asb: None,
+        });
+        task.muse_receipt = Some(crate::storage::MuseReceipt {
+            session_id: "session-1".to_string(),
+            node_id: String::new(),
+            submitted_at_ms: 1,
+        });
+        task.hark_receipt = Some(crate::storage::HarkReceipt {
+            cid: String::new(),
+            response_message_id: Some("resp-1".to_string()),
+            idempotency_key: Some("idem-1".to_string()),
+            submitted_at_ms: 1,
+        });
+        task.xiaodou_receipt = Some(crate::storage::XiaodouReceipt {
+            local_msg_id: " ".to_string(),
+            conversation_id: Some("conv-1".to_string()),
+            question_id: Some("q-1".to_string()),
+            submitted_at_ms: 1,
+        });
+        task.cue_receipt = Some(crate::storage::CueReceipt {
+            session_uid: "uid-1".to_string(),
+            user_msg_id: String::new(),
+            submitted_at_ms: 1,
+        });
+        task
+    }
+
+    #[test]
+    fn empty_shell_receipts_are_not_usable_and_do_not_block_abandon() {
+        let task = shell_task();
+        assert!(!SessionManager::task_has_usable_sync_receipt(&task));
+        assert!(SessionManager::abandon_unconfirmed_guard(
+            GroupReplyStatus::Error,
+            Some(&task),
+            true,
+        )
+        .is_ok());
+        assert!(SessionManager::abandon_unconfirmed_guard(
+            GroupReplyStatus::NeedsAuth,
+            Some(&task),
+            true,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn each_usable_receipt_blocks_abandon() {
+        let mut dot_room = shell_task();
+        dot_room.dot_receipt.as_mut().expect("dot").room_id = "room-1".to_string();
+        let mut dot_asb = shell_task();
+        dot_asb.dot_receipt.as_mut().expect("dot").asb =
+            Some(crate::protocol_dot::DotAsbReceipt {
+                thread_id: "thread-1".to_string(),
+                client_user_message_id: "client-1".to_string(),
+                turn_id: None,
+                submitted_at_ms: 1,
+            });
+        let mut muse = shell_task();
+        muse.muse_receipt.as_mut().expect("muse").node_id = "node-1".to_string();
+        let mut hark = shell_task();
+        hark.hark_receipt.as_mut().expect("hark").cid = "cid-1".to_string();
+        let mut xiaodou = shell_task();
+        xiaodou.xiaodou_receipt.as_mut().expect("xiaodou").local_msg_id =
+            "local-1".to_string();
+        let mut cue = shell_task();
+        cue.cue_receipt.as_mut().expect("cue").user_msg_id = "user-1".to_string();
+        for task in [dot_room, dot_asb, muse, hark, xiaodou, cue] {
+            assert!(SessionManager::task_has_usable_sync_receipt(&task));
+            assert!(SessionManager::abandon_unconfirmed_guard(
+                GroupReplyStatus::Error,
+                Some(&task),
+                true,
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn abandon_guard_requires_confirmation_unconfirmed_and_failed_status() {
+        let task = shell_task();
+        assert!(SessionManager::abandon_unconfirmed_guard(
+            GroupReplyStatus::Error,
+            Some(&task),
+            false,
+        )
+        .is_err());
+        assert!(SessionManager::abandon_unconfirmed_guard(
+            GroupReplyStatus::Done,
+            Some(&task),
+            true,
+        )
+        .is_err());
+        assert!(SessionManager::abandon_unconfirmed_guard(
+            GroupReplyStatus::Streaming,
+            Some(&task),
+            true,
+        )
+        .is_err());
+        let mut confirmed_task = shell_task();
+        confirmed_task.submission_unconfirmed = false;
+        assert!(SessionManager::abandon_unconfirmed_guard(
+            GroupReplyStatus::Error,
+            Some(&confirmed_task),
+            true,
+        )
+        .is_err());
+        assert!(SessionManager::abandon_unconfirmed_guard(
+            GroupReplyStatus::Error,
+            None,
+            true,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn abandon_clear_removes_marker_all_five_receipts_and_prompt() {
+        let mut task = shell_task();
+        // Even usable receipts are fully cleared by the clear step
+        // itself (the guard is what refuses those beforehand).
+        task.hark_receipt.as_mut().expect("hark").cid = "cid-1".to_string();
+        task.cue_receipt.as_mut().expect("cue").user_msg_id = "user-1".to_string();
+        SessionManager::clear_abandoned_unconfirmed_task(&mut task);
+        assert!(!task.submission_unconfirmed);
+        assert!(task.dot_receipt.is_none());
+        assert!(task.muse_receipt.is_none());
+        assert!(task.hark_receipt.is_none());
+        assert!(task.xiaodou_receipt.is_none());
+        assert!(task.cue_receipt.is_none());
+        assert!(task.submitted_prompt.is_none());
     }
 }
 

@@ -8858,6 +8858,15 @@ const AUTO_SYNC_MAX_ATTEMPTS = 5;
 const AUTO_SYNC_DELAYS_MS = [15_000, 30_000, 60_000, 60_000, 60_000];
 const autoSyncAttempts = new Map<string, number>();
 const autoSyncTimers = new Map<string, number>();
+// Keys (groupId + msgId) whose automatic backoff budget is exhausted while
+// the reply is still unconfirmed: the card copy must stop promising
+// automatic sync and point at the manual button instead.
+const autoSyncExhausted = new Set<string>();
+// msgId -> error text captured when the user abandoned waiting. The
+// backend only clears the unconfirmed marker, so the stale error text
+// would otherwise keep telling the user not to resend after unlocking;
+// suppress exactly that text (a different, newer error still shows).
+const abandonedUnconfirmedErrors = new Map<string, string | null>();
 let lastUnconfirmedForegroundSyncAtMs = 0;
 
 function autoSyncKey(groupId: string, msgId: string): string {
@@ -8870,11 +8879,41 @@ function unconfirmedSyncCapability(
   return providerId ? AUTO_SYNC_PROVIDERS[providerId] : undefined;
 }
 
+// A receipt only counts when it is usable for the read-only pull,
+// matching the backend abandon guard in group_chat.rs exactly: an
+// empty-shell receipt object (key ids blank) is treated as no receipt,
+// so it neither hides the abandon escape hatch nor burns auto-sync
+// attempts on a pull that would fail deterministically.
 function hasUnconfirmedSyncReceipt(
   msg: GroupChatMessage,
   cap: UnconfirmedSyncCapability
 ): boolean {
-  return Boolean(cap.receiptKey && msg.task?.[cap.receiptKey]);
+  const task = msg.task;
+  if (!task || !cap.receiptKey) return false;
+  switch (cap.receiptKey) {
+    case "dotReceipt":
+      return Boolean(task.dotReceipt?.asb || task.dotReceipt?.room_id?.trim());
+    case "museReceipt":
+      return Boolean(
+        task.museReceipt?.sessionId?.trim() && task.museReceipt?.nodeId?.trim()
+      );
+    case "harkReceipt":
+      return Boolean(task.harkReceipt?.cid?.trim());
+    case "xiaodouReceipt":
+      return Boolean(task.xiaodouReceipt?.localMsgId?.trim());
+    case "cueReceipt":
+      return Boolean(
+        task.cueReceipt?.sessionUid?.trim() && task.cueReceipt?.userMsgId?.trim()
+      );
+  }
+}
+
+// The backend abandon guard refuses when ANY provider's usable receipt
+// is present, not just the sender's, so the button follows the same rule.
+function hasAnyUsableUnconfirmedReceipt(msg: GroupChatMessage): boolean {
+  return Object.values(AUTO_SYNC_PROVIDERS).some((cap) =>
+    hasUnconfirmedSyncReceipt(msg, cap)
+  );
 }
 
 function isUnconfirmedAutoSyncEligible(msg: GroupChatMessage): boolean {
@@ -8941,11 +8980,18 @@ function unconfirmedReplyHint(
   msg: GroupChatMessage,
   platform: ManagerSnapshot["platform"],
   canSyncReply: boolean,
-  isExternal: boolean
+  isExternal: boolean,
+  groupId: string,
+  canAbandon: boolean
 ): string {
   const cap = unconfirmedSyncCapability(msg.sender?.providerId);
   let hint: string;
-  if (
+  if (autoSyncExhausted.has(autoSyncKey(groupId, msg.id))) {
+    // Backoff budget spent: never promise automatic sync again here.
+    hint = canSyncReply
+      ? t("原请求可能已提交，提交状态待确认。自动同步已暂停，请点击「同步回复」手动拉取原回复，不要重发，以免重复提问。")
+      : t("原请求可能已提交，提交状态待确认。自动同步已暂停，请稍后再查看，不要重发，以免重复提问。");
+  } else if (
     isMobilePlatform(platform) &&
     !cap?.syncOnMobile &&
     canManuallySyncGroupReply(msg, "windows", isExternal)
@@ -8957,6 +9003,8 @@ function unconfirmedReplyHint(
     hint = t("原请求可能已提交，提交状态待确认。请点击「同步回复」拉取原回复，或等待自动同步；不要重发，以免重复提问。");
   } else if (canSyncReply) {
     hint = t("原请求可能已提交，提交状态待确认。请点击「同步回复」拉取原回复，不要重发，以免重复提问。");
+  } else if (canAbandon) {
+    hint = t("原请求可能已提交，提交状态待确认。没有可用的同步回执，请先前往查看核对，确认未执行后可放弃等待；不要直接重发，以免重复提问。");
   } else {
     hint = t("原请求可能已提交，提交状态待确认。暂时无法在此同步回复，请稍后再查看，不要重发，以免重复提问。");
   }
@@ -8998,6 +9046,9 @@ function scheduleUnconfirmedAutoSync(): void {
   for (const key of [...autoSyncAttempts.keys()]) {
     if (!eligibleKeys.has(key)) autoSyncAttempts.delete(key);
   }
+  for (const key of [...autoSyncExhausted]) {
+    if (!eligibleKeys.has(key)) autoSyncExhausted.delete(key);
+  }
   for (const tgt of targets) {
     const key = autoSyncKey(tgt.groupId, tgt.msgId);
     if (syncingMsgIds.has(tgt.msgId) || autoSyncTimers.has(key)) continue;
@@ -9031,6 +9082,16 @@ async function runUnconfirmedAutoSync(groupId: string, msgId: string): Promise<v
   if (attempts >= AUTO_SYNC_MAX_ATTEMPTS) return;
   autoSyncAttempts.set(key, attempts + 1);
   await syncGroupMessageReply(groupId, msgId, false);
+  if (attempts + 1 >= AUTO_SYNC_MAX_ATTEMPTS && !autoSyncExhausted.has(key)) {
+    const still = snapshot?.groupChats
+      .find((g) => g.id === groupId)
+      ?.messages.find((m) => m.id === msgId);
+    if (still && isUnconfirmedAutoSyncEligible(still)) {
+      autoSyncExhausted.add(key);
+      showInlineNotice(t("自动同步已暂停，可手动点「同步回复」拉取原回复"));
+      rerenderPreservingScroll();
+    }
+  }
 }
 
 // Foreground return: pull once right away instead of waiting out the
@@ -9053,6 +9114,7 @@ function triggerUnconfirmedAutoSyncNow(): void {
     }
     if ((autoSyncAttempts.get(key) ?? 0) >= AUTO_SYNC_MAX_ATTEMPTS) {
       autoSyncAttempts.delete(key);
+      autoSyncExhausted.delete(key);
     }
     void runUnconfirmedAutoSync(tgt.groupId, tgt.msgId);
   }
@@ -9066,7 +9128,11 @@ async function syncGroupMessageReply(
   msgId: string,
   manual: boolean
 ): Promise<boolean> {
-  if (!groupId || !msgId || syncingMsgIds.has(msgId) || busy) return false;
+  if (!groupId || !msgId || syncingMsgIds.has(msgId)) return false;
+  if (busy) {
+    if (manual) showInlineNotice(t("正在处理上一项操作，请稍后再试"));
+    return false;
+  }
   busy = true;
   syncingMsgIds.add(msgId);
   rerenderPreservingScroll();
@@ -9084,10 +9150,15 @@ async function syncGroupMessageReply(
       const notReadyPrefix = "sync_not_ready:";
       if (raw.startsWith(notReadyPrefix)) {
         const detail = raw.slice(notReadyPrefix.length).trim();
+        const exhausted = autoSyncExhausted.has(autoSyncKey(groupId, msgId));
         showInlineNotice(
           detail
-            ? t("回复还在生成中，稍后自动同步：{0}", tBackend(detail))
-            : t("回复还在生成中，稍后自动同步")
+            ? exhausted
+              ? t("回复还在生成中，自动同步已暂停，可稍后手动点「同步回复」：{0}", tBackend(detail))
+              : t("回复还在生成中，稍后自动同步：{0}", tBackend(detail))
+            : exhausted
+              ? t("回复还在生成中，自动同步已暂停，可稍后手动点「同步回复」")
+              : t("回复还在生成中，稍后自动同步")
         );
       } else {
         showInlineNotice(t("同步回复失败：{0}", tBackend(raw)));
@@ -15357,23 +15428,42 @@ function renderGroupMessagesHtml(
               state.platform,
               Boolean(meta?.isExternal)
             );
-            const unconfirmedHint = unconfirmed
-              ? unconfirmedReplyHint(msg, state.platform, canSyncReply, Boolean(meta?.isExternal))
-              : "";
-            // Escape hatch for an unconfirmed reply with no receipt to pull
-            // back: receipt presence is read from AUTO_SYNC_PROVIDERS
-            // (receiptKey), so a registered provider (Dot/Muse/Hark/
-            // Xiaodou/Cue) holding a receipt must sync instead, while a
-            // receipt-less registered-provider reply and unregistered
-            // providers keep this human-only unlock, via
-            // the confirm modal. Never auto-unlock, never auto-resend.
-            const abandonCap = unconfirmedSyncCapability(senderKey?.providerId);
+            // Escape hatch for an unconfirmed reply with no usable receipt
+            // to pull back (empty-shell receipts count as none, matching
+            // the backend guard): a reply holding a usable receipt must
+            // sync instead, while a receipt-less reply keeps this
+            // human-only unlock via the confirm modal. Never auto-unlock,
+            // never auto-resend.
             const canAbandonUnconfirmed = Boolean(
               unconfirmed &&
-                !(abandonCap && hasUnconfirmedSyncReceipt(msg, abandonCap)) &&
+                !hasAnyUsableUnconfirmedReceipt(msg) &&
                 !isRunning(msg) &&
                 msg.status !== "waiting_approval"
             );
+            const unconfirmedHint = unconfirmed
+              ? unconfirmedReplyHint(
+                  msg,
+                  state.platform,
+                  canSyncReply,
+                  Boolean(meta?.isExternal),
+                  activeGroup.id,
+                  canAbandonUnconfirmed
+                )
+              : "";
+            // After abandoning, the backend keeps the old error text; show
+            // the unlocked state instead of that stale warning, but only
+            // while the error is still exactly the captured one.
+            const abandonedOldError = Boolean(
+              !unconfirmed &&
+                abandonedUnconfirmedErrors.has(msg.id) &&
+                (msg.error ?? null) === abandonedUnconfirmedErrors.get(msg.id)
+            );
+            if (!abandonedOldError) abandonedUnconfirmedErrors.delete(msg.id);
+            const abandonedHint = abandonedOldError
+              ? msg.status === "needs_auth"
+                ? t("已放弃等待。完成授权后可重试这条回复。")
+                : t("已放弃等待，可重试这条回复")
+              : "";
             const abandonBtnHtml = canAbandonUnconfirmed
               ? `<button class="mini-btn" data-abandon-unconfirmed-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("我已核对，放弃等待")}</button>`
               : "";
@@ -15431,7 +15521,7 @@ function renderGroupMessagesHtml(
               msg.status === "needs_auth"
                 ? `
                   <div class="group-auth-card">
-                    <span>${escapeHtml(unconfirmed ? unconfirmedHint : msg.error ? tBackend(msg.error) : senderKey?.providerId === "gemini" ? t("Gemini 登录已失效，请导入 Cookie 后重试") : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
+                    <span>${escapeHtml(unconfirmed ? unconfirmedHint : abandonedHint ? abandonedHint : msg.error ? tBackend(msg.error) : senderKey?.providerId === "gemini" ? t("Gemini 登录已失效，请导入 Cookie 后重试") : t("检测到安全授权弹窗，请切到该账号确认后重试"))}</span>
                     <div class="group-error-ops">
                       ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
                       ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
@@ -15440,10 +15530,10 @@ function renderGroupMessagesHtml(
                     </div>
                   </div>
                 `
-                : msg.status === "error" && (msg.error || unconfirmed)
+                : msg.status === "error" && (msg.error || unconfirmed || abandonedOldError)
                   ? `
                     <div class="group-error-box">
-                      <span>${escapeHtml(unconfirmed ? unconfirmedHint : tBackend(msg.error ?? ""))}</span>
+                      <span>${escapeHtml(unconfirmed ? unconfirmedHint : abandonedHint ? abandonedHint : tBackend(msg.error ?? ""))}</span>
                       <div class="group-error-ops">
                         ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
                         ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
@@ -16623,7 +16713,11 @@ function bindGroupMessageRegionEvents(
 
   scopeRoot.querySelectorAll<HTMLButtonElement>("[data-sync-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      if (modal.kind !== "none" || !state.activeGroupId || busy) return;
+      if (modal.kind !== "none" || !state.activeGroupId) return;
+      if (busy) {
+        showInlineNotice(t("正在处理上一项操作，请稍后再试"));
+        return;
+      }
       const msgId = btn.dataset.syncMsgId;
       if (!msgId) return;
       await syncGroupMessageReply(state.activeGroupId, msgId, true);
@@ -18869,7 +18963,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelectorAll<HTMLButtonElement>("[data-sync-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      if (modal.kind !== "none" || !state.activeGroupId || busy) return;
+      if (modal.kind !== "none" || !state.activeGroupId) return;
+      if (busy) {
+        showInlineNotice(t("正在处理上一项操作，请稍后再试"));
+        return;
+      }
       const msgId = btn.dataset.syncMsgId;
       if (!msgId) return;
       await syncGroupMessageReply(state.activeGroupId, msgId, true);
@@ -26286,6 +26384,10 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       if (currentModal.saving) return;
       currentModal.error = undefined;
       currentModal.saving = true;
+      const abandonedErrorText =
+        snapshot?.groupChats
+          .find((g) => g.id === currentModal.groupId)
+          ?.messages.find((m) => m.id === currentModal.msgId)?.error ?? null;
       render();
       let done = false;
       try {
@@ -26307,6 +26409,9 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         }
       }
       if (done && modal === currentModal) {
+        abandonedUnconfirmedErrors.set(currentModal.msgId, abandonedErrorText);
+        autoSyncAttempts.delete(autoSyncKey(currentModal.groupId, currentModal.msgId));
+        autoSyncExhausted.delete(autoSyncKey(currentModal.groupId, currentModal.msgId));
         await setModal({ kind: "none" });
         showInlineNotice(t("已放弃等待，可重试这条回复"));
       }
