@@ -1654,7 +1654,36 @@ impl SessionManager {
     }
   }
 
-fn merge_external_receipt(
+  fn merge_gemini_receipt(
+    local: Option<crate::storage::GeminiReceipt>,
+    incoming: Option<crate::storage::GeminiReceipt>,
+    cleared_at_ms: u64,
+  ) -> Option<crate::storage::GeminiReceipt> {
+    let survives = |r: &crate::storage::GeminiReceipt| {
+      Self::receipt_survives_tombstone(r.submitted_at_ms.max(0) as u64, cleared_at_ms)
+    };
+    let local = local.filter(|r| survives(r));
+    let incoming = incoming.filter(|r| survives(r));
+    match (local, incoming) {
+      (None, other) => other,
+      (other, None) => other,
+      (Some(a), Some(b)) => {
+        let stamp_a = a.submitted_at_ms.max(0) as u64;
+        let stamp_b = b.submitted_at_ms.max(0) as u64;
+        let mut extra = a.extra.clone();
+        Self::merge_extra_by_stamp(&mut extra, stamp_a, &b.extra, stamp_b);
+        Some(crate::storage::GeminiReceipt {
+          cid: Self::merged_option_string(&a.cid, &b.cid, stamp_a, stamp_b),
+          rid: Self::merged_option_string(&a.rid, &b.rid, stamp_a, stamp_b),
+          rcid: Self::merged_option_string(&a.rcid, &b.rcid, stamp_a, stamp_b),
+          submitted_at_ms: a.submitted_at_ms.max(b.submitted_at_ms),
+          extra,
+        })
+      }
+    }
+  }
+
+  fn merge_external_receipt(
     local: Option<crate::storage::ExternalReceipt>,
     incoming: Option<crate::storage::ExternalReceipt>,
     cleared_at_ms: u64,
@@ -1958,6 +1987,8 @@ fn merge_external_receipt(
           task.cue_receipt = Self::merge_cue_receipt(task.cue_receipt.take(), None, cleared);
           task.external_receipt =
             Self::merge_external_receipt(task.external_receipt.take(), None, cleared);
+          task.gemini_receipt =
+            Self::merge_gemini_receipt(task.gemini_receipt.take(), None, cleared);
         }
         *local = only;
         return;
@@ -2017,6 +2048,7 @@ fn merge_external_receipt(
       xiaodou_receipt: Self::merge_xiaodou_receipt(a.xiaodou_receipt, b.xiaodou_receipt, cleared),
       cue_receipt: Self::merge_cue_receipt(a.cue_receipt, b.cue_receipt, cleared),
       external_receipt: Self::merge_external_receipt(a.external_receipt, b.external_receipt, cleared),
+      gemini_receipt: Self::merge_gemini_receipt(a.gemini_receipt, b.gemini_receipt, cleared),
       submitted_prompt,
       submission_unconfirmed,
       await_dispatch,
@@ -2051,6 +2083,7 @@ fn merge_external_receipt(
       task.xiaodou_receipt = None;
       task.cue_receipt = None;
       task.external_receipt = None;
+      task.gemini_receipt = None;
       task.submission_cleared_at_ms = task
         .submission_cleared_at_ms
         .max(done_task_stamp);

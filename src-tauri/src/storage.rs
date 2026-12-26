@@ -1649,6 +1649,40 @@ where
   })
 }
 
+
+pub(crate) fn de_tolerant_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  let value = Value::deserialize(deserializer)?;
+  Ok(match &value {
+    Value::Number(n) => n
+      .as_i64()
+      .or_else(|| n.as_u64().and_then(|v| i64::try_from(v).ok()))
+      .or_else(|| {
+        n.as_f64()
+          .filter(|v| v.is_finite())
+          .map(|v| v as i64)
+      })
+      .unwrap_or(0),
+    Value::String(s) => {
+      let trimmed = s.trim();
+      trimmed
+        .parse::<i64>()
+        .ok()
+        .or_else(|| {
+          trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v as i64)
+        })
+        .unwrap_or(0)
+    }
+    _ => 0,
+  })
+}
+
 fn tolerant_string_items(value: Value) -> Vec<String> {
   match value {
     Value::Array(items) => items
@@ -1800,6 +1834,40 @@ pub struct CueReceipt {
   pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Durable receipt for a Gemini group-chat protocol submission: the
+/// conversation / response identifiers known at submission time (any
+/// of them may be absent, e.g. on a brand-new conversation). Persisted
+/// at the pre-send checkpoint together with `submission_unconfirmed`,
+/// so a reply lost to a stream timeout can later be recovered
+/// read-only from the conversation history (never by resending). Old
+/// records simply lack the field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiReceipt {
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "de_tolerant_option_string"
+  )]
+  pub cid: Option<String>,
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "de_tolerant_option_string"
+  )]
+  pub rid: Option<String>,
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "de_tolerant_option_string"
+  )]
+  pub rcid: Option<String>,
+  #[serde(default, deserialize_with = "de_tolerant_i64")]
+  pub submitted_at_ms: i64,
+  #[serde(default, flatten)]
+  pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
 /// Durable receipt for an external member submission (API / CLI /
 /// built-in brain). Persisted at the pre-send checkpoint together
 /// with `submission_unconfirmed`, so a reply lost to a timeout is
@@ -1883,6 +1951,12 @@ pub struct GroupReplyTask {
     deserialize_with = "de_tolerant_option"
   )]
   pub external_receipt: Option<ExternalReceipt>,
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "de_tolerant_option"
+  )]
+  pub gemini_receipt: Option<GeminiReceipt>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub submitted_prompt: Option<String>,
   #[serde(default)]
@@ -1920,6 +1994,7 @@ impl GroupReplyTask {
       xiaodou_receipt: None,
       cue_receipt: None,
       external_receipt: None,
+      gemini_receipt: None,
       submitted_prompt: None,
       submission_unconfirmed: false,
       await_dispatch: false,

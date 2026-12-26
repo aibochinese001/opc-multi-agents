@@ -8796,14 +8796,14 @@ interface UnconfirmedSyncCapability {
   // WebView-only members stay desktop-only and get desktop copy instead.
   syncOnMobile: boolean;
   // Task field holding the submission receipt, if the provider has one.
-  receiptKey: "dotReceipt" | "museReceipt" | "harkReceipt" | "xiaodouReceipt" | "cueReceipt" | null;
-  // Auto-sync only when a receipt is held (Dot/Hark/Xiaodou/Cue, whose
+  receiptKey: "dotReceipt" | "museReceipt" | "harkReceipt" | "xiaodouReceipt" | "cueReceipt" | "geminiReceipt" | null;
+  // Auto-sync only when a receipt is held (Dot/Hark/Xiaodou/Cue/Gemini, whose
   // protocol sync would fail deterministically without one); Muse
   // without a receipt still gets a bounded, silent try so older
   // unconfirmed messages are not stranded.
   autoSyncRequiresReceipt: boolean;
   // Manual sync button rules, preserving each provider's shipped
-  // behaviour: Dot/Hark/Xiaodou/Cue need receipt + unconfirmed, Muse syncs
+  // behaviour: Dot/Hark/Xiaodou/Cue/Gemini need receipt + unconfirmed, Muse syncs
   // when either is present and also from desktop once settled.
   manualSyncRequiresUnconfirmed: boolean;
   manualSyncRequiresReceipt: boolean;
@@ -8851,6 +8851,20 @@ const AUTO_SYNC_PROVIDERS: Record<string, UnconfirmedSyncCapability> = {
     autoSync: true,
     syncOnMobile: true,
     receiptKey: "cueReceipt",
+    autoSyncRequiresReceipt: true,
+    manualSyncRequiresUnconfirmed: true,
+    manualSyncRequiresReceipt: true,
+    manualSyncOnDesktopWhenSettled: false,
+  },
+  // Gemini history pull-back is not calibrated yet (no batchexecute
+  // read-conversation sample), so autoSync stays off to avoid burning
+  // backoff attempts on a deterministic failure; the manual button
+  // returns the explicit unsupported copy and abandon stays available
+  // for shell receipts. Flip autoSync on once the stub is implemented.
+  gemini: {
+    autoSync: false,
+    syncOnMobile: true,
+    receiptKey: "geminiReceipt",
     autoSyncRequiresReceipt: true,
     manualSyncRequiresUnconfirmed: true,
     manualSyncRequiresReceipt: true,
@@ -8909,6 +8923,10 @@ function hasUnconfirmedSyncReceipt(
       return Boolean(
         task.cueReceipt?.sessionUid?.trim() && task.cueReceipt?.userMsgId?.trim()
       );
+    case "geminiReceipt":
+      // Matches backend gemini_receipt_usable: only a non-blank cid
+      // counts; an empty pre-send shell receipt is no receipt.
+      return Boolean(task.geminiReceipt?.cid?.trim());
   }
 }
 
@@ -8933,7 +8951,7 @@ function isUnconfirmedAutoSyncEligible(msg: GroupChatMessage): boolean {
   ) {
     return false;
   }
-  // Providers flagged autoSyncRequiresReceipt (Dot/Hark/Xiaodou/Cue) can
+  // Providers flagged autoSyncRequiresReceipt (Dot/Hark/Xiaodou/Cue/Gemini) can
   // only pull back a reply they hold a receipt for (same rule as the
   // manual button); without one the protocol sync would fail
   // deterministically, so do not spin the backoff poll.

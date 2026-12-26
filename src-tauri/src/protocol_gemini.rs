@@ -2,8 +2,9 @@ use crate::protocol_client::{
   build_fresh_protocol_http_client_http1, build_fresh_protocol_http_client_http1_no_redirect,
   build_protocol_http_client, build_protocol_http_client_no_redirect, extract_markdown_media,
   format_reqwest_error, DirectUploadAttachment, ProtocolOutcome, ProtocolReply,
+  SubmissionCheckpoint,
 };
-use crate::storage::GroupMediaAttachment;
+use crate::storage::{GeminiReceipt, GroupMediaAttachment};
 use base64::Engine as _;
 use reqwest::header::{
   HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, ORIGIN,
@@ -3066,6 +3067,273 @@ pub fn parse_stream_generate_frames(raw: &str) -> GeminiParsedFrame {
   parsed
 }
 
+/// Pre-send checkpoint payload for Gemini protocol sends.
+/// `unconfirmed` mirrors the other providers' checkpoint (true =
+/// the StreamGenerate POST is about to go out and its outcome is
+/// not yet confirmed; false = the server definitely rejected it,
+/// clear the marker); `receipt` carries the conversation ids known
+/// at that point so group chat can persist them together with
+/// `submission_unconfirmed` and later recover read-only instead of
+/// resending. Gemini has no client-generated turn id and no
+/// idempotency key: for a brand-new conversation cid/rid/rcid are
+/// all `None` before the POST and are filled in (via a second
+/// checkpoint call, failures logged only) as soon as a streamed
+/// frame echoes them; for a bound conversation they start as the
+/// bound thread's ids. Receipt is `None` exactly when
+/// `unconfirmed` is false.
+#[derive(Debug, Clone)]
+pub struct GeminiSubmission {
+  pub unconfirmed: bool,
+  pub receipt: Option<GeminiReceipt>,
+}
+
+pub type GeminiSubmissionCheckpoint<'a> = SubmissionCheckpoint<'a, GeminiSubmission>;
+
+/// True only when `msg` proves the StreamGenerate request was
+/// never submitted (or was definitely rejected before generation),
+/// so clearing `submission_unconfirmed` / resending cannot
+/// duplicate a turn the server already accepted.
+///
+/// Whitelist, deliberately narrow (mirrors `dot_definite_unsubmitted`):
+/// - pre-submit local failures (checkpoint persistence failed
+///   before the POST, invalid endpoint, identity mismatch);
+/// - an explicit HTTP 4xx rejection except 408, whose server-side
+///   outcome is unknown; 429 stays definite (rate-limited requests
+///   are rejected before generation), as do Gemini's own auth /
+///   rate-limit rejection messages and the 403 blocked prefix;
+/// - connection-never-established transport failures: DNS, TLS,
+///   the 网络连接失败 hint from `format_reqwest_error` (reqwest
+///   `is_connect`), proxy tunnel / proxy auth failures, connection
+///   refused / unreachable.
+///
+/// Everything ambiguous is NOT definite: timeouts, HTTP 5xx/408,
+/// stream interruption, connection reset/closed/aborted, broken
+/// pipe, empty replies, unknown RPC error codes, and broad
+/// "proxy"/"connect" wording. Ambiguous markers win over the
+/// whitelist when both appear, except the pre-submit phrases above
+/// which by construction happen before any submission.
+pub fn gemini_definite_unsubmitted(msg: &str) -> bool {
+  // A 待确认 marker means a previous layer already judged the
+  // submission possibly-accepted; never override that here.
+  if msg.contains("待确认") {
+    return false;
+  }
+  // Pre-submit: nothing was POSTed yet when these are produced.
+  if msg.contains("checkpoint 落盘失败，未发送")
+    || msg.contains("Gemini 接口地址无效")
+    || msg.contains(GEMINI_IDENTITY_MISMATCH_PREFIX)
+  {
+    return true;
+  }
+  let low = msg.to_ascii_lowercase();
+  // Possibly-submitted markers win over every whitelist entry below.
+  if low.contains("timeout")
+    || low.contains("timed out")
+    || msg.contains("连接超时")
+    || msg.contains("流式响应中断")
+    || msg.contains("未返回有效内容")
+    || msg.contains("空回复")
+    || msg.contains("服务错误码")
+    || msg.contains("风控")
+    || msg.contains("验证页")
+    || low.contains("connection reset")
+    || low.contains("connection closed")
+    || low.contains("connection aborted")
+    || low.contains("reset by peer")
+    || low.contains("broken pipe")
+    || msg.contains("连接被重置")
+  {
+    return false;
+  }
+  // Proxy tunnel/auth hints are only produced by the transport
+  // classifier (CONNECT never reached the origin), and client
+  // construction failures happen before any request exists.
+  if msg.contains("代理隧道")
+    || msg.contains("代理认证失败")
+    || msg.contains("构造协议代理失败")
+    || msg.contains("初始化协议 HTTP 客户端失败")
+  {
+    return true;
+  }
+  // An explicit HTTP status decides before free-text transport
+  // wording, so a 5xx body mentioning dns/tls/tunnel cannot leak in.
+  if let Some(code) = gemini_extract_http_status_code(&low) {
+    return (400..=499).contains(&code) && code != 408;
+  }
+  // Gemini's own definite rejections carry no HTTP status in the
+  // message: auth-expired (401 / sign-in redirect / auth RPC code,
+  // all before generation) and rate limiting (HTTP 429 or the
+  // 429/1060 RPC codes).
+  if msg.contains("登录态已失效")
+    || msg.contains("返回认证异常")
+    || msg.contains("返回认证失效")
+    || msg.contains("限流")
+  {
+    return true;
+  }
+  msg.contains("网络连接失败")
+    || msg.contains("连接被拒绝")
+    || low.contains("dns")
+    || low.contains("tls")
+    || low.contains("tunnel")
+    || low.contains("failed to lookup")
+    || low.contains("name or service not known")
+    || low.contains("connection refused")
+    || low.contains("network is unreachable")
+    || low.contains("no route to host")
+    || low.contains("host unreachable")
+}
+
+/// First `HTTP <3 digits>` status in a lowercased error string.
+/// Our error formats put the real status first
+/// ("... HTTP 403 ..."), before any body text.
+fn gemini_extract_http_status_code(low: &str) -> Option<u16> {
+  let mut rest = low;
+  while let Some(pos) = rest.find("http ") {
+    let tail = &rest[pos + 5..];
+    let digits: String = tail.chars().take(3).collect();
+    if digits.len() == 3
+      && digits.bytes().all(|b| b.is_ascii_digit())
+      && !tail.chars().nth(3).is_some_and(|c| c.is_ascii_digit())
+    {
+      return digits.parse().ok();
+    }
+    rest = &rest[pos + 5..];
+  }
+  None
+}
+
+/// Merge server-echoed conversation ids into the receipt; only
+/// non-empty, actually-changed values count. Returns whether the
+/// receipt changed (and so needs re-persisting).
+fn gemini_receipt_merge_ids(
+  receipt: &mut GeminiReceipt,
+  cid: Option<&str>,
+  rid: Option<&str>,
+  rcid: Option<&str>,
+) -> bool {
+  let mut changed = false;
+  for (slot, value) in [
+    (&mut receipt.cid, cid),
+    (&mut receipt.rid, rid),
+    (&mut receipt.rcid, rcid),
+  ] {
+    if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
+      if slot.as_deref() != Some(v) {
+        *slot = Some(v.to_string());
+        changed = true;
+      }
+    }
+  }
+  changed
+}
+
+/// Checkpoint state for one Gemini send. `checkpoint: None` is the
+/// legacy path (direct chat / IM / notes / gateway): no marker is
+/// persisted and the historical auto-retry behaviour is unchanged.
+/// With a checkpoint (group chat), the marker + receipt are
+/// persisted before every StreamGenerate POST, ambiguous failures
+/// never auto-resend, and a definite rejection clears the marker.
+struct GeminiSendGate<'a> {
+  checkpoint: Option<GeminiSubmissionCheckpoint<'a>>,
+  receipt: Mutex<Option<GeminiReceipt>>,
+}
+
+impl GeminiSendGate<'_> {
+  fn new(checkpoint: Option<GeminiSubmissionCheckpoint<'_>>) -> GeminiSendGate<'_> {
+    GeminiSendGate {
+      checkpoint,
+      receipt: Mutex::new(None),
+    }
+  }
+
+  fn gated(&self) -> bool {
+    self.checkpoint.is_some()
+  }
+
+  /// Persist `unconfirmed: true` + receipt immediately before a
+  /// StreamGenerate POST. Checkpoint failure aborts the send:
+  /// nothing is POSTed, so the returned error is definite.
+  /// Retries (definite transport failure, auth refresh) re-fire
+  /// with the same receipt, keeping the first submit time.
+  async fn before_post(&self, cid: &str, rid: &str, rcid: &str) -> Result<(), String> {
+    let Some(checkpoint) = self.checkpoint else {
+      return Ok(());
+    };
+    let receipt = {
+      let mut guard = self.receipt.lock().unwrap_or_else(|e| e.into_inner());
+      guard
+        .get_or_insert_with(|| GeminiReceipt {
+          cid: Some(cid.trim().to_string()).filter(|v| !v.is_empty()),
+          rid: Some(rid.trim().to_string()).filter(|v| !v.is_empty()),
+          rcid: Some(rcid.trim().to_string()).filter(|v| !v.is_empty()),
+          submitted_at_ms: now_ms_u64() as i64,
+        })
+        .clone()
+    };
+    checkpoint(GeminiSubmission {
+      unconfirmed: true,
+      receipt: Some(receipt),
+    })
+    .await
+    .map_err(|error| format!("Gemini 提交前 checkpoint 落盘失败，未发送: {error}"))
+  }
+
+  /// A streamed frame echoed conversation ids: fold them into the
+  /// receipt and re-persist, so even a stream that dies right
+  /// after this frame leaves a usable receipt behind. The send is
+  /// already in flight, so a persistence failure only logs — the
+  /// marker stays unconfirmed either way and nothing resends.
+  async fn note_ids(&self, cid: Option<&str>, rid: Option<&str>, rcid: Option<&str>) {
+    let Some(checkpoint) = self.checkpoint else {
+      return;
+    };
+    let updated = {
+      let mut guard = self.receipt.lock().unwrap_or_else(|e| e.into_inner());
+      match guard.as_mut() {
+        Some(receipt) => {
+          if gemini_receipt_merge_ids(receipt, cid, rid, rcid) {
+            Some(receipt.clone())
+          } else {
+            None
+          }
+        }
+        None => None,
+      }
+    };
+    if let Some(receipt) = updated {
+      if let Err(error) = checkpoint(GeminiSubmission {
+        unconfirmed: true,
+        receipt: Some(receipt),
+      })
+      .await
+      {
+        eprintln!("[gemini] failed to persist updated receipt ids: {error}");
+      }
+    }
+  }
+
+  /// Clear the marker after a definite rejection. Failure only
+  /// logs: a stuck marker is the safe side (sync / manual check
+  /// instead of a duplicate resend).
+  async fn clear_if_definite(&self, msg: &str) {
+    let Some(checkpoint) = self.checkpoint else {
+      return;
+    };
+    if !gemini_definite_unsubmitted(msg) {
+      return;
+    }
+    if let Err(error) = checkpoint(GeminiSubmission {
+      unconfirmed: false,
+      receipt: None,
+    })
+    .await
+    {
+      eprintln!("[gemini] failed to clear unconfirmed marker after definite rejection: {error}");
+    }
+  }
+}
+
 #[allow(dead_code)]
 pub async fn send_and_stream_reply(
   profile_dir: &Path,
@@ -3180,6 +3448,14 @@ pub fn redirect_host_path(location: &str, base: &url::Url) -> (String, String) {
 /// transport failure before any content was emitted (send reset
 /// or mid-stream reset with nothing shown yet). Same proxy/DNS/
 /// no-redirect classification as the first attempt.
+///
+/// With a submission checkpoint (group chat) the retry is gated:
+/// only a definite-unsubmitted failure (connection never
+/// established) may resend — a timeout / reset / interrupted
+/// stream may already have been accepted server-side, and Gemini
+/// has no idempotency key, so the turn stays unconfirmed for
+/// read-only recovery instead of duplicating the question.
+/// Without a checkpoint the historical retry is unchanged.
 #[allow(clippy::too_many_arguments)]
 async fn attempt_stream_generate(
   client: reqwest::Client,
@@ -3193,6 +3469,7 @@ async fn attempt_stream_generate(
   rcid: &str,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   is_retry: bool,
+  gate: &GeminiSendGate<'_>,
 ) -> GeminiStreamAttempt {
   match attempt_stream_generate_once(
     &client,
@@ -3205,9 +3482,18 @@ async fn attempt_stream_generate(
     rcid,
     progress_tx.clone(),
     is_retry,
+    gate,
   )
   .await
   {
+    GeminiStreamAttempt::TransportFailedNoContent(first_msg)
+      if gate.gated() && !gemini_definite_unsubmitted(&first_msg) =>
+    {
+      eprintln!(
+        "[gemini] transport failure may already have been submitted; keeping unconfirmed, no auto-resend"
+      );
+      GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(first_msg))
+    }
     GeminiStreamAttempt::TransportFailedNoContent(first_msg) => {
       tokio::time::sleep(GEMINI_TRANSPORT_RETRY_BACKOFF).await;
       match build_fresh_protocol_http_client_http1_no_redirect(proxy_url, 150) {
@@ -3223,6 +3509,7 @@ async fn attempt_stream_generate(
             rcid,
             progress_tx,
             is_retry,
+            gate,
           )
           .await
           {
@@ -3258,6 +3545,7 @@ async fn attempt_stream_generate_once(
   rcid: &str,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   is_retry: bool,
+  gate: &GeminiSendGate<'_>,
 ) -> GeminiStreamAttempt {
   let f_req = json!([null, inner_payload]).to_string();
   let req_id = GEMINI_REQ_COUNTER.fetch_add(100_000, Ordering::Relaxed) % 9_000_000 + 100_000;
@@ -3286,6 +3574,12 @@ async fn attempt_stream_generate_once(
     .finish();
 
   let h = stream_headers(session);
+
+  // Persist submission_unconfirmed + receipt before the POST;
+  // checkpoint failure aborts here and nothing is sent.
+  if let Err(error) = gate.before_post(cid, rid, rcid).await {
+    return GeminiStreamAttempt::Done(ProtocolOutcome::FallbackWebView(error));
+  }
 
   let request_url = url.clone();
   let mut resp = match client.post(url).headers(h).body(form_body).send().await {
@@ -3421,6 +3715,11 @@ async fn attempt_stream_generate_once(
     };
     full_raw.push_str(&String::from_utf8_lossy(&chunk));
     let cur = parse_stream_generate_frames(&full_raw);
+    // Fold echoed conversation ids into the persisted receipt as
+    // soon as they appear (log-only on failure, never interrupts).
+    gate
+      .note_ids(cur.cid.as_deref(), cur.rid.as_deref(), cur.rcid.as_deref())
+      .await;
     if cur.auth_error {
       let emitted_any = frame_has_emitted_content(&cur, &last_emitted);
       if should_retry_stream_auth(
@@ -3462,6 +3761,13 @@ async fn attempt_stream_generate_once(
   }
 
   let final_parsed = parse_stream_generate_frames(&full_raw);
+  gate
+    .note_ids(
+      final_parsed.cid.as_deref(),
+      final_parsed.rid.as_deref(),
+      final_parsed.rcid.as_deref(),
+    )
+    .await;
   if final_parsed.auth_error {
     let emitted_any = frame_has_emitted_content(&final_parsed, &last_emitted);
     if should_retry_stream_auth(GeminiStreamResponseClass::NeedsAuth, emitted_any, is_retry) {
@@ -3543,6 +3849,74 @@ pub async fn send_and_stream_reply_with_identity(
   bound_identity_email: Option<&str>,
   bound_auth_user: Option<u32>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  send_and_stream_reply_inner(
+    profile_dir,
+    account_uuid,
+    proxy_url,
+    cookie_header,
+    prompt,
+    attachments,
+    bound_thread_url,
+    progress_tx,
+    bound_identity_email,
+    bound_auth_user,
+    None,
+  )
+  .await
+}
+
+/// Group-chat send whose pre-send checkpoint also receives the
+/// GeminiReceipt (bound cid/rid/rcid when known, server-echoed ids
+/// folded in as frames arrive, submit time) for durable storage;
+/// see GeminiSubmission. Checkpoint failure aborts before the
+/// POST. Ambiguous failures keep `unconfirmed: true` and never
+/// auto-resend inside the protocol layer; a definite rejection
+/// fires the checkpoint with `unconfirmed: false`.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_and_stream_reply_with_receipt(
+  profile_dir: &Path,
+  account_uuid: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  bound_thread_url: Option<&str>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  bound_identity_email: Option<&str>,
+  bound_auth_user: Option<u32>,
+  checkpoint: Option<GeminiSubmissionCheckpoint<'_>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  send_and_stream_reply_inner(
+    profile_dir,
+    account_uuid,
+    proxy_url,
+    cookie_header,
+    prompt,
+    attachments,
+    bound_thread_url,
+    progress_tx,
+    bound_identity_email,
+    bound_auth_user,
+    checkpoint,
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_and_stream_reply_inner(
+  profile_dir: &Path,
+  account_uuid: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  bound_thread_url: Option<&str>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  bound_identity_email: Option<&str>,
+  bound_auth_user: Option<u32>,
+  checkpoint: Option<GeminiSubmissionCheckpoint<'_>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  let gate = GeminiSendGate::new(checkpoint);
   let mut session = match resolve_session_info_with_identity(
     profile_dir,
     account_uuid,
@@ -3667,7 +4041,12 @@ pub async fn send_and_stream_reply_with_identity(
   };
   let inner_payload = json!([msg_slot, null, [cid, rid, rcid]]).to_string();
 
-  run_stream_with_auth_retry(
+  // The auth retry inside is a definite-rejection retry only:
+  // AuthFailedNoContent requires an auth rejection with no frame
+  // content (cid/rid in a frame already count as emitted), so the
+  // first POST provably produced no turn. Ambiguous transport
+  // failures are gated in attempt_stream_generate.
+  let outcome = run_stream_with_auth_retry(
     session,
     |attempt_session: GeminiSessionInfo, is_retry: bool| {
       let client = stream_client.clone();
@@ -3677,6 +4056,7 @@ pub async fn send_and_stream_reply_with_identity(
       let rid = &rid;
       let rcid = &rcid;
       let progress_tx = progress_tx.clone();
+      let gate = &gate;
       async move {
         attempt_stream_generate(
           client,
@@ -3690,6 +4070,7 @@ pub async fn send_and_stream_reply_with_identity(
           rcid,
           progress_tx,
           is_retry,
+          gate,
         )
         .await
       }
@@ -3715,7 +4096,83 @@ pub async fn send_and_stream_reply_with_identity(
       .await
     },
   )
-  .await
+  .await;
+  // A definite rejection (4xx/auth/rate-limit/never-connected)
+  // clears the unconfirmed marker; anything ambiguous keeps it,
+  // so the caller syncs read-only or asks the user instead of
+  // resending. Success leaves completion to the caller, like the
+  // other providers.
+  match &outcome {
+    ProtocolOutcome::NeedsAuth(msg) | ProtocolOutcome::FallbackWebView(msg) => {
+      gate.clear_if_definite(msg).await;
+    }
+    _ => {}
+  }
+  outcome
+}
+
+/// Outcome of a read-only Gemini group-reply history sync.
+/// `NotReady` means the turn is still generating and a later sync
+/// may succeed; `Failed` is a real failure (auth, network, bad
+/// receipt, or — currently — no calibrated history interface).
+/// Callers surface NotReady with the `sync_not_ready:` prefix so
+/// the frontend can auto-retry only that case.
+pub enum GeminiHistorySyncOutcome {
+  Completed(ProtocolReply),
+  NotReady(String),
+  Failed(String),
+}
+
+/// Read-only recovery of a submitted Gemini turn from history,
+/// anchored on the persisted receipt. NEVER resends and never
+/// falls back to the latest reply.
+///
+/// Currently always `Failed`: this codebase has no Gemini history
+/// interface to call — the protocol layer only knows /app session
+/// resolution, RotateCookies, attachment upload and StreamGenerate.
+/// Gemini web history lives behind batchexecute RPCs (conversation
+/// list / read-conversation) whose request payload and nested
+/// response shape have never been captured or calibrated here, and
+/// shipping a guessed parser could claim another turn's reply.
+/// Filling this in needs a real-device capture of that RPC (request
+/// + response samples for a known cid/rid/rcid) and a strict
+/// id-matched parser; the signature already carries everything the
+/// send path needs (profile/account/proxy/cookie/bound identity)
+/// so callers will not change when it lands. Until then the
+/// unconfirmed marker simply stays and the user checks the
+/// original Gemini conversation — no duplicate question is sent.
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_gemini_reply_from_history(
+  _profile_dir: &Path,
+  _account_uuid: &str,
+  _proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  _bound_identity_email: Option<&str>,
+  _bound_auth_user: Option<u32>,
+  receipt: &GeminiReceipt,
+) -> GeminiHistorySyncOutcome {
+  if cookie_header.trim().is_empty() {
+    return GeminiHistorySyncOutcome::Failed(
+      "该成员当前未登录，请先登录后再同步回复".to_string(),
+    );
+  }
+  if receipt
+    .cid
+    .as_deref()
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
+    .is_none()
+  {
+    // Without the conversation id there is no strict ID match to
+    // make; never fall back to the latest conversation/reply.
+    return GeminiHistorySyncOutcome::Failed(
+      "原请求回执缺少 Gemini 会话 ID，无法按 ID 核实回复，请前往 Gemini 原会话查看".to_string(),
+    );
+  }
+  GeminiHistorySyncOutcome::Failed(
+    "Gemini 暂不支持按回执自动补拉回复（历史接口未校准），请前往 Gemini 原会话查看；不会重发提问"
+      .to_string(),
+  )
 }
 
 #[cfg(test)]
@@ -4743,4 +5200,195 @@ mod tests {
     assert!(!reason.contains("sap-value"));
   }
 
+  #[test]
+  fn gemini_definite_unsubmitted_whitelist() {
+    let definite = [
+      // Explicit 4xx rejections (408 excluded); 429 is definite:
+      // rate-limited requests are rejected before generation.
+      "Gemini 请求被 Google 安全验证拦截（HTTP 403），登录态已保留，请稍后重试",
+      "Gemini 触发限流 (HTTP 429)，已自动停止重试，请稍后再试",
+      "Gemini 接口返回异常状态 HTTP 400（gemini.google.com/x）",
+      "Gemini 接口返回异常状态 HTTP 401（gemini.google.com/x）",
+      "Gemini 接口返回异常状态 HTTP 404（gemini.google.com/x）",
+      "Gemini 接口返回异常状态 HTTP 422（gemini.google.com/x）",
+      // Gemini's own auth / rate-limit rejection messages.
+      "Gemini 登录态已失效，请按说明重新导入最新 Cookie 登录",
+      "Gemini 返回认证异常（会话已过期），请按说明重新导入 Cookie 登录",
+      "Gemini 返回认证失效，请重新导入 Cookie",
+      "Gemini 触发账号或 IP 限流，已熔断停止，请稍后再试",
+      "Gemini 当前限流中，请稍后再试",
+      // Connection never established.
+      "发送 Gemini 请求失败: 网络连接失败，请检查代理或网络 (error sending request: client error (Connect): dns error: failed to lookup address information)",
+      "发送 Gemini 请求失败: error sending request: client error (Connect): tcp connect error: Connection refused (os error 111)",
+      "发送 Gemini 请求失败: tls handshake eof",
+      "发送 Gemini 请求失败: 代理隧道不可用，请检查账号代理或系统代理节点 (tunnel error)",
+      "发送 Gemini 请求失败: 代理认证失败 (HTTP 407)",
+      // Pre-submit local failures.
+      "Gemini 提交前 checkpoint 落盘失败，未发送: disk full",
+      "Gemini 接口地址无效: relative URL without a base",
+      "身份不一致：当前登录账号与绑定账号不同",
+    ];
+    for msg in definite {
+      assert!(gemini_definite_unsubmitted(msg), "expected definite: {msg}");
+    }
+    let ambiguous = [
+      // 408 / 5xx: server-side outcome unknown.
+      "Gemini 接口返回异常状态 HTTP 408（gemini.google.com/x）",
+      "Gemini 接口返回异常状态 HTTP 500（gemini.google.com/x）",
+      "Gemini 接口返回异常状态 HTTP 502（gemini.google.com/x）",
+      "Gemini 接口返回异常状态 HTTP 503（gemini.google.com/x）",
+      // Timeout / reset / interrupted stream: may be accepted.
+      "发送 Gemini 请求失败: 连接超时 (error sending request: operation timed out)",
+      "发送 Gemini 请求失败: 请求发送失败（连接被重置），请确认 VPN/代理节点可访问目标站点后重试 (error sending request: connection reset by peer)",
+      "接收 Gemini 流式响应中断: error decoding response body: connection closed",
+      // Ambiguous markers win even when a definite hint is present.
+      "接收 Gemini 流式响应中断: dns error",
+      "发送 Gemini 请求失败: 连接超时 (HTTP 400)",
+      // Empty reply / unknown RPC error after a 200 stream.
+      "Gemini 未返回有效内容，请检查代理或重新导入 Cookie",
+      "Gemini 返回服务错误码 1234",
+      // A previous layer already judged it possibly-accepted.
+      "Gemini 回复待确认，请同步回复",
+      // Unknown wording is never definite.
+      "Gemini 请求失败",
+      "",
+    ];
+    for msg in ambiguous {
+      assert!(!gemini_definite_unsubmitted(msg), "expected ambiguous: {msg}");
+    }
+  }
+
+  #[test]
+  fn gemini_receipt_merge_ids_only_fills_changed() {
+    let mut receipt = GeminiReceipt {
+      cid: None,
+      rid: Some("r-old".to_string()),
+      rcid: None,
+      submitted_at_ms: 42,
+    };
+    assert!(gemini_receipt_merge_ids(
+      &mut receipt,
+      Some("c-1"),
+      Some("r-old"),
+      Some("  ")
+    ));
+    assert_eq!(receipt.cid.as_deref(), Some("c-1"));
+    assert_eq!(receipt.rcid, None);
+    assert!(!gemini_receipt_merge_ids(
+      &mut receipt,
+      Some("c-1"),
+      None,
+      None
+    ));
+    assert!(gemini_receipt_merge_ids(
+      &mut receipt,
+      None,
+      Some("r-new"),
+      Some("rc-1")
+    ));
+    assert_eq!(receipt.rid.as_deref(), Some("r-new"));
+    assert_eq!(receipt.rcid.as_deref(), Some("rc-1"));
+    assert_eq!(receipt.submitted_at_ms, 42);
+  }
+
+  #[tokio::test]
+  async fn gemini_gate_checkpoint_lifecycle() {
+    use std::sync::Arc;
+    let recorded: Arc<Mutex<Vec<GeminiSubmission>>> = Arc::new(Mutex::new(Vec::new()));
+    let checkpoint = |submission: GeminiSubmission| -> futures_util::future::BoxFuture<
+      '_,
+      Result<(), String>,
+    > {
+      let recorded = recorded.clone();
+      Box::pin(async move {
+        recorded.lock().unwrap().push(submission);
+        Ok(())
+      })
+    };
+    let gate = GeminiSendGate::new(Some(&checkpoint));
+    assert!(gate.gated());
+    // Pre-POST: unconfirmed + bound ids persisted.
+    gate.before_post("c-bound", "r-bound", "").await.unwrap();
+    // Streamed frame echoes fresh ids: re-persisted once.
+    gate.note_ids(Some("c-bound"), Some("r-new"), Some("rc-new")).await;
+    gate.note_ids(Some("c-bound"), Some("r-new"), Some("rc-new")).await;
+    // Ambiguous failure keeps the marker; definite clears it.
+    gate.clear_if_definite("接收 Gemini 流式响应中断: connection closed").await;
+    gate.clear_if_definite("Gemini 触发限流 (HTTP 429)").await;
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[0].unconfirmed);
+    let first = recorded[0].receipt.as_ref().unwrap();
+    assert_eq!(first.cid.as_deref(), Some("c-bound"));
+    assert_eq!(first.rid.as_deref(), Some("r-bound"));
+    assert_eq!(first.rcid, None);
+    assert!(first.submitted_at_ms > 0);
+    assert!(recorded[1].unconfirmed);
+    let second = recorded[1].receipt.as_ref().unwrap();
+    assert_eq!(second.rid.as_deref(), Some("r-new"));
+    assert_eq!(second.rcid.as_deref(), Some("rc-new"));
+    assert_eq!(second.submitted_at_ms, first.submitted_at_ms);
+    assert!(!recorded[2].unconfirmed);
+    assert!(recorded[2].receipt.is_none());
+  }
+
+  #[tokio::test]
+  async fn gemini_gate_checkpoint_failure_aborts_before_post() {
+    let checkpoint = |_submission: GeminiSubmission| -> futures_util::future::BoxFuture<
+      '_,
+      Result<(), String>,
+    > { Box::pin(async move { Err("disk full".to_string()) }) };
+    let gate = GeminiSendGate::new(Some(&checkpoint));
+    let err = gate.before_post("", "", "").await.unwrap_err();
+    assert!(err.contains("未发送"), "{err}");
+    // The abort error itself is definite: nothing was POSTed.
+    assert!(gemini_definite_unsubmitted(&err));
+    // Legacy path: no checkpoint, no-op.
+    let legacy = GeminiSendGate::new(None);
+    assert!(!legacy.gated());
+    legacy.before_post("c", "r", "rc").await.unwrap();
+    legacy.note_ids(Some("c2"), None, None).await;
+    legacy.clear_if_definite("Gemini 触发限流 (HTTP 429)").await;
+  }
+
+  #[tokio::test]
+  async fn gemini_history_sync_never_resends() {
+    let receipt = GeminiReceipt {
+      cid: Some("c-1".to_string()),
+      rid: Some("r-1".to_string()),
+      rcid: Some("rc-1".to_string()),
+      submitted_at_ms: 42,
+    };
+    // No calibrated history interface yet: Failed (not NotReady,
+    // so no auto-retry loop), and the copy says it never resends.
+    match sync_gemini_reply_from_history(
+      Path::new("/tmp"),
+      "acc",
+      None,
+      "SID=x",
+      None,
+      None,
+      &receipt,
+    )
+    .await
+    {
+      GeminiHistorySyncOutcome::Failed(msg) => assert!(msg.contains("不会重发"), "{msg}"),
+      _ => panic!("expected Failed"),
+    }
+    let no_cid = GeminiReceipt { cid: None, ..receipt };
+    match sync_gemini_reply_from_history(
+      Path::new("/tmp"),
+      "acc",
+      None,
+      "SID=x",
+      None,
+      None,
+      &no_cid,
+    )
+    .await
+    {
+      GeminiHistorySyncOutcome::Failed(msg) => assert!(msg.contains("缺少"), "{msg}"),
+      _ => panic!("expected Failed"),
+    }
+  }
 }

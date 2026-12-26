@@ -49,6 +49,49 @@ pub(super) fn merge_dot_receipt(
     }
 }
 
+/// Merge a newly checkpointed Gemini receipt into the stored one,
+/// mirroring `merge_dot_receipt`: while a submission is unconfirmed
+/// a checkpoint must never destroy receipt evidence a later
+/// read-only sync depends on. The pre-send checkpoint may carry an
+/// empty shell (no cid yet for a new conversation) and a later
+/// checkpoint the cid/rid/rcid from the first streamed frame, so
+/// blank incoming ids keep the stored ones. Only a
+/// confirmed/cleared store (`unconfirmed == false`) replaces the
+/// receipt wholesale.
+/// `GeminiReceipt { cid, rid, rcid: Option<String>,
+/// submitted_at_ms: i64 }` (storage).
+pub(super) fn merge_gemini_receipt(
+    existing: Option<crate::storage::GeminiReceipt>,
+    incoming: Option<crate::storage::GeminiReceipt>,
+    unconfirmed: bool,
+) -> Option<crate::storage::GeminiReceipt> {
+    if !unconfirmed {
+        return incoming;
+    }
+    match (existing, incoming) {
+        (existing, None) => existing,
+        (None, incoming) => incoming,
+        (Some(existing), Some(mut incoming)) => {
+            fn blank(value: &Option<String>) -> bool {
+                value.as_deref().is_none_or(|v| v.trim().is_empty())
+            }
+            if blank(&incoming.cid) {
+                incoming.cid = existing.cid;
+            }
+            if blank(&incoming.rid) {
+                incoming.rid = existing.rid;
+            }
+            if blank(&incoming.rcid) {
+                incoming.rcid = existing.rcid;
+            }
+            if incoming.submitted_at_ms == 0 {
+                incoming.submitted_at_ms = existing.submitted_at_ms;
+            }
+            Some(incoming)
+        }
+    }
+}
+
 /// Which persisted receipt a read-only protocol sync pulls by.
 /// Hark and Xiaodou share the sync flow in
 /// `sync_hark_xiaodou_group_message_reply`; only the protocol call
@@ -71,7 +114,7 @@ enum ReceiptSyncOutcome {
 /// Which read-only recovery path an unconfirmed group reply takes,
 /// by provider. `recover_unconfirmed_group_reply` is called
 /// unconditionally from the retry entry point, so it must dispatch
-/// per provider instead of assuming Dot: Muse/Hark/Xiaodou/Cue pull
+/// per provider instead of assuming Dot: Muse/Hark/Xiaodou/Cue/Gemini pull
 /// by their own persisted receipts, Dot by its room/ASB receipt, and
 /// anything else has no receipt recovery at all (the caller then
 /// reports the generic do-not-resend guard, never a Dot receipt
@@ -81,6 +124,7 @@ enum UnconfirmedRecoverRoute {
     Muse,
     HarkXiaodou,
     Cue,
+    Gemini,
     Dot,
     Unsupported,
 }
@@ -92,6 +136,8 @@ fn unconfirmed_recover_route(provider: &ProviderId) -> UnconfirmedRecoverRoute {
         UnconfirmedRecoverRoute::HarkXiaodou
     } else if provider.is_cue() {
         UnconfirmedRecoverRoute::Cue
+    } else if provider.is_gemini() {
+        UnconfirmedRecoverRoute::Gemini
     } else if provider.is_dot() {
         UnconfirmedRecoverRoute::Dot
     } else {
@@ -173,6 +219,8 @@ impl SessionManager {
     /// - Xiaodou: `local_msg_id` non-blank (`conversation_id` /
     ///   `question_id` alone are not usable).
     /// - Cue: `session_uid` AND `user_msg_id` both non-blank.
+    /// - Gemini: `cid` non-blank (`rid`/`rcid` alone are not usable;
+    ///   see `gemini_receipt_usable`).
     /// - External (API/CLI/brain): never usable — there is no
     ///   read-only sync channel, so an `external_receipt` must
     ///   not block abandoning; it is only cleared by abandon.
@@ -195,7 +243,11 @@ impl SessionManager {
         let cue_usable = task.cue_receipt.as_ref().is_some_and(|receipt| {
             !receipt.session_uid.trim().is_empty() && !receipt.user_msg_id.trim().is_empty()
         });
-        dot_usable || muse_usable || hark_usable || xiaodou_usable || cue_usable
+        let gemini_usable = task
+            .gemini_receipt
+            .as_ref()
+            .is_some_and(Self::gemini_receipt_usable);
+        dot_usable || muse_usable || hark_usable || xiaodou_usable || cue_usable || gemini_usable
     }
 
     /// Guard for abandoning an unconfirmed submission. Pure decision
@@ -227,7 +279,7 @@ impl SessionManager {
     }
 
     /// Full clear for an abandoned unconfirmed submission: the
-    /// marker, all receipts (the five provider receipts, empty
+    /// marker, all receipts (the six provider receipts, empty
     /// shells included so no stale shell survives into a later
     /// retry, plus the external receipt) and the submitted
     /// prompt. Never resends anything.
@@ -238,6 +290,7 @@ impl SessionManager {
         task.hark_receipt = None;
         task.xiaodou_receipt = None;
         task.cue_receipt = None;
+        task.gemini_receipt = None;
         task.external_receipt = None;
         task.submitted_prompt = None;
     }
@@ -256,6 +309,17 @@ impl SessionManager {
         submission_unconfirmed: bool,
     ) -> bool {
         !already_retried && outcome_is_needs_auth && !submission_unconfirmed
+    }
+
+    /// A Gemini receipt can drive a read-only history sync only once
+    /// it carries the conversation id; an empty pre-send shell
+    /// (cid still unknown) cannot, so it neither blocks the abandon
+    /// escape hatch nor counts as a sync handle.
+    pub(super) fn gemini_receipt_usable(receipt: &crate::storage::GeminiReceipt) -> bool {
+        receipt
+            .cid
+            .as_deref()
+            .is_some_and(|cid| !cid.trim().is_empty())
     }
 
     pub(super) async fn group_submission_unconfirmed(&self, group_id: &str, msg_id: &str) -> bool {
@@ -2991,6 +3055,11 @@ impl SessionManager {
                     return None;
                 };
                 let stop_ver = self.group_stop_version(group_id);
+                // Failover is blocked while submission_unconfirmed is
+                // set, for every provider (Gemini included once its
+                // pre-send checkpoint lands): the original request may
+                // already be running server-side, so handing the turn
+                // to another account could ask twice.
                 let can_failover = self.group_stop_version(group_id) == stop_ver
                     && locked.store.group_chats[g_idx]
                         .messages
@@ -3088,6 +3157,17 @@ impl SessionManager {
         None
     }
 
+    /// Atomically persist the submission state (unconfirmed marker +
+    /// submitted prompt + the sending provider's receipt) for one
+    /// group reply task, rolling back in memory when the disk write
+    /// fails. Extended with `gemini_receipt` (after `external_receipt`)
+    /// instead of a dedicated Gemini helper: every call site lives in
+    /// group_chat/group_execution, so all clear paths (definite
+    /// rejection, abandon, WebView definite failure) clear the
+    /// Gemini receipt together with the marker for free, and a
+    /// Dot/Muse/Cue checkpoint cannot leave a stale Gemini receipt
+    /// behind. Hark/Xiaodou keep their dedicated helpers.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn store_group_submission(
         &self,
         group_id: &str,
@@ -3096,6 +3176,7 @@ impl SessionManager {
         muse_receipt: Option<crate::storage::MuseReceipt>,
         cue_receipt: Option<crate::storage::CueReceipt>,
         external_receipt: Option<crate::storage::ExternalReceipt>,
+        gemini_receipt: Option<crate::storage::GeminiReceipt>,
         unconfirmed: bool,
         submitted_prompt: Option<&str>,
     ) -> Result<(), String> {
@@ -3116,13 +3197,15 @@ impl SessionManager {
             .as_mut()
             .ok_or_else(|| "未找到原任务".to_string())?;
         // While unconfirmed, never let a checkpoint destroy the stored
-        // Dot receipt (room and/or ASB); see merge_dot_receipt.
+        // Dot receipt (room and/or ASB); see merge_dot_receipt. Same
+        // protection for the Gemini receipt; see merge_gemini_receipt.
         let receipt = merge_dot_receipt(task.dot_receipt.clone(), receipt, unconfirmed);
-        // Hark/Xiaodou receipts are cleared as well: this is the
-        // path `abandon_unconfirmed_group_reply` takes, and its
-        // empty-shell Hark/Xiaodou receipts must not survive the
-        // abandon (a task is one member's turn, so a foreign
-        // receipt here is always a stale shell).
+        let gemini_receipt =
+            merge_gemini_receipt(task.gemini_receipt.clone(), gemini_receipt, unconfirmed);
+        // Hark/Xiaodou receipts are cleared as well: their
+        // empty-shell receipts must not survive a clear (a task is
+        // one member's turn, so a foreign receipt here is always a
+        // stale shell).
         if task.submission_unconfirmed == unconfirmed
             && task.dot_receipt == receipt
             && task.muse_receipt == muse_receipt
@@ -3130,6 +3213,7 @@ impl SessionManager {
             && task.xiaodou_receipt.is_none()
             && task.cue_receipt == cue_receipt
             && task.external_receipt == external_receipt
+            && task.gemini_receipt == gemini_receipt
             && task.submitted_prompt.as_deref() == submitted_prompt
         {
             return Ok(());
@@ -3157,6 +3241,7 @@ impl SessionManager {
             std::mem::replace(&mut task.xiaodou_receipt, None),
             std::mem::replace(&mut task.cue_receipt, cue_receipt),
             std::mem::replace(&mut task.external_receipt, external_receipt),
+            std::mem::replace(&mut task.gemini_receipt, gemini_receipt),
             std::mem::replace(
                 &mut task.submitted_prompt,
                 submitted_prompt.map(str::to_owned),
@@ -3177,6 +3262,7 @@ impl SessionManager {
                     task.xiaodou_receipt,
                     task.cue_receipt,
                     task.external_receipt,
+                    task.gemini_receipt,
                     task.submitted_prompt,
                     task.task_updated_at_ms,
                     task.submission_cleared_at_ms,
@@ -3561,7 +3647,7 @@ impl SessionManager {
         let Some((task, member, app_data_dir)) = recovery else {
             return Ok(None);
         };
-        // Dispatch by provider: each of the five protocol providers
+        // Dispatch by provider: each of the six protocol providers
         // recovers read-only via its own persisted receipt. This
         // entry point is reached unconditionally from retry, so a
         // non-Dot reply must never fall through to the Dot receipt
@@ -3597,6 +3683,16 @@ impl SessionManager {
             UnconfirmedRecoverRoute::Cue => {
                 return self
                     .sync_cue_group_message_reply(app, group_id, msg_id)
+                    .await;
+            }
+            UnconfirmedRecoverRoute::Gemini => {
+                // Gemini turns recover read-only via the persisted
+                // receipt (retry pulls first, never resends); an
+                // unconfirmed turn without a usable receipt errors
+                // plainly inside the sync path instead of falling
+                // through to the Dot-only error or a resend.
+                return self
+                    .sync_gemini_group_message_reply(app, group_id, msg_id)
                     .await;
             }
             UnconfirmedRecoverRoute::Unsupported => {
@@ -3781,12 +3877,13 @@ impl SessionManager {
     }
 
     /// Escape hatch for an unconfirmed submission that left no
-    /// usable sync receipt (Dot, Muse, Hark, Xiaodou or Cue; empty
-    /// shells do not count, see `task_has_usable_sync_receipt`), or
-    /// an external API/CLI/brain member (no sync channel at all, so
-    /// its `external_receipt` never blocks abandoning): after
-    /// explicit user confirmation, clear the unconfirmed marker and
-    /// all receipts (the five provider receipts and the external
+    /// usable sync receipt (Dot, Muse, Hark, Xiaodou, Cue or Gemini;
+    /// empty shells do not count, see
+    /// `task_has_usable_sync_receipt`), or an external
+    /// API/CLI/brain member (no sync channel at all, so its
+    /// `external_receipt` never blocks abandoning): after explicit
+    /// user confirmation, clear the unconfirmed marker and all
+    /// receipts (the six provider receipts and the external
     /// receipt) so the message can be retried manually. Never
     /// resends anything by itself, and refuses whenever a usable
     /// sync receipt exists (those must go through the read-only
@@ -3824,11 +3921,7 @@ impl SessionManager {
                 .position(|message| message.id == msg_id)
                 .ok_or_else(|| "未找到原任务".to_string())?;
             let message = &locked.store.group_chats[group_index].messages[message_index];
-            Self::abandon_unconfirmed_guard(
-                message.status,
-                message.task.as_deref(),
-                confirmed,
-            )?;
+            Self::abandon_unconfirmed_guard(message.status, message.task.as_deref(), confirmed)?;
             let previous_task = message.task.clone();
             let previous_error = message.error.clone();
             let message = &mut locked.store.group_chats[group_index].messages[message_index];
@@ -3841,8 +3934,7 @@ impl SessionManager {
             // manual retry remains available.
             message.error = Some("已放弃待确认请求，可手动重试".to_string());
             if let Err(error) = locked.persist_message(&msg_id) {
-                let message =
-                    &mut locked.store.group_chats[group_index].messages[message_index];
+                let message = &mut locked.store.group_chats[group_index].messages[message_index];
                 message.task = previous_task;
                 message.error = previous_error;
                 return Err(error);
@@ -4754,6 +4846,217 @@ impl SessionManager {
         Ok(Some(self.get_snapshot().await))
     }
 
+    /// Read-only Gemini reply sync via the persisted receipt
+    /// (cid/rid/rcid -> protocol history), mirroring the Cue sync.
+    /// Returns Ok(None) only for a non-Gemini message or a confirmed
+    /// Gemini message without a usable receipt (legacy path: desktop
+    /// WebView sync / mobile notice). An unconfirmed Gemini turn
+    /// without a usable receipt is a plain error with explicit
+    /// wording and never points at retry: the original request may
+    /// already be submitted, so resending could ask twice. Never
+    /// resends the original message.
+    async fn sync_gemini_group_message_reply(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        group_id: &str,
+        msg_id: &str,
+    ) -> Result<Option<ManagerSnapshot>, String> {
+        let (
+            member,
+            task,
+            receipt,
+            previous_status,
+            member_lock,
+            proxy,
+            app_data_dir,
+            bound_identity_email,
+            bound_auth_user,
+        ) = {
+            let mut locked = self.inner.lock().await;
+            if !locked.conflicts.is_empty() {
+                return Err("存在 UUID 归属冲突，请先处理冲突后再同步".to_string());
+            }
+            let Some(group) = locked
+                .store
+                .group_chats
+                .iter()
+                .find(|group| group.id == group_id)
+            else {
+                return Err("未找到可同步的回复消息".to_string());
+            };
+            let Some(message) = group
+                .messages
+                .iter()
+                .find(|message| message.id == msg_id && message.role == "assistant")
+            else {
+                return Err("未找到可同步的回复消息".to_string());
+            };
+            let Some(member) = message.sender.clone().filter(|m| m.provider_id.is_gemini()) else {
+                return Ok(None);
+            };
+            let Some(task) = message.task.as_deref().cloned() else {
+                return Ok(None);
+            };
+            let receipt = task
+                .gemini_receipt
+                .clone()
+                .filter(Self::gemini_receipt_usable);
+            let Some(receipt) = receipt else {
+                if task.submission_unconfirmed {
+                    return Err(
+                        "原请求可能已提交，但没有可用的 Gemini 同步回执，请先在原会话确认执行结果，不要重发"
+                            .to_string(),
+                    );
+                }
+                return Ok(None);
+            };
+            if matches!(
+                message.status,
+                GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+            ) {
+                return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
+            }
+            if message.status == GroupReplyStatus::Done && !message.content.trim().is_empty() {
+                return Ok(Some(Self::snapshot_from_locked(&locked)));
+            }
+            let account = Self::find_group_member_account_locked(&locked, &member)
+                .filter(|acc| {
+                    acc.auth_state != AuthState::LoggedOut
+                        && resolve_provider(&acc.provider_id).is_some_and(|spec| spec.info.enabled)
+                })
+                .ok_or_else(|| "该成员当前未登录或配置不可用，请先检查成员状态".to_string())?;
+            let proxy = Self::resolve_account_effective_proxy(&locked.store, account)?;
+            let bound_identity_email = account.bound_identity_email.clone();
+            let bound_auth_user = account.bound_auth_user;
+            let previous_status = message.status;
+            let member_lock = Arc::clone(
+                locked
+                    .group_member_locks
+                    .entry(base_account_key(&member))
+                    .or_default(),
+            );
+            (
+                member,
+                task,
+                receipt,
+                previous_status,
+                member_lock,
+                proxy,
+                locked.app_data_dir.clone(),
+                bound_identity_email,
+                bound_auth_user,
+            )
+        };
+
+        let _member_guard = member_lock
+            .try_lock()
+            .map_err(|_| Self::sync_not_ready_error("该成员正在处理其他任务，稍后自动同步"))?;
+        let base_key = base_account_key(&member);
+        let cookie = self
+            .read_protocol_cookie_header_for_key(app, &base_key)
+            .await
+            .unwrap_or_default();
+        if cookie.trim().is_empty() {
+            return Err("该成员当前未登录，请先登录后再同步回复".to_string());
+        }
+        let profile_dir = app_data_dir.join("profiles").join(&base_key.uuid);
+
+        // Read-only protocol pull by receipt; never a resend. (The
+        // protocol layer currently answers Failed with explicit
+        // wording until the Gemini history interface is calibrated;
+        // that surfaces plainly below, with no retry pointer.)
+        let outcome = crate::protocol_gemini::sync_gemini_reply_from_history(
+            &profile_dir,
+            &base_key.uuid,
+            proxy.as_ref(),
+            &cookie,
+            bound_identity_email.as_deref(),
+            bound_auth_user,
+            &receipt,
+        )
+        .await;
+        // Same rotation write-back as the send path; never switch mode.
+        self.apply_gemini_pending_set_cookies(app, &base_key).await;
+        let reply = match outcome {
+            crate::protocol_gemini::GeminiHistorySyncOutcome::Completed(reply) => reply,
+            crate::protocol_gemini::GeminiHistorySyncOutcome::NotReady(reason) => {
+                return Err(Self::sync_not_ready_error(reason));
+            }
+            crate::protocol_gemini::GeminiHistorySyncOutcome::Failed(reason) => {
+                return Err(reason);
+            }
+        };
+        if task.await_dispatch && !crate::group_orchestrator::has_complete_dispatch(&reply.text) {
+            return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
+        }
+        let (clean_text, cached_media) = self
+            .process_reply_text_and_media(
+                reply.text,
+                reply.media,
+                &member.provider_id,
+                proxy.as_ref(),
+                &cookie,
+            )
+            .await;
+        if clean_text.trim().is_empty() && cached_media.is_empty() {
+            return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
+        }
+
+        {
+            let mut locked = self.inner.lock().await;
+            let message = locked
+                .store
+                .group_chats
+                .iter_mut()
+                .find(|group| group.id == group_id)
+                .and_then(|group| {
+                    group
+                        .messages
+                        .iter_mut()
+                        .find(|message| message.id == msg_id && message.role == "assistant")
+                })
+                .ok_or_else(|| "未找到可同步的回复消息".to_string())?;
+            if message.status == GroupReplyStatus::Done && !message.content.trim().is_empty() {
+                return Ok(Some(Self::snapshot_from_locked(&locked)));
+            }
+            if message.status != previous_status
+                || message.sender.as_ref() != Some(&member)
+                || message.task.as_deref() != Some(&task)
+            {
+                return Err("任务状态已更新，请刷新后再同步".to_string());
+            }
+            if previous_status != GroupReplyStatus::Done {
+                message.status = GroupReplyStatus::Streaming;
+            }
+        }
+        if !cached_media.is_empty() {
+            self.update_group_message_media(app, group_id, msg_id, cached_media)
+                .await;
+        }
+        // Done clears submission_unconfirmed + gemini_receipt and
+        // persists (with receipt rollback on persist failure).
+        let updated = self
+            .update_group_message_state(
+                app,
+                group_id,
+                msg_id,
+                GroupReplyStatus::Done,
+                Some(clean_text),
+                Some(None),
+                true,
+            )
+            .await;
+        if !updated {
+            return Err("同步回复落盘失败，请稍后重试同步".to_string());
+        }
+        drop(_member_guard);
+        if previous_status != GroupReplyStatus::Done {
+            self.resume_group_workflow_after_recovery(app, group_id, msg_id)
+                .await;
+        }
+        Ok(Some(self.get_snapshot().await))
+    }
+
     pub async fn sync_group_message_reply(
         self: &Arc<Self>,
         app: &AppHandle,
@@ -4783,9 +5086,10 @@ impl SessionManager {
                         message.task.as_ref().is_some_and(|task| {
                             task.submission_unconfirmed
                                 && (task.external_receipt.is_some()
-                                    || message.sender.as_ref().is_some_and(|member| {
-                                        member.provider_id.is_external()
-                                    }))
+                                    || message
+                                        .sender
+                                        .as_ref()
+                                        .is_some_and(|member| member.provider_id.is_external()))
                         }),
                     )
                 })
@@ -4830,6 +5134,17 @@ impl SessionManager {
         // getSessionView, on desktop and mobile alike.
         if let Some(snapshot) = self
             .sync_cue_group_message_reply(app, &group_id, &msg_id)
+            .await?
+        {
+            return Ok(snapshot);
+        }
+        // Gemini replies with a persisted receipt sync read-only via
+        // protocol history, on desktop and mobile alike. An
+        // unconfirmed Gemini reply without a usable receipt errors
+        // plainly inside that path (explicit wording, no retry
+        // pointer) instead of reaching the WebView/mobile fallback.
+        if let Some(snapshot) = self
+            .sync_gemini_group_message_reply(app, &group_id, &msg_id)
             .await?
         {
             return Ok(snapshot);
@@ -5176,6 +5491,7 @@ impl SessionManager {
                         task.xiaodou_receipt.clone(),
                         task.cue_receipt.clone(),
                         task.external_receipt.clone(),
+                        task.gemini_receipt.clone(),
                         task.submitted_prompt.clone(),
                         task.task_updated_at_ms,
                         task.submission_cleared_at_ms,
@@ -5197,11 +5513,12 @@ impl SessionManager {
                         || task.hark_receipt.is_some()
                         || task.xiaodou_receipt.is_some()
                         || task.cue_receipt.is_some()
+                        || task.external_receipt.is_some()
+                        || task.gemini_receipt.is_some()
                         || task.submitted_prompt.is_some()
                     {
                         let stamp = Self::next_metadata_stamp(
-                            task.task_updated_at_ms
-                                .max(task.submission_cleared_at_ms),
+                            task.task_updated_at_ms.max(task.submission_cleared_at_ms),
                             now_ms(),
                         );
                         task.task_updated_at_ms = stamp;
@@ -5214,6 +5531,7 @@ impl SessionManager {
                     task.xiaodou_receipt = None;
                     task.cue_receipt = None;
                     task.external_receipt = None;
+                    task.gemini_receipt = None;
                     task.submitted_prompt = None;
                     task.has_dispatch = has_dispatch;
                 }
@@ -5313,6 +5631,7 @@ impl SessionManager {
                             xiaodou_receipt,
                             cue_receipt,
                             external_receipt,
+                            gemini_receipt,
                             submitted_prompt,
                             task_updated_at_ms,
                             submission_cleared_at_ms,
@@ -5324,6 +5643,7 @@ impl SessionManager {
                             task.xiaodou_receipt = xiaodou_receipt;
                             task.cue_receipt = cue_receipt;
                             task.external_receipt = external_receipt;
+                            task.gemini_receipt = gemini_receipt;
                             task.submitted_prompt = submitted_prompt;
                             task.task_updated_at_ms = task_updated_at_ms;
                             task.submission_cleared_at_ms = submission_cleared_at_ms;
@@ -6797,30 +7117,19 @@ mod sync_not_ready_contract_tests {
     #[test]
     fn unconfirmed_recover_dispatches_by_provider() {
         let route = |id: &str| {
-            super::unconfirmed_recover_route(
-                &ProviderId::parse(id).expect("known provider"),
-            )
+            super::unconfirmed_recover_route(&ProviderId::parse(id).expect("known provider"))
         };
         assert_eq!(route("muse"), super::UnconfirmedRecoverRoute::Muse);
-        assert_eq!(
-            route("hark"),
-            super::UnconfirmedRecoverRoute::HarkXiaodou
-        );
+        assert_eq!(route("hark"), super::UnconfirmedRecoverRoute::HarkXiaodou);
         assert_eq!(
             route("xiaodou"),
             super::UnconfirmedRecoverRoute::HarkXiaodou
         );
         assert_eq!(route("cue"), super::UnconfirmedRecoverRoute::Cue);
+        assert_eq!(route("gemini"), super::UnconfirmedRecoverRoute::Gemini);
         assert_eq!(route("dot"), super::UnconfirmedRecoverRoute::Dot);
         // Non-receipt providers never fall into the Dot path.
-        assert_eq!(
-            route("gemini"),
-            super::UnconfirmedRecoverRoute::Unsupported
-        );
-        assert_eq!(
-            route("api"),
-            super::UnconfirmedRecoverRoute::Unsupported
-        );
+        assert_eq!(route("api"), super::UnconfirmedRecoverRoute::Unsupported);
     }
 
     #[test]
@@ -6874,7 +7183,13 @@ mod sync_not_ready_contract_tests {
         .expect("group json")
     }
 
-    fn worker_json(id: &str, status: &str, unconfirmed: bool, content: &str, error: &str) -> String {
+    fn worker_json(
+        id: &str,
+        status: &str,
+        unconfirmed: bool,
+        content: &str,
+        error: &str,
+    ) -> String {
         format!(
             r#"{{"id":"{id}","role":"assistant","senderName":"{id}","content":"{content}","status":"{status}","error":{error},"hopDepth":1,"task":{{"userMsgId":"u1","prompt":"p","kind":"commander_worker","submissionUnconfirmed":{unconfirmed},"workerLabel":["A","{id}"]}}}}"#
         )
@@ -6951,6 +7266,12 @@ mod sync_not_ready_contract_tests {
             user_msg_id: String::new(),
             submitted_at_ms: 1,
         });
+        task.gemini_receipt = Some(crate::storage::GeminiReceipt {
+            cid: Some("  ".to_string()),
+            rid: Some("rid-1".to_string()),
+            rcid: Some("rcid-1".to_string()),
+            submitted_at_ms: 1,
+        });
         task.external_receipt = Some(crate::storage::ExternalReceipt {
             kind: "api".to_string(),
             request_id: Some("req-1".to_string()),
@@ -6983,23 +7304,27 @@ mod sync_not_ready_contract_tests {
         let mut dot_room = shell_task();
         dot_room.dot_receipt.as_mut().expect("dot").room_id = "room-1".to_string();
         let mut dot_asb = shell_task();
-        dot_asb.dot_receipt.as_mut().expect("dot").asb =
-            Some(crate::protocol_dot::DotAsbReceipt {
-                thread_id: "thread-1".to_string(),
-                client_user_message_id: "client-1".to_string(),
-                turn_id: None,
-                submitted_at_ms: 1,
-            });
+        dot_asb.dot_receipt.as_mut().expect("dot").asb = Some(crate::protocol_dot::DotAsbReceipt {
+            thread_id: "thread-1".to_string(),
+            client_user_message_id: "client-1".to_string(),
+            turn_id: None,
+            submitted_at_ms: 1,
+        });
         let mut muse = shell_task();
         muse.muse_receipt.as_mut().expect("muse").node_id = "node-1".to_string();
         let mut hark = shell_task();
         hark.hark_receipt.as_mut().expect("hark").cid = "cid-1".to_string();
         let mut xiaodou = shell_task();
-        xiaodou.xiaodou_receipt.as_mut().expect("xiaodou").local_msg_id =
-            "local-1".to_string();
+        xiaodou
+            .xiaodou_receipt
+            .as_mut()
+            .expect("xiaodou")
+            .local_msg_id = "local-1".to_string();
         let mut cue = shell_task();
         cue.cue_receipt.as_mut().expect("cue").user_msg_id = "user-1".to_string();
-        for task in [dot_room, dot_asb, muse, hark, xiaodou, cue] {
+        let mut gemini = shell_task();
+        gemini.gemini_receipt.as_mut().expect("gemini").cid = Some("cid-1".to_string());
+        for task in [dot_room, dot_asb, muse, hark, xiaodou, cue, gemini] {
             assert!(SessionManager::task_has_usable_sync_receipt(&task));
             assert!(SessionManager::abandon_unconfirmed_guard(
                 GroupReplyStatus::Error,
@@ -7039,12 +7364,10 @@ mod sync_not_ready_contract_tests {
             true,
         )
         .is_err());
-        assert!(SessionManager::abandon_unconfirmed_guard(
-            GroupReplyStatus::Error,
-            None,
-            true,
-        )
-        .is_err());
+        assert!(
+            SessionManager::abandon_unconfirmed_guard(GroupReplyStatus::Error, None, true,)
+                .is_err()
+        );
     }
 
     #[test]
@@ -7054,6 +7377,7 @@ mod sync_not_ready_contract_tests {
         // itself (the guard is what refuses those beforehand).
         task.hark_receipt.as_mut().expect("hark").cid = "cid-1".to_string();
         task.cue_receipt.as_mut().expect("cue").user_msg_id = "user-1".to_string();
+        task.gemini_receipt.as_mut().expect("gemini").cid = Some("cid-1".to_string());
         SessionManager::clear_abandoned_unconfirmed_task(&mut task);
         assert!(!task.submission_unconfirmed);
         assert!(task.dot_receipt.is_none());
@@ -7061,6 +7385,7 @@ mod sync_not_ready_contract_tests {
         assert!(task.hark_receipt.is_none());
         assert!(task.xiaodou_receipt.is_none());
         assert!(task.cue_receipt.is_none());
+        assert!(task.gemini_receipt.is_none());
         assert!(task.external_receipt.is_none());
         assert!(task.submitted_prompt.is_none());
     }
@@ -7227,5 +7552,82 @@ mod commander_unconfirmed_gate_tests {
         // the worker error is carried, not hidden.
         assert_eq!(results.len(), 2);
         assert!(results[0].2.is_err());
+    }
+}
+
+#[cfg(test)]
+mod merge_gemini_receipt_tests {
+    use super::{merge_gemini_receipt, SessionManager};
+    use crate::storage::GeminiReceipt;
+
+    fn receipt(cid: Option<&str>, rid: Option<&str>, rcid: Option<&str>) -> GeminiReceipt {
+        GeminiReceipt {
+            cid: cid.map(str::to_owned),
+            rid: rid.map(str::to_owned),
+            rcid: rcid.map(str::to_owned),
+            submitted_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn usable_requires_non_blank_cid() {
+        assert!(SessionManager::gemini_receipt_usable(&receipt(
+            Some("c-1"),
+            None,
+            None
+        )));
+        assert!(!SessionManager::gemini_receipt_usable(&receipt(
+            None, None, None
+        )));
+        assert!(!SessionManager::gemini_receipt_usable(&receipt(
+            Some("  "),
+            Some("r-1"),
+            None
+        )));
+    }
+
+    #[test]
+    fn unconfirmed_none_incoming_keeps_existing() {
+        let existing = receipt(Some("c-1"), Some("r-1"), None);
+        assert_eq!(
+            merge_gemini_receipt(Some(existing.clone()), None, true),
+            Some(existing)
+        );
+    }
+
+    #[test]
+    fn unconfirmed_shell_incoming_keeps_stored_ids() {
+        // A later empty-shell checkpoint must not wipe cid/rid/rcid
+        // an earlier checkpoint already persisted.
+        let merged = merge_gemini_receipt(
+            Some(receipt(Some("c-1"), Some("r-1"), Some("rc-1"))),
+            Some(receipt(None, None, None)),
+            true,
+        )
+        .expect("merged receipt");
+        assert_eq!(merged.cid.as_deref(), Some("c-1"));
+        assert_eq!(merged.rid.as_deref(), Some("r-1"));
+        assert_eq!(merged.rcid.as_deref(), Some("rc-1"));
+    }
+
+    #[test]
+    fn unconfirmed_fuller_incoming_wins() {
+        let merged = merge_gemini_receipt(
+            Some(receipt(None, None, None)),
+            Some(receipt(Some("c-2"), Some("r-2"), Some("rc-2"))),
+            true,
+        )
+        .expect("merged receipt");
+        assert_eq!(merged.cid.as_deref(), Some("c-2"));
+        assert_eq!(merged.rid.as_deref(), Some("r-2"));
+        assert_eq!(merged.rcid.as_deref(), Some("rc-2"));
+    }
+
+    #[test]
+    fn confirmed_store_clears_receipt() {
+        assert_eq!(
+            merge_gemini_receipt(Some(receipt(Some("c-1"), None, None)), None, false),
+            None
+        );
     }
 }

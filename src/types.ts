@@ -749,6 +749,7 @@ export interface GroupChatMessage {
       idempotencyKey?: string | null;
       submittedAtMs: number;
     };
+    geminiReceipt?: { cid?: string; rid?: string; rcid?: string; submittedAtMs: number };
     awaitDispatch?: boolean;
     hasDispatch?: boolean;
   };
