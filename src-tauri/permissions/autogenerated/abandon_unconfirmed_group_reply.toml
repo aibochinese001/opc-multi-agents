@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-abandon-unconfirmed-group-reply"
+description = "Enables the abandon_unconfirmed_group_reply command without any pre-configured scope."
+commands.allow = ["abandon_unconfirmed_group_reply"]
+
+[[permission]]
+identifier = "deny-abandon-unconfirmed-group-reply"
+description = "Denies the abandon_unconfirmed_group_reply command without any pre-configured scope."
+commands.deny = ["abandon_unconfirmed_group_reply"]

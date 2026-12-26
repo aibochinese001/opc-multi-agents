@@ -1,5 +1,54 @@
 use super::*;
 
+/// Merge a newly checkpointed Dot receipt into the stored one.
+///
+/// While a submission is unconfirmed, a checkpoint must never destroy
+/// receipt evidence that a later read-only sync depends on: an empty
+/// incoming receipt keeps the stored one, and the room receipt and the
+/// ASB receipt (which arrive through different checkpoints) are combined
+/// instead of overwriting each other. Only a confirmed/cleared store
+/// (`unconfirmed == false`) replaces the receipt wholesale.
+pub(super) fn merge_dot_receipt(
+  existing: Option<crate::protocol_dot::DotFollowupMeta>,
+  incoming: Option<crate::protocol_dot::DotFollowupMeta>,
+  unconfirmed: bool,
+) -> Option<crate::protocol_dot::DotFollowupMeta> {
+  if !unconfirmed {
+    return incoming;
+  }
+  match (existing, incoming) {
+    (existing, None) => existing,
+    (None, incoming) => incoming,
+    (Some(existing), Some(mut incoming)) => {
+      let existing_has_room = !existing.room_id.trim().is_empty();
+      let incoming_has_room = !incoming.room_id.trim().is_empty();
+      if incoming.asb.is_some() && !incoming_has_room && existing_has_room {
+        // ASB-only checkpoint landing on a stored room receipt: keep
+        // the room fields (incl. sent_msg_id) and attach the ASB
+        // receipt so both sync paths stay available.
+        let mut merged = existing;
+        merged.asb = incoming.asb;
+        return Some(merged);
+      }
+      if !incoming_has_room && incoming.asb.is_none() && existing_has_room {
+        // An empty shell receipt must not wipe a stored room receipt.
+        return Some(existing);
+      }
+      if incoming.asb.is_none() && existing.asb.is_some() {
+        // Room checkpoint landing on a stored ASB receipt: retain ASB.
+        incoming.asb = existing.asb;
+      }
+      if incoming.sent_msg_id.is_none()
+        && existing.sent_msg_id.is_some()
+        && (!incoming_has_room || incoming.room_id == existing.room_id)
+      {
+        incoming.sent_msg_id = existing.sent_msg_id;
+      }
+      Some(incoming)
+    }
+  }
+}
+
 impl SessionManager {
   /// Error contract shared by every group-reply sync path (Muse
   /// protocol history, Dot room poll, desktop WebView scrape):
@@ -2795,6 +2844,9 @@ impl SessionManager {
       .ok_or_else(|| "未找到原任务".to_string())?;
     let task = locked.store.group_chats[group_index].messages[message_index].task.as_mut()
       .ok_or_else(|| "未找到原任务".to_string())?;
+    // While unconfirmed, never let a checkpoint destroy the stored
+    // Dot receipt (room and/or ASB); see merge_dot_receipt.
+    let receipt = merge_dot_receipt(task.dot_receipt.clone(), receipt, unconfirmed);
     if task.submission_unconfirmed == unconfirmed && task.dot_receipt == receipt
       && task.muse_receipt == muse_receipt
       && task.submitted_prompt.as_deref() == submitted_prompt
@@ -3079,9 +3131,11 @@ impl SessionManager {
     let Some((task, member, app_data_dir)) = recovery else {
       return Ok(None);
     };
-    let Some(receipt) = task.dot_receipt.as_ref() else {
-      // No receipt = nothing to pull back by; this is a real
-      // failure, not sync-not-ready, so no prefix.
+    // No usable receipt (neither room nor ASB): plain error, the
+    // frontend must not auto-retry and nothing may be resent.
+    let Some(receipt) = task.dot_receipt.as_ref().filter(|receipt| {
+      receipt.asb.is_some() || !receipt.room_id.trim().is_empty()
+    }) else {
       return Err("原请求可能已提交，但没有可用的同步回执，请先在原会话确认执行结果".to_string());
     };
     let base_key = base_account_key(&member);
@@ -3092,19 +3146,56 @@ impl SessionManager {
       Self::resolve_account_effective_proxy(&locked.store, account)?
     };
     let cookie = self.read_protocol_cookie_header_for_key(app, &base_key).await.unwrap_or_default();
-    let response = crate::protocol_dot::poll_room_dot_messages(
-      &app_data_dir.join("profiles").join(&base_key.uuid), proxy.as_ref(), &cookie, receipt, true,
-    ).await;
+    let profile_dir = app_data_dir.join("profiles").join(&base_key.uuid);
+    // Read-only recovery, never a resend. An ASB receipt is polled
+    // first; only when it is not ready yet (still generating / empty /
+    // temporarily unverifiable) and a room receipt also exists do we
+    // fall back to the room poll. `sync_not_ready:` (see
+    // SYNC_NOT_READY_PREFIX) means the frontend may auto-retry later;
+    // a conclusive auth failure stays plain instead of promising a
+    // later retry will work.
+    let mut response = None;
+    let mut asb_unverifiable = false;
+    let mut asb_needs_auth = None;
+    if receipt.asb.is_some() {
+      match crate::protocol_dot::poll_asb_dot_messages(
+        &profile_dir, proxy.as_ref(), &cookie, receipt,
+      ).await {
+        crate::protocol_client::ProtocolOutcome::Ok(snapshot)
+          if !snapshot.in_progress && !snapshot.text.trim().is_empty() =>
+        {
+          response = Some(snapshot);
+        }
+        crate::protocol_client::ProtocolOutcome::Ok(_) => {}
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
+          asb_needs_auth = Some(reason);
+        }
+        _ => asb_unverifiable = true,
+      }
+    }
     let response = match response {
-      crate::protocol_client::ProtocolOutcome::Ok(response) => response,
-      // A conclusive auth failure is a real failure: surface it
-      // plainly instead of promising a later retry will work.
-      crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => return Err(reason),
-      // Transient read failure: the reply may still land, so this
-      // is sync-not-ready and auto-sync may pull again.
-      crate::protocol_client::ProtocolOutcome::FallbackWebView(_)
-      | crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
+      Some(response) => response,
+      None if !receipt.room_id.trim().is_empty() => {
+        let room_response = crate::protocol_dot::poll_room_dot_messages(
+          &profile_dir, proxy.as_ref(), &cookie, receipt, true,
+        ).await;
+        match room_response {
+          crate::protocol_client::ProtocolOutcome::Ok(response) => response,
+          crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => return Err(reason),
+          crate::protocol_client::ProtocolOutcome::FallbackWebView(_)
+          | crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
+            return Err(Self::sync_not_ready_error("暂时无法核对原请求"));
+          }
+        }
+      }
+      None if asb_needs_auth.is_some() => {
+        return Err(asb_needs_auth.expect("checked is_some"));
+      }
+      None if asb_unverifiable => {
         return Err(Self::sync_not_ready_error("暂时无法核对原请求"));
+      }
+      None => {
+        return Err(Self::sync_not_ready_error("原请求尚未返回完整结果"));
       }
     };
     if response.in_progress || response.text.trim().is_empty()
@@ -3135,7 +3226,7 @@ impl SessionManager {
     self.update_group_message_state(
       app, group_id, msg_id, GroupReplyStatus::Done, Some(text), Some(None), true,
     ).await;
-    if !task.await_dispatch {
+    if !task.await_dispatch && !receipt.room_id.trim().is_empty() {
       let mut receipt = receipt.clone();
       receipt.initial_remote_ids = response.messages.into_iter().map(|message| message.id).collect();
       let profile_dir = app_data_dir.join("profiles").join(&base_key.uuid);
@@ -3146,6 +3237,51 @@ impl SessionManager {
     }
     self.resume_group_workflow_after_recovery(app, group_id, msg_id).await;
     Ok(Some(self.get_snapshot().await))
+  }
+
+  /// Escape hatch for an unconfirmed submission that left no sync
+  /// receipt at all (neither Dot nor Muse): after explicit user
+  /// confirmation, clear only the unconfirmed marker so the message
+  /// can be retried manually. Never resends anything by itself, and
+  /// refuses whenever a receipt exists (those must go through the
+  /// read-only sync path instead).
+  pub async fn abandon_unconfirmed_group_reply(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: String,
+    msg_id: String,
+    confirmed: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    if !confirmed {
+      return Err("请先确认放弃该待确认请求".to_string());
+    }
+    {
+      let locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        return Err("存在 UUID 归属冲突，请先处理冲突后再放弃".to_string());
+      }
+      let message = locked.store.group_chats.iter().find(|group| group.id == group_id)
+        .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+        .ok_or_else(|| "未找到原任务".to_string())?;
+      if !matches!(message.status, GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth) {
+        return Err("仅失败或待登录的待确认请求可以放弃".to_string());
+      }
+      let task = message.task.as_deref()
+        .filter(|task| task.submission_unconfirmed)
+        .ok_or_else(|| "该请求不是待确认状态".to_string())?;
+      // Empty-shell dot receipts (no ASB, blank room) cannot sync, so
+      // they must not block the abandon escape hatch either.
+      let dot_receipt_usable = task.dot_receipt.as_ref()
+        .map(|receipt| receipt.asb.is_some() || !receipt.room_id.trim().is_empty())
+        .unwrap_or(false);
+      if dot_receipt_usable || task.muse_receipt.is_some() {
+        return Err("该请求已有同步回执，请使用同步回复，不能放弃".to_string());
+      }
+    }
+    self.store_group_submission(&group_id, &msg_id, None, None, false, None).await?;
+    let snapshot = self.get_snapshot().await;
+    self.emit_snapshot(app, &snapshot);
+    Ok(snapshot)
   }
 
   pub async fn retry_group_message(
@@ -5332,5 +5468,82 @@ mod sync_not_ready_contract_tests {
     // Bounded at one resend, and only for NeedsAuth outcomes.
     assert!(!SessionManager::fresh_cookie_resend_allowed(true, true, false));
     assert!(!SessionManager::fresh_cookie_resend_allowed(false, false, false));
+  }
+}
+
+#[cfg(test)]
+mod merge_dot_receipt_tests {
+  use super::merge_dot_receipt;
+  use crate::protocol_dot::{DotAsbReceipt, DotFollowupMeta};
+
+  fn asb(turn_id: Option<&str>) -> DotAsbReceipt {
+    DotAsbReceipt {
+      thread_id: "thread-1".to_string(),
+      client_user_message_id: "client-msg-1".to_string(),
+      turn_id: turn_id.map(str::to_owned),
+      submitted_at_ms: 1_700_000_000_000,
+    }
+  }
+
+  fn room_receipt() -> DotFollowupMeta {
+    DotFollowupMeta {
+      room_id: "room-1".to_string(),
+      sent_msg_id: Some("sent-1".to_string()),
+      sent_req_id: "req-1".to_string(),
+      dot_member_user_ids: Default::default(),
+      baseline_msg_ids: Default::default(),
+      initial_remote_ids: Vec::new(),
+      asb: None,
+    }
+  }
+
+  fn asb_receipt() -> DotFollowupMeta {
+    DotFollowupMeta {
+      room_id: String::new(),
+      sent_msg_id: None,
+      sent_req_id: String::new(),
+      dot_member_user_ids: Default::default(),
+      baseline_msg_ids: Default::default(),
+      initial_remote_ids: Vec::new(),
+      asb: Some(asb(Some("turn-1"))),
+    }
+  }
+
+  #[test]
+  fn unconfirmed_none_incoming_keeps_existing() {
+    let merged = merge_dot_receipt(Some(room_receipt()), None, true);
+    assert_eq!(merged, Some(room_receipt()));
+  }
+
+  #[test]
+  fn unconfirmed_asb_incoming_merges_into_existing_room() {
+    let merged = merge_dot_receipt(Some(room_receipt()), Some(asb_receipt()), true)
+      .expect("merged receipt");
+    assert_eq!(merged.room_id, "room-1");
+    assert_eq!(merged.sent_msg_id.as_deref(), Some("sent-1"));
+    assert_eq!(
+      merged.asb.as_ref().and_then(|receipt| receipt.turn_id.as_deref()),
+      Some("turn-1")
+    );
+  }
+
+  #[test]
+  fn unconfirmed_room_incoming_retains_existing_asb() {
+    let merged = merge_dot_receipt(Some(asb_receipt()), Some(room_receipt()), true)
+      .expect("merged receipt");
+    assert_eq!(merged.room_id, "room-1");
+    assert_eq!(merged.sent_msg_id.as_deref(), Some("sent-1"));
+    assert_eq!(
+      merged.asb.as_ref().and_then(|receipt| receipt.turn_id.as_deref()),
+      Some("turn-1")
+    );
+  }
+
+  #[test]
+  fn confirmed_store_clears_receipt() {
+    assert_eq!(merge_dot_receipt(Some(room_receipt()), None, false), None);
+    let mut both = room_receipt();
+    both.asb = Some(asb(Some("turn-1")));
+    assert_eq!(merge_dot_receipt(Some(both), None, false), None);
   }
 }

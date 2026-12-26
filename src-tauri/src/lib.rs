@@ -3038,6 +3038,23 @@ async fn sync_group_message_reply(
 }
 
 #[tauri::command]
+async fn abandon_unconfirmed_group_reply(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  msg_id: String,
+  confirmed: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以放弃等待群聊回复".to_string());
+  }
+  mgr
+    .abandon_unconfirmed_group_reply(&app, group_id, msg_id, confirmed)
+    .await
+}
+
+#[tauri::command]
 async fn clear_group_messages(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -3859,6 +3876,7 @@ pub fn run() {
       load_chat_history,
       save_cached_media_to_downloads,
       sync_group_message_reply,
+      abandon_unconfirmed_group_reply,
       clear_group_messages,
       start_group_new_topic,
       update_group_knowledge,
