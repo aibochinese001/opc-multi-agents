@@ -2517,6 +2517,18 @@ impl SessionManager {
     }
   }
 
+  /// A WebView poll reporting "done" with neither text nor media
+  /// is not a completed reply: the original request may already
+  /// have been submitted (the pre-send checkpoint set
+  /// `submission_unconfirmed`), so the turn must end as Error with
+  /// the marker retained for read-only sync, never as Done (which
+  /// would clear the marker and every receipt). Partial text or
+  /// any media still completes as Done.
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  pub(super) fn webview_done_is_empty_reply(clean_text: &str, media_empty: bool) -> bool {
+    clean_text.trim().is_empty() && media_empty
+  }
+
   #[cfg(desktop)]
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn execute_webview_member_turn(
@@ -2885,6 +2897,23 @@ impl SessionManager {
                 &cookie_header,
               )
               .await;
+            if Self::webview_done_is_empty_reply(&clean_text, cached_media.is_empty()) {
+              // Empty done: keep submission_unconfirmed (Error does
+              // not clear it) so the reply can be pulled back via
+              // sync instead of being lost as a blank Done.
+              self
+                .update_group_message_state(
+                  app,
+                  group_id,
+                  msg_id,
+                  GroupReplyStatus::Error,
+                  Some(String::new()),
+                  Some(Some("页面已完成但未抓取到回复内容，原请求可能已提交，请点击「同步回复」确认结果，不要重发".to_string())),
+                  true,
+                )
+                .await;
+              return None;
+            }
             if !cached_media.is_empty() {
               self
                 .update_group_message_media(app, group_id, msg_id, cached_media)
@@ -4586,5 +4615,23 @@ impl SessionManager {
         crate::group_orchestrator::parse_commander_plan(&synth_reply, &workers, &actual_cmd_key);
       plan_source_msg_id = synth_msg_id.clone();
     }
+  }
+}
+
+#[cfg(test)]
+mod webview_empty_done_tests {
+  use super::*;
+
+  #[test]
+  fn empty_text_and_no_media_is_empty_reply() {
+    assert!(SessionManager::webview_done_is_empty_reply("", true));
+    assert!(SessionManager::webview_done_is_empty_reply("  \n ", true));
+  }
+
+  #[test]
+  fn partial_text_or_media_still_completes() {
+    assert!(!SessionManager::webview_done_is_empty_reply("部分回复", true));
+    assert!(!SessionManager::webview_done_is_empty_reply("", false));
+    assert!(!SessionManager::webview_done_is_empty_reply("回复", false));
   }
 }
