@@ -652,6 +652,15 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "触发了豆包安全校验（风控/图形滑块验证），请切换到「扫码登录」或「Cookie 导入」完成登录": "Doubao security verification was triggered (risk control / slider captcha). Switch to QR sign-in or cookie import to finish signing in.",
   "当前账号需通过「扫码登录」完成安全验证，请切换到扫码或 Cookie 导入": "This account must complete security verification via QR sign-in. Switch to QR or cookie import.",
   "该手机号关联了多个豆包/子账号，暂不支持直接短信选号，请使用「扫码登录」或「Cookie 导入」": "This phone number is linked to multiple Doubao sub-accounts; SMS account selection is not supported yet. Use QR sign-in or cookie import.",
+  "未受理": "Not accepted",
+  "不要重新派单": "Do not re-dispatch",
+  "模型 API 流式响应未正常结束（未收到 [DONE]/finish_reason），回复可能已生成，请勿直接重发": "The model API stream did not finish normally (no [DONE]/finish_reason received); a reply may already have been generated. Do not resend directly.",
+  "模型 API 流式响应中断（未收到 [DONE]/finish_reason），已收到的文本可能不完整，回复可能已生成，请勿直接重发": "The model API stream was interrupted (no [DONE]/finish_reason received); the text received so far may be incomplete and a reply may already have been generated. Do not resend directly.",
+  "幂等键格式非法，无法构造 API 请求": "The idempotency key format is invalid, so the API request cannot be built",
+  "本地 CLI 被信号终止，回复可能已生成，请勿直接重发": "The local CLI was terminated by a signal; a reply may already have been generated. Do not resend directly.",
+  "等待 CLI 进程退出失败：未收到退出状态，回复可能已生成，请勿直接重发": "Failed while waiting for the CLI process to exit: no exit status was received, and a reply may already have been generated. Do not resend directly.",
+  "本轮有成员回复待确认（原请求可能已提交），请先核对并处理待确认回复，不要重新派单或汇总": "A member reply in this round is unconfirmed (the original request may already have been submitted). Check and resolve the unconfirmed reply first; do not re-dispatch or summarize yet.",
+  "外部成员（API/CLI/内置大脑）没有同步通道，原请求可能已提交；请先核对执行结果，确认后点击「我已核对，放弃等待」再手动重试，不要直接重发": "External members (API/CLI/Built-in Brain) have no sync channel, and the original request may already have been submitted. Check the execution result first; after confirming, use “I checked — stop waiting” and then retry manually. Do not resend directly.",
 };
 
 const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[]) => string]> = [
@@ -823,6 +832,15 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
   [/^指挥派单\s*·\s*R(\d+)$/, (_, r) => `Commander Dispatch · R${r}`],
   [/^已将\s*(\d+)\s*个账号切换为原生轻量模式$/, (_, n) => `Switched ${n} accounts to native lightweight mode`],
   [/^已将\s*(\d+)\s*个账号切回网页端模式$/, (_, n) => `Switched ${n} accounts back to web view mode`],
+  [/^CLI 错误\(([^)]+)\): (.*)（回复可能已生成，请勿直接重发）$/, (_, code, detail) => `CLI error (${code}): ${tBackend(detail)} (a reply may already have been generated; do not resend directly)`],
+  [/^本地 CLI 退出码 (\d+)，已收到的输出可能不完整，回复可能已生成，请勿直接重发$/, (_, code) => `Local CLI exited with code ${code}; the output received so far may be incomplete and a reply may already have been generated. Do not resend directly.`],
+  [/^HTTP (\d+) 应为 (Definite|Ambiguous)$/, (_, status, kind) => `HTTP ${status} should be ${kind}`],
+  [/^应为 Ambiguous: (.*)$/, (_, rest) => `Should be Ambiguous: ${tBackend(rest)}`],
+  [/^提交前待确认标记落盘失败，已中止发送（本次未发出请求）：(.*)；原待确认标记仍保留，请不要重发，核对后放弃等待$/, (_, error) => `Failed to save the pre-send delivery-confirmation marker, so sending was aborted (no request was sent this time): ${tBackend(error)}; the original marker is still in place. Do not resend; check first, then stop waiting.`],
+  [/^提交前待确认标记落盘失败，已中止发送（未发出请求）：(.*)，请点击重试$/, (_, error) => `Failed to save the pre-send delivery-confirmation marker, so sending was aborted (no request was sent): ${tBackend(error)}. Please retry.`],
+  [/^成员返回了空回复，但待确认标记清除失败（(.*)）；原请求可能已执行\/计费，请不要重发，核对后放弃等待$/, (_, error) => `The member returned an empty reply, but clearing the delivery-confirmation marker failed (${tBackend(error)}); the original request may already have run or been billed. Do not resend; check first, then stop waiting.`],
+  [/^(.+)（待确认标记清除失败：(.*)；标记仍保留，请不要重发，核对后放弃等待）$/, (_, msg, error) => `${tBackend(msg)} (clearing the delivery-confirmation marker failed: ${tBackend(error)}; the marker is still in place. Do not resend; check first, then stop waiting.)`],
+  [/^(.+)（原请求可能已执行\/计费，请不要重发；请先核对服务商账单或本地 CLI 执行记录，确认后再放弃等待）$/, (_, msg) => `${tBackend(msg)} (the original request may already have run or been billed. Do not resend; check the provider bill or the local CLI execution record first, and only stop waiting after confirming.)`],
 ];
 
 

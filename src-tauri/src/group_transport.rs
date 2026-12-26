@@ -27,6 +27,88 @@ pub enum ResolvedMemberTransport {
   LocalCli { agent: ExternalAgentRecord },
 }
 
+/// 外部成员（OpenAI 兼容 API / 本地 CLI）一轮执行的失败分类，供群聊
+/// 「提交待确认」判断能否安全重发：
+///
+/// - `Definite`：请求确定没有被对端受理/执行（客户端构建或序列化失败、
+///   连接未建立、HTTP 4xx（408 除外，含 429）、CLI 未能启动），可安全重发。
+/// - `Ambiguous`：请求可能已被对端受理甚至已生成回复（一切超时、HTTP
+///   5xx/408/3xx 终态、发送后连接中断、2xx 后读取/解析失败、SSE 未正常
+///   结束、CLI 启动后一切失败），直接重发可能造成重复执行/重复计费，
+///   必须先走待确认流程。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalTurnError {
+  Definite(String),
+  Ambiguous(String),
+}
+
+impl ExternalTurnError {
+  pub fn message(&self) -> &str {
+    match self {
+      Self::Definite(message) | Self::Ambiguous(message) => message,
+    }
+  }
+
+  pub fn into_message(self) -> String {
+    match self {
+      Self::Definite(message) | Self::Ambiguous(message) => message,
+    }
+  }
+
+  #[allow(dead_code)]
+  pub fn is_definite(&self) -> bool {
+    matches!(self, Self::Definite(_))
+  }
+
+  #[allow(dead_code)]
+  pub fn is_ambiguous(&self) -> bool {
+    matches!(self, Self::Ambiguous(_))
+  }
+}
+
+impl std::fmt::Display for ExternalTurnError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.message())
+  }
+}
+
+impl std::error::Error for ExternalTurnError {}
+
+/// API 幂等键请求头。端点不支持该 header 时通常直接忽略、无害；支持时
+/// 同一 key 的重试可由对端去重。
+const IDEMPOTENCY_KEY_HEADER: &str = "Idempotency-Key";
+
+/// 本地 CLI 幂等键环境变量（只走 env，不进 argv/prompt）。CLI 不识别该
+/// 变量时直接忽略、无害；识别时可用它对同一轮执行去重。
+#[cfg(desktop)]
+const CLI_IDEMPOTENCY_KEY_ENV: &str = "SMART_ORG_IDEMPOTENCY_KEY";
+
+fn normalized_idempotency_key(idempotency_key: Option<&str>) -> Option<&str> {
+  idempotency_key.map(str::trim).filter(|key| !key.is_empty())
+}
+
+/// HTTP 错误状态分类：4xx（408 除外，含 429）说明请求被明确拒绝、未被
+/// 执行，是 Definite；408/5xx/3xx 终态都无法排除对端已受理，是 Ambiguous。
+fn http_error_status_is_definite(status: u16) -> bool {
+  (400..=499).contains(&status) && status != 408
+}
+
+fn external_http_error(status: u16, message: String) -> ExternalTurnError {
+  if http_error_status_is_definite(status) {
+    ExternalTurnError::Definite(message)
+  } else {
+    ExternalTurnError::Ambiguous(message)
+  }
+}
+
+/// `send()` 失败分类：客户端构建错误（非法 URL/header 等，请求根本没发出）
+/// 与非超时的连接失败（DNS/TLS/连接被拒绝，连接未建立）是 Definite；
+/// 一切超时（含 connect timeout）以及发送后 reset/broken pipe 等一律
+/// Ambiguous——无法排除请求已被对端收到。
+fn send_error_is_definite(is_timeout: bool, is_connect: bool, is_builder: bool) -> bool {
+  is_builder || (is_connect && !is_timeout)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn normalize_external_agent_input(
   id: Option<&str>,
@@ -222,38 +304,93 @@ pub fn build_openai_endpoint(base_url: &str) -> String {
   }
 }
 
-pub fn extract_openai_sse_delta(line: &str) -> Option<String> {
+/// 单行 SSE 的解析结果：增量文本之外，还追踪流是否正常收尾
+/// （`[DONE]` 或非空 `finish_reason`），用于区分完整回复与残缺文本。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct OpenAiSseLine {
+  delta: Option<String>,
+  saw_done: bool,
+  saw_finish_reason: bool,
+}
+
+fn inspect_openai_sse_line(line: &str) -> OpenAiSseLine {
+  let mut outcome = OpenAiSseLine::default();
   let trimmed = line.trim();
-  let payload = trimmed.strip_prefix("data:")?.trim();
-  if payload.is_empty() || payload == "[DONE]" {
-    return None;
+  let Some(payload) = trimmed.strip_prefix("data:").map(str::trim) else {
+    return outcome;
+  };
+  if payload == "[DONE]" {
+    outcome.saw_done = true;
+    return outcome;
   }
-  let parsed: Value = serde_json::from_str(payload).ok()?;
-  let choice = parsed.get("choices")?.get(0)?;
-  if let Some(text) = choice
-    .get("delta")
-    .and_then(|d| d.get("content"))
-    .and_then(|v| v.as_str())
-  {
-    if !text.is_empty() {
-      return Some(text.to_string());
+  if payload.is_empty() {
+    return outcome;
+  }
+  let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
+    return outcome;
+  };
+  let finish_reason = parsed
+    .get("choices")
+    .and_then(|choices| choices.get(0))
+    .and_then(|choice| choice.get("finish_reason"))
+    .or_else(|| parsed.get("finish_reason"))
+    .and_then(|v| v.as_str());
+  outcome.saw_finish_reason = finish_reason.is_some_and(|reason| !reason.trim().is_empty());
+  let Some(choice) = parsed.get("choices").and_then(|choices| choices.get(0)) else {
+    return outcome;
+  };
+  for text in [
+    choice
+      .get("delta")
+      .and_then(|d| d.get("content"))
+      .and_then(|v| v.as_str()),
+    choice
+      .get("message")
+      .and_then(|m| m.get("content"))
+      .and_then(|v| v.as_str()),
+    choice.get("text").and_then(|v| v.as_str()),
+  ] {
+    if let Some(text) = text.filter(|text| !text.is_empty()) {
+      outcome.delta = Some(text.to_string());
+      break;
     }
   }
-  if let Some(text) = choice
-    .get("message")
-    .and_then(|m| m.get("content"))
-    .and_then(|v| v.as_str())
-  {
-    if !text.is_empty() {
-      return Some(text.to_string());
+  outcome
+}
+
+#[allow(dead_code)]
+pub fn extract_openai_sse_delta(line: &str) -> Option<String> {
+  inspect_openai_sse_line(line).delta
+}
+
+/// SSE 流结束后的收尾判定：只有见到 `[DONE]` 或 `finish_reason` 才算
+/// 完整回复；否则哪怕已收到部分文本也可能是残缺的，回复可能已在对端
+/// 生成，返回 Ambiguous 而不是把残缺文本当成功。
+fn finalize_sse_reply(
+  accumulated: &str,
+  saw_done: bool,
+  saw_finish_reason: bool,
+) -> Result<String, ExternalTurnError> {
+  let final_text = accumulated.trim().to_string();
+  if saw_done || saw_finish_reason {
+    if final_text.is_empty() {
+      return Err(ExternalTurnError::Ambiguous(
+        "模型 API 未返回有效回复文本".to_string(),
+      ));
     }
+    return Ok(final_text);
   }
-  if let Some(text) = choice.get("text").and_then(|v| v.as_str()) {
-    if !text.is_empty() {
-      return Some(text.to_string());
-    }
+  if final_text.is_empty() {
+    Err(ExternalTurnError::Ambiguous(
+      "模型 API 流式响应未正常结束（未收到 [DONE]/finish_reason），回复可能已生成，请勿直接重发"
+        .to_string(),
+    ))
+  } else {
+    Err(ExternalTurnError::Ambiguous(
+      "模型 API 流式响应中断（未收到 [DONE]/finish_reason），已收到的文本可能不完整，回复可能已生成，请勿直接重发"
+        .to_string(),
+    ))
   }
-  None
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -415,8 +552,35 @@ pub async fn execute_openai_api_turn_with_attachments<F>(
   system_prompt: &str,
   user_prompt: &str,
   attachments: &[crate::protocol_client::DirectUploadAttachment],
-  mut on_progress: F,
+  on_progress: F,
 ) -> Result<String, String>
+where
+  F: FnMut(String),
+{
+  execute_openai_api_turn_with_submission(
+    agent,
+    system_prompt,
+    user_prompt,
+    attachments,
+    None,
+    on_progress,
+  )
+  .await
+  .map_err(|e| e.into_message())
+}
+
+/// 带提交分类与幂等键的 API 执行：失败按 [`ExternalTurnError`] 区分
+/// Definite（确定未被受理，可安全重发）与 Ambiguous（可能已生成，
+/// 不得直接重发）。`idempotency_key` 有值时以 `Idempotency-Key`
+/// header 发送；端点不支持该 header 时通常忽略、无害。
+pub async fn execute_openai_api_turn_with_submission<F>(
+  agent: &ExternalAgentRecord,
+  system_prompt: &str,
+  user_prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+  idempotency_key: Option<&str>,
+  mut on_progress: F,
+) -> Result<String, ExternalTurnError>
 where
   F: FnMut(String),
 {
@@ -425,7 +589,9 @@ where
     .connect_timeout(Duration::from_secs(15))
     .timeout(Duration::from_secs(120))
     .build()
-    .map_err(|e| format!("初始化 API HTTP 客户端失败: {e}"))?;
+    .map_err(|e| {
+      ExternalTurnError::Definite(format!("初始化 API HTTP 客户端失败: {e}"))
+    })?;
 
   let mut messages = Vec::new();
   if !system_prompt.trim().is_empty() {
@@ -445,7 +611,9 @@ where
     "messages": messages,
   });
 
-  let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("序列化 API 请求失败: {e}"))?;
+  let body_bytes = serde_json::to_vec(&body).map_err(|e| {
+    ExternalTurnError::Definite(format!("序列化 API 请求失败: {e}"))
+  })?;
   let mut req = client
     .post(&endpoint)
     .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -453,11 +621,23 @@ where
   if !agent.api_key.trim().is_empty() {
     req = req.bearer_auth(agent.api_key.trim());
   }
+  if let Some(key) = normalized_idempotency_key(idempotency_key) {
+    // 端点不支持 Idempotency-Key 时通常忽略该 header、无害；支持时
+    // 同一 key 的重试可由对端去重。key 本身不写日志/错误文案。
+    let value = reqwest::header::HeaderValue::from_str(key).map_err(|_| {
+      ExternalTurnError::Definite("幂等键格式非法，无法构造 API 请求".to_string())
+    })?;
+    req = req.header(IDEMPOTENCY_KEY_HEADER, value);
+  }
 
-  let mut resp = req
-    .send()
-    .await
-    .map_err(|e| format!("请求模型 API 失败: {e}"))?;
+  let mut resp = req.send().await.map_err(|e| {
+    let message = format!("请求模型 API 失败: {e}");
+    if send_error_is_definite(e.is_timeout(), e.is_connect(), e.is_builder()) {
+      ExternalTurnError::Definite(message)
+    } else {
+      ExternalTurnError::Ambiguous(message)
+    }
+  })?;
 
   let status = resp.status();
   if !status.is_success() {
@@ -471,7 +651,10 @@ where
           .map(|s| s.to_string())
       })
       .unwrap_or_else(|| raw_err.chars().take(240).collect());
-    return Err(format!("HTTP {}: {}", status.as_u16(), msg.trim()));
+    return Err(external_http_error(
+      status.as_u16(),
+      format!("HTTP {}: {}", status.as_u16(), msg.trim()),
+    ));
   }
 
   let content_type = resp
@@ -482,12 +665,14 @@ where
     .to_ascii_lowercase();
 
   if !content_type.contains("text/event-stream") && content_type.contains("json") {
-    let raw_json = resp
-      .text()
-      .await
-      .map_err(|e| format!("读取模型响应失败: {e}"))?;
-    let parsed: Value =
-      serde_json::from_str(&raw_json).map_err(|e| format!("解析模型 JSON 失败: {e}"))?;
+    // 2xx 之后的读取/解析失败或缺内容：对端已受理并可能已生成/计费，
+    // 一律 Ambiguous；只有完整 JSON 响应才算成功。
+    let raw_json = resp.text().await.map_err(|e| {
+      ExternalTurnError::Ambiguous(format!("读取模型响应失败: {e}"))
+    })?;
+    let parsed: Value = serde_json::from_str(&raw_json).map_err(|e| {
+      ExternalTurnError::Ambiguous(format!("解析模型 JSON 失败: {e}"))
+    })?;
     let reply = parsed
       .get("choices")
       .and_then(|c| c.get(0))
@@ -496,22 +681,25 @@ where
       .and_then(|v| v.as_str())
       .map(|s| s.trim().to_string())
       .filter(|s| !s.is_empty())
-      .ok_or_else(|| "API 返回的 JSON 中缺少回复内容".to_string())?;
+      .ok_or_else(|| {
+        ExternalTurnError::Ambiguous("API 返回的 JSON 中缺少回复内容".to_string())
+      })?;
     return Ok(reply);
   }
 
   let mut accumulated = String::new();
   let mut line_buf: Vec<u8> = Vec::new();
   let mut raw_fallback: Vec<u8> = Vec::new();
+  let mut saw_done = false;
+  let mut saw_finish_reason = false;
   let mut last_emit = Instant::now()
     .checked_sub(Duration::from_secs(1))
     .unwrap_or_else(Instant::now);
 
-  while let Some(chunk) = resp
-    .chunk()
-    .await
-    .map_err(|e| format!("流式读取 API 响应中断: {e}"))?
-  {
+  while let Some(chunk) = resp.chunk().await.map_err(|e| {
+    // 流中断：回复可能已在对端生成，Ambiguous。
+    ExternalTurnError::Ambiguous(format!("流式读取 API 响应中断: {e}"))
+  })? {
     if raw_fallback.len() < 16384 {
       let take = (16384 - raw_fallback.len()).min(chunk.len());
       raw_fallback.extend_from_slice(&chunk[..take]);
@@ -520,7 +708,10 @@ where
     while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
       let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
       let line = String::from_utf8_lossy(&line_bytes);
-      if let Some(delta) = extract_openai_sse_delta(&line) {
+      let outcome = inspect_openai_sse_line(&line);
+      saw_done |= outcome.saw_done;
+      saw_finish_reason |= outcome.saw_finish_reason;
+      if let Some(delta) = outcome.delta {
         accumulated.push_str(&delta);
       }
     }
@@ -532,12 +723,17 @@ where
 
   if !line_buf.is_empty() {
     let line = String::from_utf8_lossy(&line_buf);
-    if let Some(delta) = extract_openai_sse_delta(&line) {
+    let outcome = inspect_openai_sse_line(&line);
+    saw_done |= outcome.saw_done;
+    saw_finish_reason |= outcome.saw_finish_reason;
+    if let Some(delta) = outcome.delta {
       accumulated.push_str(&delta);
     }
   }
 
   if accumulated.trim().is_empty() && !raw_fallback.is_empty() {
+    // 非 JSON content-type 却返回完整 JSON 正文时按完整响应处理；
+    // 能被整体解析说明响应不是残缺的 SSE 流。
     let text_fallback = String::from_utf8_lossy(&raw_fallback);
     if let Ok(parsed) = serde_json::from_str::<Value>(text_fallback.trim()) {
       if let Some(content) = parsed
@@ -546,17 +742,15 @@ where
         .and_then(|c0| c0.get("message"))
         .and_then(|m| m.get("content"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|content| !content.is_empty())
       {
-        accumulated = content.to_string();
+        return Ok(content.to_string());
       }
     }
   }
 
-  let final_text = accumulated.trim().to_string();
-  if final_text.is_empty() {
-    return Err("模型 API 未返回有效回复文本".to_string());
-  }
-  Ok(final_text)
+  finalize_sse_reply(&accumulated, saw_done, saw_finish_reason)
 }
 
 #[cfg(desktop)]
@@ -1235,8 +1429,28 @@ enum CliStreamEvent {
 pub async fn execute_local_cli_turn<F>(
   agent: &ExternalAgentRecord,
   full_prompt: &str,
-  mut on_progress: F,
+  on_progress: F,
 ) -> Result<String, String>
+where
+  F: FnMut(String),
+{
+  execute_local_cli_turn_with_submission(agent, full_prompt, None, on_progress)
+    .await
+    .map_err(|e| e.into_message())
+}
+
+/// 带提交分类与幂等键的本地 CLI 执行：spawn 失败是 Definite（确定未
+/// 执行，可安全重发）；spawn 后一切失败（超时/非零退出/信号/wait
+/// 失败/空输出）都是 Ambiguous（可能已执行甚至已生成回复）。
+/// `idempotency_key` 有值时只经 env `SMART_ORG_IDEMPOTENCY_KEY`
+/// 传递，不进 argv/prompt；CLI 不识别该变量时直接忽略、无害。
+#[cfg(desktop)]
+pub async fn execute_local_cli_turn_with_submission<F>(
+  agent: &ExternalAgentRecord,
+  full_prompt: &str,
+  idempotency_key: Option<&str>,
+  mut on_progress: F,
+) -> Result<String, ExternalTurnError>
 where
   F: FnMut(String),
 {
@@ -1248,6 +1462,9 @@ where
   }
   if let Some(path_val) = build_augmented_path() {
     cmd.env("PATH", path_val);
+  }
+  if let Some(key) = normalized_idempotency_key(idempotency_key) {
+    cmd.env(CLI_IDEMPOTENCY_KEY_ENV, key);
   }
   if stdin_payload.is_some() {
     cmd.stdin(Stdio::piped());
@@ -1264,9 +1481,10 @@ where
     cmd.creation_flags(CREATE_NO_WINDOW);
   }
 
-  let mut child = cmd
-    .spawn()
-    .map_err(|e| format!("启动本地 CLI「{}」失败: {e}", agent.command))?;
+  let mut child = cmd.spawn().map_err(|e| {
+    // spawn 失败 = 进程根本没启动，确定未执行。
+    ExternalTurnError::Definite(format!("启动本地 CLI「{}」失败: {e}", agent.command))
+  })?;
 
   if let (Some(mut stdin_handle), Some(input_text)) = (child.stdin.take(), stdin_payload) {
     std::thread::spawn(move || {
@@ -1364,7 +1582,10 @@ where
     let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remain.is_zero() {
       let _ = kill_tx.send(());
-      return Err("本地 CLI 执行超时（120 秒）".to_string());
+      // spawn 后超时：进程可能已执行/生成，Ambiguous。
+      return Err(ExternalTurnError::Ambiguous(
+        "本地 CLI 执行超时（120 秒）".to_string(),
+      ));
     }
     match tokio::time::timeout(remain, rx.recv()).await {
       Ok(Some(CliStreamEvent::Stdout(chunk))) => {
@@ -1385,34 +1606,69 @@ where
       Ok(None) => break,
       Err(_) => {
         let _ = kill_tx.send(());
-        return Err("本地 CLI 执行超时（120 秒）".to_string());
+        return Err(ExternalTurnError::Ambiguous(
+          "本地 CLI 执行超时（120 秒）".to_string(),
+        ));
       }
     }
   }
 
   let final_out = stdout_acc.trim().to_string();
+  cli_turn_outcome(exit_result, final_out, &stderr_acc)
+}
+
+/// CLI 进程结束后的收尾判定：spawn 之后只有「退出码 0 且有输出」算
+/// 成功；超时/wait 失败、非零退出（哪怕已有部分输出）、被信号终止、
+/// 空输出一律 Ambiguous——进程已启动，无法排除已执行/已生成回复。
+#[cfg(desktop)]
+fn cli_turn_outcome(
+  exit_result: Option<Result<Option<i32>, String>>,
+  final_out: String,
+  stderr_acc: &str,
+) -> Result<String, ExternalTurnError> {
+  let err_detail: String = stderr_acc.trim().chars().take(240).collect();
   match exit_result {
-    Some(Err(timeout_err)) => Err(timeout_err),
-    Some(Ok(Some(code))) if code != 0 && final_out.is_empty() => {
-      let err_detail: String = stderr_acc.trim().chars().take(240).collect();
-      if err_detail.is_empty() {
-        Err(format!("本地 CLI 退出码 {code}，未返回内容"))
-      } else {
-        Err(format!("CLI 错误({code}): {err_detail}"))
-      }
-    }
-    _ => {
+    Some(Err(wait_err)) => Err(ExternalTurnError::Ambiguous(wait_err)),
+    Some(Ok(Some(0))) => {
       if final_out.is_empty() {
-        let err_detail: String = stderr_acc.trim().chars().take(240).collect();
         if err_detail.is_empty() {
-          Err("本地 CLI 未输出有效内容".to_string())
+          Err(ExternalTurnError::Ambiguous(
+            "本地 CLI 未输出有效内容".to_string(),
+          ))
         } else {
-          Err(err_detail)
+          Err(ExternalTurnError::Ambiguous(err_detail))
         }
       } else {
         Ok(final_out)
       }
     }
+    Some(Ok(Some(code))) => {
+      if final_out.is_empty() {
+        if err_detail.is_empty() {
+          Err(ExternalTurnError::Ambiguous(format!(
+            "本地 CLI 退出码 {code}，未返回内容"
+          )))
+        } else {
+          Err(ExternalTurnError::Ambiguous(format!(
+            "CLI 错误({code}): {err_detail}"
+          )))
+        }
+      } else if err_detail.is_empty() {
+        Err(ExternalTurnError::Ambiguous(format!(
+          "本地 CLI 退出码 {code}，已收到的输出可能不完整，回复可能已生成，请勿直接重发"
+        )))
+      } else {
+        Err(ExternalTurnError::Ambiguous(format!(
+          "CLI 错误({code}): {err_detail}（回复可能已生成，请勿直接重发）"
+        )))
+      }
+    }
+    Some(Ok(None)) => Err(ExternalTurnError::Ambiguous(
+      "本地 CLI 被信号终止，回复可能已生成，请勿直接重发".to_string(),
+    )),
+    None => Err(ExternalTurnError::Ambiguous(
+      "等待 CLI 进程退出失败：未收到退出状态，回复可能已生成，请勿直接重发".to_string(),
+    )),
   }
 }
 
@@ -1561,5 +1817,138 @@ mod tests {
     );
     assert!(messages[3]["content"].is_array());
     assert!(messages[4]["content"].is_array());
+  }
+
+  #[test]
+  fn external_turn_error_message_accessors() {
+    let definite = super::ExternalTurnError::Definite("未受理".to_string());
+    assert!(definite.is_definite());
+    assert!(!definite.is_ambiguous());
+    assert_eq!(definite.message(), "未受理");
+    assert_eq!(definite.into_message(), "未受理");
+
+    let ambiguous = super::ExternalTurnError::Ambiguous("可能已生成".to_string());
+    assert!(ambiguous.is_ambiguous());
+    assert!(!ambiguous.is_definite());
+    assert_eq!(ambiguous.message(), "可能已生成");
+    assert_eq!(ambiguous.to_string(), "可能已生成");
+  }
+
+  #[test]
+  fn http_error_status_classification() {
+    // 4xx（408 除外，含 429）：明确拒绝，Definite。
+    for status in [400, 401, 403, 404, 422, 429] {
+      assert!(
+        super::external_http_error(status, "x".to_string()).is_definite(),
+        "HTTP {status} 应为 Definite"
+      );
+    }
+    // 408/5xx/3xx 终态：可能已受理，Ambiguous。
+    for status in [301, 302, 307, 308, 408, 500, 502, 503, 504] {
+      assert!(
+        super::external_http_error(status, "x".to_string()).is_ambiguous(),
+        "HTTP {status} 应为 Ambiguous"
+      );
+    }
+  }
+
+  #[test]
+  fn send_error_classification() {
+    // (is_timeout, is_connect, is_builder)
+    assert!(super::send_error_is_definite(false, true, false)); // DNS/TLS/拒绝
+    assert!(super::send_error_is_definite(false, false, true)); // 构建失败
+    assert!(!super::send_error_is_definite(true, true, false)); // connect timeout
+    assert!(!super::send_error_is_definite(true, false, false)); // 读超时
+    assert!(!super::send_error_is_definite(false, false, false)); // reset/broken pipe
+  }
+
+  #[test]
+  fn idempotency_key_normalization() {
+    assert_eq!(super::normalized_idempotency_key(None), None);
+    assert_eq!(super::normalized_idempotency_key(Some("")), None);
+    assert_eq!(super::normalized_idempotency_key(Some("  ")), None);
+    assert_eq!(
+      super::normalized_idempotency_key(Some("  key-1  ")),
+      Some("key-1")
+    );
+    assert_eq!(super::IDEMPOTENCY_KEY_HEADER, "Idempotency-Key");
+  }
+
+  #[test]
+  fn sse_line_tracks_done_and_finish_reason() {
+    let delta = super::inspect_openai_sse_line(
+      "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}",
+    );
+    assert_eq!(delta.delta.as_deref(), Some("hi"));
+    assert!(!delta.saw_done);
+    assert!(!delta.saw_finish_reason);
+
+    let finished = super::inspect_openai_sse_line(
+      "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
+    );
+    assert_eq!(finished.delta, None);
+    assert!(finished.saw_finish_reason);
+
+    let done = super::inspect_openai_sse_line("data: [DONE]");
+    assert!(done.saw_done);
+    assert_eq!(done.delta, None);
+
+    // usage 收尾块（choices 为空）不算 finish_reason。
+    let usage = super::inspect_openai_sse_line(
+      "data: {\"choices\":[],\"usage\":{\"total_tokens\":3}}",
+    );
+    assert!(!usage.saw_finish_reason);
+    assert!(!usage.saw_done);
+  }
+
+  #[test]
+  fn finalize_sse_reply_requires_completion_marker() {
+    assert_eq!(
+      super::finalize_sse_reply("完整回复", true, false).unwrap(),
+      "完整回复"
+    );
+    assert_eq!(
+      super::finalize_sse_reply("完整回复", false, true).unwrap(),
+      "完整回复"
+    );
+
+    // 未见 [DONE]/finish_reason：残缺文本不得当 Ok。
+    let truncated = super::finalize_sse_reply("残缺文", false, false).unwrap_err();
+    assert!(truncated.is_ambiguous());
+    assert!(truncated.message().contains("可能已生成"));
+
+    let empty_truncated = super::finalize_sse_reply("", false, false).unwrap_err();
+    assert!(empty_truncated.is_ambiguous());
+    assert!(empty_truncated.message().contains("可能已生成"));
+
+    // 正常收尾但无内容：2xx 后缺内容，Ambiguous。
+    let empty_done = super::finalize_sse_reply("  ", true, false).unwrap_err();
+    assert!(empty_done.is_ambiguous());
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn cli_outcome_classification() {
+    // 退出码 0 + 有输出：唯一成功路径。
+    assert_eq!(
+      super::cli_turn_outcome(Some(Ok(Some(0))), "回复".to_string(), "").unwrap(),
+      "回复"
+    );
+    // spawn 后一切失败都是 Ambiguous。
+    for (exit_result, output) in [
+      (Some(Ok(Some(0))), String::new()),          // 空输出
+      (Some(Ok(Some(1))), String::new()),          // 非零退出
+      (Some(Ok(Some(1))), "部分输出".to_string()), // 非零退出但有输出
+      (Some(Ok(None)), "部分输出".to_string()),    // 信号终止
+      (
+        Some(Err("等待 CLI 进程退出失败: x".to_string())),
+        String::new(),
+      ),
+      (None, "部分输出".to_string()), // 未收到退出状态
+    ] {
+      let err = super::cli_turn_outcome(exit_result, output, "").unwrap_err();
+      assert!(err.is_ambiguous(), "应为 Ambiguous: {}", err.message());
+    }
+    assert_eq!(super::CLI_IDEMPOTENCY_KEY_ENV, "SMART_ORG_IDEMPOTENCY_KEY");
   }
 }

@@ -2948,6 +2948,7 @@ impl SessionManager {
         receipt: Option<crate::protocol_dot::DotFollowupMeta>,
         muse_receipt: Option<crate::storage::MuseReceipt>,
         cue_receipt: Option<crate::storage::CueReceipt>,
+        external_receipt: Option<crate::storage::ExternalReceipt>,
         unconfirmed: bool,
         submitted_prompt: Option<&str>,
     ) -> Result<(), String> {
@@ -2974,6 +2975,7 @@ impl SessionManager {
             && task.dot_receipt == receipt
             && task.muse_receipt == muse_receipt
             && task.cue_receipt == cue_receipt
+            && task.external_receipt == external_receipt
             && task.submitted_prompt.as_deref() == submitted_prompt
         {
             return Ok(());
@@ -2983,6 +2985,7 @@ impl SessionManager {
             std::mem::replace(&mut task.dot_receipt, receipt),
             std::mem::replace(&mut task.muse_receipt, muse_receipt),
             std::mem::replace(&mut task.cue_receipt, cue_receipt),
+            std::mem::replace(&mut task.external_receipt, external_receipt),
             std::mem::replace(
                 &mut task.submitted_prompt,
                 submitted_prompt.map(str::to_owned),
@@ -2998,6 +3001,7 @@ impl SessionManager {
                     task.dot_receipt,
                     task.muse_receipt,
                     task.cue_receipt,
+                    task.external_receipt,
                     task.submitted_prompt,
                 ) = previous;
             }
@@ -3042,6 +3046,36 @@ impl SessionManager {
         )
     }
 
+    /// True when the worker bubble itself or any of its follow-up
+    /// bubbles (reply_to_id chain, same traversal as
+    /// `completed_group_reply_text`) still carries an unconfirmed
+    /// submission. Such a round must not be summarized or
+    /// re-dispatched: the original request may already have run.
+    fn group_reply_chain_has_unconfirmed(
+        group: &GroupChatRecord,
+        message: &GroupChatMessage,
+    ) -> bool {
+        let mut replies = vec![message];
+        let mut seen = HashSet::from([message.id.as_str()]);
+        let mut next = 0;
+        while let Some(reply) = replies.get(next).copied() {
+            if reply
+                .task
+                .as_ref()
+                .is_some_and(|task| task.submission_unconfirmed)
+            {
+                return true;
+            }
+            replies.extend(group.messages.iter().filter(|followup| {
+                followup.role == "assistant"
+                    && followup.reply_to_id.as_deref() == Some(reply.id.as_str())
+                    && seen.insert(followup.id.as_str())
+            }));
+            next += 1;
+        }
+        false
+    }
+
     pub(super) fn commander_worker_results(
         group: &GroupChatRecord,
         user_msg_id: &str,
@@ -3056,6 +3090,17 @@ impl SessionManager {
             }) else {
                 continue;
             };
+            // Unconfirmed gate: a worker (or follow-up bubble) whose
+            // submission is still unconfirmed may already have run
+            // server-side / externally. Fail the whole round instead
+            // of building a summary from incomplete results, and tell
+            // the user not to re-dispatch (that would duplicate it).
+            if Self::group_reply_chain_has_unconfirmed(group, message) {
+                return Err(
+                    "本轮有成员回复待确认（原请求可能已提交），请先核对并处理待确认回复，不要重新派单或汇总"
+                        .to_string(),
+                );
+            }
             let text = Self::completed_group_reply_text(group, message)
                 .ok_or_else(|| "本轮仍有成员在执行或待确认，请处理后再汇总".to_string())?;
             let result = if message.status == GroupReplyStatus::Done {
@@ -3335,6 +3380,15 @@ impl SessionManager {
                 .sync_cue_group_message_reply(app, group_id, msg_id)
                 .await;
         }
+        if member.provider_id.is_external() || task.external_receipt.is_some() {
+            // External members (API/CLI/built-in brain) have no
+            // read-only sync channel: never promise 同步回复, never
+            // resend. The only path is manual verification, then
+            // 放弃等待 (abandon) before a manual retry.
+            return Err(
+                "外部成员（API/CLI/内置大脑）没有同步通道，原请求可能已提交；请先核对执行结果，确认后点击「我已核对，放弃等待」再手动重试，不要直接重发".to_string(),
+            );
+        }
         // No usable receipt (neither room nor ASB): plain error, the
         // frontend must not auto-retry and nothing may be resent.
         let Some(receipt) = task
@@ -3498,12 +3552,13 @@ impl SessionManager {
         Ok(Some(self.get_snapshot().await))
     }
 
-    /// Escape hatch for an unconfirmed submission that left no sync
-    /// receipt at all (Dot, Muse, Hark, Xiaodou or Cue): after explicit user
+    /// Escape hatch for an unconfirmed submission that cannot be
+    /// synced read-only (no usable Dot/Muse/Hark/Xiaodou/Cue receipt,
+    /// or an external API/CLI/brain member): after explicit user
     /// confirmation, clear only the unconfirmed marker so the message
     /// can be retried manually. Never resends anything by itself, and
-    /// refuses whenever a receipt exists (those must go through the
-    /// read-only sync path instead).
+    /// refuses whenever a usable sync receipt exists (those must go
+    /// through the read-only sync path instead).
     pub async fn abandon_unconfirmed_group_reply(
         self: &Arc<Self>,
         app: &AppHandle,
@@ -3541,7 +3596,11 @@ impl SessionManager {
             // they must not block the abandon escape hatch either. Same
             // for Hark/Xiaodou/Cue shells (blank cid / local_msg_id /
             // session_uid or user_msg_id), matching the filter the
-            // read-only sync path applies.
+            // read-only sync path applies. An external_receipt is
+            // deliberately NOT a blocker either: external members
+            // (API/CLI/built-in brain) have no sync channel at all,
+            // so abandoning after manual verification is the only
+            // escape hatch and must stay available.
             let dot_receipt_usable = task
                 .dot_receipt
                 .as_ref()
@@ -3567,7 +3626,9 @@ impl SessionManager {
                 return Err("该请求已有同步回执，请使用同步回复，不能放弃".to_string());
             }
         }
-        self.store_group_submission(&group_id, &msg_id, None, None, None, false, None)
+        // Passing None for every receipt (incl. external) clears the
+        // stored external receipt together with the marker.
+        self.store_group_submission(&group_id, &msg_id, None, None, None, None, false, None)
             .await?;
         let snapshot = self.get_snapshot().await;
         self.emit_snapshot(app, &snapshot);
@@ -3630,15 +3691,22 @@ impl SessionManager {
             {
                 return Err("仅支持重试失败的任务或重新汇总".to_string());
             }
-            if target_msg
+            if let Some(task) = target_msg
                 .task
-                .as_ref()
-                .is_some_and(|task| task.submission_unconfirmed)
+                .as_deref()
+                .filter(|task| task.submission_unconfirmed)
             {
-                return Err(
+                let external = task.external_receipt.is_some()
+                    || target_msg
+                        .sender
+                        .as_ref()
+                        .is_some_and(|member| member.provider_id.is_external());
+                return Err(if external {
+                    "外部成员（API/CLI/内置大脑）没有同步通道，原请求可能已提交；请先核对执行结果，确认后点击「我已核对，放弃等待」再手动重试，不要直接重发".to_string()
+                } else {
                     "原请求可能已提交，请点击「同步回复」拉取原回复或等待自动同步，不要重发"
-                        .to_string(),
-                );
+                        .to_string()
+                });
             }
             let member_key = target_msg
                 .sender
@@ -4473,7 +4541,7 @@ impl SessionManager {
         group_id: String,
         msg_id: String,
     ) -> Result<ManagerSnapshot, String> {
-        let (is_dot_reply, dot_reply_running) = {
+        let (is_dot_reply, dot_reply_running, external_unconfirmed) = {
             let locked = self.inner.lock().await;
             locked
                 .store
@@ -4493,10 +4561,25 @@ impl SessionManager {
                                 | GroupReplyStatus::Sending
                                 | GroupReplyStatus::Streaming
                         ),
+                        message.task.as_ref().is_some_and(|task| {
+                            task.submission_unconfirmed
+                                && (task.external_receipt.is_some()
+                                    || message.sender.as_ref().is_some_and(|member| {
+                                        member.provider_id.is_external()
+                                    }))
+                        }),
                     )
                 })
-                .unwrap_or((false, false))
+                .unwrap_or((false, false, false))
         };
+        if external_unconfirmed {
+            // No sync channel exists for external members; do not
+            // fall through to protocol/WebView sync (or, on mobile,
+            // the misleading "sync on desktop" notice).
+            return Err(
+                "外部成员（API/CLI/内置大脑）没有同步通道，原请求可能已提交；请先核对执行结果，确认后点击「我已核对，放弃等待」再手动重试，不要直接重发".to_string(),
+            );
+        }
         if is_dot_reply && dot_reply_running {
             return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
         }
@@ -4579,7 +4662,7 @@ impl SessionManager {
                     .is_some_and(|task| task.submission_unconfirmed);
                 if member_key.provider_id.is_external() {
                     return Err(if match_original {
-                        "原请求可能已提交，请先在原会话确认执行结果，不要重发".to_string()
+                        "外部成员（API/CLI/内置大脑）没有同步通道，原请求可能已提交；请先核对执行结果，确认后点击「我已核对，放弃等待」再手动重试，不要直接重发".to_string()
                     } else {
                         "API/CLI 成员不支持从页面同步，请使用重试".to_string()
                     });
@@ -4873,6 +4956,7 @@ impl SessionManager {
                         task.hark_receipt.clone(),
                         task.xiaodou_receipt.clone(),
                         task.cue_receipt.clone(),
+                        task.external_receipt.clone(),
                         task.submitted_prompt.clone(),
                     )
                 })
@@ -4887,6 +4971,7 @@ impl SessionManager {
                     task.hark_receipt = None;
                     task.xiaodou_receipt = None;
                     task.cue_receipt = None;
+                    task.external_receipt = None;
                     task.submitted_prompt = None;
                     task.has_dispatch = has_dispatch;
                 }
@@ -4951,6 +5036,7 @@ impl SessionManager {
                             hark_receipt,
                             xiaodou_receipt,
                             cue_receipt,
+                            external_receipt,
                             submitted_prompt,
                         )) = prev_receipts
                         {
@@ -4959,6 +5045,7 @@ impl SessionManager {
                             task.hark_receipt = hark_receipt;
                             task.xiaodou_receipt = xiaodou_receipt;
                             task.cue_receipt = cue_receipt;
+                            task.external_receipt = external_receipt;
                             task.submitted_prompt = submitted_prompt;
                         }
                     }
@@ -6511,5 +6598,81 @@ mod merge_dot_receipt_tests {
         let mut both = room_receipt();
         both.asb = Some(asb(Some("turn-1")));
         assert_eq!(merge_dot_receipt(Some(both), None, false), None);
+    }
+}
+
+#[cfg(test)]
+mod commander_unconfirmed_gate_tests {
+    use super::*;
+
+    fn group_with_worker(worker_unconfirmed: bool, followup_unconfirmed: bool) -> GroupChatRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": "g1",
+            "name": "g",
+            "messages": [
+                {
+                    "id": "w1",
+                    "role": "assistant",
+                    "senderName": "Worker",
+                    "content": "done text",
+                    "status": "error",
+                    "error": "boom",
+                    "hopDepth": 1,
+                    "task": {
+                        "userMsgId": "u1",
+                        "prompt": "work",
+                        "kind": "commander_worker",
+                        "submissionUnconfirmed": worker_unconfirmed,
+                        "externalReceipt": { "kind": "api", "idempotencyKey": "idem-1" },
+                        "workerLabel": ["A", "Worker"]
+                    }
+                },
+                {
+                    "id": "w1-follow",
+                    "role": "assistant",
+                    "senderName": "Worker",
+                    "content": "follow text",
+                    "status": "done",
+                    "hopDepth": 1,
+                    "replyToId": "w1",
+                    "task": {
+                        "userMsgId": "u1",
+                        "prompt": "work",
+                        "kind": "commander_worker",
+                        "submissionUnconfirmed": followup_unconfirmed
+                    }
+                }
+            ]
+        }))
+        .expect("group fixture deserializes")
+    }
+
+    #[test]
+    fn commander_gate_blocks_unconfirmed_worker() {
+        let group = group_with_worker(true, false);
+        let error = SessionManager::commander_worker_results(&group, "u1", 1)
+            .expect_err("unconfirmed worker must block the round");
+        assert!(error.contains("待确认"), "{error}");
+        assert!(error.contains("不要重新派单"), "{error}");
+    }
+
+    #[test]
+    fn commander_gate_blocks_unconfirmed_followup_bubble() {
+        let group = group_with_worker(false, true);
+        let error = SessionManager::commander_worker_results(&group, "u1", 1)
+            .expect_err("unconfirmed follow-up bubble must block the round");
+        assert!(error.contains("待确认"), "{error}");
+        assert!(error.contains("不要重新派单"), "{error}");
+    }
+
+    #[test]
+    fn commander_gate_allows_confirmed_worker() {
+        let group = group_with_worker(false, false);
+        let results = SessionManager::commander_worker_results(&group, "u1", 1)
+            .expect("confirmed worker results");
+        // Worker + its follow-up bubble are both collected as before;
+        // the worker error is carried, not hidden.
+        assert_eq!(results.len(), 2);
+        assert!(results[0].2.is_err());
     }
 }

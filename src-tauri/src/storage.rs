@@ -1649,6 +1649,29 @@ pub struct CueReceipt {
   pub submitted_at_ms: u64,
 }
 
+/// Durable receipt for an external member submission (API / CLI /
+/// built-in brain). Persisted at the pre-send checkpoint together
+/// with `submission_unconfirmed`, so a reply lost to a timeout is
+/// never blindly resent: external members have no read-only sync
+/// channel, so this receipt only identifies the possibly-submitted
+/// request (for manual verification / idempotent re-issue by the
+/// transport layer) until the user abandons waiting or the turn
+/// completes. `kind` stays a plain String (not an enum) so a future
+/// kind written by a newer client never breaks deserialization of
+/// the whole task on an older client. Old records simply lack the
+/// field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalReceipt {
+  pub kind: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub request_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub idempotency_key: Option<String>,
+  #[serde(default)]
+  pub submitted_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupReplyTask {
@@ -1672,6 +1695,8 @@ pub struct GroupReplyTask {
   pub xiaodou_receipt: Option<XiaodouReceipt>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub cue_receipt: Option<CueReceipt>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub external_receipt: Option<ExternalReceipt>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub submitted_prompt: Option<String>,
   #[serde(default)]
@@ -1702,6 +1727,7 @@ impl GroupReplyTask {
       hark_receipt: None,
       xiaodou_receipt: None,
       cue_receipt: None,
+      external_receipt: None,
       submitted_prompt: None,
       submission_unconfirmed: false,
       await_dispatch: false,
@@ -4120,7 +4146,7 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
 mod tests {
   use super::{
     format_cue_role_uuid, migrate_from_value, parse_cue_role_uuid, validate_custom_avatar_url,
-    GroupWorkflowMode, STORE_VERSION,
+    ExternalReceipt, GroupReplyTask, GroupTaskKind, GroupWorkflowMode, STORE_VERSION,
   };
   use serde_json::json;
 
@@ -5192,5 +5218,52 @@ mod tests {
     assert_eq!(gw.pools.len(), 1);
     assert_eq!(gw.pools[0].model_alias, "muse-pool");
     assert_eq!(gw.pools[0].account_keys.len(), 1);
+  }
+
+  #[test]
+  fn group_reply_task_without_external_receipt_deserializes() {
+    // Old records predate externalReceipt entirely.
+    let task: GroupReplyTask = serde_json::from_value(json!({
+      "userMsgId": "u1",
+      "prompt": "hi",
+      "submissionUnconfirmed": true
+    }))
+    .expect("legacy task deserializes");
+    assert_eq!(task.external_receipt, None);
+    assert!(task.submission_unconfirmed);
+    // None receipt is skipped on serialize, keeping old shape.
+    let value = serde_json::to_value(&task).expect("serialize");
+    assert!(value.get("externalReceipt").is_none());
+  }
+
+  #[test]
+  fn external_receipt_round_trips_and_tolerates_unknown_kind() {
+    let mut task = GroupReplyTask::new("u1", "hi", GroupTaskKind::Reply);
+    assert_eq!(task.external_receipt, None);
+    task.submission_unconfirmed = true;
+    task.external_receipt = Some(ExternalReceipt {
+      // Unknown/future kinds must not break deserialization.
+      kind: "future_kind_v9".to_string(),
+      request_id: Some("req-1".to_string()),
+      idempotency_key: Some("idem-1".to_string()),
+      submitted_at_ms: 1_700_000_000_000,
+    });
+    let value = serde_json::to_value(&task).expect("serialize");
+    assert_eq!(value["externalReceipt"]["kind"], "future_kind_v9");
+    assert_eq!(value["externalReceipt"]["requestId"], "req-1");
+    assert_eq!(value["externalReceipt"]["idempotencyKey"], "idem-1");
+    assert_eq!(value["externalReceipt"]["submittedAtMs"], 1_700_000_000_000u64);
+    let back: GroupReplyTask = serde_json::from_value(value).expect("round-trip");
+    assert_eq!(back, task);
+
+    // Minimal receipt: optional ids absent, timestamp defaulted.
+    let minimal: ExternalReceipt =
+      serde_json::from_value(json!({ "kind": "api" })).expect("minimal receipt");
+    assert_eq!(minimal.request_id, None);
+    assert_eq!(minimal.idempotency_key, None);
+    assert_eq!(minimal.submitted_at_ms, 0);
+    let value = serde_json::to_value(&minimal).expect("serialize minimal");
+    assert!(value.get("requestId").is_none());
+    assert!(value.get("idempotencyKey").is_none());
   }
 }

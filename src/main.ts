@@ -8785,6 +8785,10 @@ async function callCommand(
 // Eligibility, the manual sync button and the unconfirmed copy all read
 // this registry, so no other frontend code should hardcode provider ids
 // for unconfirmed-sync behaviour.
+// External API/CLI members (incl. the built-in brain) are deliberately
+// NOT registered here: they have no sync channel to pull a reply back
+// through, so canManuallySyncGroupReply stays false for them and the
+// unconfirmed copy points at manual verification + abandon instead.
 interface UnconfirmedSyncCapability {
   // Automatic backoff pull-back of unconfirmed replies.
   autoSync: boolean;
@@ -8945,7 +8949,17 @@ function unconfirmedReplyHint(
 ): string {
   const cap = unconfirmedSyncCapability(msg.sender?.providerId);
   let hint: string;
-  if (
+  if (isExternal) {
+    // No sync channel exists for external members: the original request
+    // may already have run (API: possibly billed; CLI: a local process
+    // may still be going). The only safe path is verifying out-of-band
+    // that it did not execute, then abandoning the wait -- never a
+    // direct resend, which could execute/bill twice.
+    hint =
+      msg.sender?.providerId === "cli"
+        ? t("原请求可能已提交或已执行，提交状态待确认。此类成员没有同步回复通道，请先核对本地进程与输出，确认未执行后再点「我已核对，放弃等待」，不要直接重发，以免重复执行。")
+        : t("原请求可能已提交、已执行或已计费，提交状态待确认。此类成员没有同步回复通道，请先在服务商后台核对控制台或用量记录，确认未执行后再点「我已核对，放弃等待」，不要直接重发，以免重复执行或重复计费。");
+  } else if (
     isMobilePlatform(platform) &&
     !cap?.syncOnMobile &&
     canManuallySyncGroupReply(msg, "windows", isExternal)
@@ -8960,7 +8974,9 @@ function unconfirmedReplyHint(
   } else {
     hint = t("原请求可能已提交，提交状态待确认。暂时无法在此同步回复，请稍后再查看，不要重发，以免重复提问。");
   }
-  if (msg.status === "needs_auth") {
+  // External members have no account page to authorize on; the
+  // verification guidance above already covers their next step.
+  if (!isExternal && msg.status === "needs_auth") {
     hint += " " + t("如需授权，请先前往该账号完成授权。");
   }
   return hint;
@@ -10918,11 +10934,26 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           resolveMemberMeta(state, m.sender).isExternal
         )
     );
+    // External API/CLI replies in the round can never be synced back:
+    // resending risks duplicate execution/billing, so point at manual
+    // verification + abandon. In a mixed round, sync-first only covers
+    // the syncable members and must not read as covering the external
+    // ones too.
+    const hasExternalUnconfirmed = unconfirmedReplies.some(
+      (m) => m.sender && resolveMemberMeta(state, m.sender).isExternal
+    );
+    const resendDesc = hasExternalUnconfirmed
+      ? canSyncFirst
+        ? tHtml("本轮有成员的原请求可能已经提交，只是回复尚未确认。此时重发可能造成重复提问、重复执行，甚至重复计费。建议先同步回复（同步只覆盖可同步成员）；外部 API / CLI 成员没有同步通道，请核对服务商后台或本地进程，确认未执行后点「我已核对，放弃等待」，再决定是否重发。")
+        : tHtml("本轮有外部 API / CLI 成员的原请求可能已经提交或执行，只是回复尚未确认，且没有同步通道可以拉取。此时重发可能造成重复执行，甚至重复计费。请先核对服务商后台或本地进程，确认未执行后点「我已核对，放弃等待」，再决定是否重发，不要直接重发。")
+      : canSyncFirst
+        ? tHtml("本轮有成员的原请求可能已经提交，只是回复尚未确认。此时重发可能造成重复提问，甚至重复计费。建议先同步回复，确认原回复没有返回后再决定是否重发。")
+        : tHtml("本轮有成员的原请求可能已经提交，只是回复尚未确认。此时重发可能造成重复提问，甚至重复计费。建议先等待原回复确认，再决定是否重发。");
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
           <div class="modal-title">${tHtml("本轮回复提交待确认")}</div>
-          <div class="modal-desc">${canSyncFirst ? tHtml("本轮有成员的原请求可能已经提交，只是回复尚未确认。此时重发可能造成重复提问，甚至重复计费。建议先同步回复，确认原回复没有返回后再决定是否重发。") : tHtml("本轮有成员的原请求可能已经提交，只是回复尚未确认。此时重发可能造成重复提问，甚至重复计费。建议先等待原回复确认，再决定是否重发。")}</div>
+          <div class="modal-desc">${resendDesc}</div>
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
             ${canSyncFirst ? `<button id="resend-sync-first-btn" class="btn primary" type="button">${tHtml("先同步回复")}</button>` : ""}
@@ -10935,11 +10966,25 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   if (modal.kind === "abandon-unconfirmed") {
     const aModal = modal;
     const saving = Boolean(aModal.saving);
+    // External members have no native session to open: verification
+    // happens in the provider console/usage (API) or against the local
+    // process and its output (CLI). Resolved from state here so the
+    // click bindings that open this modal stay unchanged.
+    const abandonMsg = state.groupChats
+      .find((g) => g.id === aModal.groupId)
+      ?.messages.find((m) => m.id === aModal.msgId);
+    const abandonProviderId = abandonMsg?.sender?.providerId;
+    const abandonDesc =
+      abandonProviderId === "cli"
+        ? tHtml("请先核对本地进程与输出，确认这条请求没有在执行、也没有已经完成，再放弃等待。放弃后将解除「提交待确认」，这条回复可以重试；但如果原请求其实已经执行，重发可能造成重复执行。")
+        : abandonProviderId === "api"
+          ? tHtml("请先在服务商后台核对控制台或用量记录，确认这条请求没有执行、也没有计费，再放弃等待。放弃后将解除「提交待确认」，这条回复可以重试；但如果原请求其实已经执行，重发可能造成重复执行或重复计费。")
+          : tHtml("请先点「前往查看」核对该成员的原生会话，确认这条请求没有在执行、也没有已经回复，再放弃等待。放弃后将解除「提交待确认」，这条回复可以重试；但如果原请求其实已经执行，重发可能造成重复执行。");
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
           <div class="modal-title">${tHtml("放弃等待这条回复？")}</div>
-          <div class="modal-desc">${tHtml("请先点「前往查看」核对该成员的原生会话，确认这条请求没有在执行、也没有已经回复，再放弃等待。放弃后将解除「提交待确认」，这条回复可以重试；但如果原请求其实已经执行，重发可能造成重复执行。")}</div>
+          <div class="modal-desc">${abandonDesc}</div>
           ${aModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.error))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>

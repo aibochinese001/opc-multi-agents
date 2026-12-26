@@ -737,6 +737,16 @@ export interface GroupChatMessage {
       submittedAtMs: number;
     };
     cueReceipt?: { sessionUid: string; userMsgId: string; submittedAtMs: number };
+    // External API/CLI (incl. built-in brain) submission receipt. There
+    // is no sync channel to pull the reply back with, so this receipt
+    // only records that the request may already have run/been billed;
+    // the escape hatch is manual verification + abandon, never sync.
+    externalReceipt?: {
+      kind: string;
+      requestId?: string | null;
+      idempotencyKey?: string | null;
+      submittedAtMs: number;
+    };
     awaitDispatch?: boolean;
     hasDispatch?: boolean;
   };
