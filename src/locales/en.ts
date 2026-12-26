@@ -1015,7 +1015,7 @@ export const english = {
   "前往查看": "View",
   "我已核对，放弃等待": "I checked — stop waiting",
   "放弃等待这条回复？": "Stop waiting for this reply?",
-  "请先点「前往查看」核对该成员的原生会话，确认这条请求没有在执行、也没有已经回复，再放弃等待。放弃后将解除「提交待确认」，这条回复可以重试；但如果原请求其实已经执行，重发可能造成重复执行。": "First open View and check this member's native session to confirm the request is not running and has not already been answered. Stopping will clear the delivery-confirmation lock so this reply can be retried; but if the original request did run, resending may execute it twice.",
+  "请先核对该成员的原生会话，确认这条请求没有在执行、也没有已经回复，再放弃等待。放弃后将解除「提交待确认」，这条回复可以重试；但如果原请求其实已经执行，重发可能造成重复执行。": "First check this member's native session to confirm the request is not running and has not already been answered. Stopping will clear the delivery-confirmation lock so this reply can be retried; but if the original request did run, resending may execute it twice.",
   "已放弃等待，可重试这条回复": "Stopped waiting — you can retry this reply",
   "放弃等待失败，请稍后重试": "Failed to stop waiting. Please try again later.",
   "请先确认放弃该待确认请求": "Please confirm that you want to stop waiting for this request.",

@@ -737,6 +737,7 @@ export interface GroupChatMessage {
       submittedAtMs: number;
     };
     cueReceipt?: { sessionUid: string; userMsgId: string; submittedAtMs: number };
+    geminiReceipt?: { cid?: string; rid?: string; rcid?: string; submittedAtMs: number };
     awaitDispatch?: boolean;
     hasDispatch?: boolean;
   };

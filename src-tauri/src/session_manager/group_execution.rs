@@ -131,6 +131,7 @@ impl SessionManager {
     if task.submission_unconfirmed == unconfirmed && task.dot_receipt.is_none()
       && task.muse_receipt.is_none() && task.hark_receipt == hark_receipt
       && task.xiaodou_receipt.is_none() && task.cue_receipt.is_none()
+      && task.gemini_receipt.is_none()
       && task.submitted_prompt.as_deref() == submitted_prompt
     {
       return Ok(());
@@ -142,6 +143,10 @@ impl SessionManager {
       std::mem::replace(&mut task.hark_receipt, hark_receipt),
       std::mem::replace(&mut task.xiaodou_receipt, None),
       std::mem::replace(&mut task.cue_receipt, None),
+      // A Hark checkpoint must not leave a stale Gemini receipt
+      // behind (one sending provider per task); Hark tasks never
+      // carry one, so this is a no-op on the Hark path itself.
+      std::mem::replace(&mut task.gemini_receipt, None),
       std::mem::replace(&mut task.submitted_prompt, submitted_prompt.map(str::to_owned)),
     );
     if let Err(error) = locked.persist_message(msg_id) {
@@ -153,6 +158,7 @@ impl SessionManager {
           task.hark_receipt,
           task.xiaodou_receipt,
           task.cue_receipt,
+          task.gemini_receipt,
           task.submitted_prompt,
         ) = previous;
       }
@@ -635,7 +641,14 @@ impl SessionManager {
     let mut dot_complete = true;
     let checkpoint = |unconfirmed: bool| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
       Box::pin(self.store_group_submission(
-        group_id, msg_id, None, None, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
+        group_id,
+        msg_id,
+        None,
+        None,
+        None,
+        None,
+        unconfirmed,
+        unconfirmed.then_some(prompt.as_str()),
       ))
     };
     let outcome = loop {
@@ -674,6 +687,7 @@ impl SessionManager {
           None,
           None,
           submission.receipt,
+          None,
           submission.unconfirmed,
           submission.unconfirmed.then_some(prompt.as_str()),
         ))
@@ -740,19 +754,42 @@ impl SessionManager {
       )
       .await
     } else if member_key.provider_id.is_gemini() {
-      let outcome = crate::protocol_gemini::send_and_stream_reply_with_identity(
-        &dot_profile_dir,
-        &base_key.uuid,
-        proxy_url.as_ref(),
-        &cookie_header,
-        &prompt,
-        &user_uploads,
-        bound_thread_url.as_deref(),
-        Some(prog_tx.clone()),
-        bound_identity_email.as_deref(),
-        bound_auth_user,
-      )
-      .await;
+      // Persist submission_unconfirmed together with the Gemini
+      // receipt (cid/rid/rcid) and the submitted prompt at the
+      // pre-send checkpoint, atomically, so a reply lost to a
+      // timeout / 5xx / stream break can be synced read-only from
+      // protocol history instead of resent. Checkpoint persist
+      // failure must abort before the POST (protocol layer honours
+      // the checkpoint Err, as on the Cue/Hark paths): nothing is
+      // sent when the marker could not be landed.
+      let gemini_checkpoint = |submission: crate::protocol_gemini::GeminiSubmission|
+       -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(self.store_group_submission(
+          group_id,
+          msg_id,
+          None,
+          None,
+          None,
+          submission.receipt,
+          submission.unconfirmed,
+          submission.unconfirmed.then_some(prompt.as_str()),
+        ))
+      };
+      let outcome =
+        crate::protocol_gemini::send_and_stream_reply_with_receipt(
+          &dot_profile_dir,
+          &base_key.uuid,
+          proxy_url.as_ref(),
+          &cookie_header,
+          &prompt,
+          &user_uploads,
+          bound_thread_url.as_deref(),
+          Some(prog_tx.clone()),
+          bound_identity_email.as_deref(),
+          bound_auth_user,
+          Some(&gemini_checkpoint),
+        )
+        .await;
       // Group chat: write back captured rotations, log only on
       // failure, never switch mode.
       self.apply_gemini_pending_set_cookies(app, &base_key).await;
@@ -765,7 +802,9 @@ impl SessionManager {
         prompt.clone()
       };
       let checkpoint = |receipt| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
-        Box::pin(self.store_group_submission(group_id, msg_id, receipt, None, None, true, None))
+        Box::pin(self.store_group_submission(
+          group_id, msg_id, receipt, None, None, None, true, None,
+        ))
       };
       let result = crate::protocol_dot::send_and_stream_reply_with_meta(
         &dot_profile_dir,
@@ -812,6 +851,7 @@ impl SessionManager {
           msg_id,
           None,
           submission.receipt,
+          None,
           None,
           submission.unconfirmed,
           submission.unconfirmed.then_some(prompt.as_str()),
@@ -1097,7 +1137,9 @@ impl SessionManager {
               .unwrap_or(true)
           };
           if dot_receipt_clearable {
-            let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
+            let _ = self
+              .store_group_submission(group_id, msg_id, None, None, None, None, false, None)
+              .await;
           }
         }
         if member_key.provider_id.is_cue() {
@@ -1113,10 +1155,20 @@ impl SessionManager {
               .is_some_and(|task| task.cue_receipt.is_some())
           };
           if !cue_submitted {
-            let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
+            let _ = self
+              .store_group_submission(group_id, msg_id, None, None, None, None, false, None)
+              .await;
             submission_unconfirmed = false;
           }
         }
+        // Gemini: deliberately no clearing here. A NeedsAuth after
+        // the pre-send checkpoint keeps submission_unconfirmed +
+        // gemini_receipt for pull-only sync (the fresh-cookie gate
+        // above already blocked a whole-turn resend while the marker
+        // is set, provider-neutrally), and a pre-submission NeedsAuth
+        // never set the marker, so the normal retry path stays open.
+        // Clearing either way could only destroy the sync handle or
+        // invite a duplicate ask.
         // Reverify before needs_auth for EVERY provider: drop
         // caches, re-read the cookie fresh, and run that provider's
         // real session check. No provider is conclusive on the send
@@ -1292,14 +1344,41 @@ impl SessionManager {
         // (session/WS setup or checkpoint persist): definitely
         // unsubmitted, clear the stale marker instead of deadlock.
         if member_key.provider_id.is_cue() && submission_unconfirmed && !cue_receipt_present {
-          let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
+          let _ = self
+            .store_group_submission(group_id, msg_id, None, None, None, None, false, None)
+            .await;
           submission_unconfirmed = false;
         }
         let definite_dot_unsubmitted = member_key.provider_id.is_dot()
           && !dot_receipt_has_id
           && crate::protocol_dot::dot_definite_unsubmitted(&reason);
         if definite_dot_unsubmitted {
-          let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
+          let _ = self
+            .store_group_submission(group_id, msg_id, None, None, None, None, false, None)
+            .await;
+          submission_unconfirmed = false;
+        }
+        // Gemini definite rejection (protocol layer proves nothing
+        // was submitted): clear marker + receipt + submitted prompt
+        // so the turn is plainly retryable. No receipt guard here,
+        // unlike Dot's sent_msg_id/ASB guard: a Gemini cid/rid/rcid
+        // may be the bound conversation's pre-existing ids, which do
+        // not prove this turn was submitted. Unlike Cue, an
+        // unconfirmed Gemini task without a usable receipt is NOT
+        // auto-cleared either: the pre-send shell legitimately has
+        // no cid yet for a new conversation, so absence proves
+        // nothing -- only the definite whitelist clears.
+        // `gemini_definite_unsubmitted` is the protocol layer's
+        // narrow whitelist; timeout / 5xx / stream break / empty
+        // reply stay ambiguous there. (The protocol gate may already
+        // have fired an unconfirmed:false checkpoint on a definite
+        // rejection; this clear is then an idempotent no-op.)
+        let definite_gemini_unsubmitted = member_key.provider_id.is_gemini()
+          && crate::protocol_gemini::gemini_definite_unsubmitted(&reason);
+        if definite_gemini_unsubmitted {
+          let _ = self
+            .store_group_submission(group_id, msg_id, None, None, None, None, false, None)
+            .await;
           submission_unconfirmed = false;
         }
         let reason = if member_key.provider_id.is_cue()
@@ -1307,6 +1386,15 @@ impl SessionManager {
           && reason == "Cue 未返回有效回复"
         {
           "Cue 未返回有效回复，请点击「同步回复」或稍后重试".to_string()
+        } else if member_key.provider_id.is_gemini()
+          && submission_unconfirmed
+          && !reason.contains("同步回复")
+        {
+          // Ambiguous Gemini failure (timeout / 5xx / stream break /
+          // empty reply): marker + receipt stay, status lands Error
+          // below, and the wording points at pull-only sync, never
+          // at resending the question.
+          format!("{reason}；原请求可能已提交，请点击「同步回复」或等待自动同步，不要重发")
         } else {
           reason
         };
@@ -2649,7 +2737,7 @@ impl SessionManager {
       }
 
       if let Err(error) = self.store_group_submission(
-        group_id, msg_id, None, None, None, true, Some(&effective_prompt_text),
+        group_id, msg_id, None, None, None, None, true, Some(&effective_prompt_text),
       ).await {
         self.update_group_message_state(
           app, group_id, msg_id, GroupReplyStatus::Error, None, Some(Some(error)), true,
@@ -2684,7 +2772,9 @@ impl SessionManager {
       if let Some(send_res) = send_res_opt.filter(|result| result.get("ok").and_then(|v| v.as_bool()) != Some(true)) {
         let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
         if matches!(status_str, "no_composer" | "logged_out" | "needs_auth" | "page_error") {
-          let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
+          let _ = self
+            .store_group_submission(group_id, msg_id, None, None, None, None, false, None)
+            .await;
         }
         let err_msg = send_res
           .get("error")

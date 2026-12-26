@@ -1649,6 +1649,26 @@ pub struct CueReceipt {
   pub submitted_at_ms: u64,
 }
 
+/// Durable receipt for a Gemini group-chat protocol submission: the
+/// conversation / response identifiers known at submission time (any
+/// of them may be absent, e.g. on a brand-new conversation). Persisted
+/// at the pre-send checkpoint together with `submission_unconfirmed`,
+/// so a reply lost to a stream timeout can later be recovered
+/// read-only from the conversation history (never by resending). Old
+/// records simply lack the field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiReceipt {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cid: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub rid: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub rcid: Option<String>,
+  #[serde(default)]
+  pub submitted_at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupReplyTask {
@@ -1672,6 +1692,8 @@ pub struct GroupReplyTask {
   pub xiaodou_receipt: Option<XiaodouReceipt>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub cue_receipt: Option<CueReceipt>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub gemini_receipt: Option<GeminiReceipt>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub submitted_prompt: Option<String>,
   #[serde(default)]
@@ -1702,6 +1724,7 @@ impl GroupReplyTask {
       hark_receipt: None,
       xiaodou_receipt: None,
       cue_receipt: None,
+      gemini_receipt: None,
       submitted_prompt: None,
       submission_unconfirmed: false,
       await_dispatch: false,
