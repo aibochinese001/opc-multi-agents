@@ -1376,6 +1376,7 @@ impl SessionManager {
                   media: Vec::new(),
                   pending_approval: None,
                   remote_id: Some(rid),
+                  remote_ids: Vec::new(),
                   note_actions: Vec::new(),
                   reply_to_id: None,
                   task: None,
@@ -1690,6 +1691,7 @@ impl SessionManager {
                   media: Vec::new(),
                   pending_approval: None,
                   remote_id: Some(rid),
+                  remote_ids: Vec::new(),
                   note_actions: Vec::new(),
                   reply_to_id: Some(initial_msg_id.clone()),
                   task: None,
@@ -1877,6 +1879,11 @@ impl SessionManager {
     timezone: Option<String>,
     hop_depth: u8,
   ) {
+    // Every segment of the initial reply is already shown combined:
+    // register the full set so direct history/listener imports for
+    // this account skip all of it (normal group path and the Cue
+    // sync-recovery path both spawn this watcher).
+    self.register_cue_known_remote_ids(&cue_uuid, &initial_assistant_remote_ids);
     let stopped_listener = self.stop_cue_realtime_listener(&cue_uuid);
     let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
     if let Ok(mut map) = self.group_cue_watchers.lock() {
@@ -1901,6 +1908,29 @@ impl SessionManager {
       let initial_id_set: HashSet<String> =
         initial_assistant_remote_ids.iter().cloned().collect();
       let single_initial = initial_assistant_remote_ids.len() == 1;
+      // Persist the full segment set on the initial bubble so the
+      // skip survives restart / cloud sync. The sync-recovery path
+      // binds only `remote_id` before spawning this watcher; the
+      // normal path already wrote the set, so absorb is a no-op
+      // there. Read-only with respect to the reply itself: no resend.
+      if !initial_assistant_remote_ids.is_empty() {
+        let mut locked = mgr.inner.lock().await;
+        let mut grew = false;
+        if let Some(message) = locked
+          .store
+          .group_chats
+          .iter_mut()
+          .find(|g| g.id == group_id)
+          .and_then(|g| g.messages.iter_mut().find(|gm| gm.id == initial_msg_id))
+        {
+          grew = message
+            .absorb_remote_ids(initial_assistant_remote_ids.iter().map(String::as_str));
+        }
+        if grew {
+          locked.persist_or_notify(MessageWrites::All);
+          mgr.mark_store_dirty();
+        }
+      }
       let mut current_last_id = initial_last_event_id;
       let mut current_thread_url = bound_thread_url;
       let mut reconnects = 0usize;
@@ -2028,6 +2058,9 @@ impl SessionManager {
                           existing.remote_id = Some(m.id.clone());
                           mutated = true;
                         }
+                        if existing.absorb_remote_ids([m.id.as_str()]) {
+                          mutated = true;
+                        }
                         if clean_text.len() > existing.content.trim().len() {
                           existing.content = clean_text.clone();
                           mutated = true;
@@ -2068,6 +2101,7 @@ impl SessionManager {
                           auto_routed_channel: None,
                           media: cached_media,
                           pending_approval: None,
+                          remote_ids: vec![m.id.clone()],
                           remote_id: Some(m.id.clone()),
                           note_actions: Vec::new(),
                           reply_to_id: None,

@@ -1227,6 +1227,21 @@ impl SessionManager {
       .unwrap_or_default()
   }
 
+  /// Fold the persisted segment-id sets (`remote_ids`, plus each
+  /// bubble's bound `remote_id`) of `messages` into `known`. This is
+  /// what makes the known-id skip survive a restart and cross-device
+  /// sync: the in-memory set above is empty after relaunch, but every
+  /// locally-shown Cue reply carries its full segment set on the
+  /// message itself, and cloud sync transports the message.
+  pub(super) fn collect_cue_persisted_remote_ids<'a>(
+    messages: impl Iterator<Item = &'a GroupChatMessage>,
+    known: &mut HashSet<String>,
+  ) {
+    for message in messages {
+      known.extend(message.all_remote_ids().map(str::to_string));
+    }
+  }
+
   /// True when `clean_text` is one whole `\n\n`-joined segment of
   /// `combined` (or vice versa): a multi-segment Cue reply is shown
   /// locally as one bubble joining the segments, while history sync
@@ -1266,11 +1281,26 @@ impl SessionManager {
     if known_ids.contains(remote_id) {
       return (true, false);
     }
+    // Persisted segment set of an already-shown bubble (restart /
+    // cross-device: the in-memory known set is empty, but the bubble
+    // carries every segment id). Checked directly here as well as via
+    // the caller's collected known set, so no import path can
+    // re-push a segment just because it forgot to collect.
+    if active
+      .iter()
+      .chain(archived.iter().flat_map(|topic| topic.messages.iter()))
+      .any(|lm| lm.remote_ids.iter().any(|id| id == remote_id))
+    {
+      return (true, false);
+    }
     let local_id = format!("cue-{remote_id}");
     if let Some(existing) = active.iter_mut().find(|lm| lm.id == local_id) {
       let mut mutated = false;
       if existing.remote_id.is_none() {
         existing.remote_id = Some(remote_id.to_string());
+        mutated = true;
+      }
+      if existing.absorb_remote_ids([remote_id]) {
         mutated = true;
       }
       if existing.status == GroupReplyStatus::Done
@@ -1287,10 +1317,11 @@ impl SessionManager {
       return (true, mutated);
     }
     if archived.iter().any(|topic| {
-      topic
-        .messages
-        .iter()
-        .any(|lm| lm.id == local_id || lm.remote_id.as_deref() == Some(remote_id))
+      topic.messages.iter().any(|lm| {
+        lm.id == local_id
+          || lm.remote_id.as_deref() == Some(remote_id)
+          || lm.remote_ids.iter().any(|id| id == remote_id)
+      })
     }) {
       return (true, false);
     }
@@ -1398,7 +1429,15 @@ impl SessionManager {
           lm.remote_id = Some(remote_id.to_string());
           *mutated = true;
         }
-        if lm.status == GroupReplyStatus::Done && clean_text.len() > lt.len() {
+        // Record this segment on the bubble so the next restart /
+        // device skips it by id alone, without content matching.
+        // The boundary + cue- guards above already established this
+        // remote message belongs to this bubble's turn.
+        let lt_len = lt.len();
+        if lm.absorb_remote_ids([remote_id]) {
+          *mutated = true;
+        }
+        if lm.status == GroupReplyStatus::Done && clean_text.len() > lt_len {
           lm.content = clean_text.to_string();
           *mutated = true;
         }
@@ -1493,6 +1532,22 @@ impl SessionManager {
         }
       };
 
+      // Segment ids persisted on this account's group-chat Cue
+      // bubbles: a group reply's segments must also be skipped if
+      // they ever surface in this account's direct history/listener
+      // import (the known set is keyed by account, not session).
+      let mut persisted_known_ids: HashSet<String> = HashSet::new();
+      Self::collect_cue_persisted_remote_ids(
+        locked.store.group_chats.iter().flat_map(|group| {
+          group.messages.iter().filter(|message| {
+            message.sender.as_ref().is_some_and(|sender| {
+              sender.provider_id.is_cue() && base_account_key(sender).uuid == uuid
+            })
+          })
+        }),
+        &mut persisted_known_ids,
+      );
+
       let mut dirty = false;
       let mut notify_msg: Option<(String, String)> = None;
       let mut desktop_action_target: Option<(String, String)> = None;
@@ -1520,14 +1575,26 @@ impl SessionManager {
           .map(|m| m.created_at_ms)
           .filter(|t| *t > 0)
           .min();
-        let other_topic_remote_ids: HashSet<String> = chat
-          .archived_topics
-          .iter()
-          .filter(|t| Some(t.id.as_str()) != chat.active_topic_id.as_deref())
-          .flat_map(|t| t.messages.iter())
-          .filter_map(|lm| lm.remote_id.clone())
-          .collect();
-        let known_remote_ids = self.cue_known_remote_ids_snapshot(uuid);
+        let mut other_topic_remote_ids: HashSet<String> = HashSet::new();
+        Self::collect_cue_persisted_remote_ids(
+          chat
+            .archived_topics
+            .iter()
+            .filter(|t| Some(t.id.as_str()) != chat.active_topic_id.as_deref())
+            .flat_map(|t| t.messages.iter()),
+          &mut other_topic_remote_ids,
+        );
+        // In-memory registrations from this run, plus every segment
+        // set persisted on the direct bubbles (active + archived)
+        // and on this account's group bubbles. The persisted part is
+        // what survives restart / arrives via cloud sync.
+        let mut known_remote_ids = self.cue_known_remote_ids_snapshot(uuid);
+        known_remote_ids.extend(persisted_known_ids.iter().cloned());
+        Self::collect_cue_persisted_remote_ids(chat.messages.iter(), &mut known_remote_ids);
+        Self::collect_cue_persisted_remote_ids(
+          chat.archived_topics.iter().flat_map(|t| t.messages.iter()),
+          &mut known_remote_ids,
+        );
         let total = prepared.len();
         let start_idx = if local_empty && total > 30 { total - 30 } else { 0 };
         let mut skip_custom_role_reply = false;
@@ -1654,10 +1721,11 @@ impl SessionManager {
           // a remote id already present active or archived (covers
           // repeats within this batch).
           if chat.messages.iter().any(|lm| {
-            lm.id == local_msg_id || lm.remote_id.as_deref() == Some(m.id.as_str())
+            lm.id == local_msg_id
+              || lm.all_remote_ids().any(|id| id == m.id.as_str())
           }) || chat.archived_topics.iter().any(|topic| {
             topic.messages.iter().any(|lm| {
-              lm.id == local_msg_id || lm.remote_id.as_deref() == Some(m.id.as_str())
+              lm.id == local_msg_id || lm.all_remote_ids().any(|id| id == m.id.as_str())
             })
           }) {
             continue;
@@ -1695,6 +1763,7 @@ impl SessionManager {
             auto_routed_channel: None,
             media,
             pending_approval: None,
+            remote_ids: vec![m.id.clone()],
             remote_id: Some(m.id),
             note_actions: Vec::new(),
             reply_to_id: None,

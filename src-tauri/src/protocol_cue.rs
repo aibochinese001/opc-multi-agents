@@ -1995,6 +1995,14 @@ pub fn parse_session_view_messages(root: &Value) -> (Vec<CueRemoteMessage>, Opti
 pub fn parse_session_view_full(
   root: &Value,
 ) -> (Vec<CueRemoteMessage>, Option<String>, Vec<(String, u64)>) {
+  let (list, latest_event_id, _latest_ts, pending_chat) =
+    parse_session_view_full_with_latest_ts(root);
+  (list, latest_event_id, pending_chat)
+}
+
+fn parse_session_view_full_with_latest_ts(
+  root: &Value,
+) -> (Vec<CueRemoteMessage>, Option<String>, u64, Vec<(String, u64)>) {
   let mut by_id: BTreeMap<String, CueRemoteMessage> = BTreeMap::new();
   let mut latest_event_id: Option<String> = None;
   let mut latest_ts: u64 = 0;
@@ -2013,7 +2021,74 @@ pub fn parse_session_view_full(
       .cmp(&b.created_at_ms)
       .then_with(|| a.id.cmp(&b.id))
   });
-  (list, latest_event_id, pending_chat)
+  (list, latest_event_id, latest_ts, pending_chat)
+}
+
+/// Union one layout's messages into the accumulator, deduped by id.
+/// The same segment can appear in both layouts with different
+/// completeness (one truncated, one carrying the attachments), so
+/// keep the longer content, union the attachments, and keep a real
+/// timestamp over a missing (0) one instead of letting whichever
+/// layout came last win wholesale.
+pub(crate) fn union_cue_layout_messages(
+  by_id: &mut BTreeMap<String, CueRemoteMessage>,
+  msgs: Vec<CueRemoteMessage>,
+) {
+  for msg in msgs {
+    match by_id.get_mut(&msg.id) {
+      None => {
+        by_id.insert(msg.id.clone(), msg);
+      }
+      Some(prev) => {
+        if msg.content.len() > prev.content.len() {
+          prev.content = msg.content;
+        }
+        for att in msg.attachments {
+          if !prev.attachments.contains(&att) {
+            prev.attachments.push(att);
+          }
+        }
+        if prev.created_at_ms == 0 {
+          prev.created_at_ms = msg.created_at_ms;
+        }
+      }
+    }
+  }
+}
+
+/// Union pending segments from both layouts, deduped by id, keeping
+/// the largest timestamp seen (a layout missing the timestamp
+/// reports 0 and must not erase the real one).
+pub(crate) fn union_cue_pending_chat(
+  pending_chat: &mut Vec<(String, u64)>,
+  pending: Vec<(String, u64)>,
+) {
+  for (id, ts) in pending {
+    match pending_chat.iter_mut().find(|(pid, _)| *pid == id) {
+      Some((_, prev_ts)) => *prev_ts = (*prev_ts).max(ts),
+      None => pending_chat.push((id, ts)),
+    }
+  }
+}
+
+/// Keep the newest (by event timestamp) latest-event id across
+/// layouts: a truncated second layout must not move the watcher
+/// replay cursor backwards.
+pub(crate) fn pick_latest_cue_event(
+  current: &mut Option<(String, u64)>,
+  candidate: Option<String>,
+  candidate_ts: u64,
+) {
+  let Some(candidate) = candidate.filter(|id| !id.trim().is_empty()) else {
+    return;
+  };
+  let replace = match current {
+    None => true,
+    Some((_, ts)) => candidate_ts >= *ts,
+  };
+  if replace {
+    *current = Some((candidate, candidate_ts));
+  }
 }
 
 pub async fn fetch_session_messages(
@@ -2038,6 +2113,15 @@ pub async fn fetch_session_messages(
       ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
     };
 
+  // Always fetch BOTH layouts and union by id: either layout alone
+  // can truncate a multi-segment reply, and returning the first
+  // non-empty layout silently drops the segments only the other
+  // layout carries. A layout failure only fails the fetch when no
+  // layout succeeded.
+  let mut by_id: BTreeMap<String, CueRemoteMessage> = BTreeMap::new();
+  let mut latest_event: Option<(String, u64)> = None;
+  let mut any_success = false;
+  let mut auth_err: Option<String> = None;
   let mut last_err = None;
   for suffix in ["&layout=events", ""] {
     let url = format!(
@@ -2057,7 +2141,10 @@ pub async fn fetch_session_messages(
     };
     let status = resp.status();
     if classify_cue_rpc_http(status.as_u16(), "") == CueAuthClass::NeedsAuth {
-      return ProtocolOutcome::NeedsAuth(format!("Cue 登录已失效 (HTTP {})", status.as_u16()));
+      // Still try the other layout; only surface NeedsAuth when
+      // neither layout succeeded (one success proves auth is fine).
+      auth_err = Some(format!("Cue 登录已失效 (HTTP {})", status.as_u16()));
+      continue;
     }
     if status.as_u16() == 403 {
       // Blocked / permission, not logout: try the next layout, then
@@ -2076,12 +2163,29 @@ pub async fn fetch_session_messages(
       last_err = Some("Cue getSessionView JSON 无效".to_string());
       continue;
     };
-    let (msgs, latest_event_id) = parse_session_view_messages(&parsed);
-    if !msgs.is_empty() || suffix.is_empty() {
-      return ProtocolOutcome::Ok((session_uid, thread_url, msgs, latest_event_id));
-    }
+    any_success = true;
+    let (msgs, latest_event_id, latest_ts, _pending) =
+      parse_session_view_full_with_latest_ts(&parsed);
+    pick_latest_cue_event(&mut latest_event, latest_event_id, latest_ts);
+    union_cue_layout_messages(&mut by_id, msgs);
   }
-
+  if any_success {
+    let mut list: Vec<CueRemoteMessage> = by_id.into_values().collect();
+    list.sort_by(|a, b| {
+      a.created_at_ms
+        .cmp(&b.created_at_ms)
+        .then_with(|| a.id.cmp(&b.id))
+    });
+    return ProtocolOutcome::Ok((
+      session_uid,
+      thread_url,
+      list,
+      latest_event.map(|(id, _)| id),
+    ));
+  }
+  if let Some(err) = auth_err {
+    return ProtocolOutcome::NeedsAuth(err);
+  }
   ProtocolOutcome::FallbackWebView(last_err.unwrap_or_else(|| "Cue getSessionView 请求失败".to_string()))
 }
 
@@ -2120,9 +2224,42 @@ pub fn match_cue_history_turn(
     return Err("回复还在生成中，稍后自动同步".to_string());
   };
   let anchor_ts = msgs[anchor].created_at_ms;
-  // A pending segment at/after the anchor means generation is still
-  // running; segments already visible may only be intermediate.
-  if pending_chat.iter().any(|(_, ts)| *ts >= anchor_ts) {
+  // The turn ends at the next user message: a pending segment from
+  // the NEXT turn must not block this (already complete) turn.
+  let next_user_ts = msgs[anchor + 1..]
+    .iter()
+    .find(|m| m.role == "user")
+    .map(|m| m.created_at_ms);
+  // A pending segment inside this turn's window means generation is
+  // still running; segments already visible may only be
+  // intermediate. Two boundary cases:
+  // - ts == 0 (timestamp missing in the payload): its turn cannot be
+  //   proven, so it blocks -- treating 0 as "before the anchor"
+  //   leaked a premature completion with partial segments.
+  // - the pending id already has a completed copy in the unioned
+  //   messages (one layout stale-pending, the other settled): it no
+  //   longer blocks, whatever its timestamp.
+  let pending_blocks = pending_chat.iter().any(|(id, ts)| {
+    if msgs.iter().any(|m| &m.id == id) {
+      return false;
+    }
+    if *ts == 0 {
+      return true;
+    }
+    if *ts < anchor_ts {
+      return false;
+    }
+    match next_user_ts {
+      // Pending at/before the next user message can still belong to
+      // this turn (next prompt sent while this reply generates, or
+      // same-millisecond placeholder); strictly after it is the
+      // next turn's and does not block. A next-user ts of 0 proves
+      // nothing, so keep blocking.
+      Some(next_ts) if next_ts > 0 => *ts <= next_ts,
+      _ => true,
+    }
+  });
+  if pending_blocks {
     return Err("回复还在生成中，稍后自动同步".to_string());
   }
   let mut segments = Vec::new();
@@ -2158,8 +2295,9 @@ pub async fn sync_cue_reply_from_history(
   };
   let mut by_id: BTreeMap<String, CueRemoteMessage> = BTreeMap::new();
   let mut pending_chat: Vec<(String, u64)> = Vec::new();
-  let mut latest_event_id: Option<String> = None;
+  let mut latest_event: Option<(String, u64)> = None;
   let mut last_err: Option<String> = None;
+  let mut auth_err: Option<String> = None;
   let mut any_success = false;
   for suffix in ["&layout=events", ""] {
     let url = format!(
@@ -2180,10 +2318,10 @@ pub async fn sync_cue_reply_from_history(
     };
     let status = resp.status();
     if classify_cue_rpc_http(status.as_u16(), "") == CueAuthClass::NeedsAuth {
-      return CueHistorySyncOutcome::Failed(format!(
-        "Cue 登录已失效 (HTTP {})",
-        status.as_u16()
-      ));
+      // Still try the other layout; only surface the auth failure
+      // when neither layout succeeded (one success proves auth).
+      auth_err = Some(format!("Cue 登录已失效 (HTTP {})", status.as_u16()));
+      continue;
     }
     if status.as_u16() == 403 {
       last_err = Some(
@@ -2201,36 +2339,20 @@ pub async fn sync_cue_reply_from_history(
       continue;
     };
     any_success = true;
-    let (msgs, latest, pending) = parse_session_view_full(&parsed);
-    if latest.is_some() {
-      latest_event_id = latest;
-    }
-    pending_chat.extend(pending);
-    for msg in msgs {
-      match by_id.get(&msg.id) {
-        Some(prev)
-          if prev.content.len() >= msg.content.len()
-            && prev.attachments.len() >= msg.attachments.len() => {}
-        _ => {
-          by_id.insert(msg.id.clone(), msg);
-        }
-      }
-    }
-    // Anchor found with at least one assistant segment after it in
-    // this layout: no need to fetch the second layout.
-    let mut list: Vec<CueRemoteMessage> = by_id.values().cloned().collect();
-    list.sort_by(|a, b| {
-      a.created_at_ms
-        .cmp(&b.created_at_ms)
-        .then_with(|| a.id.cmp(&b.id))
-    });
-    if match_cue_history_turn(&list, &pending_chat, &receipt.user_msg_id).is_ok() {
-      break;
-    }
+    let (msgs, latest, latest_ts, pending) = parse_session_view_full_with_latest_ts(&parsed);
+    pick_latest_cue_event(&mut latest_event, latest, latest_ts);
+    union_cue_pending_chat(&mut pending_chat, pending);
+    union_cue_layout_messages(&mut by_id, msgs);
+    // Never early-exit on a first-layout match: the events layout
+    // can match the anchor with only the first segment(s) while the
+    // remaining segments exist only in the other layout, so always
+    // fetch both and match on the union.
   }
   if !any_success {
     return CueHistorySyncOutcome::Failed(
-      last_err.unwrap_or_else(|| "Cue getSessionView 请求失败".to_string()),
+      auth_err
+        .or(last_err)
+        .unwrap_or_else(|| "Cue getSessionView 请求失败".to_string()),
     );
   }
   let mut list: Vec<CueRemoteMessage> = by_id.into_values().collect();
@@ -2257,7 +2379,7 @@ pub async fn sync_cue_reply_from_history(
         text,
         media,
         assistant_remote_ids,
-        latest_event_id,
+        latest_event_id: latest_event.map(|(id, _)| id),
       })
     }
     Err(reason) => CueHistorySyncOutcome::NotReady(reason),
@@ -2979,5 +3101,101 @@ mod tests {
     assert_eq!(msgs.len(), 1);
     assert_eq!(pending, vec![("a1".to_string(), 200)]);
     assert!(match_cue_history_turn(&msgs, &pending, "u1").is_err());
+  }
+
+  #[test]
+  fn dual_layout_union_keeps_segments_from_both_layouts() {
+    let msg = |id: &str, role: &str, ts: u64, content: &str| CueRemoteMessage {
+      id: id.to_string(),
+      role: role.to_string(),
+      content: content.to_string(),
+      created_at_ms: ts,
+      attachments: Vec::new(),
+    };
+    // Events layout truncated: anchor + first segment only, and its
+    // copy of a1 is shorter. Default layout: full a1 (with an
+    // attachment) + a2, but a2's timestamp is missing there.
+    let mut a1_full = msg("a1", "assistant", 400, "第一段完整内容");
+    a1_full
+      .attachments
+      .push(("https://example.invalid/x.png".to_string(), None, None));
+    let mut by_id: BTreeMap<String, CueRemoteMessage> = BTreeMap::new();
+    union_cue_layout_messages(
+      &mut by_id,
+      vec![
+        msg("u1", "user", 300, "问"),
+        msg("a1", "assistant", 400, "第一段"),
+        msg("a2", "assistant", 500, "第二段"),
+      ],
+    );
+    union_cue_layout_messages(&mut by_id, vec![a1_full, msg("a2", "assistant", 0, "第二段")]);
+    assert_eq!(by_id.len(), 3);
+    assert_eq!(by_id["a1"].content, "第一段完整内容");
+    assert_eq!(by_id["a1"].attachments.len(), 1);
+    // Missing timestamp in one layout must not erase the real one.
+    assert_eq!(by_id["a2"].created_at_ms, 500);
+    let mut list: Vec<CueRemoteMessage> = by_id.into_values().collect();
+    list.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then_with(|| a.id.cmp(&b.id)));
+    let segs = match_cue_history_turn(&list, &[], "u1").unwrap();
+    assert_eq!(
+      segs.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+      vec!["a1", "a2"]
+    );
+  }
+
+  #[test]
+  fn pending_union_dedups_by_id_keeping_real_timestamp() {
+    let mut pending: Vec<(String, u64)> = Vec::new();
+    union_cue_pending_chat(&mut pending, vec![("a1".to_string(), 0)]);
+    union_cue_pending_chat(
+      &mut pending,
+      vec![("a1".to_string(), 400), ("a2".to_string(), 500)],
+    );
+    assert_eq!(
+      pending,
+      vec![("a1".to_string(), 400), ("a2".to_string(), 500)]
+    );
+  }
+
+  #[test]
+  fn latest_event_cursor_never_moves_backwards_across_layouts() {
+    let mut latest: Option<(String, u64)> = None;
+    pick_latest_cue_event(&mut latest, Some("e9".to_string()), 900);
+    // Truncated second layout reports an older latest event.
+    pick_latest_cue_event(&mut latest, Some("e3".to_string()), 300);
+    assert_eq!(latest, Some(("e9".to_string(), 900)));
+    pick_latest_cue_event(&mut latest, None, 9999);
+    assert_eq!(latest, Some(("e9".to_string(), 900)));
+  }
+
+  #[test]
+  fn pending_boundaries_next_turn_and_missing_timestamp() {
+    let msg = |id: &str, role: &str, ts: u64, content: &str| CueRemoteMessage {
+      id: id.to_string(),
+      role: role.to_string(),
+      content: content.to_string(),
+      created_at_ms: ts,
+      attachments: Vec::new(),
+    };
+    let msgs = vec![
+      msg("u1", "user", 300, "问"),
+      msg("a1", "assistant", 400, "答"),
+      msg("u2", "user", 600, "下一问"),
+      msg("a3", "assistant", 700, "下一答"),
+    ];
+    // Next turn still generating: does not block this complete turn.
+    assert!(match_cue_history_turn(&msgs, &[("a9".to_string(), 800)], "u1").is_ok());
+    // Pending inside this turn's window blocks.
+    assert!(match_cue_history_turn(&msgs, &[("a2".to_string(), 500)], "u1").is_err());
+    // Pending at the next user message's timestamp is ambiguous and
+    // still blocks (conservative).
+    assert!(match_cue_history_turn(&msgs, &[("a2".to_string(), 600)], "u1").is_err());
+    // Missing timestamp (ts=0) cannot be proven to belong to
+    // another turn: blocks instead of leaking a partial completion.
+    assert!(match_cue_history_turn(&msgs, &[("a2".to_string(), 0)], "u1").is_err());
+    // But a pending id that already has a completed copy in the
+    // unioned messages (stale pending in one layout) never blocks.
+    assert!(match_cue_history_turn(&msgs, &[("a1".to_string(), 0)], "u1").is_ok());
+    assert!(match_cue_history_turn(&msgs, &[("a1".to_string(), 450)], "u1").is_ok());
   }
 }

@@ -978,6 +978,7 @@ mod tests {
       media: Vec::new(),
       pending_approval: None,
       remote_id: None,
+      remote_ids: Vec::new(),
       note_actions: Vec::new(),
       reply_to_id: None,
       task: None,
