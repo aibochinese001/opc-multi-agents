@@ -1580,6 +1580,127 @@ pub enum GroupTaskKind {
   CommanderSummary,
 }
 
+/// Tolerant deserializers for persisted group-chat submission
+/// receipts (Muse / Dot / Hark / Xiaodou / Cue). A receipt is only a
+/// recovery anchor: if an old or damaged record has a missing or
+/// mistyped inner field, that field degrades to its default instead
+/// of failing the whole `GroupReplyTask` (which would drop the
+/// task, its `submission_unconfirmed` marker and the receipt, and
+/// could lose the message on stricter load paths). Serialization is
+/// unchanged, so records written by this build keep the exact same
+/// shape. Numeric ids are stringified (identity preserved); other
+/// non-string values (null / bool / object / array) become empty.
+pub(crate) fn de_tolerant_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  let value = Value::deserialize(deserializer)?;
+  Ok(match value {
+    Value::String(s) => s,
+    Value::Number(n) => n.to_string(),
+    _ => String::new(),
+  })
+}
+
+pub(crate) fn de_tolerant_option_string<'de, D>(
+  deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  let value = Value::deserialize(deserializer)?;
+  Ok(match value {
+    Value::String(s) => Some(s),
+    Value::Number(n) => Some(n.to_string()),
+    _ => None,
+  })
+}
+
+pub(crate) fn de_tolerant_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  let value = Value::deserialize(deserializer)?;
+  Ok(match &value {
+    Value::Number(n) => n
+      .as_u64()
+      .or_else(|| n.as_i64().and_then(|v| u64::try_from(v).ok()))
+      .or_else(|| {
+        n.as_f64()
+          .filter(|v| v.is_finite() && *v > 0.0)
+          .map(|v| v as u64)
+      })
+      .unwrap_or(0),
+    Value::String(s) => {
+      let trimmed = s.trim();
+      trimmed
+        .parse::<u64>()
+        .ok()
+        .or_else(|| {
+          trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v as u64)
+        })
+        .unwrap_or(0)
+    }
+    _ => 0,
+  })
+}
+
+fn tolerant_string_items(value: Value) -> Vec<String> {
+  match value {
+    Value::Array(items) => items
+      .into_iter()
+      .filter_map(|item| match item {
+        Value::String(s) => Some(s),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+      })
+      .collect(),
+    Value::String(s) if !s.is_empty() => vec![s],
+    Value::Number(n) => vec![n.to_string()],
+    _ => Vec::new(),
+  }
+}
+
+pub(crate) fn de_tolerant_string_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  Ok(tolerant_string_items(Value::deserialize(deserializer)?))
+}
+
+pub(crate) fn de_tolerant_string_set<'de, D>(
+  deserializer: D,
+) -> Result<HashSet<String>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  Ok(
+    tolerant_string_items(Value::deserialize(deserializer)?)
+      .into_iter()
+      .collect(),
+  )
+}
+
+/// A receipt slot whose value is not an object at all (string /
+/// number / array from a damaged or foreign record) degrades to
+/// `None` instead of failing the enclosing task; an object is
+/// parsed with the tolerant inner-field rules above.
+pub(crate) fn de_tolerant_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+  T: serde::de::DeserializeOwned,
+{
+  let value = Value::deserialize(deserializer)?;
+  if value.is_null() {
+    return Ok(None);
+  }
+  Ok(T::deserialize(value).ok())
+}
+
 /// Durable receipt for a Muse group-chat protocol submission: the
 /// server session and the client node id of the submitted user turn.
 /// Persisted at the pre-send checkpoint together with
@@ -1589,9 +1710,11 @@ pub enum GroupTaskKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MuseReceipt {
+  #[serde(default, deserialize_with = "de_tolerant_string")]
   pub session_id: String,
+  #[serde(default, deserialize_with = "de_tolerant_string")]
   pub node_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_tolerant_u64")]
   pub submitted_at_ms: u64,
 }
 
@@ -1605,12 +1728,21 @@ pub struct MuseReceipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarkReceipt {
+  #[serde(default, deserialize_with = "de_tolerant_string")]
   pub cid: String,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "de_tolerant_option_string"
+  )]
   pub response_message_id: Option<String>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "de_tolerant_option_string"
+  )]
   pub idempotency_key: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_tolerant_u64")]
   pub submitted_at_ms: u64,
 }
 
@@ -1624,12 +1756,21 @@ pub struct HarkReceipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct XiaodouReceipt {
+  #[serde(default, deserialize_with = "de_tolerant_string")]
   pub local_msg_id: String,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "de_tolerant_option_string"
+  )]
   pub conversation_id: Option<String>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "de_tolerant_option_string"
+  )]
   pub question_id: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_tolerant_u64")]
   pub submitted_at_ms: u64,
 }
 
@@ -1643,9 +1784,11 @@ pub struct XiaodouReceipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CueReceipt {
+  #[serde(default, deserialize_with = "de_tolerant_string")]
   pub session_uid: String,
+  #[serde(default, deserialize_with = "de_tolerant_string")]
   pub user_msg_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_tolerant_u64")]
   pub submitted_at_ms: u64,
 }
 
@@ -1662,15 +1805,35 @@ pub struct GroupReplyTask {
   pub fallback_instruction: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub attachment: Option<GroupAttachment>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "de_tolerant_option"
+  )]
   pub dot_receipt: Option<crate::protocol_dot::DotFollowupMeta>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "de_tolerant_option"
+  )]
   pub muse_receipt: Option<MuseReceipt>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "de_tolerant_option"
+  )]
   pub hark_receipt: Option<HarkReceipt>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "de_tolerant_option"
+  )]
   pub xiaodou_receipt: Option<XiaodouReceipt>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "de_tolerant_option"
+  )]
   pub cue_receipt: Option<CueReceipt>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub submitted_prompt: Option<String>,
@@ -5192,5 +5355,178 @@ mod tests {
     assert_eq!(gw.pools.len(), 1);
     assert_eq!(gw.pools[0].model_alias, "muse-pool");
     assert_eq!(gw.pools[0].account_keys.len(), 1);
+  }
+
+  #[test]
+  fn receipt_inner_fields_missing_or_mistyped_degrade_not_fail() {
+    // Empty objects (old / truncated records): every inner field
+    // defaults instead of failing the whole receipt.
+    let muse: super::MuseReceipt =
+      serde_json::from_value(json!({})).expect("empty muse receipt");
+    assert_eq!(muse.session_id, "");
+    assert_eq!(muse.node_id, "");
+    assert_eq!(muse.submitted_at_ms, 0);
+    let hark: super::HarkReceipt =
+      serde_json::from_value(json!({})).expect("empty hark receipt");
+    assert_eq!(hark.cid, "");
+    assert_eq!(hark.response_message_id, None);
+    let xiaodou: super::XiaodouReceipt =
+      serde_json::from_value(json!({})).expect("empty xiaodou receipt");
+    assert_eq!(xiaodou.local_msg_id, "");
+    assert_eq!(xiaodou.conversation_id, None);
+    let cue: super::CueReceipt =
+      serde_json::from_value(json!({})).expect("empty cue receipt");
+    assert_eq!(cue.session_uid, "");
+    assert_eq!(cue.user_msg_id, "");
+
+    // Mistyped inner fields: numeric ids keep their identity as
+    // strings, null / bool / object degrade to empty / None, and a
+    // string timestamp still parses.
+    let muse: super::MuseReceipt = serde_json::from_value(json!({
+      "sessionId": 12345,
+      "nodeId": null,
+      "submittedAtMs": "1700000000000"
+    }))
+    .expect("mistyped muse receipt");
+    assert_eq!(muse.session_id, "12345");
+    assert_eq!(muse.node_id, "");
+    assert_eq!(muse.submitted_at_ms, 1_700_000_000_000);
+    let hark: super::HarkReceipt = serde_json::from_value(json!({
+      "cid": true,
+      "responseMessageId": 678,
+      "idempotencyKey": {"nested": true},
+      "submittedAtMs": -5
+    }))
+    .expect("mistyped hark receipt");
+    assert_eq!(hark.cid, "");
+    assert_eq!(hark.response_message_id.as_deref(), Some("678"));
+    assert_eq!(hark.idempotency_key, None);
+    assert_eq!(hark.submitted_at_ms, 0);
+    let xiaodou: super::XiaodouReceipt = serde_json::from_value(json!({
+      "localMsgId": ["not", "a", "string"],
+      "conversationId": 42,
+      "questionId": null,
+      "submittedAtMs": 1_700_000_000_000.0
+    }))
+    .expect("mistyped xiaodou receipt");
+    assert_eq!(xiaodou.local_msg_id, "");
+    assert_eq!(xiaodou.conversation_id.as_deref(), Some("42"));
+    assert_eq!(xiaodou.question_id, None);
+    assert_eq!(xiaodou.submitted_at_ms, 1_700_000_000_000);
+    let cue: super::CueReceipt = serde_json::from_value(json!({
+      "sessionUid": null,
+      "userMsgId": 99,
+      "submittedAtMs": "not-a-number"
+    }))
+    .expect("mistyped cue receipt");
+    assert_eq!(cue.session_uid, "");
+    assert_eq!(cue.user_msg_id, "99");
+    assert_eq!(cue.submitted_at_ms, 0);
+  }
+
+  #[test]
+  fn group_task_with_damaged_receipts_keeps_task_and_message() {
+    // One damaged receipt of each kind, in different ways: empty
+    // object, non-object value, mistyped inner fields, null inner
+    // field, and a Dot receipt with a non-object `asb` plus
+    // mistyped id collections. The task (prompt + unconfirmed
+    // marker) and the enclosing message must survive intact.
+    let task: super::GroupReplyTask = serde_json::from_value(json!({
+      "userMsgId": "u1",
+      "prompt": "hello",
+      "submissionUnconfirmed": true,
+      "museReceipt": {},
+      "harkReceipt": "junk",
+      "xiaodouReceipt": {
+        "localMsgId": 123,
+        "conversationId": {"bad": true},
+        "submittedAtMs": "1700000000000"
+      },
+      "cueReceipt": {"sessionUid": null, "userMsgId": "um1"},
+      "dotReceipt": {
+        "room_id": 7,
+        "dot_member_user_ids": "au_dot",
+        "baseline_msg_ids": [1, null, "msg_old"],
+        "initial_remote_ids": "remote_1",
+        "asb": "junk"
+      }
+    }))
+    .expect("task with damaged receipts");
+    assert_eq!(task.prompt, "hello");
+    assert!(task.submission_unconfirmed);
+    assert_eq!(task.muse_receipt.expect("muse receipt kept").session_id, "");
+    assert_eq!(task.hark_receipt, None);
+    let xiaodou = task.xiaodou_receipt.expect("xiaodou receipt kept");
+    assert_eq!(xiaodou.local_msg_id, "123");
+    assert_eq!(xiaodou.conversation_id, None);
+    assert_eq!(xiaodou.submitted_at_ms, 1_700_000_000_000);
+    let cue = task.cue_receipt.expect("cue receipt kept");
+    assert_eq!(cue.session_uid, "");
+    assert_eq!(cue.user_msg_id, "um1");
+    let dot = task.dot_receipt.expect("dot receipt kept");
+    assert_eq!(dot.room_id, "7");
+    assert_eq!(dot.sent_msg_id, None);
+    assert!(dot.dot_member_user_ids.contains("au_dot"));
+    assert!(dot.baseline_msg_ids.contains("1"));
+    assert!(dot.baseline_msg_ids.contains("msg_old"));
+    assert_eq!(dot.initial_remote_ids, vec!["remote_1".to_string()]);
+    assert_eq!(dot.asb, None);
+
+    // The enclosing message parses too, content and task intact.
+    let message: super::GroupChatMessage = serde_json::from_value(json!({
+      "id": "m1",
+      "role": "assistant",
+      "content": "partial",
+      "task": {
+        "userMsgId": "u1",
+        "prompt": "hello",
+        "submissionUnconfirmed": true,
+        "museReceipt": {"sessionId": null},
+        "cueReceipt": [1, 2, 3]
+      }
+    }))
+    .expect("message with damaged receipts");
+    assert_eq!(message.content, "partial");
+    let task = message.task.expect("task kept");
+    assert!(task.submission_unconfirmed);
+    assert_eq!(task.cue_receipt, None);
+  }
+
+  #[test]
+  fn well_formed_receipts_round_trip_with_unchanged_shape() {
+    let mut task = super::GroupReplyTask::new("u1", "hello", super::GroupTaskKind::Reply);
+    task.submission_unconfirmed = true;
+    task.muse_receipt = Some(super::MuseReceipt {
+      session_id: "s1".into(),
+      node_id: "n1".into(),
+      submitted_at_ms: 1_700_000_000_000,
+    });
+    task.hark_receipt = Some(super::HarkReceipt {
+      cid: "c1".into(),
+      response_message_id: Some("r1".into()),
+      idempotency_key: None,
+      submitted_at_ms: 1_700_000_000_001,
+    });
+    task.xiaodou_receipt = Some(super::XiaodouReceipt {
+      local_msg_id: "l1".into(),
+      conversation_id: Some("cv1".into()),
+      question_id: None,
+      submitted_at_ms: 1_700_000_000_002,
+    });
+    task.cue_receipt = Some(super::CueReceipt {
+      session_uid: "su1".into(),
+      user_msg_id: "um1".into(),
+      submitted_at_ms: 1_700_000_000_003,
+    });
+    let value = serde_json::to_value(&task).expect("serialize task");
+    assert_eq!(value["museReceipt"]["sessionId"], "s1");
+    assert_eq!(value["museReceipt"]["nodeId"], "n1");
+    assert_eq!(value["harkReceipt"]["cid"], "c1");
+    assert!(value["harkReceipt"].get("idempotencyKey").is_none());
+    assert_eq!(value["xiaodouReceipt"]["localMsgId"], "l1");
+    assert_eq!(value["cueReceipt"]["sessionUid"], "su1");
+    let back: super::GroupReplyTask =
+      serde_json::from_value(value).expect("deserialize task");
+    assert_eq!(back, task);
   }
 }

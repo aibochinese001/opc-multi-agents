@@ -2085,6 +2085,24 @@ async fn fetch_hark_pre_send_snapshot(
   Ok((messages, before_ids))
 }
 
+/// Idempotency key for one attempt of a logical Hark send. A retry
+/// of the same logical request (including the conversation-switch
+/// resend below) reuses the key already persisted in the receipt, so
+/// the server can deduplicate if the first attempt was in fact
+/// submitted. A fresh key is minted only when there is no persisted
+/// key yet, or the previous attempt is proven never to have been
+/// submitted (pre-POST abort); an HTTP rejection alone is not that
+/// proof, since it does not show the server never recorded the key.
+fn hark_idempotency_key_for_attempt(
+  persisted_key: Option<&str>,
+  previous_definitely_not_submitted: bool,
+) -> String {
+  match persisted_key.map(str::trim).filter(|key| !key.is_empty()) {
+    Some(key) if !previous_definitely_not_submitted => key.to_string(),
+    _ => Uuid::new_v4().hyphenated().to_string(),
+  }
+}
+
 fn hark_now_ms() -> u64 {
   SystemTime::now()
     .duration_since(UNIX_EPOCH)
@@ -2232,6 +2250,11 @@ async fn send_and_poll_reply_inner(
   let mut response_message_id = Uuid::new_v4().hyphenated().to_string();
   let mut send_ok = false;
   let mut last_send_err = String::new();
+  // Key persisted in the receipt by the first attempt's checkpoint;
+  // the conversation-switch resend reuses it (see
+  // hark_idempotency_key_for_attempt) instead of minting a new one
+  // the server cannot deduplicate against the first attempt.
+  let mut persisted_idempotency_key: Option<String> = None;
 
   for attempt in 0..2 {
     if attempt > 0 {
@@ -2284,12 +2307,14 @@ async fn send_and_poll_reply_inner(
       }
     };
 
-    let idempotency_key = Uuid::new_v4().hyphenated().to_string();
+    let idempotency_key =
+      hark_idempotency_key_for_attempt(persisted_idempotency_key.as_deref(), false);
+    persisted_idempotency_key = Some(idempotency_key.clone());
     let mut send_body = serde_json::json!({
       "timezone": tz,
       "conversationId": cid,
       "message": prompt,
-      "idempotencyKey": idempotency_key,
+      "idempotencyKey": idempotency_key.clone(),
       "responseMessageId": response_message_id,
     });
     if !uploaded_atts.is_empty() {
@@ -3604,6 +3629,23 @@ pub async fn redeem_hark_desktop_code(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn hark_retry_reuses_persisted_idempotency_key() {
+    // Same logical request (incl. conversation-switch resend):
+    // reuse the receipt-persisted key so the server can dedupe.
+    assert_eq!(
+      hark_idempotency_key_for_attempt(Some("key-1"), false),
+      "key-1"
+    );
+    // Proven never submitted: a fresh key is allowed.
+    let fresh = hark_idempotency_key_for_attempt(Some("key-1"), true);
+    assert_ne!(fresh, "key-1");
+    assert!(!fresh.is_empty());
+    // No persisted key yet (first attempt): mint one.
+    assert!(!hark_idempotency_key_for_attempt(None, false).is_empty());
+    assert!(!hark_idempotency_key_for_attempt(Some("  "), false).is_empty());
+  }
 
     #[test]
   fn auth_hark_specs_dedupe_newest_wins() {

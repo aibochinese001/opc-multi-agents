@@ -1,8 +1,7 @@
 use super::*;
 
 impl SessionManager {
-  /// Muse group send with in-flight/activity tracking (same
-  /// bookkeeping as `send_muse_group_protocol_with_tracking`) and a
+  /// Muse group send with in-flight/activity tracking and a
   /// receipt-carrying pre-send checkpoint.
   #[allow(clippy::too_many_arguments)]
   async fn send_muse_group_protocol_with_receipt_tracking(
@@ -1072,32 +1071,43 @@ impl SessionManager {
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
         let mut submission_unconfirmed = self.group_submission_unconfirmed(group_id, msg_id).await;
-        if member_key.provider_id.is_dot() && !submission_unconfirmed {
-          // Pre-submission Dot NeedsAuth: clear any stale receipt
-          // so the normal retry path stays available. When the
-          // submission is unconfirmed the marker and receipt must
-          // survive for pull-only sync — clearing them here would
-          // destroy the only handle on the original request.
-          // Even with the marker clear, only clear when nothing
-          // proves the request was submitted: no receipt at all, or
-          // a receipt with neither a room sent_msg_id nor an ASB
-          // turn_id. With either id present, keep the receipt so a
-          // later retry goes through the read-only sync gate, never
-          // a resend.
-          let dot_receipt_clearable = {
+        if member_key.provider_id.is_dot() {
+          // Dot NeedsAuth cleanup. The old `!submission_unconfirmed`
+          // guard deadlocked one path: the receipt checkpoint is
+          // persisted BEFORE the submission POST, so a 401 rejecting
+          // that POST arrives with the marker set, yet the message
+          // was provably never submitted. Keeping marker+receipt
+          // then strands the reply forever — read-only sync polls
+          // for a message that does not exist and the abandon
+          // escape hatch refuses usable receipts.
+          // `dot_needs_auth_clearable` therefore also clears when
+          // the reason proves a pre-processing rejection (anchored
+          // HTTP 401 etc.), provided nothing proves submission:
+          // no room sent_msg_id and no ASB turn_id. With either id,
+          // or an ambiguous auth failure while unconfirmed, the
+          // marker and receipt survive for pull-only sync.
+          // Clearing never resends (the fresh-cookie resend above
+          // already broke out while the marker was set); after
+          // re-login the user retries manually.
+          let dot_receipt_has_submitted_id = {
             let locked = self.inner.lock().await;
             locked.store.group_chats.iter().find(|group| group.id == group_id)
               .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
               .and_then(|message| message.task.as_ref())
-              .map(|task| match task.dot_receipt.as_ref() {
-                None => true,
-                Some(receipt) => receipt.sent_msg_id.is_none()
-                  && receipt.asb.as_ref().map_or(true, |asb| asb.turn_id.is_none()),
+              .is_some_and(|task| {
+                task.dot_receipt.as_ref().is_some_and(|receipt| {
+                  receipt.sent_msg_id.is_some()
+                    || receipt.asb.as_ref().is_some_and(|asb| asb.turn_id.is_some())
+                })
               })
-              .unwrap_or(true)
           };
-          if dot_receipt_clearable {
+          if crate::protocol_dot::dot_needs_auth_clearable(
+            &reason,
+            submission_unconfirmed,
+            dot_receipt_has_submitted_id,
+          ) {
             let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
+            submission_unconfirmed = false;
           }
         }
         if member_key.provider_id.is_cue() {
