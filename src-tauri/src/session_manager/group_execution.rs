@@ -2080,6 +2080,7 @@ impl SessionManager {
       request_id: Some(request_id),
       idempotency_key: Some(idempotency_key.clone()),
       submitted_at_ms: now_ms(),
+      extra: Default::default(),
     };
     if let Err(error) = self
       .store_group_submission(

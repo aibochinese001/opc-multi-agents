@@ -1796,6 +1796,8 @@ pub struct CueReceipt {
   pub user_msg_id: String,
   #[serde(default, deserialize_with = "de_tolerant_u64")]
   pub submitted_at_ms: u64,
+  #[serde(default, flatten)]
+  pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Durable receipt for an external member submission (API / CLI /

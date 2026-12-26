@@ -1654,6 +1654,41 @@ impl SessionManager {
     }
   }
 
+fn merge_external_receipt(
+    local: Option<crate::storage::ExternalReceipt>,
+    incoming: Option<crate::storage::ExternalReceipt>,
+    cleared_at_ms: u64,
+  ) -> Option<crate::storage::ExternalReceipt> {
+    let local = local.filter(|r| Self::receipt_survives_tombstone(r.submitted_at_ms, cleared_at_ms));
+    let incoming =
+      incoming.filter(|r| Self::receipt_survives_tombstone(r.submitted_at_ms, cleared_at_ms));
+    match (local, incoming) {
+      (None, other) => other,
+      (other, None) => other,
+      (Some(a), Some(b)) => {
+        let mut extra = a.extra.clone();
+        Self::merge_extra_by_stamp(&mut extra, a.submitted_at_ms, &b.extra, b.submitted_at_ms);
+        Some(crate::storage::ExternalReceipt {
+          kind: Self::merged_string(&a.kind, &b.kind, a.submitted_at_ms, b.submitted_at_ms),
+          request_id: Self::merged_option_string(
+            &a.request_id,
+            &b.request_id,
+            a.submitted_at_ms,
+            b.submitted_at_ms,
+          ),
+          idempotency_key: Self::merged_option_string(
+            &a.idempotency_key,
+            &b.idempotency_key,
+            a.submitted_at_ms,
+            b.submitted_at_ms,
+          ),
+          submitted_at_ms: a.submitted_at_ms.max(b.submitted_at_ms),
+          extra,
+        })
+      }
+    }
+  }
+
   fn merge_hark_receipt(
     local: Option<crate::storage::HarkReceipt>,
     incoming: Option<crate::storage::HarkReceipt>,
@@ -1921,6 +1956,8 @@ impl SessionManager {
           task.xiaodou_receipt =
             Self::merge_xiaodou_receipt(task.xiaodou_receipt.take(), None, cleared);
           task.cue_receipt = Self::merge_cue_receipt(task.cue_receipt.take(), None, cleared);
+          task.external_receipt =
+            Self::merge_external_receipt(task.external_receipt.take(), None, cleared);
         }
         *local = only;
         return;
@@ -1979,6 +2016,7 @@ impl SessionManager {
       hark_receipt: Self::merge_hark_receipt(a.hark_receipt, b.hark_receipt, cleared),
       xiaodou_receipt: Self::merge_xiaodou_receipt(a.xiaodou_receipt, b.xiaodou_receipt, cleared),
       cue_receipt: Self::merge_cue_receipt(a.cue_receipt, b.cue_receipt, cleared),
+      external_receipt: Self::merge_external_receipt(a.external_receipt, b.external_receipt, cleared),
       submitted_prompt,
       submission_unconfirmed,
       await_dispatch,
@@ -2012,6 +2050,7 @@ impl SessionManager {
       task.hark_receipt = None;
       task.xiaodou_receipt = None;
       task.cue_receipt = None;
+      task.external_receipt = None;
       task.submission_cleared_at_ms = task
         .submission_cleared_at_ms
         .max(done_task_stamp);
