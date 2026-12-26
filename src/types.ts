@@ -736,6 +736,7 @@ export interface GroupChatMessage {
       questionId?: string | null;
       submittedAtMs: number;
     };
+    cueReceipt?: { sessionUid: string; userMsgId: string; submittedAtMs: number };
     awaitDispatch?: boolean;
     hasDispatch?: boolean;
   };

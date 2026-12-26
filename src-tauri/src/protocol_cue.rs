@@ -2,7 +2,7 @@ use crate::protocol_client::{
   build_protocol_http_client, extract_markdown_media, fetch_media_as_data_url, ProtocolOutcome,
   ProtocolReply, SubmissionCheckpoint,
 };
-use crate::storage::{GroupMediaAttachment, QuotaDetail};
+use crate::storage::{CueReceipt, GroupMediaAttachment, QuotaDetail};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -983,6 +983,18 @@ pub struct CueRemoteMessage {
   pub attachments: Vec<(String, Option<String>, Option<String>)>,
 }
 
+/// Pre-send checkpoint payload for group chat: carries the durable
+/// receipt (session uid + client user_message id + submit time) so
+/// the caller can persist it together with `submission_unconfirmed`
+/// before the frame is written. Direct chat passes no checkpoint.
+#[derive(Debug, Clone)]
+pub struct CueSubmission {
+  pub unconfirmed: bool,
+  pub receipt: Option<CueReceipt>,
+}
+
+pub type CueSubmissionCheckpoint<'a> = SubmissionCheckpoint<'a, CueSubmission>;
+
 #[derive(Debug, Clone)]
 pub struct CueSendResult {
   pub reply: ProtocolReply,
@@ -1677,7 +1689,7 @@ pub async fn send_and_stream_reply_with_meta(
   bound_thread_url: Option<&str>,
   last_remote_event_id: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+  checkpoint: Option<CueSubmissionCheckpoint<'_>>,
 ) -> ProtocolOutcome<CueSendResult> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Cue 登录 Cookie".to_string());
@@ -1736,7 +1748,15 @@ pub async fn send_and_stream_reply_with_meta(
     }
   ]);
   if let Some(checkpoint) = checkpoint {
-    if let Err(error) = checkpoint(true).await {
+    let submission = CueSubmission {
+      unconfirmed: true,
+      receipt: Some(CueReceipt {
+        session_uid: session_uid.clone(),
+        user_msg_id: msg_id.clone(),
+        submitted_at_ms: sent_at_ms,
+      }),
+    };
+    if let Err(error) = checkpoint(submission).await {
       return ProtocolOutcome::FallbackWebView(error);
     }
   }
@@ -1867,11 +1887,12 @@ fn scan_session_view_node(
   latest_event_id: &mut Option<String>,
   latest_ts: &mut u64,
   pending_parent: bool,
+  pending_chat: &mut Vec<(String, u64)>,
 ) {
   match node {
     Value::Array(arr) => {
       for item in arr {
-        scan_session_view_node(item, msgs, latest_event_id, latest_ts, pending_parent);
+        scan_session_view_node(item, msgs, latest_event_id, latest_ts, pending_parent, pending_chat);
       }
     }
     Value::Object(map) => {
@@ -1891,6 +1912,19 @@ fn scan_session_view_node(
         if ev_type != "chatDelta" && ev_ts >= *latest_ts && ev_type != "" {
           *latest_ts = ev_ts;
           *latest_event_id = Some(id.to_string());
+        }
+      }
+      if ev_type == "chat" && is_pending {
+        // Still-generating segment: excluded from the message list
+        // (existing behavior), but recorded so history sync can tell
+        // "reply in progress" apart from "reply finished".
+        if let Some(id) = map
+          .get("id")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+        {
+          pending_chat.push((id.to_string(), ev_ts));
         }
       }
       if ev_type == "chat" && !is_pending {
@@ -1942,7 +1976,7 @@ fn scan_session_view_node(
       }
       for (k, v) in map {
         if k == "turns" || k == "events" || k == "event" || k == "blocks" || k == "items" || k == "page" || k == "result" || k == "results" {
-          scan_session_view_node(v, msgs, latest_event_id, latest_ts, is_pending);
+          scan_session_view_node(v, msgs, latest_event_id, latest_ts, is_pending, pending_chat);
         }
       }
     }
@@ -1951,17 +1985,34 @@ fn scan_session_view_node(
 }
 
 pub fn parse_session_view_messages(root: &Value) -> (Vec<CueRemoteMessage>, Option<String>) {
+  let (list, latest_event_id, _pending) = parse_session_view_full(root);
+  (list, latest_event_id)
+}
+
+/// Like `parse_session_view_messages`, plus the (id, timestamp) of
+/// chat segments still marked pending (generating) in the payload.
+pub fn parse_session_view_full(
+  root: &Value,
+) -> (Vec<CueRemoteMessage>, Option<String>, Vec<(String, u64)>) {
   let mut by_id: BTreeMap<String, CueRemoteMessage> = BTreeMap::new();
   let mut latest_event_id: Option<String> = None;
   let mut latest_ts: u64 = 0;
-  scan_session_view_node(root, &mut by_id, &mut latest_event_id, &mut latest_ts, false);
+  let mut pending_chat: Vec<(String, u64)> = Vec::new();
+  scan_session_view_node(
+    root,
+    &mut by_id,
+    &mut latest_event_id,
+    &mut latest_ts,
+    false,
+    &mut pending_chat,
+  );
   let mut list: Vec<CueRemoteMessage> = by_id.into_values().collect();
   list.sort_by(|a, b| {
     a.created_at_ms
       .cmp(&b.created_at_ms)
       .then_with(|| a.id.cmp(&b.id))
   });
-  (list, latest_event_id)
+  (list, latest_event_id, pending_chat)
 }
 
 pub async fn fetch_session_messages(
@@ -2031,6 +2082,185 @@ pub async fn fetch_session_messages(
   }
 
   ProtocolOutcome::FallbackWebView(last_err.unwrap_or_else(|| "Cue getSessionView 请求失败".to_string()))
+}
+
+/// Outcome of a read-only Cue history sync for one submitted turn.
+#[derive(Debug)]
+pub enum CueHistorySyncOutcome {
+  Completed(CueHistoryReply),
+  /// Reply not complete yet (anchor not in history yet, no assistant
+  /// segment yet, or a segment is still pending). Caller may retry.
+  NotReady(String),
+  Failed(String),
+}
+
+#[derive(Debug)]
+pub struct CueHistoryReply {
+  pub text: String,
+  pub media: Vec<GroupMediaAttachment>,
+  /// Every assistant segment id of this turn, in history order.
+  pub assistant_remote_ids: Vec<String>,
+  pub latest_event_id: Option<String>,
+}
+
+/// Pure turn matcher: anchor on the client user_message id, collect
+/// the assistant segments after it up to the next user message.
+/// Strictly by id -- never falls back to prompt/content matching, so
+/// a repeated identical prompt can never pull the wrong turn.
+pub fn match_cue_history_turn(
+  msgs: &[CueRemoteMessage],
+  pending_chat: &[(String, u64)],
+  user_msg_id: &str,
+) -> Result<Vec<CueRemoteMessage>, String> {
+  let Some(anchor) = msgs
+    .iter()
+    .position(|m| m.role == "user" && m.id == user_msg_id)
+  else {
+    return Err("回复还在生成中，稍后自动同步".to_string());
+  };
+  let anchor_ts = msgs[anchor].created_at_ms;
+  // A pending segment at/after the anchor means generation is still
+  // running; segments already visible may only be intermediate.
+  if pending_chat.iter().any(|(_, ts)| *ts >= anchor_ts) {
+    return Err("回复还在生成中，稍后自动同步".to_string());
+  }
+  let mut segments = Vec::new();
+  for msg in &msgs[anchor + 1..] {
+    if msg.role == "user" {
+      break;
+    }
+    if msg.role == "assistant" {
+      segments.push(msg.clone());
+    }
+  }
+  if segments.is_empty() {
+    return Err("回复还在生成中，稍后自动同步".to_string());
+  }
+  Ok(segments)
+}
+
+/// Read-only recovery of a submitted Cue turn from getSessionView,
+/// anchored on the persisted receipt. Fetches both layouts and
+/// unions by id (the events layout can truncate); never resends.
+pub async fn sync_cue_reply_from_history(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  receipt: &CueReceipt,
+) -> CueHistorySyncOutcome {
+  if cookie_header.trim().is_empty() {
+    return CueHistorySyncOutcome::Failed("缺少 Cue 登录 Cookie".to_string());
+  }
+  let token = extract_cue_token(cookie_header);
+  let client = match build_protocol_http_client(proxy_url, 20) {
+    Ok(c) => c,
+    Err(e) => return CueHistorySyncOutcome::Failed(e),
+  };
+  let mut by_id: BTreeMap<String, CueRemoteMessage> = BTreeMap::new();
+  let mut pending_chat: Vec<(String, u64)> = Vec::new();
+  let mut latest_event_id: Option<String> = None;
+  let mut last_err: Option<String> = None;
+  let mut any_success = false;
+  for suffix in ["&layout=events", ""] {
+    let url = format!(
+      "{CUE_API_ORIGIN}/api/chat/getSessionView?sessionId={}&type=private{suffix}",
+      receipt.session_uid
+    );
+    let resp = match client
+      .get(&url)
+      .headers(cue_rpc_headers(cookie_header, token.as_deref()))
+      .send()
+      .await
+    {
+      Ok(r) => r,
+      Err(e) => {
+        last_err = Some(format!("Cue 会话拉取失败: {e}"));
+        continue;
+      }
+    };
+    let status = resp.status();
+    if classify_cue_rpc_http(status.as_u16(), "") == CueAuthClass::NeedsAuth {
+      return CueHistorySyncOutcome::Failed(format!(
+        "Cue 登录已失效 (HTTP {})",
+        status.as_u16()
+      ));
+    }
+    if status.as_u16() == 403 {
+      last_err = Some(
+        "Cue getSessionView 被拦截或无权限（HTTP 403），未判定登录过期".to_string(),
+      );
+      continue;
+    }
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+      last_err = Some(format!("Cue getSessionView HTTP {}", status.as_u16()));
+      continue;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+      last_err = Some("Cue getSessionView JSON 无效".to_string());
+      continue;
+    };
+    any_success = true;
+    let (msgs, latest, pending) = parse_session_view_full(&parsed);
+    if latest.is_some() {
+      latest_event_id = latest;
+    }
+    pending_chat.extend(pending);
+    for msg in msgs {
+      match by_id.get(&msg.id) {
+        Some(prev)
+          if prev.content.len() >= msg.content.len()
+            && prev.attachments.len() >= msg.attachments.len() => {}
+        _ => {
+          by_id.insert(msg.id.clone(), msg);
+        }
+      }
+    }
+    // Anchor found with at least one assistant segment after it in
+    // this layout: no need to fetch the second layout.
+    let mut list: Vec<CueRemoteMessage> = by_id.values().cloned().collect();
+    list.sort_by(|a, b| {
+      a.created_at_ms
+        .cmp(&b.created_at_ms)
+        .then_with(|| a.id.cmp(&b.id))
+    });
+    if match_cue_history_turn(&list, &pending_chat, &receipt.user_msg_id).is_ok() {
+      break;
+    }
+  }
+  if !any_success {
+    return CueHistorySyncOutcome::Failed(
+      last_err.unwrap_or_else(|| "Cue getSessionView 请求失败".to_string()),
+    );
+  }
+  let mut list: Vec<CueRemoteMessage> = by_id.into_values().collect();
+  list.sort_by(|a, b| {
+    a.created_at_ms
+      .cmp(&b.created_at_ms)
+      .then_with(|| a.id.cmp(&b.id))
+  });
+  match match_cue_history_turn(&list, &pending_chat, &receipt.user_msg_id) {
+    Ok(segments) => {
+      let text = segments
+        .iter()
+        .map(|s| s.content.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+      let attachments: Vec<(String, Option<String>, Option<String>)> = segments
+        .iter()
+        .flat_map(|s| s.attachments.iter().cloned())
+        .collect();
+      let assistant_remote_ids = segments.iter().map(|s| s.id.clone()).collect();
+      let media = convert_attachments_to_media(proxy_url, cookie_header, &text, attachments).await;
+      CueHistorySyncOutcome::Completed(CueHistoryReply {
+        text,
+        media,
+        assistant_remote_ids,
+        latest_event_id,
+      })
+    }
+    Err(reason) => CueHistorySyncOutcome::NotReady(reason),
+  }
 }
 
 #[allow(dead_code)]
@@ -2238,7 +2468,14 @@ pub async fn run_cue_session_listener(
               if let Some(id) = acc.last_event_id.as_ref() {
                 latest_id = Some(id.clone());
               }
-              scan_session_view_node(&payload, &mut direct_msgs, &mut latest_id, &mut latest_ts, false);
+              scan_session_view_node(
+                &payload,
+                &mut direct_msgs,
+                &mut latest_id,
+                &mut latest_ts,
+                false,
+                &mut Vec::new(),
+              );
 
               let mut out_batch: Vec<CueRemoteMessage> = Vec::new();
               for (_, msg) in direct_msgs {
@@ -2686,5 +2923,60 @@ mod tests {
     let mut dedup2 = CueListenerDedup::default();
     assert!(dedup2.should_emit_settled("delta-9", "带图回复", 1_000));
     assert!(dedup2.should_emit_direct("chat-9", "带图回复", 1, 1_500));
+  }
+
+  #[test]
+  fn cue_history_turn_matches_by_user_msg_id_strictly() {
+    let msg = |id: &str, role: &str, ts: u64, content: &str| CueRemoteMessage {
+      id: id.to_string(),
+      role: role.to_string(),
+      content: content.to_string(),
+      created_at_ms: ts,
+      attachments: Vec::new(),
+    };
+    let msgs = vec![
+      msg("u0", "user", 100, "旧问题"),
+      msg("a0", "assistant", 200, "旧回复"),
+      msg("u1", "user", 300, "新问题"),
+      msg("a1", "assistant", 400, "第一段"),
+      msg("a2", "assistant", 500, "第二段"),
+      msg("u2", "user", 600, "下一问"),
+      msg("a3", "assistant", 700, "下一答"),
+    ];
+    // Multi-segment turn, truncated at the next user message.
+    let segs = match_cue_history_turn(&msgs, &[], "u1").unwrap();
+    assert_eq!(
+      segs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+      vec!["a1", "a2"]
+    );
+    // Unknown anchor: not ready, never falls back to another turn.
+    assert!(match_cue_history_turn(&msgs, &[], "missing").is_err());
+    // Anchor present but no assistant segment yet.
+    assert!(match_cue_history_turn(&msgs, &[], "u2").is_ok());
+    let only_user = vec![msg("u9", "user", 100, "问")];
+    assert!(match_cue_history_turn(&only_user, &[], "u9").is_err());
+    // Pending segment at/after the anchor: still generating.
+    assert!(
+      match_cue_history_turn(&msgs, &[("a2".to_string(), 500)], "u1").is_err()
+    );
+    // Pending from an earlier turn does not block this turn.
+    assert!(
+      match_cue_history_turn(&msgs, &[("a0".to_string(), 200)], "u1").is_ok()
+    );
+  }
+
+  #[test]
+  fn session_view_full_reports_pending_segments() {
+    let payload = serde_json::json!({
+      "events": [
+        { "id": "u1", "type": "chat", "sender": "user", "timestamp": 100, "content": "问" },
+        { "id": "a1", "type": "chat", "sender": "assistant", "timestamp": 200,
+          "messageStatus": "pending", "content": "生成中" }
+      ]
+    });
+    let (msgs, _latest, pending) = parse_session_view_full(&payload);
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(pending, vec![("a1".to_string(), 200)]);
+    assert!(match_cue_history_turn(&msgs, &pending, "u1").is_err());
   }
 }

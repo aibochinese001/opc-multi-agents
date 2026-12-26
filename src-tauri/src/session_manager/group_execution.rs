@@ -130,7 +130,7 @@ impl SessionManager {
       .ok_or_else(|| "未找到原任务".to_string())?;
     if task.submission_unconfirmed == unconfirmed && task.dot_receipt.is_none()
       && task.muse_receipt.is_none() && task.hark_receipt == hark_receipt
-      && task.xiaodou_receipt.is_none()
+      && task.xiaodou_receipt.is_none() && task.cue_receipt.is_none()
       && task.submitted_prompt.as_deref() == submitted_prompt
     {
       return Ok(());
@@ -141,6 +141,7 @@ impl SessionManager {
       std::mem::replace(&mut task.muse_receipt, None),
       std::mem::replace(&mut task.hark_receipt, hark_receipt),
       std::mem::replace(&mut task.xiaodou_receipt, None),
+      std::mem::replace(&mut task.cue_receipt, None),
       std::mem::replace(&mut task.submitted_prompt, submitted_prompt.map(str::to_owned)),
     );
     if let Err(error) = locked.persist_message(msg_id) {
@@ -151,6 +152,7 @@ impl SessionManager {
           task.muse_receipt,
           task.hark_receipt,
           task.xiaodou_receipt,
+          task.cue_receipt,
           task.submitted_prompt,
         ) = previous;
       }
@@ -633,7 +635,7 @@ impl SessionManager {
     let mut dot_complete = true;
     let checkpoint = |unconfirmed: bool| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
       Box::pin(self.store_group_submission(
-        group_id, msg_id, None, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
+        group_id, msg_id, None, None, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
       ))
     };
     let outcome = loop {
@@ -660,6 +662,22 @@ impl SessionManager {
       .await
     } else if member_key.provider_id.is_cue() {
       let _cue_guard = self.acquire_cue_ws_turn(&base_key.uuid).await;
+      // Persist submission_unconfirmed together with the Cue
+      // receipt (session uid + client user_message id) at the
+      // pre-send checkpoint, so a reply lost to a stream timeout
+      // can be synced read-only from getSessionView.
+      let cue_checkpoint = |submission: crate::protocol_cue::CueSubmission|
+       -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(self.store_group_submission(
+          group_id,
+          msg_id,
+          None,
+          None,
+          submission.receipt,
+          submission.unconfirmed,
+          submission.unconfirmed.then_some(prompt.as_str()),
+        ))
+      };
       match crate::protocol_cue::send_and_stream_reply_with_meta(
         proxy_url.as_ref(),
         &cookie_header,
@@ -668,7 +686,7 @@ impl SessionManager {
         bound_thread_url.as_deref(),
         None,
         Some(prog_tx.clone()),
-        Some(&checkpoint),
+        Some(&cue_checkpoint),
       )
       .await
       {
@@ -747,7 +765,7 @@ impl SessionManager {
         prompt.clone()
       };
       let checkpoint = |receipt| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
-        Box::pin(self.store_group_submission(group_id, msg_id, receipt, None, true, None))
+        Box::pin(self.store_group_submission(group_id, msg_id, receipt, None, None, true, None))
       };
       let result = crate::protocol_dot::send_and_stream_reply_with_meta(
         &dot_profile_dir,
@@ -794,6 +812,7 @@ impl SessionManager {
           msg_id,
           None,
           submission.receipt,
+          None,
           submission.unconfirmed,
           submission.unconfirmed.then_some(prompt.as_str()),
         ))
@@ -1052,7 +1071,7 @@ impl SessionManager {
         Some(Some(clean_text))
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
-        let submission_unconfirmed = self.group_submission_unconfirmed(group_id, msg_id).await;
+        let mut submission_unconfirmed = self.group_submission_unconfirmed(group_id, msg_id).await;
         if member_key.provider_id.is_dot() && !submission_unconfirmed {
           // Pre-submission Dot NeedsAuth: clear any stale receipt
           // so the normal retry path stays available. When the
@@ -1078,7 +1097,24 @@ impl SessionManager {
               .unwrap_or(true)
           };
           if dot_receipt_clearable {
-            let _ = self.store_group_submission(group_id, msg_id, None, None, false, None).await;
+            let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
+          }
+        }
+        if member_key.provider_id.is_cue() {
+          // Cue NeedsAuth only occurs before the pre-send
+          // checkpoint (cookie/session/WS setup), i.e. definitely
+          // unsubmitted -- unless a receipt proves otherwise. Clear
+          // a stale unconfirmed marker so retry is not deadlocked.
+          let cue_submitted = {
+            let locked = self.inner.lock().await;
+            locked.store.group_chats.iter().find(|group| group.id == group_id)
+              .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+              .and_then(|message| message.task.as_ref())
+              .is_some_and(|task| task.cue_receipt.is_some())
+          };
+          if !cue_submitted {
+            let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
+            submission_unconfirmed = false;
           }
         }
         // Reverify before needs_auth for EVERY provider: drop
@@ -1232,7 +1268,7 @@ impl SessionManager {
         {
           self.flag_gemini_identity_mismatch(&base_key).await;
         }
-        let (mut submission_unconfirmed, dot_receipt_has_id) = {
+        let (mut submission_unconfirmed, dot_receipt_has_id, cue_receipt_present) = {
           let locked = self.inner.lock().await;
           locked.store.group_chats.iter().find(|group| group.id == group_id)
             .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
@@ -1243,19 +1279,37 @@ impl SessionManager {
                 receipt.sent_msg_id.is_some()
                   || receipt.asb.as_ref().is_some_and(|asb| asb.turn_id.is_some())
               }),
+              task.cue_receipt.is_some(),
             ))
-            .unwrap_or((false, false))
+            .unwrap_or((false, false, false))
         };
         // Definite = protocol layer proves nothing was submitted
         // (5xx / risk-control no longer qualify). A receipt carrying
         // a room sent_msg_id or an ASB turn_id is never cleared here.
+        // Cue checkpoint (receipt + unconfirmed) is persisted
+        // atomically before the frame is written, so an unconfirmed
+        // Cue task WITHOUT a receipt failed before submission
+        // (session/WS setup or checkpoint persist): definitely
+        // unsubmitted, clear the stale marker instead of deadlock.
+        if member_key.provider_id.is_cue() && submission_unconfirmed && !cue_receipt_present {
+          let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
+          submission_unconfirmed = false;
+        }
         let definite_dot_unsubmitted = member_key.provider_id.is_dot()
           && !dot_receipt_has_id
           && crate::protocol_dot::dot_definite_unsubmitted(&reason);
         if definite_dot_unsubmitted {
-          let _ = self.store_group_submission(group_id, msg_id, None, None, false, None).await;
+          let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
           submission_unconfirmed = false;
         }
+        let reason = if member_key.provider_id.is_cue()
+          && submission_unconfirmed
+          && reason == "Cue 未返回有效回复"
+        {
+          "Cue 未返回有效回复，请点击「同步回复」或稍后重试".to_string()
+        } else {
+          reason
+        };
         if submission_unconfirmed
           || cfg!(not(desktop))
           || member_key.provider_id.is_cue()
@@ -2595,7 +2649,7 @@ impl SessionManager {
       }
 
       if let Err(error) = self.store_group_submission(
-        group_id, msg_id, None, None, true, Some(&effective_prompt_text),
+        group_id, msg_id, None, None, None, true, Some(&effective_prompt_text),
       ).await {
         self.update_group_message_state(
           app, group_id, msg_id, GroupReplyStatus::Error, None, Some(Some(error)), true,
@@ -2630,7 +2684,7 @@ impl SessionManager {
       if let Some(send_res) = send_res_opt.filter(|result| result.get("ok").and_then(|v| v.as_bool()) != Some(true)) {
         let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
         if matches!(status_str, "no_composer" | "logged_out" | "needs_auth" | "page_error") {
-          let _ = self.store_group_submission(group_id, msg_id, None, None, false, None).await;
+          let _ = self.store_group_submission(group_id, msg_id, None, None, None, false, None).await;
         }
         let err_msg = send_res
           .get("error")
