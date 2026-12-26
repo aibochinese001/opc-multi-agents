@@ -2446,6 +2446,7 @@ impl SessionManager {
                 media: user_media,
                 pending_approval: None,
                 remote_id: None,
+                remote_ids: Vec::new(),
                 note_actions: Vec::new(),
                 reply_to_id: valid_reply_to_id,
                 task: None,
@@ -2527,6 +2528,7 @@ impl SessionManager {
                         media: Vec::new(),
                         pending_approval: None,
                         remote_id: None,
+                        remote_ids: Vec::new(),
                         note_actions: Vec::new(),
                         reply_to_id: None,
                         task: Some(Box::new(task_obj)),
@@ -2553,6 +2555,7 @@ impl SessionManager {
                         media: Vec::new(),
                         pending_approval: None,
                         remote_id: None,
+                        remote_ids: Vec::new(),
                         note_actions: Vec::new(),
                         reply_to_id: None,
                         task: Some(Box::new(GroupReplyTask::new(
@@ -4364,6 +4367,10 @@ impl SessionManager {
                 return Err(reason);
             }
         };
+        // Snapshot instant of the history union above: the follow-up
+        // watcher below only needs segments appended after this
+        // point, not a replay of everything since submission.
+        let sync_fetched_at_ms = now_ms();
         if task.await_dispatch && !crate::group_orchestrator::has_complete_dispatch(&reply.text) {
             return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
         }
@@ -4379,15 +4386,6 @@ impl SessionManager {
         if clean_text.trim().is_empty() && cached_media.is_empty() {
             return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
         }
-
-        // Register every segment id (plus the user anchor) in the
-        // known-id set BEFORE the placeholder turns Done, mirroring the
-        // direct-chat dedup invariant: a later history/listener import
-        // of the same session must skip all segments, not just the one
-        // bound as remote_id.
-        let mut known_ids = reply.assistant_remote_ids.clone();
-        known_ids.push(receipt.user_msg_id.clone());
-        self.register_cue_known_remote_ids(&base_key.uuid, &known_ids);
 
         {
             let mut locked = self.inner.lock().await;
@@ -4412,6 +4410,19 @@ impl SessionManager {
             {
                 return Err("任务状态已更新，请刷新后再同步".to_string());
             }
+            // Register every segment id (plus the user anchor) in the
+            // known-id set only AFTER the write-back validation above
+            // passes, but still BEFORE the placeholder turns Done,
+            // mirroring the direct-chat dedup invariant: a later
+            // history/listener import of the same session must skip
+            // all segments, not just the one bound as remote_id.
+            // Registering before validation polluted the direct-chat
+            // known set on the failure path: the group placeholder
+            // had moved on, yet direct import would skip the reply
+            // everywhere.
+            let mut known_ids = reply.assistant_remote_ids.clone();
+            known_ids.push(receipt.user_msg_id.clone());
+            self.register_cue_known_remote_ids(&base_key.uuid, &known_ids);
             // Bind the last segment id only if unbound; never flush an
             // existing binding (cloud-sync dedup relies on it).
             if message.remote_id.is_none() {
@@ -4439,6 +4450,35 @@ impl SessionManager {
             )
             .await;
         if !updated {
+            // Roll the placeholder out of Streaming when the Done
+            // write-back did not take: a message left in Streaming
+            // is rejected by every later sync attempt
+            // (sync_not_ready) and the auto-retry loop never
+            // recovers. Only roll back our own Streaming marker --
+            // an Error state set by the persist-failure path (which
+            // already restored the receipt) or a manual stop must
+            // stay as-is.
+            if previous_status != GroupReplyStatus::Done {
+                let mut locked = self.inner.lock().await;
+                if let Some(message) = locked
+                    .store
+                    .group_chats
+                    .iter_mut()
+                    .find(|group| group.id == group_id)
+                    .and_then(|group| {
+                        group
+                            .messages
+                            .iter_mut()
+                            .find(|message| message.id == msg_id && message.role == "assistant")
+                    })
+                {
+                    if message.status == GroupReplyStatus::Streaming
+                        && message.sender.as_ref() == Some(&member)
+                    {
+                        message.status = previous_status;
+                    }
+                }
+            }
             return Err("同步回复落盘失败，请稍后重试同步".to_string());
         }
         // Watch for follow-up segments appended after this sync, with
@@ -4453,7 +4493,17 @@ impl SessionManager {
             Some(format!("https://cue.im/chat/{}", receipt.session_uid)),
             reply.latest_event_id.clone(),
             reply.assistant_remote_ids.clone(),
-            receipt.submitted_at_ms,
+            // Replay window starts at the history snapshot, not at
+            // submission: with a delayed sync, everything since
+            // submission includes later turns of the same session,
+            // and watcher replay of those segments would surface
+            // them as bubbles of THIS group turn. Segments already
+            // in the snapshot are either in the reply above or
+            // belong to another turn; only appends after the
+            // snapshot are follow-ups. (The watcher keeps its 3s
+            // grace before this instant for segments appended
+            // while the two layouts were being fetched.)
+            sync_fetched_at_ms,
             proxy.clone(),
             cookie.clone(),
             None,

@@ -1744,12 +1744,53 @@ pub struct GroupChatMessage {
   pub pending_approval: Option<DirectApprovalRequest>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub remote_id: Option<String>,
+  /// Every server-side segment id of this reply (Cue multi-segment
+  /// replies bind only the last segment as `remote_id`). Persisted
+  /// with the message so history/listener imports after a restart or
+  /// on another device (cloud sync carries the message) still skip
+  /// every already-shown segment instead of re-importing the ones
+  /// that are not `remote_id`. `serde(default)` keeps old stores /
+  /// bundles / sync events readable; old clients ignore the unknown
+  /// `remoteIds` field (no `deny_unknown_fields` anywhere on this
+  /// path) and may strip it when pushing back, which the cloud-sync
+  /// merge compensates by unioning the set instead of replacing it.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub remote_ids: Vec<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub note_actions: Vec<AiNoteActionRecord>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub reply_to_id: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub task: Option<Box<GroupReplyTask>>,
+}
+
+impl GroupChatMessage {
+  /// Union `ids` into the persisted segment-id set, preserving order
+  /// and dropping blanks/duplicates. Returns true when the set grew
+  /// (callers persist / mark sync dirty on growth).
+  pub fn absorb_remote_ids<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut grew = false;
+    for id in ids {
+      let id = id.trim();
+      if id.is_empty() || self.remote_ids.iter().any(|existing| existing == id) {
+        continue;
+      }
+      self.remote_ids.push(id.to_string());
+      grew = true;
+    }
+    grew
+  }
+
+  /// All server ids this bubble already represents: the bound
+  /// `remote_id` plus every persisted segment id.
+  pub fn all_remote_ids(&self) -> impl Iterator<Item = &str> {
+    self
+      .remote_id
+      .as_deref()
+      .into_iter()
+      .chain(self.remote_ids.iter().map(String::as_str))
+      .filter(|id| !id.trim().is_empty())
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3549,6 +3590,22 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+          let mut remote_ids: Vec<String> = Vec::new();
+          if let Some(ids) = msg_obj
+            .get("remoteIds")
+            .or_else(|| msg_obj.get("remote_ids"))
+            .and_then(|v| v.as_array())
+          {
+            for id in ids.iter().filter_map(|v| v.as_str()) {
+              let id = id.trim();
+              if !id.is_empty()
+                && remote_ids.len() < 64
+                && !remote_ids.iter().any(|existing| existing == id)
+              {
+                remote_ids.push(id.to_string());
+              }
+            }
+          }
           let reply_to_id = msg_obj
             .get("replyToId")
             .or_else(|| msg_obj.get("reply_to_id"))
@@ -3578,6 +3635,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
             media,
             pending_approval,
             remote_id,
+            remote_ids,
             note_actions,
             reply_to_id,
             task,
@@ -4911,6 +4969,59 @@ mod tests {
     assert_eq!(msg.remote_id.as_deref(), Some("LIXVTg5yhUo24pyKHNNdei"));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn group_chat_message_remote_ids_old_json_and_roundtrip() {
+    use super::*;
+    // Old store/bundle JSON without `remoteIds` reads as empty set.
+    let old: GroupChatMessage = serde_json::from_value(json!({
+      "id": "m-old", "role": "assistant", "senderName": "Cue",
+      "content": "旧回复", "createdAtMs": 1, "status": "done",
+      "remoteId": "seg2"
+    }))
+    .expect("old message JSON");
+    assert!(old.remote_ids.is_empty());
+    assert_eq!(old.remote_id.as_deref(), Some("seg2"));
+    // Empty set is omitted on write, so old clients see no new field
+    // on messages that never had segments recorded.
+    let written = serde_json::to_value(&old).expect("serialize old");
+    assert!(written.get("remoteIds").is_none());
+
+    // New JSON carries the full segment set and round-trips.
+    let mut msg = old.clone();
+    assert!(msg.absorb_remote_ids(["seg1", "seg2", "seg1", " "]));
+    assert!(!msg.absorb_remote_ids(["seg2"]));
+    assert_eq!(msg.remote_ids, vec!["seg1".to_string(), "seg2".to_string()]);
+    let written = serde_json::to_value(&msg).expect("serialize new");
+    assert_eq!(written["remoteIds"], json!(["seg1", "seg2"]));
+    let back: GroupChatMessage =
+      serde_json::from_value(written).expect("roundtrip new message JSON");
+    assert_eq!(back, msg);
+
+    // The legacy manual migration parser keeps the set too.
+    let base = "11111111-1111-4111-8111-111111111111";
+    let val = json!({
+      "version": STORE_VERSION,
+      "accounts": [{ "providerId": "cue", "uuid": base, "alias": "Cue测试" }],
+      "groupChats": [{
+        "id": "grp-remote-ids", "name": "测试群",
+        "members": [{ "providerId": "cue", "uuid": base }],
+        "createdAtMs": 100,
+        "messages": [{
+          "id": "msg-1", "role": "assistant",
+          "sender": { "providerId": "cue", "uuid": base },
+          "senderName": "Cue测试", "content": "第一段\n\n第二段",
+          "createdAtMs": 200, "status": "done",
+          "remoteId": "seg2", "remoteIds": ["seg1", "seg2", "seg1"]
+        }]
+      }]
+    });
+    let (migrated, _) = migrate_from_value(val).expect("migrate remoteIds");
+    assert_eq!(
+      migrated.group_chats[0].messages[0].remote_ids,
+      vec!["seg1".to_string(), "seg2".to_string()]
+    );
   }
 
   #[cfg(desktop)]

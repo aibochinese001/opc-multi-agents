@@ -948,11 +948,23 @@ impl SessionManager {
         self
           .record_group_context_delivery(group_id, member_key, msg_id, 0, fingerprint, context_ids)
           .await;
-        if let Some((_, Some(ref remote_aid), _)) = cue_followup_meta {
+        if let Some((_, remote_aid, asst_rids)) = &cue_followup_meta {
+          // Normal group path, mirroring direct chat and the Cue
+          // sync-recovery path: register every segment id in the
+          // known set AND persist the full set on the bubble before
+          // the Done update below persists/pushes it, so a later
+          // history/listener import for this account skips all
+          // segments — after a restart or on another device too,
+          // not just the one bound as `remote_id`.
+          self.register_cue_known_remote_ids(&base_key.uuid, asst_rids);
           let mut locked = self.inner.lock().await;
           if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
             if let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) {
-              m.remote_id = Some(remote_aid.clone());
+              m.absorb_remote_ids(asst_rids.iter().map(String::as_str));
+              if let Some(remote_aid) = remote_aid {
+                m.absorb_remote_ids([remote_aid.as_str()]);
+                m.remote_id = Some(remote_aid.clone());
+              }
             }
           }
         }
@@ -4134,6 +4146,7 @@ impl SessionManager {
             media: Vec::new(),
             pending_approval: None,
             remote_id: None,
+            remote_ids: Vec::new(),
             note_actions: Vec::new(),
             reply_to_id: None,
             task: Some(Box::new(next_task)),
@@ -4444,6 +4457,7 @@ impl SessionManager {
             media: Vec::new(),
             pending_approval: None,
             remote_id: None,
+            remote_ids: Vec::new(),
             note_actions: Vec::new(),
             reply_to_id: None,
             task: Some(Box::new(reply_task)),
@@ -4530,6 +4544,7 @@ impl SessionManager {
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          remote_ids: Vec::new(),
           note_actions: Vec::new(),
           reply_to_id: None,
           task: Some(Box::new(task)),

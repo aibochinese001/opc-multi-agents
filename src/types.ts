@@ -700,6 +700,10 @@ export interface GroupChatMessage {
   autoRoutedChannel?: string | null;
   media?: GroupMediaAttachment[];
   pendingApproval?: DirectApprovalRequest | null;
+  remoteId?: string | null;
+  /** Every server segment id of this reply (Cue multi-segment);
+   * persisted for history-import dedup across restart/devices. */
+  remoteIds?: string[];
   noteActions?: AiNoteActionRecord[];
   replyToId?: string | null;
   task?: {

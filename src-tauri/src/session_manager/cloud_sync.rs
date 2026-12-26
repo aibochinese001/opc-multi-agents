@@ -1479,6 +1479,32 @@ impl SessionManager {
       .filter(|remote_id| !remote_id.is_empty())
   }
 
+  /// True when two copies share any server id — the bound
+  /// `remote_id` or any persisted segment id (`remote_ids`). A Cue
+  /// reply shown combined on one device (remote_id = last segment,
+  /// remote_ids = every segment) and imported per-segment on
+  /// another (cue-{segment}) is the same reply and must unify
+  /// instead of duplicating. Segment ids are unique per server
+  /// message; callers still gate on role/sender compatibility.
+  fn remote_id_sets_overlap(a: &GroupChatMessage, b: &GroupChatMessage) -> bool {
+    a.all_remote_ids()
+      .any(|id| b.all_remote_ids().any(|other| other == id))
+  }
+
+  /// Union both copies' server-id sets into `winner`. An old client
+  /// that does not know `remoteIds` strips the field when pushing
+  /// back; unioning (never replacing) keeps the set alive on any
+  /// device that has it, so the strip cannot flush it.
+  fn absorb_remote_id_set(winner: &mut GroupChatMessage, loser: &GroupChatMessage) {
+    // Segment order first, then the bound remote_id (usually last segment).
+    let mut loser_ids: Vec<String> = loser.remote_ids.clone();
+    if let Some(rid) = &loser.remote_id { if !loser_ids.contains(rid) { loser_ids.push(rid.clone()); } }
+    winner.absorb_remote_ids(loser_ids.iter().map(String::as_str));
+    if let Some(own) = winner.remote_id.clone() {
+      winner.absorb_remote_ids([own.as_str()]);
+    }
+  }
+
   /// Two copies may only be unified by remote_id when they describe
   /// the same speaker: same role, and senders that do not contradict
   /// each other (a missing sender on one copy is not a contradiction).
@@ -1496,6 +1522,7 @@ impl SessionManager {
     if Self::normalized_remote_id(winner).is_none() {
       winner.remote_id = loser.remote_id.clone();
     }
+    Self::absorb_remote_id_set(winner, loser);
     if winner.created_at_ms == 0 {
       winner.created_at_ms = loser.created_at_ms;
     }
@@ -1561,6 +1588,8 @@ impl SessionManager {
       {
         local.remote_id = message.remote_id.clone();
       }
+      // Same for the persisted segment set: union, never flush.
+      Self::absorb_remote_id_set(local, &message);
     }
   }
 
@@ -1575,7 +1604,9 @@ impl SessionManager {
     let mut keep: Option<usize> = None;
     let mut extras: Vec<usize> = Vec::new();
     for (index, message) in messages.iter().enumerate() {
-      if message.role != role || Self::normalized_remote_id(message) != Some(remote_id) {
+      if message.role != role
+        || !message.all_remote_ids().any(|id| id == remote_id)
+      {
         continue;
       }
       match keep {
@@ -1615,9 +1646,11 @@ impl SessionManager {
     if let Some(index) = messages.iter().position(|m| m.id == message.id) {
       return Some(index);
     }
-    let remote_id = Self::normalized_remote_id(message)?;
+    if Self::normalized_remote_id(message).is_none() && message.remote_ids.is_empty() {
+      return None;
+    }
     messages.iter().position(|m| {
-      Self::normalized_remote_id(m) == Some(remote_id)
+      Self::remote_id_sets_overlap(m, message)
         && Self::remote_id_merge_compatible(m, message)
     })
   }
@@ -1630,9 +1663,14 @@ impl SessionManager {
     let mut deduped_remote: HashMap<(String, String), Vec<usize>> = HashMap::new();
     let mut collapsed = false;
     for message in local.drain(..) {
-      let remote_key = Self::normalized_remote_id(&message)
-        .map(|remote_id| (message.role.clone(), remote_id.to_string()));
-      let duplicate_index = remote_key.as_ref().and_then(|key| {
+      // Index/match by every persisted segment id, not just the
+      // bound remote_id: a combined bubble and a per-segment import
+      // of the same reply share a segment id and must collapse.
+      let remote_keys: Vec<(String, String)> = message
+        .all_remote_ids()
+        .map(|remote_id| (message.role.clone(), remote_id.to_string()))
+        .collect();
+      let duplicate_index = remote_keys.iter().find_map(|key| {
         deduped_remote.get(key).and_then(|indices| {
           indices
             .iter()
@@ -1644,7 +1682,7 @@ impl SessionManager {
         Self::merge_message_pair(&mut deduped[index], message);
         collapsed = true;
       } else {
-        if let Some(key) = remote_key {
+        for key in remote_keys {
           deduped_remote.entry(key).or_default().push(deduped.len());
         }
         deduped.push(message);
@@ -1659,7 +1697,7 @@ impl SessionManager {
       .collect();
     let mut remote_positions: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for (index, message) in local.iter().enumerate() {
-      if let Some(remote_id) = Self::normalized_remote_id(message) {
+      for remote_id in message.all_remote_ids() {
         remote_positions
           .entry((message.role.clone(), remote_id.to_string()))
           .or_default()
@@ -1673,23 +1711,27 @@ impl SessionManager {
       // placeholder vs cue-{remote} import). Different role/sender
       // copies never unify, and unbound messages never match here.
       let matched_index = positions.get(&message.id).copied().or_else(|| {
-        let remote_id = Self::normalized_remote_id(&message)?;
-        remote_positions
-          .get(&(message.role.clone(), remote_id.to_string()))
-          .and_then(|indices| {
-            indices
-              .iter()
-              .copied()
-              .find(|&index| Self::remote_id_merge_compatible(&local[index], &message))
-          })
+        message.all_remote_ids().find_map(|remote_id| {
+          remote_positions
+            .get(&(message.role.clone(), remote_id.to_string()))
+            .and_then(|indices| {
+              indices
+                .iter()
+                .copied()
+                .find(|&index| Self::remote_id_merge_compatible(&local[index], &message))
+            })
+        })
       });
       if let Some(index) = matched_index {
         Self::merge_message_pair(&mut local[index], message);
-        // The merge may have adopted a remote binding; index it so a
-        // later copy in this same batch matches instead of pushing.
-        if let Some(remote_id) = Self::normalized_remote_id(&local[index]) {
+        // The merge may have adopted a remote binding / segment set;
+        // index every id so a later copy in this same batch matches
+        // instead of pushing.
+        let merged_ids: Vec<String> =
+          local[index].all_remote_ids().map(str::to_string).collect();
+        for remote_id in merged_ids {
           let indices = remote_positions
-            .entry((local[index].role.clone(), remote_id.to_string()))
+            .entry((local[index].role.clone(), remote_id))
             .or_default();
           if !indices.contains(&index) {
             indices.push(index);
@@ -1697,7 +1739,7 @@ impl SessionManager {
         }
       } else {
         positions.insert(message.id.clone(), local.len());
-        if let Some(remote_id) = Self::normalized_remote_id(&message) {
+        for remote_id in message.all_remote_ids() {
           remote_positions
             .entry((message.role.clone(), remote_id.to_string()))
             .or_default()
@@ -5546,6 +5588,14 @@ impl SessionManager {
                   existing_msg.remote_id = message.remote_id.clone();
                   changed = true;
                 }
+                // Union the persisted segment set either way; an
+                // old-client copy without `remoteIds` must not flush
+                // the set this device already has.
+                let before_ids = existing_msg.remote_ids.clone();
+                Self::absorb_remote_id_set(existing_msg, &message);
+                if existing_msg.remote_ids != before_ids {
+                  changed = true;
+                }
                 if media_merged {
                   changed = true;
                 }
@@ -5712,6 +5762,7 @@ impl SessionManager {
                 media: Vec::new(),
                 pending_approval: None,
                 remote_id: None,
+                remote_ids: Vec::new(),
                 note_actions: Vec::new(),
                 reply_to_id: None,
                 task: None,
@@ -5845,6 +5896,7 @@ impl SessionManager {
               media: user_media,
               pending_approval: None,
               remote_id: None,
+              remote_ids: Vec::new(),
               note_actions: Vec::new(),
               reply_to_id: None,
               task: None,
@@ -5865,6 +5917,7 @@ impl SessionManager {
               media: Vec::new(),
               pending_approval: None,
               remote_id: None,
+              remote_ids: Vec::new(),
               note_actions: Vec::new(),
               reply_to_id: None,
               task: None,
@@ -7694,6 +7747,7 @@ mod sync_safety_tests {
       media: Vec::new(),
       pending_approval: None,
       remote_id: None,
+      remote_ids: Vec::new(),
       note_actions: Vec::new(),
       reply_to_id: None,
       task: None,
@@ -7893,6 +7947,88 @@ mod sync_safety_tests {
     });
     SessionManager::merge_chat_messages(&mut local, vec![incoming]);
     assert_eq!(local.len(), 2);
+  }
+
+  #[test]
+  fn merge_messages_remote_ids_union_never_flushed() {
+    // Local combined bubble carries the full segment set; an
+    // old-client copy (no `remoteIds`, stripped on push-back) wins
+    // the content merge but must not flush the set.
+    let mut local_msg = msg_remote(
+      "uuid-1",
+      GroupReplyStatus::Streaming,
+      "partial",
+      Some("seg2"),
+    );
+    local_msg.absorb_remote_ids(["seg1", "seg2"]);
+    let mut local = vec![local_msg];
+    SessionManager::merge_chat_messages(
+      &mut local,
+      vec![msg_remote(
+        "uuid-1",
+        GroupReplyStatus::Done,
+        "第一段\n\n第二段 final",
+        Some("seg2"),
+      )],
+    );
+    assert_eq!(local.len(), 1);
+    assert_eq!(
+      local[0].remote_ids,
+      vec!["seg1".to_string(), "seg2".to_string()]
+    );
+
+    // Losing copy donates its segment set to the kept copy.
+    let mut incoming = msg_remote("uuid-1", GroupReplyStatus::Streaming, "stale", Some("seg2"));
+    incoming.absorb_remote_ids(["seg1", "seg2"]);
+    let mut local = vec![msg_remote(
+      "uuid-1",
+      GroupReplyStatus::Done,
+      "final answer",
+      Some("seg2"),
+    )];
+    SessionManager::merge_chat_messages(&mut local, vec![incoming]);
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].content, "final answer");
+    assert_eq!(
+      local[0].remote_ids,
+      vec!["seg1".to_string(), "seg2".to_string()]
+    );
+
+    // Per-segment import from another device (cue-{seg1}) unifies
+    // with the combined bubble instead of duplicating it.
+    let mut combined = msg_remote(
+      "uuid-1",
+      GroupReplyStatus::Done,
+      "第一段\n\n第二段",
+      Some("seg2"),
+    );
+    combined.absorb_remote_ids(["seg1", "seg2"]);
+    let mut local = vec![combined];
+    SessionManager::merge_chat_messages(
+      &mut local,
+      vec![msg_remote(
+        "cue-seg1",
+        GroupReplyStatus::Done,
+        "第一段",
+        Some("seg1"),
+      )],
+    );
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].id, "uuid-1");
+    assert_eq!(
+      local[0].remote_ids,
+      vec!["seg1".to_string(), "seg2".to_string()]
+    );
+
+    // Upsert matching also sees segment ids.
+    let messages = local.clone();
+    assert_eq!(
+      SessionManager::find_direct_message_upsert_index(
+        &messages,
+        &msg_remote("cue-seg1", GroupReplyStatus::Done, "第一段", Some("seg1")),
+      ),
+      Some(0)
+    );
   }
 
   #[test]

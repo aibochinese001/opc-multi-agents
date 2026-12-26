@@ -711,6 +711,7 @@
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          remote_ids: Vec::new(),
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
@@ -731,6 +732,7 @@
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          remote_ids: Vec::new(),
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
@@ -751,6 +753,7 @@
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          remote_ids: Vec::new(),
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
@@ -771,6 +774,7 @@
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          remote_ids: Vec::new(),
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
@@ -2352,6 +2356,7 @@
         media: Vec::new(),
         pending_approval: None,
         remote_id: None,
+        remote_ids: Vec::new(),
         note_actions: all_actions,
         reply_to_id: None,
         task: None,
@@ -2714,6 +2719,7 @@
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          remote_ids: Vec::new(),
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
@@ -2734,6 +2740,7 @@
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          remote_ids: Vec::new(),
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
@@ -2754,6 +2761,7 @@
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          remote_ids: Vec::new(),
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
@@ -2774,6 +2782,7 @@
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          remote_ids: Vec::new(),
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
@@ -2794,6 +2803,7 @@
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          remote_ids: Vec::new(),
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
@@ -3224,6 +3234,7 @@
       media: Vec::new(),
       pending_approval: None,
       remote_id: None,
+      remote_ids: Vec::new(),
       note_actions: Vec::new(),
       reply_to_id: None,
       task: None,
@@ -5072,6 +5083,7 @@
       media: Vec::new(),
       pending_approval: None,
       remote_id: remote_id.map(str::to_string),
+      remote_ids: Vec::new(),
       note_actions: Vec::new(),
       reply_to_id: None,
       task: None,
@@ -5119,7 +5131,9 @@
     let (handled, mutated) =
       cue_already_local(&mut active, &mut archived, &known, "seg1", "assistant", "第一段内容", 1_500);
     assert!(handled);
-    assert!(!mutated);
+    // Content match absorbs seg1 into the persisted id set (self-heal).
+    assert!(mutated);
+    assert!(active[1].remote_ids.iter().any(|id| id == "seg1"));
     assert_eq!(active.len(), 2);
     // ...and with the known-id set every segment skips by id alone,
     // whatever its content.
@@ -5127,6 +5141,49 @@
     let (handled, _) =
       cue_already_local(&mut active, &mut archived, &known, "seg1", "assistant", "改写过的第一段", 1_500);
     assert!(handled);
+  }
+
+  #[test]
+  fn cue_persisted_remote_ids_skip_import_after_restart() {
+    // Combined bubble persisted with its full segment set, then
+    // reloaded from JSON (restart / cross-device: in-memory known
+    // set is empty). Every segment skips by id alone, even if the
+    // server-side segment text no longer matches the bubble.
+    let mut bubble = cue_test_msg(
+      "local-1",
+      "assistant",
+      "第一段内容\n\n第二段内容",
+      2_000,
+      Some("seg2"),
+    );
+    bubble.absorb_remote_ids(["seg1", "seg2"]);
+    let reloaded: GroupChatMessage =
+      serde_json::from_str(&serde_json::to_string(&bubble).unwrap()).unwrap();
+    assert_eq!(reloaded.remote_ids, vec!["seg1".to_string(), "seg2".to_string()]);
+
+    let mut active = vec![
+      cue_test_msg("u1", "user", "问题", 1_000, Some("ru1")),
+      reloaded,
+    ];
+    let mut archived: Vec<DirectChatTopic> = Vec::new();
+    let known: HashSet<String> = HashSet::new();
+    for seg in ["seg1", "seg2"] {
+      let (handled, mutated) =
+        cue_already_local(&mut active, &mut archived, &known, seg, "assistant", "改写过的段落", 1_500);
+      assert!(handled && !mutated, "segment {seg} must skip by persisted id");
+    }
+    assert_eq!(active.len(), 2);
+
+    // The collected known set (what merge_cue_remote_messages builds
+    // from persisted bubbles) contains the whole set.
+    let mut collected: HashSet<String> = HashSet::new();
+    SessionManager::collect_cue_persisted_remote_ids(active.iter(), &mut collected);
+    assert!(collected.contains("seg1") && collected.contains("seg2"));
+
+    // A genuinely new segment id with new content still imports.
+    let (handled, _) =
+      cue_already_local(&mut active, &mut archived, &known, "seg3", "assistant", "全新段落", 3_000);
+    assert!(!handled);
   }
 
   #[test]

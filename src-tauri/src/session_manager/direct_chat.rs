@@ -2281,6 +2281,7 @@ impl SessionManager {
         media: user_media,
         pending_approval: None,
         remote_id: None,
+        remote_ids: Vec::new(),
         note_actions: Vec::new(),
         reply_to_id: None,
         task: None,
@@ -2306,6 +2307,7 @@ impl SessionManager {
         media: Vec::new(),
         pending_approval: None,
         remote_id: None,
+        remote_ids: Vec::new(),
         note_actions: Vec::new(),
         reply_to_id: None,
         task: None,
@@ -3926,15 +3928,32 @@ impl SessionManager {
                   }
                 }
               }
-              if let Some(rid) = asst_rid {
-                if let Some(m) = chat.messages.iter_mut().find(|m| m.id == assistant_msg_id) {
-                  m.remote_id = Some(rid);
-                } else {
-                  for topic in &mut chat.archived_topics {
-                    if let Some(m) = topic.messages.iter_mut().find(|m| m.id == assistant_msg_id) {
-                      m.remote_id = Some(rid);
-                      break;
-                    }
+              // Persist the full segment-id set on the bubble itself
+              // (not just the in-memory known set above): after a
+              // restart, or on another device that received this
+              // message via cloud sync, history import rebuilds the
+              // known set from `remote_ids` and skips every segment.
+              // `remote_id` keeps binding the last segment as before.
+              // This runs before update_direct_reply(Done) persists
+              // and pushes the sync upsert, so both carry the set.
+              {
+                let target = chat
+                  .messages
+                  .iter_mut()
+                  .find(|m| m.id == assistant_msg_id)
+                  .or_else(|| {
+                    chat
+                      .archived_topics
+                      .iter_mut()
+                      .find_map(|topic| {
+                        topic.messages.iter_mut().find(|m| m.id == assistant_msg_id)
+                      })
+                  });
+                if let Some(m) = target {
+                  m.absorb_remote_ids(asst_rids.iter().map(String::as_str));
+                  if let Some(rid) = asst_rid {
+                    m.absorb_remote_ids([rid.as_str()]);
+                    m.remote_id = Some(rid);
                   }
                 }
               }

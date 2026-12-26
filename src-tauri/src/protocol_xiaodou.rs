@@ -1547,8 +1547,19 @@ async fn send_and_stream_reply_inner(
         // the local-id chain); the time-window fallback is only for
         // legacy callers and could otherwise pick another turn.
         let found = if checkpoint.is_receipt_mode() {
-          match find_xiaodou_sync_reply(&snap.messages, &receipt_state, receipt_state.submitted_at_ms) {
-            XiaodouHistorySyncOutcome::Completed(reply) => Some((reply.text, reply.media)),
+          match lookup_xiaodou_sync_reply(
+            &snap.messages,
+            &receipt_state,
+            receipt_state.submitted_at_ms,
+          ) {
+            XiaodouHistoryLookup::Completed(reply) => Some((reply.text, reply.media)),
+            // SSE_REPLY_END already proved completion, so a history
+            // snapshot without its own finish signal is safe here.
+            // Without the end marker a possibly-partial snapshot
+            // must never be taken as the final reply.
+            XiaodouHistoryLookup::NeedsSettle { reply, .. } if stream_complete => {
+              Some((reply.text, reply.media))
+            }
             _ => None,
           }
         } else {
@@ -1671,27 +1682,224 @@ fn xiaodou_assistant_reply(
   })
 }
 
+/// Explicit completion signal carried by one history message, if any.
+///
+/// 真机未知项 (unverified on a real device): whether the
+/// `pull_recent_conv` history payload carries any finished/status
+/// field at all, and if so its exact name/values. The SSE stream
+/// only proves completion via `SSE_REPLY_END`, which history does
+/// not replay. So this only trusts unambiguous field names/values;
+/// in particular a numeric `message_status` is NOT trusted (its
+/// enum semantics are unknown — the send body uses `0` for the
+/// outgoing user message). Anything unrecognised stays `Unknown`
+/// and completion is then proven by the settle re-pulls in
+/// `sync_xiaodou_reply_from_history` instead of guessed here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XiaodouFinishSignal {
+  Finished,
+  Generating,
+  Unknown,
+}
+
+fn xiaodou_finish_signal_in(obj: &Value) -> XiaodouFinishSignal {
+  let mut finished = false;
+  // Boolean-named flags: true/1 = finished, false/0 = still going.
+  for key in [
+    "finished",
+    "is_finished",
+    "is_finish",
+    "reply_finished",
+    "generation_finished",
+    "is_completed",
+    "is_done",
+  ] {
+    match obj.get(key) {
+      Some(Value::Bool(true)) => finished = true,
+      Some(Value::Bool(false)) => return XiaodouFinishSignal::Generating,
+      Some(Value::Number(n)) if n.as_i64() == Some(1) => finished = true,
+      Some(Value::Number(n)) if n.as_i64() == Some(0) => {
+        return XiaodouFinishSignal::Generating;
+      }
+      _ => {}
+    }
+  }
+  // Generating flags: only the positive form is proof; `false`
+  // alone does not prove the reply finished.
+  for key in ["is_generating", "generating", "is_streaming", "streaming"] {
+    if obj.get(key).and_then(|v| v.as_bool()) == Some(true) {
+      return XiaodouFinishSignal::Generating;
+    }
+  }
+  for key in [
+    "status",
+    "message_status",
+    "reply_status",
+    "generation_status",
+    "state",
+  ] {
+    if let Some(raw) = obj.get(key).and_then(|v| v.as_str()) {
+      match raw.trim().to_ascii_lowercase().as_str() {
+        "finished" | "finish" | "completed" | "complete" | "done" | "success"
+        | "succeeded" | "ended" | "end" | "final" => finished = true,
+        "generating" | "streaming" | "pending" | "processing" | "running"
+        | "in_progress" | "in-progress" | "creating" | "loading" | "unfinished"
+        | "not_finished" => return XiaodouFinishSignal::Generating,
+        _ => {}
+      }
+    }
+  }
+  if obj
+    .get("finish_reason")
+    .and_then(|v| v.as_str())
+    .is_some_and(|v| !v.trim().is_empty())
+  {
+    finished = true;
+  }
+  if finished {
+    XiaodouFinishSignal::Finished
+  } else {
+    XiaodouFinishSignal::Unknown
+  }
+}
+
+fn xiaodou_finish_signal(msg: &Value) -> XiaodouFinishSignal {
+  // Generating wins over Finished on contradictory payloads.
+  let mut signal = xiaodou_finish_signal_in(msg);
+  if signal == XiaodouFinishSignal::Generating {
+    return signal;
+  }
+  if let Some(ext) = msg.get("ext").filter(|v| v.is_object()) {
+    match xiaodou_finish_signal_in(ext) {
+      XiaodouFinishSignal::Generating => return XiaodouFinishSignal::Generating,
+      XiaodouFinishSignal::Finished => signal = XiaodouFinishSignal::Finished,
+      XiaodouFinishSignal::Unknown => {}
+    }
+  }
+  signal
+}
+
+/// Settle signature over this turn's matched segments: segment id,
+/// create_time, text, media urls, finish signal. Any new segment
+/// or text/media change between two pulls changes the signature.
+type XiaodouSyncSignature = Vec<(String, i64, String, String, u8)>;
+
+#[derive(Debug)]
+enum XiaodouHistoryLookup {
+  Completed(ProtocolReply),
+  /// Payload present but completion unproven (no explicit finish
+  /// signal on every matched segment): the caller must settle
+  /// re-pull and compare signatures before claiming Completed, so
+  /// a mid-generation snapshot is never backfilled as Done.
+  NeedsSettle {
+    reply: ProtocolReply,
+    signature: XiaodouSyncSignature,
+  },
+  NotReady(String),
+  Failed(String),
+}
+
+struct XiaodouSyncSegment {
+  id: String,
+  create_time: i64,
+  index: usize,
+  signal: XiaodouFinishSignal,
+  reply: Option<ProtocolReply>,
+}
+
+/// Join segment texts in order, dropping exact duplicates and
+/// cumulative snapshots (a later segment that already contains
+/// everything so far supersedes the segments it covers).
+fn merge_xiaodou_segment_texts(texts: &[&str]) -> String {
+  let mut accumulated = String::new();
+  let mut included: Vec<String> = Vec::new();
+  for raw in texts {
+    let text = raw.trim();
+    if text.is_empty() || included.iter().any(|seen| seen == text) {
+      continue;
+    }
+    if !accumulated.is_empty() {
+      let flat = accumulated.replace("\n\n", "");
+      if text.len() > flat.len() && text.starts_with(flat.as_str()) {
+        accumulated = text.to_string();
+        included = vec![text.to_string()];
+        continue;
+      }
+      if !accumulated.ends_with(char::is_whitespace) {
+        accumulated.push_str("\n\n");
+      }
+    }
+    accumulated.push_str(text);
+    included.push(text.to_string());
+  }
+  accumulated
+}
+
+fn merge_xiaodou_sync_segments(
+  segments: &[XiaodouSyncSegment],
+) -> Option<ProtocolReply> {
+  let texts: Vec<&str> = segments
+    .iter()
+    .filter_map(|s| s.reply.as_ref().map(|r| r.text.as_str()))
+    .collect();
+  let text = merge_xiaodou_segment_texts(&texts);
+  let mut media: Vec<GroupMediaAttachment> = Vec::new();
+  let mut thread_url: Option<String> = None;
+  for segment in segments {
+    let Some(reply) = &segment.reply else {
+      continue;
+    };
+    if thread_url.is_none() {
+      thread_url = reply.thread_url.clone();
+    }
+    for item in &reply.media {
+      if media.len() >= 16 {
+        break;
+      }
+      if !media.iter().any(|m| m.url == item.url) {
+        media.push(item.clone());
+      }
+    }
+  }
+  if text.is_empty() && media.is_empty() {
+    return None;
+  }
+  Some(ProtocolReply {
+    text,
+    media,
+    thread_url,
+  })
+}
+
 /// Strictly match this turn's assistant reply in a recent-history
 /// snapshot. Never falls back to a time window: another turn's reply
 /// must not be returned for this receipt.
 ///
-/// - `question_id` known (normal ACK path): assistant message with
+/// - `question_id` known (normal ACK path): assistant messages with
 ///   `reply_id == question_id` (plus the conversation guard). No
 ///   match yet -> `NotReady`.
 /// - `question_id` missing (ACK lost): only the exact local-id chain
 ///   is accepted — the user message carrying our `local_msg_id`
-///   (`local_message_id` / `unique_key`), then the assistant message
-///   whose `reply_id` points at that user message's server id. If
-///   the user message is not in recent history shortly after
+///   (`local_message_id` / `unique_key`), then the assistant
+///   messages whose `reply_id` points at that user message's server
+///   id. If the user message is not in recent history shortly after
 ///   submitting it may simply not be visible yet (`NotReady`); long
 ///   after submitting it means the submission cannot be confirmed
 ///   from history (crash before send, or pushed out of the recent
 ///   window), which is an explicit `Failed` — never a resend.
-fn find_xiaodou_sync_reply(
+///
+/// All matched assistant segments are merged in `create_time` order
+/// (deduplicated by segment id / exact text / cumulative snapshot).
+/// 真机未知项： whether multiple matched messages are reply segments
+/// or regeneration versions, the `create_time` unit/order, and the
+/// ideal segment separator are unverified; ordering falls back to
+/// payload order on ties. Completion requires an explicit finish
+/// signal on every matched segment (`Completed`); any explicit
+/// generating signal is `NotReady`; otherwise `NeedsSettle`.
+fn lookup_xiaodou_sync_reply(
   messages: &[Value],
   receipt: &crate::storage::XiaodouReceipt,
   now_ms: u64,
-) -> XiaodouHistorySyncOutcome {
+) -> XiaodouHistoryLookup {
   let question_id = receipt
     .question_id
     .as_deref()
@@ -1699,7 +1907,7 @@ fn find_xiaodou_sync_reply(
     .filter(|v| !v.is_empty());
   let local_msg_id = receipt.local_msg_id.trim();
   if question_id.is_none() && local_msg_id.is_empty() {
-    return XiaodouHistorySyncOutcome::Failed(
+    return XiaodouHistoryLookup::Failed(
       "原请求回执缺少 question_id 与 local_msg_id，无法确认原请求，请前往原会话查看，切勿直接重发"
         .to_string(),
     );
@@ -1734,8 +1942,8 @@ fn find_xiaodou_sync_reply(
     }
   }
 
-  let mut best: Option<(i64, ProtocolReply)> = None;
-  for msg in messages {
+  let mut segments: Vec<XiaodouSyncSegment> = Vec::new();
+  for (index, msg) in messages.iter().enumerate() {
     if msg.get("user_type").and_then(|v| v.as_i64()) != Some(2) {
       continue;
     }
@@ -1749,23 +1957,111 @@ fn find_xiaodou_sync_reply(
     if !matches_turn || !xiaodou_conv_matches(msg, receipt) {
       continue;
     }
-    let Some(reply) = xiaodou_assistant_reply(msg, receipt) else {
-      continue;
+    let segment = XiaodouSyncSegment {
+      id: xiaodou_msg_str(msg, &["message_id", "id", "msg_id"])
+        .unwrap_or("")
+        .to_string(),
+      create_time: msg.get("create_time").and_then(|v| v.as_i64()).unwrap_or(0),
+      index,
+      signal: xiaodou_finish_signal(msg),
+      reply: xiaodou_assistant_reply(msg, receipt),
     };
-    let create_time = msg.get("create_time").and_then(|v| v.as_i64()).unwrap_or(0);
-    if best
-      .as_ref()
-      .is_none_or(|(best_time, _)| create_time >= *best_time)
-    {
-      best = Some((create_time, reply));
+    // Same segment id repeated in one snapshot (an updated copy):
+    // keep the longer text and merged media at the first position.
+    if !segment.id.is_empty() {
+      if let Some(existing) = segments.iter_mut().find(|s| s.id == segment.id) {
+        existing.signal = match (existing.signal, segment.signal) {
+          (XiaodouFinishSignal::Generating, _) | (_, XiaodouFinishSignal::Generating) => {
+            XiaodouFinishSignal::Generating
+          }
+          (XiaodouFinishSignal::Finished, _) | (_, XiaodouFinishSignal::Finished) => {
+            XiaodouFinishSignal::Finished
+          }
+          _ => XiaodouFinishSignal::Unknown,
+        };
+        match (&mut existing.reply, segment.reply) {
+          (slot @ None, incoming) => *slot = incoming,
+          (Some(current), Some(incoming)) => {
+            if incoming.text.len() > current.text.len() {
+              current.text = incoming.text;
+            }
+            if current.thread_url.is_none() {
+              current.thread_url = incoming.thread_url;
+            }
+            for item in incoming.media {
+              if current.media.len() >= 16 {
+                break;
+              }
+              if !current.media.iter().any(|m| m.url == item.url) {
+                current.media.push(item);
+              }
+            }
+          }
+          _ => {}
+        }
+        continue;
+      }
     }
+    segments.push(segment);
   }
-  if let Some((_, reply)) = best {
-    return XiaodouHistorySyncOutcome::Completed(reply);
+  segments.sort_by(|a, b| {
+    a.create_time
+      .cmp(&b.create_time)
+      .then_with(|| a.index.cmp(&b.index))
+  });
+
+  if !segments.is_empty() {
+    if segments
+      .iter()
+      .any(|s| s.signal == XiaodouFinishSignal::Generating)
+    {
+      return XiaodouHistoryLookup::NotReady(
+        "小豆回复还在生成中，稍后自动同步".to_string(),
+      );
+    }
+    let Some(reply) = merge_xiaodou_sync_segments(&segments) else {
+      return XiaodouHistoryLookup::NotReady(
+        "小豆回复还在生成中或尚未同步到会话记录，稍后自动同步".to_string(),
+      );
+    };
+    if segments
+      .iter()
+      .all(|s| s.signal == XiaodouFinishSignal::Finished)
+    {
+      return XiaodouHistoryLookup::Completed(reply);
+    }
+    let signature = segments
+      .iter()
+      .map(|s| {
+        let (text, media_urls) = match &s.reply {
+          Some(r) => (
+            r.text.clone(),
+            r.media
+              .iter()
+              .map(|m| m.url.as_str())
+              .collect::<Vec<_>>()
+              .join(","),
+          ),
+          None => (String::new(), String::new()),
+        };
+        (
+          s.id.clone(),
+          s.create_time,
+          text,
+          media_urls,
+          match s.signal {
+            XiaodouFinishSignal::Finished => 2,
+            XiaodouFinishSignal::Generating => 1,
+            XiaodouFinishSignal::Unknown => 0,
+          },
+        )
+      })
+      .collect();
+    return XiaodouHistoryLookup::NeedsSettle { reply, signature };
   }
 
   if question_id.is_some() || user_message_found {
-    return XiaodouHistorySyncOutcome::NotReady(
+    return XiaodouHistoryLookup::NotReady(
       "小豆回复还在生成中或尚未同步到会话记录，稍后自动同步".to_string(),
     );
   }
@@ -1774,19 +2070,115 @@ fn find_xiaodou_sync_reply(
   if receipt.submitted_at_ms > 0
     && now_ms.saturating_sub(receipt.submitted_at_ms) > CONFIRM_WINDOW_MS
   {
-    return XiaodouHistorySyncOutcome::Failed(
+    return XiaodouHistoryLookup::Failed(
       "未能在最近会话记录中确认原请求（可能未真正提交或已超出可同步范围），请前往原会话确认，切勿直接重发"
         .to_string(),
     );
   }
-  XiaodouHistorySyncOutcome::NotReady(
+  XiaodouHistoryLookup::NotReady(
     "原请求尚未出现在会话记录中，稍后自动同步".to_string(),
   )
+}
+
+/// Single-snapshot view of `lookup_xiaodou_sync_reply`: without an
+/// explicit finish signal a snapshot never claims `Completed`
+/// (mid-generation text would be backfilled as Done and clear the
+/// unconfirmed marker, truncating the reply). The sync path uses
+/// the lookup directly so it can settle re-pull instead.
+fn find_xiaodou_sync_reply(
+  messages: &[Value],
+  receipt: &crate::storage::XiaodouReceipt,
+  now_ms: u64,
+) -> XiaodouHistorySyncOutcome {
+  match lookup_xiaodou_sync_reply(messages, receipt, now_ms) {
+    XiaodouHistoryLookup::Completed(reply) => {
+      XiaodouHistorySyncOutcome::Completed(reply)
+    }
+    XiaodouHistoryLookup::NeedsSettle { .. } => XiaodouHistorySyncOutcome::NotReady(
+      "小豆回复还在生成中或尚未确认完整，稍后自动同步".to_string(),
+    ),
+    XiaodouHistoryLookup::NotReady(reason) => {
+      XiaodouHistorySyncOutcome::NotReady(reason)
+    }
+    XiaodouHistoryLookup::Failed(reason) => XiaodouHistorySyncOutcome::Failed(reason),
+  }
+}
+
+enum XiaodouSettleStep {
+  /// Signature unchanged across this re-pull (same segments, same
+  /// text/media, no new segment).
+  Settled(ProtocolReply),
+  /// Content changed or a new segment appeared: still generating.
+  StillGenerating,
+  Outcome(XiaodouHistorySyncOutcome),
+}
+
+fn xiaodou_settle_step(
+  first_signature: &XiaodouSyncSignature,
+  second: XiaodouHistoryLookup,
+) -> XiaodouSettleStep {
+  match second {
+    XiaodouHistoryLookup::Completed(reply) => {
+      XiaodouSettleStep::Outcome(XiaodouHistorySyncOutcome::Completed(reply))
+    }
+    XiaodouHistoryLookup::NeedsSettle { reply, signature }
+      if &signature == first_signature =>
+    {
+      XiaodouSettleStep::Settled(reply)
+    }
+    XiaodouHistoryLookup::NeedsSettle { .. } => XiaodouSettleStep::StillGenerating,
+    XiaodouHistoryLookup::NotReady(reason) => {
+      XiaodouSettleStep::Outcome(XiaodouHistorySyncOutcome::NotReady(reason))
+    }
+    XiaodouHistoryLookup::Failed(reason) => {
+      XiaodouSettleStep::Outcome(XiaodouHistorySyncOutcome::Failed(reason))
+    }
+  }
+}
+
+/// One read-only recent-history pull for the sync path, mapping
+/// outcomes exactly like the original single pull: auth expiry is
+/// the conclusive `Failed`; transient pull failures (network, 403
+/// block, parse) stay `NotReady` for the frontend's bounded
+/// auto-retry (`sync_not_ready` semantics unchanged).
+async fn pull_xiaodou_sync_messages(
+  client: &reqwest::Client,
+  cookie_header: &str,
+) -> Result<Vec<Value>, XiaodouHistorySyncOutcome> {
+  match pull_recent_conv(client, cookie_header, 30).await {
+    ProtocolOutcome::Ok(snap) => Ok(snap.messages),
+    ProtocolOutcome::NeedsAuth(msg) => Err(XiaodouHistorySyncOutcome::Failed(msg)),
+    ProtocolOutcome::FallbackWebView(err) => Err(XiaodouHistorySyncOutcome::NotReady(
+      format!("暂时无法拉取小豆会话记录（{err}），稍后自动同步"),
+    )),
+    ProtocolOutcome::NeedsApproval { .. } => Err(XiaodouHistorySyncOutcome::Failed(
+      "意外的审批状态".to_string(),
+    )),
+  }
+}
+
+fn xiaodou_now_ms() -> u64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_millis() as u64)
+    .unwrap_or(0)
 }
 
 /// Read-only sync of a submitted Xiaodou group reply from recent
 /// conversation history, matched strictly by the persisted receipt.
 /// Never resends the original message.
+///
+/// Completion is claimed only on an explicit finish signal in the
+/// history payload, or — when the payload carries no reliable
+/// signal （真机未知项， see `XiaodouFinishSignal`) — after two
+/// settle re-pulls (2.5s apart, mirroring the Hark content-settle)
+/// whose segment signature is unchanged: same segments, same text,
+/// no new segment. Any change means the reply is still generating
+/// and stays `NotReady` for the frontend auto-retry. 真机未知项：
+/// a generation pause longer than the settle window with no text
+/// change (e.g. deep thinking between segments) cannot be told
+/// apart from completion this way; the explicit-signal path above
+/// is the fix once the real payload fields are calibrated.
 pub async fn sync_xiaodou_reply_from_history(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -1801,26 +2193,48 @@ pub async fn sync_xiaodou_reply_from_history(
     Ok(c) => c,
     Err(e) => return XiaodouHistorySyncOutcome::Failed(e),
   };
-  let snap = match pull_recent_conv(&client, cookie_header, 30).await {
-    ProtocolOutcome::Ok(snap) => snap,
-    ProtocolOutcome::NeedsAuth(msg) => return XiaodouHistorySyncOutcome::Failed(msg),
-    // Transient pull failures (network, 403 block, parse) may clear
-    // on the frontend's bounded auto-retry; auth expiry above is
-    // the conclusive failure.
-    ProtocolOutcome::FallbackWebView(err) => {
-      return XiaodouHistorySyncOutcome::NotReady(format!(
-        "暂时无法拉取小豆会话记录（{err}），稍后自动同步"
-      ));
+  let messages = match pull_xiaodou_sync_messages(&client, cookie_header).await {
+    Ok(messages) => messages,
+    Err(outcome) => return outcome,
+  };
+  let signature = match lookup_xiaodou_sync_reply(&messages, receipt, xiaodou_now_ms()) {
+    XiaodouHistoryLookup::Completed(reply) => {
+      return XiaodouHistorySyncOutcome::Completed(reply);
     }
-    ProtocolOutcome::NeedsApproval { .. } => {
-      return XiaodouHistorySyncOutcome::Failed("意外的审批状态".to_string());
+    XiaodouHistoryLookup::NeedsSettle { signature, .. } => signature,
+    XiaodouHistoryLookup::NotReady(reason) => {
+      return XiaodouHistorySyncOutcome::NotReady(reason);
+    }
+    XiaodouHistoryLookup::Failed(reason) => {
+      return XiaodouHistorySyncOutcome::Failed(reason);
     }
   };
-  let now_ms = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map(|d| d.as_millis() as u64)
-    .unwrap_or(0);
-  find_xiaodou_sync_reply(&snap.messages, receipt, now_ms)
+  let mut settled_reply: Option<ProtocolReply> = None;
+  for _ in 0..2 {
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let messages = match pull_xiaodou_sync_messages(&client, cookie_header).await {
+      Ok(messages) => messages,
+      Err(outcome) => return outcome,
+    };
+    match xiaodou_settle_step(
+      &signature,
+      lookup_xiaodou_sync_reply(&messages, receipt, xiaodou_now_ms()),
+    ) {
+      XiaodouSettleStep::Settled(reply) => settled_reply = Some(reply),
+      XiaodouSettleStep::StillGenerating => {
+        return XiaodouHistorySyncOutcome::NotReady(
+          "小豆回复还在生成中，稍后自动同步".to_string(),
+        );
+      }
+      XiaodouSettleStep::Outcome(outcome) => return outcome,
+    }
+  }
+  match settled_reply {
+    Some(reply) => XiaodouHistorySyncOutcome::Completed(reply),
+    None => XiaodouHistorySyncOutcome::NotReady(
+      "小豆回复还在生成中，稍后自动同步".to_string(),
+    ),
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -3015,7 +3429,7 @@ mod tests {
     }
   }
 
-  fn assistant_msg(reply_id: &str, conv: &str, create_time: i64, text: &str) -> Value {
+  fn assistant_msg_raw(reply_id: &str, conv: &str, create_time: i64, text: &str) -> Value {
     json!({
       "user_type": 2,
       "reply_id": reply_id,
@@ -3027,6 +3441,13 @@ mod tests {
         "content": { "text_block": { "text": text } }
       }]
     })
+  }
+
+  /// Assistant message whose payload explicitly reports completion.
+  fn assistant_msg(reply_id: &str, conv: &str, create_time: i64, text: &str) -> Value {
+    let mut msg = assistant_msg_raw(reply_id, conv, create_time, text);
+    msg["is_finished"] = json!(true);
+    msg
   }
 
   #[test]
@@ -3129,5 +3550,192 @@ mod tests {
     let merged = merge_ack_receipt(&fresh, Some(" q2 "), Some("c2"));
     assert_eq!(merged.question_id.as_deref(), Some("q2"));
     assert_eq!(merged.conversation_id.as_deref(), Some("c2"));
+  }
+
+  #[test]
+  fn xiaodou_sync_merges_all_segments_in_order_with_dedup() {
+    let receipt = sync_receipt(Some("q1"), Some("c1"), 1_000_000);
+    // Out-of-order segments, an exact duplicate, and another turn's
+    // segment that must not be merged in.
+    let messages = vec![
+      assistant_msg("q1", "c1", 1_003, "第三段"),
+      assistant_msg("q-other", "c1", 1_002, "别轮段"),
+      assistant_msg("q1", "c1", 1_001, "第一段"),
+      assistant_msg("q1", "c1", 1_002, "第二段"),
+      assistant_msg("q1", "c1", 1_002, "第二段"),
+    ];
+    match find_xiaodou_sync_reply(&messages, &receipt, 1_060_000) {
+      XiaodouHistorySyncOutcome::Completed(reply) => {
+        assert_eq!(reply.text, "第一段\n\n第二段\n\n第三段");
+      }
+      other => panic!("expected Completed, got {other:?}"),
+    }
+
+    // Same segment id repeated with longer text: longer copy wins,
+    // merged once. A cumulative snapshot supersedes covered text.
+    let mut short = assistant_msg("q1", "c1", 1_001, "开头");
+    short["message_id"] = json!("m1");
+    let mut longer = assistant_msg("q1", "c1", 1_001, "开头部分");
+    longer["message_id"] = json!("m1");
+    let cumulative = assistant_msg("q1", "c1", 1_002, "开头部分结尾");
+    let messages = vec![short, longer, cumulative];
+    match find_xiaodou_sync_reply(&messages, &receipt, 1_060_000) {
+      XiaodouHistorySyncOutcome::Completed(reply) => {
+        assert_eq!(reply.text, "开头部分结尾");
+      }
+      other => panic!("expected Completed, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn xiaodou_sync_merges_segment_media_without_duplicates() {
+    let receipt = sync_receipt(Some("q1"), Some("c1"), 1_000_000);
+    let mut with_image = assistant_msg("q1", "c1", 1_001, "看图");
+    with_image["image_url"] = json!("https://cdn.doubao.com/gen/img-01.png");
+    let mut same_image = assistant_msg("q1", "c1", 1_002, "就是这张");
+    same_image["image_url"] = json!("https://cdn.doubao.com/gen/img-01.png");
+    let messages = vec![with_image, same_image];
+    match find_xiaodou_sync_reply(&messages, &receipt, 1_060_000) {
+      XiaodouHistorySyncOutcome::Completed(reply) => {
+        assert_eq!(reply.text, "看图\n\n就是这张");
+        assert_eq!(reply.media.len(), 1);
+        assert_eq!(reply.media[0].url, "https://cdn.doubao.com/gen/img-01.png");
+      }
+      other => panic!("expected Completed, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn xiaodou_sync_mid_generation_is_not_ready() {
+    let receipt = sync_receipt(Some("q1"), Some("c1"), 1_000_000);
+    // Explicit generating signals win even though text is present.
+    let mut unfinished = assistant_msg_raw("q1", "c1", 1_001, "生成到一半");
+    unfinished["is_finished"] = json!(false);
+    assert!(matches!(
+      find_xiaodou_sync_reply(&[unfinished], &receipt, 1_060_000),
+      XiaodouHistorySyncOutcome::NotReady(_)
+    ));
+    let mut streaming = assistant_msg_raw("q1", "c1", 1_001, "生成到一半");
+    streaming["status"] = json!("generating");
+    assert!(matches!(
+      find_xiaodou_sync_reply(&[streaming], &receipt, 1_060_000),
+      XiaodouHistorySyncOutcome::NotReady(_)
+    ));
+    // One finished segment plus one still generating: not complete.
+    let messages = vec![
+      assistant_msg("q1", "c1", 1_001, "第一段"),
+      {
+        let mut seg = assistant_msg_raw("q1", "c1", 1_002, "第二段生成中");
+        seg["is_generating"] = json!(true);
+        seg
+      },
+    ];
+    assert!(matches!(
+      find_xiaodou_sync_reply(&messages, &receipt, 1_060_000),
+      XiaodouHistorySyncOutcome::NotReady(_)
+    ));
+    // No finish signal at all: a single snapshot must not claim
+    // Completed; it needs the settle re-pulls.
+    let messages = vec![assistant_msg_raw("q1", "c1", 1_001, "无信号文本")];
+    assert!(matches!(
+      find_xiaodou_sync_reply(&messages, &receipt, 1_060_000),
+      XiaodouHistorySyncOutcome::NotReady(_)
+    ));
+    assert!(matches!(
+      lookup_xiaodou_sync_reply(&messages, &receipt, 1_060_000),
+      XiaodouHistoryLookup::NeedsSettle { .. }
+    ));
+    // A numeric message_status is not a trusted finish signal.
+    let mut numeric = assistant_msg_raw("q1", "c1", 1_001, "无信号文本");
+    numeric["message_status"] = json!(0);
+    assert!(matches!(
+      lookup_xiaodou_sync_reply(&[numeric], &receipt, 1_060_000),
+      XiaodouHistoryLookup::NeedsSettle { .. }
+    ));
+  }
+
+  #[test]
+  fn xiaodou_sync_explicit_finish_signals_complete() {
+    let receipt = sync_receipt(Some("q1"), Some("c1"), 1_000_000);
+    let mut by_status = assistant_msg_raw("q1", "c1", 1_001, "状态完成");
+    by_status["status"] = json!("completed");
+    match find_xiaodou_sync_reply(&[by_status], &receipt, 1_060_000) {
+      XiaodouHistorySyncOutcome::Completed(reply) => assert_eq!(reply.text, "状态完成"),
+      other => panic!("expected Completed, got {other:?}"),
+    }
+    let mut by_reason = assistant_msg_raw("q1", "c1", 1_001, "原因完成");
+    by_reason["finish_reason"] = json!("stop");
+    assert!(matches!(
+      find_xiaodou_sync_reply(&[by_reason], &receipt, 1_060_000),
+      XiaodouHistorySyncOutcome::Completed(_)
+    ));
+    // Only some segments signal finished: still needs settle.
+    let messages = vec![
+      assistant_msg("q1", "c1", 1_001, "第一段"),
+      assistant_msg_raw("q1", "c1", 1_002, "第二段"),
+    ];
+    assert!(matches!(
+      lookup_xiaodou_sync_reply(&messages, &receipt, 1_060_000),
+      XiaodouHistoryLookup::NeedsSettle { .. }
+    ));
+  }
+
+  #[test]
+  fn xiaodou_sync_settle_requires_unchanged_signature() {
+    let receipt = sync_receipt(Some("q1"), Some("c1"), 1_000_000);
+    let first = vec![
+      assistant_msg_raw("q1", "c1", 1_001, "第一段"),
+      assistant_msg_raw("q1", "c1", 1_002, "第二段"),
+    ];
+    let signature = match lookup_xiaodou_sync_reply(&first, &receipt, 1_060_000) {
+      XiaodouHistoryLookup::NeedsSettle { signature, .. } => signature,
+      other => panic!("expected NeedsSettle, got {other:?}"),
+    };
+    // Unchanged re-pull settles with the merged text.
+    match xiaodou_settle_step(
+      &signature,
+      lookup_xiaodou_sync_reply(&first, &receipt, 1_062_500),
+    ) {
+      XiaodouSettleStep::Settled(reply) => {
+        assert_eq!(reply.text, "第一段\n\n第二段");
+      }
+      _ => panic!("expected Settled"),
+    }
+    // Text grew between pulls: still generating.
+    let grown = vec![
+      assistant_msg_raw("q1", "c1", 1_001, "第一段"),
+      assistant_msg_raw("q1", "c1", 1_002, "第二段变长了"),
+    ];
+    assert!(matches!(
+      xiaodou_settle_step(
+        &signature,
+        lookup_xiaodou_sync_reply(&grown, &receipt, 1_062_500),
+      ),
+      XiaodouSettleStep::StillGenerating
+    ));
+    // A new segment appeared: still generating.
+    let mut extra = first.clone();
+    extra.push(assistant_msg_raw("q1", "c1", 1_003, "第三段"));
+    assert!(matches!(
+      xiaodou_settle_step(
+        &signature,
+        lookup_xiaodou_sync_reply(&extra, &receipt, 1_062_500),
+      ),
+      XiaodouSettleStep::StillGenerating
+    ));
+    // Explicit finish signal on the re-pull completes immediately.
+    let finished = vec![
+      assistant_msg("q1", "c1", 1_001, "第一段"),
+      assistant_msg("q1", "c1", 1_002, "第二段"),
+    ];
+    match xiaodou_settle_step(
+      &signature,
+      lookup_xiaodou_sync_reply(&finished, &receipt, 1_062_500),
+    ) {
+      XiaodouSettleStep::Outcome(XiaodouHistorySyncOutcome::Completed(reply)) => {
+        assert_eq!(reply.text, "第一段\n\n第二段");
+      }
+      _ => panic!("expected Completed outcome"),
+    }
   }
 }
