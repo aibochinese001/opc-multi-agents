@@ -7293,40 +7293,48 @@ mod sync_not_ready_contract_tests {
             baseline_msg_ids: Default::default(),
             initial_remote_ids: Vec::new(),
             asb: None,
+            submitted_at_ms: 1,
+            extra: Default::default(),
         });
         task.muse_receipt = Some(crate::storage::MuseReceipt {
             session_id: "session-1".to_string(),
             node_id: String::new(),
             submitted_at_ms: 1,
+            extra: Default::default(),
         });
         task.hark_receipt = Some(crate::storage::HarkReceipt {
             cid: String::new(),
             response_message_id: Some("resp-1".to_string()),
             idempotency_key: Some("idem-1".to_string()),
             submitted_at_ms: 1,
+            extra: Default::default(),
         });
         task.xiaodou_receipt = Some(crate::storage::XiaodouReceipt {
             local_msg_id: " ".to_string(),
             conversation_id: Some("conv-1".to_string()),
             question_id: Some("q-1".to_string()),
             submitted_at_ms: 1,
+            extra: Default::default(),
         });
         task.cue_receipt = Some(crate::storage::CueReceipt {
             session_uid: "uid-1".to_string(),
             user_msg_id: String::new(),
             submitted_at_ms: 1,
+            extra: Default::default(),
         });
         task.gemini_receipt = Some(crate::storage::GeminiReceipt {
             cid: Some("  ".to_string()),
             rid: Some("rid-1".to_string()),
             rcid: Some("rcid-1".to_string()),
             submitted_at_ms: 1,
+            extra: Default::default(),
         });
         task.external_receipt = Some(crate::storage::ExternalReceipt {
             kind: "api".to_string(),
             request_id: Some("req-1".to_string()),
             idempotency_key: Some("idem-1".to_string()),
             submitted_at_ms: 1,
+            extra: Default::default(),
         });
         task
     }
@@ -7359,6 +7367,7 @@ mod sync_not_ready_contract_tests {
             client_user_message_id: "client-1".to_string(),
             turn_id: None,
             submitted_at_ms: 1,
+            extra: Default::default(),
         });
         let mut muse = shell_task();
         muse.muse_receipt.as_mut().expect("muse").node_id = "node-1".to_string();
@@ -7616,6 +7625,7 @@ mod merge_gemini_receipt_tests {
             rid: rid.map(str::to_owned),
             rcid: rcid.map(str::to_owned),
             submitted_at_ms: 1_700_000_000_000,
+            extra: Default::default(),
         }
     }
 

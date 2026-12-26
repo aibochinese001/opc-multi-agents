@@ -5795,23 +5795,27 @@ mod tests {
       session_id: "s1".into(),
       node_id: "n1".into(),
       submitted_at_ms: 1_700_000_000_000,
+      extra: Default::default(),
     });
     task.hark_receipt = Some(super::HarkReceipt {
       cid: "c1".into(),
       response_message_id: Some("r1".into()),
       idempotency_key: None,
       submitted_at_ms: 1_700_000_000_001,
+      extra: Default::default(),
     });
     task.xiaodou_receipt = Some(super::XiaodouReceipt {
       local_msg_id: "l1".into(),
       conversation_id: Some("cv1".into()),
       question_id: None,
       submitted_at_ms: 1_700_000_000_002,
+      extra: Default::default(),
     });
     task.cue_receipt = Some(super::CueReceipt {
       session_uid: "su1".into(),
       user_msg_id: "um1".into(),
       submitted_at_ms: 1_700_000_000_003,
+      extra: Default::default(),
     });
     let value = serde_json::to_value(&task).expect("serialize task");
     assert_eq!(value["museReceipt"]["sessionId"], "s1");
@@ -5852,6 +5856,7 @@ mod tests {
       request_id: Some("req-1".to_string()),
       idempotency_key: Some("idem-1".to_string()),
       submitted_at_ms: 1_700_000_000_000,
+      extra: Default::default(),
     });
     let value = serde_json::to_value(&task).expect("serialize");
     assert_eq!(value["externalReceipt"]["kind"], "future_kind_v9");

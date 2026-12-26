@@ -3078,9 +3078,15 @@ mod tests {
     assert!(match_cue_history_turn(&msgs, &[], "u2").is_ok());
     let only_user = vec![msg("u9", "user", 100, "问")];
     assert!(match_cue_history_turn(&only_user, &[], "u9").is_err());
-    // Pending segment at/after the anchor: still generating.
+    // Pending segment inside the turn window with no completed copy
+    // yet: still generating.
     assert!(
-      match_cue_history_turn(&msgs, &[("a2".to_string(), 500)], "u1").is_err()
+      match_cue_history_turn(&msgs, &[("a2-pending".to_string(), 500)], "u1").is_err()
+    );
+    // A stale pending entry whose completed copy is already in the
+    // unioned messages (one layout settled) no longer blocks.
+    assert!(
+      match_cue_history_turn(&msgs, &[("a2".to_string(), 500)], "u1").is_ok()
     );
     // Pending from an earlier turn does not block this turn.
     assert!(

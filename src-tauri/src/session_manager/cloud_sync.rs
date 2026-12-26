@@ -9029,6 +9029,8 @@ mod sync_safety_tests {
       hark_receipt: None,
       xiaodou_receipt: None,
       cue_receipt: None,
+      external_receipt: None,
+      gemini_receipt: None,
       submitted_prompt: submission_unconfirmed.then(|| "submitted".to_string()),
       submission_unconfirmed,
       await_dispatch: false,

@@ -5266,6 +5266,7 @@ mod tests {
       rid: Some("r-old".to_string()),
       rcid: None,
       submitted_at_ms: 42,
+      extra: Default::default(),
     };
     assert!(gemini_receipt_merge_ids(
       &mut receipt,
@@ -5359,6 +5360,7 @@ mod tests {
       rid: Some("r-1".to_string()),
       rcid: Some("rc-1".to_string()),
       submitted_at_ms: 42,
+      extra: Default::default(),
     };
     // No calibrated history interface yet: Failed (not NotReady,
     // so no auto-retry loop), and the copy says it never resends.
