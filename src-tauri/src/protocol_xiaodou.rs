@@ -1221,6 +1221,7 @@ fn merge_ack_receipt(
     conversation_id: clean(conversation_id).or_else(|| receipt.conversation_id.clone()),
     question_id: clean(question_id).or_else(|| receipt.question_id.clone()),
     submitted_at_ms: receipt.submitted_at_ms,
+    extra: Default::default(),
   }
 }
 
@@ -1366,6 +1367,7 @@ async fn send_and_stream_reply_inner(
     conversation_id: (!conv.conversation_id.is_empty()).then(|| conv.conversation_id.clone()),
     question_id: None,
     submitted_at_ms: now_ms.max(0) as u64,
+    extra: Default::default(),
   };
   let mut receipt_persisted = receipt_state.clone();
   if let Err(error) = checkpoint
@@ -3012,6 +3014,7 @@ mod tests {
       conversation_id: conversation_id.map(ToString::to_string),
       question_id: question_id.map(ToString::to_string),
       submitted_at_ms,
+      extra: Default::default(),
     }
   }
 

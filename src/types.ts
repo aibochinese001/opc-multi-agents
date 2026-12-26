@@ -706,6 +706,8 @@ export interface GroupChatMessage {
     userMsgId: string;
     kind: "reply" | "a2a_relay" | "commander_plan" | "commander_worker" | "commander_summary";
     submissionUnconfirmed?: boolean;
+    taskUpdatedAtMs?: number;
+    submissionClearedAtMs?: number;
     dotReceipt?: {
       room_id?: string;
       sent_msg_id?: string | null;

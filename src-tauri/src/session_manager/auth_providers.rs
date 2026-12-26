@@ -1487,6 +1487,7 @@ impl SessionManager {
             active_topic_title: None,
             archived_topics: Vec::new(),
             messages: Vec::new(),
+            extra: Default::default(),
           });
           locked.store.cue_direct_chats.len() - 1
         }
@@ -1698,6 +1699,7 @@ impl SessionManager {
             note_actions: Vec::new(),
             reply_to_id: None,
             task: None,
+            extra: Default::default(),
           });
           dirty = true;
         }
@@ -2309,6 +2311,7 @@ impl SessionManager {
             active_topic_title: None,
             archived_topics: Vec::new(),
             messages: Vec::new(),
+            extra: Default::default(),
           });
           locked.store.cue_direct_chats.len() - 1
         });

@@ -2103,7 +2103,7 @@ fn hark_now_ms() -> u64 {
 /// `None` exactly when `unconfirmed` is false. If the send ACK echoes
 /// a different responseMessageId, the checkpoint fires again with
 /// `unconfirmed: true` and the adopted id.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HarkSubmission {
   pub unconfirmed: bool,
   pub receipt: Option<HarkReceipt>,
@@ -2306,6 +2306,7 @@ async fn send_and_poll_reply_inner(
       response_message_id: Some(response_message_id.clone()),
       idempotency_key: Some(idempotency_key.clone()),
       submitted_at_ms: hark_now_ms(),
+      extra: Default::default(),
     };
     if let Err(error) = checkpoint
       .call(HarkSubmission {

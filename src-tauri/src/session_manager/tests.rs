@@ -714,6 +714,7 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          extra: Default::default(),
         },
         GroupChatMessage {
           id: "msg-u-1".to_string(),
@@ -734,6 +735,7 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          extra: Default::default(),
         },
         GroupChatMessage {
           id: "msg-a-1".to_string(),
@@ -754,6 +756,7 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          extra: Default::default(),
         },
         GroupChatMessage {
           id: "msg-a-2".to_string(),
@@ -774,8 +777,10 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          extra: Default::default(),
         },
       ],
+      extra: Default::default(),
     };
 
     let initial = AccountsStoreFile {
@@ -1059,6 +1064,7 @@
         relay_templates: Vec::new(),
         automation: Default::default(),
         metadata_updated_at_ms: 0,
+        extra: Default::default(),
       });
     }
 
@@ -1209,6 +1215,7 @@
         relay_templates: Vec::new(),
         automation: Default::default(),
         metadata_updated_at_ms: 0,
+        extra: Default::default(),
       });
       locked.store.settings.computer_use.local_brain_agent_keys =
         vec![format!("api:{}", api_key.uuid)];
@@ -1388,6 +1395,7 @@
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: 0,
+      extra: Default::default(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -1521,6 +1529,7 @@
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: 0,
+      extra: Default::default(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -1656,6 +1665,7 @@
         relay_templates: Vec::new(),
         automation: Default::default(),
         metadata_updated_at_ms: 0,
+        extra: Default::default(),
       }],
       deleted_group_chats: Vec::new(),
       deleted_accounts: Vec::new(),
@@ -2261,6 +2271,7 @@
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: 0,
+      extra: Default::default(),
     });
 
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
@@ -2355,6 +2366,7 @@
         note_actions: all_actions,
         reply_to_id: None,
         task: None,
+        extra: Default::default(),
       }],
       shared_context: String::new(),
       shared_skills: Vec::new(),
@@ -2370,6 +2382,7 @@
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: 0,
+      extra: Default::default(),
     });
 
     // 撤销 append 恢复原文
@@ -2717,6 +2730,7 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          extra: Default::default(),
         },
         GroupChatMessage {
           id: "m1-muse".to_string(),
@@ -2737,6 +2751,7 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          extra: Default::default(),
         },
         GroupChatMessage {
           id: "m2-mail".to_string(),
@@ -2757,6 +2772,7 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          extra: Default::default(),
         },
         GroupChatMessage {
           id: "u2-ask".to_string(),
@@ -2777,6 +2793,7 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          extra: Default::default(),
         },
         GroupChatMessage {
           id: "a2-hark".to_string(),
@@ -2797,8 +2814,10 @@
           note_actions: Vec::new(),
           reply_to_id: None,
           task: None,
+          extra: Default::default(),
         },
       ],
+      extra: Default::default(),
     };
 
     let initial = AccountsStoreFile {
@@ -3227,6 +3246,7 @@
       note_actions: Vec::new(),
       reply_to_id: None,
       task: None,
+      extra: Default::default(),
     };
     let group = GroupChatRecord {
       id: group_id.clone(),
@@ -3251,6 +3271,7 @@
         msg("msg-u-1", "user", "请评审", GroupReplyStatus::Done),
         msg("msg-a-2", "assistant", "", GroupReplyStatus::Queued),
       ],
+      extra: Default::default(),
     };
     let initial = AccountsStoreFile {
       version: crate::storage::STORE_VERSION,
@@ -4183,6 +4204,7 @@
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: stamp,
+      extra: Default::default(),
     }
   }
 
@@ -5075,6 +5097,7 @@
       note_actions: Vec::new(),
       reply_to_id: None,
       task: None,
+      extra: Default::default(),
     }
   }
 
@@ -5210,6 +5233,7 @@
       last_remote_event_id: None,
       updated_at_ms: 0,
       messages: vec![cue_test_msg("cue-x1", "assistant", "归档回复", 2_000, Some("x1"))],
+      extra: Default::default(),
     }];
     let (handled, _) =
       cue_already_local(&mut active, &mut archived, &known, "x1", "assistant", "归档回复", 2_000);
