@@ -3268,6 +3268,7 @@ impl GeminiSendGate<'_> {
           rid: Some(rid.trim().to_string()).filter(|v| !v.is_empty()),
           rcid: Some(rcid.trim().to_string()).filter(|v| !v.is_empty()),
           submitted_at_ms: now_ms_u64() as i64,
+          extra: Default::default(),
         })
         .clone()
     };
