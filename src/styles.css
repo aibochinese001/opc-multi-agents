@@ -7168,19 +7168,6 @@ body,
   min-width: 0;
 }
 
-.mobile-quick-item-hint {
-  font-size: 11px;
-  font-weight: 400;
-  line-height: 1.35;
-  color: var(--text-muted);
-  white-space: normal;
-}
-
-.cue-mobile-add-hint {
-  margin-bottom: 10px;
-  font-size: 12.5px;
-}
-
 .mobile-search-bar {
   display: flex;
   align-items: center;
