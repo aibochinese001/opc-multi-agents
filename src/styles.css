@@ -4064,7 +4064,8 @@ body,
 }
 
 .group-status-pill.sending,
-.group-status-pill.streaming {
+.group-status-pill.streaming,
+.group-status-pill.confirming {
   background: var(--primary-soft);
   color: var(--primary);
 }
@@ -4133,6 +4134,9 @@ body,
 
 .group-bubble.assistant.has-error {
   border-color: #fecaca;
+}
+.group-bubble.assistant.is-confirming {
+  border: 1px solid rgba(37, 99, 235, 0.35);
 }
 
 .group-msg-targets {
@@ -4507,6 +4511,7 @@ body,
 }
 
 .group-auth-card,
+.group-confirming-card,
 .group-error-box {
   margin-top: 8px;
   padding: 8px 10px;
@@ -4529,6 +4534,19 @@ body,
   background: var(--warn-bg);
   border: 1px solid var(--warn-border);
   color: var(--warn-text);
+}
+
+.group-confirming-card {
+  background: var(--primary-soft);
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  color: var(--primary);
+}
+
+.group-partial-note {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--text-sub);
+  font-style: italic;
 }
 
 .group-error-box {
@@ -4957,6 +4975,12 @@ body,
   background: rgba(245, 158, 11, 0.14);
   border-color: rgba(251, 191, 36, 0.32);
   color: #fcd34d;
+}
+
+:root[data-theme="dark"] .group-confirming-card {
+  background: rgba(37, 99, 235, 0.14);
+  border-color: rgba(96, 165, 250, 0.35);
+  color: #93c5fd;
 }
 
 :root[data-theme="dark"] .group-error-box {
@@ -10419,6 +10443,14 @@ body,
 
 .wx-top-toast.is-error .wx-top-toast-dot {
   background: #ef4444;
+}
+
+.wx-top-toast.is-warn .wx-top-toast-dot {
+  background: #f59e0b;
+}
+
+.wx-top-toast.is-info .wx-top-toast-dot {
+  background: #2563eb;
 }
 
 .wx-top-toast-text {
