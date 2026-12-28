@@ -1793,6 +1793,14 @@ async fn pre_poll_hark_state(
   )))
 }
 
+/// `complete_out` starts `true` (caller-initialized) and is set
+/// `false` only on the unproven timeout-partial `Ok` exit below:
+/// a substantial partial whose jobStatus never proved terminal or
+/// settled (in practice unknown/empty jobStatus — known-active /
+/// streaming / approval already returns Fallback, terminal-success
+/// completes inside the poll). Every other exit leaves it `true`;
+/// non-`Ok` outcomes carry no complete reply and callers drop the
+/// flag. Direct/side chat discards it, keeping legacy behaviour.
 #[allow(clippy::too_many_arguments)]
 async fn poll_hark_reply(
   client: &reqwest::Client,
@@ -1806,6 +1814,7 @@ async fn poll_hark_reply(
   pre_texts: Option<HashMap<String, String>>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   expected_response_id: Option<&str>,
+  complete_out: &mut bool,
 ) -> ProtocolOutcome<ProtocolReply> {
   let mut last_emitted = String::new();
   let mut saw_change = pre_texts.is_none();
@@ -2018,7 +2027,9 @@ async fn poll_hark_reply(
   // (group chat persists the HarkReceipt at the pre-send checkpoint)
   // so the reply can be synced read-only later instead of being
   // frozen as a complete Done reply. Unknown/empty jobStatus with
-  // isStreaming=false keeps the legacy partial return.
+  // isStreaming=false keeps the legacy partial return for
+  // direct/side chat, but flags `complete_out = false` so group
+  // chat holds it as a sync-able Error instead of Done.
   let (partial_text, media_items) =
     hark_latest_partial(&messages, before_ids, expected_response_id);
   if (partial_text.trim().chars().count() >= 50 || !media_items.is_empty())
@@ -2034,6 +2045,7 @@ async fn poll_hark_reply(
     let media = resolve_hark_media_items(client, proxy_url, cookie_header, &media_items).await;
     if partial_text.trim().chars().count() >= 50 || !media.is_empty() {
       eprintln!("[hark-poll] timeout with substantial partial; returning partial reply");
+      *complete_out = false;
       let note = "（注：Hark 回复超时，以上为已生成的部分内容，可能不完整。）";
       let text = if partial_text.trim().is_empty() {
         note.to_string()
@@ -2129,6 +2141,39 @@ pub struct HarkSubmission {
 
 pub type HarkSubmissionCheckpoint<'a> = SubmissionCheckpoint<'a, HarkSubmission>;
 
+/// Group reply plus its completeness proof, mirroring Muse's
+/// `MuseGroupReply` / Dot's `complete` flag. `complete: false`
+/// means an unproven timeout partial (see `poll_hark_reply`): the
+/// group caller must NOT solidify it as Done or clear the
+/// receipt/unconfirmed marker — it keeps the partial visible,
+/// surfaces a sync-able error state, and the full reply is pulled
+/// back read-only by responseMessageId (never resent).
+#[derive(Debug, Clone)]
+pub struct HarkGroupReply {
+  pub reply: ProtocolReply,
+  pub complete: bool,
+}
+
+fn hark_group_outcome(
+  outcome: ProtocolOutcome<ProtocolReply>,
+  complete: bool,
+) -> ProtocolOutcome<HarkGroupReply> {
+  match outcome {
+    ProtocolOutcome::Ok(reply) => ProtocolOutcome::Ok(HarkGroupReply { reply, complete }),
+    ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval {
+      partial_text,
+      thread_url,
+      approval,
+    } => ProtocolOutcome::NeedsApproval {
+      partial_text,
+      thread_url,
+      approval,
+    },
+  }
+}
+
 /// Internal checkpoint union: legacy bool callers (direct/IM/notes
 /// chat) keep their exact previous behaviour and simply discard the
 /// receipt; group chat uses the receipt-carrying variant.
@@ -2159,6 +2204,9 @@ pub async fn send_and_poll_reply(
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  // Direct/side chat: completeness flag discarded, legacy partial
+  // return unchanged.
+  let mut complete = true;
   send_and_poll_reply_inner(
     proxy_url,
     cookie_header,
@@ -2168,6 +2216,7 @@ pub async fn send_and_poll_reply(
     bound_thread_url,
     progress_tx,
     HarkCheckpoint::Bool(checkpoint),
+    &mut complete,
   )
   .await
 }
@@ -2176,6 +2225,7 @@ pub async fn send_and_poll_reply(
 /// HarkReceipt (cid + responseMessageId + idempotency key + submit
 /// time) for durable storage; see HarkSubmission. Checkpoint
 /// failure aborts before the POST, exactly like the bool variant.
+/// The reply carries the completeness proof (see HarkGroupReply).
 #[allow(clippy::too_many_arguments)]
 pub async fn send_and_poll_reply_with_receipt(
   proxy_url: Option<&url::Url>,
@@ -2186,8 +2236,9 @@ pub async fn send_and_poll_reply_with_receipt(
   bound_thread_url: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   checkpoint: Option<HarkSubmissionCheckpoint<'_>>,
-) -> ProtocolOutcome<ProtocolReply> {
-  send_and_poll_reply_inner(
+) -> ProtocolOutcome<HarkGroupReply> {
+  let mut complete = true;
+  let outcome = send_and_poll_reply_inner(
     proxy_url,
     cookie_header,
     timezone,
@@ -2196,8 +2247,10 @@ pub async fn send_and_poll_reply_with_receipt(
     bound_thread_url,
     progress_tx,
     HarkCheckpoint::Receipt(checkpoint),
+    &mut complete,
   )
-  .await
+  .await;
+  hark_group_outcome(outcome, complete)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2210,6 +2263,7 @@ async fn send_and_poll_reply_inner(
   bound_thread_url: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   checkpoint: HarkCheckpoint<'_>,
+  complete_out: &mut bool,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Hark 登录 Cookie".to_string());
@@ -2474,16 +2528,20 @@ async fn send_and_poll_reply_inner(
     None,
     progress_tx,
     Some(&response_message_id),
+    complete_out,
   )
   .await
 }
 
 /// Outcome of a read-only Hark group-reply history sync.
 /// `NotReady` means the turn is still generating (or waiting on
-/// approval) and a later sync may succeed; `Failed` is a real
-/// failure (auth, network, bad receipt). Callers surface NotReady
-/// with the `sync_not_ready:` prefix so the frontend can auto-retry
-/// only that case.
+/// approval), or the history pull itself hit a transient failure
+/// (network jitter, timeout, 403 block, 429, 5xx, unparseable
+/// body): a later read-only sync may succeed, and the receipt must
+/// be kept. `Failed` is a conclusive failure only (auth expiry,
+/// conversation gone, terminal job status, unusable receipt).
+/// Callers surface NotReady with the `sync_not_ready:` prefix so
+/// the frontend can auto-retry only that case. Never resends.
 pub enum HarkHistorySyncOutcome {
   Completed(ProtocolReply),
   NotReady(String),
@@ -2596,9 +2654,67 @@ fn lookup_hark_history_reply(
   }
 }
 
+/// Classification of a non-2xx history-pull response for the sync
+/// path. Only 401 conclusively proves auth expiry; a 403 block,
+/// 408/425, 429 and 5xx are transient (the reply may already exist
+/// server-side, so the auto-retry chain must not break on them);
+/// 404/410 (conversation gone) and other 4xx (bad receipt/request)
+/// are terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HarkSyncHttpClass {
+  Auth,
+  Transient,
+  Terminal,
+}
+
+fn classify_hark_sync_http(status: u16) -> HarkSyncHttpClass {
+  if hark_http_is_needs_auth(status) {
+    HarkSyncHttpClass::Auth
+  } else if matches!(status, 403 | 408 | 425 | 429) || status >= 500 {
+    HarkSyncHttpClass::Transient
+  } else {
+    HarkSyncHttpClass::Terminal
+  }
+}
+
+/// A 2xx body without a `frames` array: transient shape/parse
+/// anomaly (interstitial, truncated payload) unless the body
+/// itself carries a conclusive auth / conversation-gone error.
+fn hark_sync_missing_frames_outcome(json: &Value) -> HarkHistorySyncOutcome {
+  if let Some(detail) = extract_hark_body_error(json) {
+    let low = detail.to_ascii_lowercase();
+    if low.contains("unauthorized")
+      || low.contains("unauthenticated")
+      || detail.contains("未登录")
+      || detail.contains("登录已过期")
+    {
+      return HarkHistorySyncOutcome::Failed(
+        "Hark 登录已过期，请先重新登录该成员账号".to_string(),
+      );
+    }
+    if low.contains("not found")
+      || detail.contains("会话不存在")
+      || detail.contains("对话不存在")
+    {
+      return HarkHistorySyncOutcome::Failed(
+        "原 Hark 会话不存在或已被删除，无法同步回复，请前往原会话查看".to_string(),
+      );
+    }
+    let snip: String = detail.chars().take(160).collect();
+    return HarkHistorySyncOutcome::NotReady(format!(
+      "暂时无法拉取 Hark 会话历史（{snip}），稍后自动同步"
+    ));
+  }
+  HarkHistorySyncOutcome::NotReady(
+    "暂时无法拉取 Hark 会话历史（响应缺少 frames），稍后自动同步".to_string(),
+  )
+}
+
 /// One read-only /sync/poll fetch for the sync path, accumulating
 /// frames into `messages` exactly like the live poll loop. Never
-/// sends the original prompt.
+/// sends the original prompt. Transient pull failures are
+/// `NotReady` (frontend auto-retry, receipt kept); only conclusive
+/// failures are `Failed`.
 async fn fetch_hark_sync_snapshot(
   client: &reqwest::Client,
   cookie_header: &str,
@@ -2620,36 +2736,51 @@ async fn fetch_hark_sync_snapshot(
     .send()
     .await
     .map_err(|e| {
-      HarkHistorySyncOutcome::Failed(format!("查询 Hark 会话历史失败: {e}"))
+      // Transport failure (connect/timeout/body): the submitted
+      // turn is unaffected server-side, so keep the auto-retry
+      // chain alive instead of failing the sync outright.
+      HarkHistorySyncOutcome::NotReady(format!(
+        "暂时无法拉取 Hark 会话历史（{e}），稍后自动同步"
+      ))
     })?;
   let status = resp.status().as_u16();
-  if hark_http_is_needs_auth(status) {
-    return Err(HarkHistorySyncOutcome::Failed(
-      "Hark 登录已过期，请先重新登录该成员账号".to_string(),
-    ));
-  }
-  if status == 403 {
-    return Err(HarkHistorySyncOutcome::Failed(hark_blocked_message(
-      "查询会话历史",
-    )));
-  }
-  if status == 429 {
-    return Err(HarkHistorySyncOutcome::Failed(hark_rate_limit_message(
-      hark_retry_after_hint(&resp),
-    )));
-  }
   if !resp.status().is_success() {
-    return Err(HarkHistorySyncOutcome::Failed(format!(
-      "查询 Hark 会话历史返回 HTTP {status}，请稍后重试同步"
-    )));
+    return Err(match classify_hark_sync_http(status) {
+      HarkSyncHttpClass::Auth => HarkHistorySyncOutcome::Failed(
+        "Hark 登录已过期，请先重新登录该成员账号".to_string(),
+      ),
+      HarkSyncHttpClass::Transient if status == 403 => {
+        HarkHistorySyncOutcome::NotReady(format!(
+          "{}，稍后自动同步",
+          hark_blocked_message("查询会话历史")
+        ))
+      }
+      HarkSyncHttpClass::Transient if status == 429 => {
+        HarkHistorySyncOutcome::NotReady(match hark_retry_after_hint(&resp) {
+          Some(hint) => format!("Hark 接口触发限流（HTTP 429，{hint}），稍后自动同步"),
+          None => "Hark 接口触发限流（HTTP 429），稍后自动同步".to_string(),
+        })
+      }
+      HarkSyncHttpClass::Transient => HarkHistorySyncOutcome::NotReady(format!(
+        "暂时无法拉取 Hark 会话历史（HTTP {status}），稍后自动同步"
+      )),
+      HarkSyncHttpClass::Terminal if matches!(status, 404 | 410) => {
+        HarkHistorySyncOutcome::Failed(format!(
+          "原 Hark 会话不存在或已被删除（HTTP {status}），无法同步回复，请前往原会话查看"
+        ))
+      }
+      HarkSyncHttpClass::Terminal => HarkHistorySyncOutcome::Failed(format!(
+        "查询 Hark 会话历史返回 HTTP {status}，无法同步回复"
+      )),
+    });
   }
   let json = resp.json::<Value>().await.map_err(|e| {
-    HarkHistorySyncOutcome::Failed(format!("查询 Hark 会话历史失败: {e}"))
+    HarkHistorySyncOutcome::NotReady(format!(
+      "暂时无法拉取 Hark 会话历史（响应解析失败: {e}），稍后自动同步"
+    ))
   })?;
   let Some(frames) = json.get("frames").and_then(|v| v.as_array()) else {
-    return Err(HarkHistorySyncOutcome::Failed(
-      "查询 Hark 会话历史失败: 响应缺少 frames".to_string(),
-    ));
+    return Err(hark_sync_missing_frames_outcome(&json));
   };
   let ignored_ids = HashSet::new();
   for fr in frames {
@@ -2968,6 +3099,7 @@ pub async fn resolve_approval_and_resume(
     Some(pre_texts),
     progress_tx,
     None,
+    &mut true,
   )
   .await
 }
@@ -3714,6 +3846,35 @@ mod tests {
 
 
   #[test]
+  fn hark_group_outcome_carries_completeness_only_on_ok() {
+    let reply = || ProtocolReply {
+      text: "partial".to_string(),
+      media: Vec::new(),
+      thread_url: None,
+    };
+    match hark_group_outcome(ProtocolOutcome::Ok(reply()), false) {
+      ProtocolOutcome::Ok(group) => {
+        assert!(!group.complete);
+        assert_eq!(group.reply.text, "partial");
+      }
+      _ => panic!("expected Ok"),
+    }
+    match hark_group_outcome(ProtocolOutcome::Ok(reply()), true) {
+      ProtocolOutcome::Ok(group) => assert!(group.complete),
+      _ => panic!("expected Ok"),
+    }
+    // Non-Ok outcomes pass through untouched; the flag is dropped.
+    assert!(matches!(
+      hark_group_outcome(ProtocolOutcome::FallbackWebView("x".to_string()), false),
+      ProtocolOutcome::FallbackWebView(_)
+    ));
+    assert!(matches!(
+      hark_group_outcome(ProtocolOutcome::NeedsAuth("x".to_string()), false),
+      ProtocolOutcome::NeedsAuth(_)
+    ));
+  }
+
+  #[test]
   fn apply_hark_snapshot_and_patch_extracts_text_and_artifacts() {
     let mut map = HashMap::new();
     let snap = serde_json::json!({
@@ -4407,5 +4568,54 @@ mod tests {
     assert_eq!(extract_hark_body_error(&serde_json::json!({"ok": true})), None);
     assert!(hark_send_rejection_message(200, "quota exceeded").contains("额度"));
     assert!(hark_send_rejection_message(429, "slow down").contains("限流"));
+  }
+
+  #[test]
+  fn hark_sync_http_transient_vs_terminal_matrix() {
+    // Conclusive auth expiry only.
+    assert_eq!(classify_hark_sync_http(401), HarkSyncHttpClass::Auth);
+    // Transient: block / timeout-ish / rate limit / server error
+    // must stay NotReady so the auto-retry chain does not break.
+    for status in [403, 408, 425, 429, 500, 502, 503, 504] {
+      assert_eq!(
+        classify_hark_sync_http(status),
+        HarkSyncHttpClass::Transient,
+        "HTTP {status}"
+      );
+    }
+    // Terminal: conversation gone / bad receipt or request.
+    for status in [400, 404, 410, 422] {
+      assert_eq!(
+        classify_hark_sync_http(status),
+        HarkSyncHttpClass::Terminal,
+        "HTTP {status}"
+      );
+    }
+  }
+
+  #[test]
+  fn hark_sync_missing_frames_transient_unless_conclusive() {
+    // Shape anomaly without an error detail: transient.
+    assert!(matches!(
+      hark_sync_missing_frames_outcome(&serde_json::json!({})),
+      HarkHistorySyncOutcome::NotReady(_)
+    ));
+    assert!(matches!(
+      hark_sync_missing_frames_outcome(
+        &serde_json::json!({"error": "upstream temporarily unavailable"})
+      ),
+      HarkHistorySyncOutcome::NotReady(_)
+    ));
+    // Conclusive errors carried in the body stay Failed.
+    assert!(matches!(
+      hark_sync_missing_frames_outcome(
+        &serde_json::json!({"error": "conversation not found"})
+      ),
+      HarkHistorySyncOutcome::Failed(_)
+    ));
+    assert!(matches!(
+      hark_sync_missing_frames_outcome(&serde_json::json!({"error": "unauthorized"})),
+      HarkHistorySyncOutcome::Failed(_)
+    ));
   }
 }

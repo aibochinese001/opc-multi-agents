@@ -5364,6 +5364,67 @@ const MUSE_EMPTY_REPLY_MSG: &str =
   "Muse 原生协议未收到可显示的回复内容（文本与媒体均为空），请点击「同步回复」或稍后重试";
 const MUSE_INCOMPLETE_NOTE: &str = "（回复可能不完整，可重试或同步）";
 
+/// Whether a streamed reply that is about to be returned as `Ok` is
+/// proven complete, as opposed to partial output collected before an
+/// idle/hard timeout or disconnect. Complete requires a root
+/// message_done/message.assistant signal with no subagent, waiting,
+/// approval or otherwise active activity still outstanding — a first
+/// bubble finishing while a follow-up bubble or subagent is still
+/// generating is partial, never a clean Done. Studio generation is
+/// complete once the expected media actually arrived (its caller
+/// resolves media from candidates and ignores this flag).
+fn muse_stream_exit_is_complete(
+  saw_message_done: bool,
+  active_subagent_count: u64,
+  last_activity_code: &str,
+  expected_media_kind: Option<&str>,
+  has_expected_media: bool,
+) -> bool {
+  if expected_media_kind.is_some_and(|k| !k.trim().is_empty()) && has_expected_media {
+    return true;
+  }
+  saw_message_done
+    && active_subagent_count == 0
+    && !is_muse_waiting_activity(last_activity_code)
+    && !is_muse_approval_activity(last_activity_code)
+    && !is_muse_active_activity(last_activity_code)
+}
+
+fn muse_state_exit_is_complete(state: &MuseStreamState) -> bool {
+  muse_stream_exit_is_complete(
+    state.saw_message_done,
+    state.active_subagent_count,
+    &state.last_activity_code,
+    state.expected_media_kind.as_deref(),
+    muse_state_has_expected_media(state),
+  )
+}
+
+/// Append the incomplete-reply note exactly once (partial exits).
+fn append_muse_incomplete_note(state: &mut MuseStreamState) {
+  if state.reply_text.trim().is_empty() {
+    state.reply_text = MUSE_INCOMPLETE_NOTE.to_string();
+  } else if !state.reply_text.contains(MUSE_INCOMPLETE_NOTE) {
+    if !state.reply_text.ends_with('\n') {
+      state.reply_text.push_str("\n\n");
+    }
+    state.reply_text.push_str(MUSE_INCOMPLETE_NOTE);
+  }
+}
+
+/// Passthrough outcome from event/approval handling inside the stream
+/// loop, with its completeness flag: the only `Ok` such handling
+/// produces is a terminal turn error with deliverable text (the turn
+/// is over, nothing more will arrive), so `Ok` there is complete;
+/// NeedsAuth/NeedsApproval/FallbackWebView carry no complete reply.
+fn muse_stream_passthrough(
+  outcome: ProtocolOutcome<ProtocolReply>,
+  candidates: Vec<MuseMediaCandidate>,
+) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>, bool) {
+  let complete = matches!(outcome, ProtocolOutcome::Ok(_));
+  (outcome, candidates, complete)
+}
+
 fn is_muse_candidate_uploaded(cand: &MuseMediaCandidate) -> bool {
   matches!(&cand.source, MuseMediaSource::DaemonPath(p) if is_muse_user_uploaded_path(p))
 }
@@ -6609,7 +6670,38 @@ async fn stream_muse_reply_with_session(
   chat_stream_id: Option<u64>,
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
 ) -> ProtocolOutcome<ProtocolReply> {
-  stream_muse_reply_core(
+  stream_muse_reply_with_session_completeness(
+    conn,
+    proxy_url,
+    cookie_header,
+    sent_node_id,
+    session_id,
+    progress_tx,
+    ignored_approval_ids,
+    chat_stream_id,
+    auto_approve,
+  )
+  .await
+  .0
+}
+
+/// Same stream, plus whether an `Ok` reply is proven complete (see
+/// `muse_stream_exit_is_complete`). Group chat uses this so partial
+/// output after a timeout is never solidified as Done / never clears
+/// the receipt; direct/side chat keep the plain wrapper above.
+#[allow(clippy::too_many_arguments)]
+async fn stream_muse_reply_with_session_completeness(
+  conn: &mut MuseNoiseConn,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  sent_node_id: String,
+  session_id: Option<String>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  ignored_approval_ids: HashSet<String>,
+  chat_stream_id: Option<u64>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+) -> (ProtocolOutcome<ProtocolReply>, bool) {
+  let (outcome, _candidates, complete) = stream_muse_reply_core(
     conn,
     proxy_url,
     cookie_header,
@@ -6623,8 +6715,8 @@ async fn stream_muse_reply_with_session(
     false,
     None,
   )
-  .await
-  .0
+  .await;
+  (outcome, complete)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6641,7 +6733,7 @@ async fn stream_muse_reply_core(
   hard_timeout_secs: u64,
   studio_no_thumb: bool,
   expected_media_kind: Option<&str>,
-) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>) {
+) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>, bool) {
   let started_at = tokio::time::Instant::now();
   let hard_deadline = started_at + Duration::from_secs(hard_timeout_secs.max(60));
   let mut idle_deadline = started_at + Duration::from_secs(90);
@@ -6707,7 +6799,7 @@ async fn stream_muse_reply_core(
     )
     .await
     {
-      return (res, state.captured_candidates);
+      return muse_stream_passthrough(res, state.captured_candidates);
     }
     if state.had_progress_event {
       idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(75)).min(hard_deadline);
@@ -6730,7 +6822,7 @@ async fn stream_muse_reply_core(
           )
           .await
           {
-            return (res, state.captured_candidates);
+            return muse_stream_passthrough(res, state.captured_candidates);
           }
           continue;
         }
@@ -6749,7 +6841,7 @@ async fn stream_muse_reply_core(
         )
         .await
         {
-          return (res, state.captured_candidates);
+          return muse_stream_passthrough(res, state.captured_candidates);
         }
         if muse_can_arm_settle(&state) {
           finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
@@ -6767,7 +6859,7 @@ async fn stream_muse_reply_core(
             chat_stream_id,
           )
           .await {
-            (Some(res), _) => return (res, state.captured_candidates),
+            (Some(res), _) => return muse_stream_passthrough(res, state.captured_candidates),
             (None, true) if tokio::time::Instant::now() < hard_deadline => {
               idle_deadline = idle_deadline
                 .max((tokio::time::Instant::now() + Duration::from_secs(30)).min(hard_deadline));
@@ -6779,13 +6871,19 @@ async fn stream_muse_reply_core(
             return (
               ProtocolOutcome::FallbackWebView(MUSE_EMPTY_REPLY_MSG.to_string()),
               state.captured_candidates,
+              false,
             );
           }
+          let complete = muse_state_exit_is_complete(&state);
+          if !complete && state.expected_media_kind.is_none() {
+            append_muse_incomplete_note(&mut state);
+          }
           eprintln!(
-            "[muse-stream] exit reason=settle elapsed={}s text_len={} media={}",
+            "[muse-stream] exit reason=settle elapsed={}s text_len={} media={} complete={}",
             started_at.elapsed().as_secs(),
             state.reply_text.len(),
-            state.media.len()
+            state.media.len(),
+            complete
           );
           return (
             ProtocolOutcome::Ok(ProtocolReply {
@@ -6794,6 +6892,7 @@ async fn stream_muse_reply_core(
               thread_url: None,
             }),
             state.captured_candidates,
+            complete,
           );
         }
         state.settle_deadline = None;
@@ -6838,7 +6937,7 @@ async fn stream_muse_reply_core(
         )
         .await
         {
-          return (res, state.captured_candidates);
+          return muse_stream_passthrough(res, state.captured_candidates);
         }
         continue;
       }
@@ -6857,7 +6956,7 @@ async fn stream_muse_reply_core(
       )
       .await
       {
-        return (res, state.captured_candidates);
+        return muse_stream_passthrough(res, state.captured_candidates);
       }
     }
 
@@ -6922,7 +7021,7 @@ async fn stream_muse_reply_core(
             )
             .await
             {
-              return (res, state.captured_candidates);
+              return muse_stream_passthrough(res, state.captured_candidates);
             }
             continue;
           }
@@ -6941,7 +7040,7 @@ async fn stream_muse_reply_core(
             chat_stream_id,
           )
           .await {
-            (Some(res), _) => return (res, state.captured_candidates),
+            (Some(res), _) => return muse_stream_passthrough(res, state.captured_candidates),
             (None, true) if tokio::time::Instant::now() < hard_deadline => {
               idle_deadline = idle_deadline
                 .max((tokio::time::Instant::now() + Duration::from_secs(30)).min(hard_deadline));
@@ -6953,14 +7052,20 @@ async fn stream_muse_reply_core(
             return (
               ProtocolOutcome::FallbackWebView(MUSE_EMPTY_REPLY_MSG.to_string()),
               state.captured_candidates,
+              false,
             );
           }
+          let complete = muse_state_exit_is_complete(&state);
+          if !complete && state.expected_media_kind.is_none() {
+            append_muse_incomplete_note(&mut state);
+          }
           eprintln!(
-            "[muse-stream] exit reason=quiet_timeout elapsed={}s bubbles={} text_len={} media={}",
+            "[muse-stream] exit reason=quiet_timeout elapsed={}s bubbles={} text_len={} media={} complete={}",
             started_at.elapsed().as_secs(),
             state.root_completed_bubbles,
             state.reply_text.len(),
-            state.media.len()
+            state.media.len(),
+            complete
           );
           return (
             ProtocolOutcome::Ok(ProtocolReply {
@@ -6969,6 +7074,7 @@ async fn stream_muse_reply_core(
               thread_url: None,
             }),
             state.captured_candidates,
+            complete,
           );
         }
         if let Some(sd) = state.settle_deadline {
@@ -6986,7 +7092,7 @@ async fn stream_muse_reply_core(
               )
               .await
               {
-                return (res, state.captured_candidates);
+                return muse_stream_passthrough(res, state.captured_candidates);
               }
               continue;
             }
@@ -7006,7 +7112,7 @@ async fn stream_muse_reply_core(
               chat_stream_id,
             )
             .await {
-                (Some(res), _) => return (res, state.captured_candidates),
+                (Some(res), _) => return muse_stream_passthrough(res, state.captured_candidates),
                 (None, true) if tokio::time::Instant::now() < hard_deadline => {
                   idle_deadline = idle_deadline.max(
                     (tokio::time::Instant::now() + Duration::from_secs(30)).min(hard_deadline),
@@ -7019,13 +7125,19 @@ async fn stream_muse_reply_core(
                 return (
                   ProtocolOutcome::FallbackWebView(MUSE_EMPTY_REPLY_MSG.to_string()),
                   state.captured_candidates,
+                  false,
                 );
               }
+              let complete = muse_state_exit_is_complete(&state);
+              if !complete && state.expected_media_kind.is_none() {
+                append_muse_incomplete_note(&mut state);
+              }
               eprintln!(
-                "[muse-stream] exit reason=settle_after_timeout elapsed={}s text_len={} media={}",
+                "[muse-stream] exit reason=settle_after_timeout elapsed={}s text_len={} media={} complete={}",
                 started_at.elapsed().as_secs(),
                 state.reply_text.len(),
-                state.media.len()
+                state.media.len(),
+                complete
               );
               return (
                 ProtocolOutcome::Ok(ProtocolReply {
@@ -7034,6 +7146,7 @@ async fn stream_muse_reply_core(
                   thread_url: None,
                 }),
                 state.captured_candidates,
+                complete,
               );
             }
             state.settle_deadline = None;
@@ -7056,7 +7169,7 @@ async fn stream_muse_reply_core(
             )
             .await
             {
-              return (res, state.captured_candidates);
+              return muse_stream_passthrough(res, state.captured_candidates);
             }
             continue;
           }
@@ -7131,7 +7244,7 @@ async fn stream_muse_reply_core(
             } else {
               ProtocolOutcome::FallbackWebView(msg)
             };
-            return (outcome, state.captured_candidates);
+            return muse_stream_passthrough(outcome, state.captured_candidates);
           }
           continue;
         }
@@ -7179,7 +7292,7 @@ async fn stream_muse_reply_core(
               } else {
                 ProtocolOutcome::FallbackWebView(msg)
               };
-              return (outcome, state.captured_candidates);
+              return muse_stream_passthrough(outcome, state.captured_candidates);
             }
             continue;
           }
@@ -7214,6 +7327,7 @@ async fn stream_muse_reply_core(
                 format!("Muse chat.stream 重置({code}): {trimmed_reason}")
               }),
               state.captured_candidates,
+              false,
             );
           }
           if state.saw_message_done
@@ -7244,7 +7358,7 @@ async fn stream_muse_reply_core(
     )
     .await
     {
-      return (res, state.captured_candidates);
+      return muse_stream_passthrough(res, state.captured_candidates);
     }
     if state.had_progress_event {
       idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(75)).min(hard_deadline);
@@ -7266,7 +7380,7 @@ async fn stream_muse_reply_core(
       )
       .await
       {
-        return (res, state.captured_candidates);
+        return muse_stream_passthrough(res, state.captured_candidates);
       }
       if tokio::time::Instant::now() < idle_deadline {
         continue 'stream_wait;
@@ -7327,7 +7441,7 @@ async fn stream_muse_reply_core(
     )
     .await
     {
-      return (res, state.captured_candidates);
+      return muse_stream_passthrough(res, state.captured_candidates);
     }
     if !muse_reply_is_deliverable(&state) {
       eprintln!(
@@ -7338,28 +7452,26 @@ async fn stream_muse_reply_core(
       return (
         ProtocolOutcome::FallbackWebView(MUSE_EMPTY_REPLY_MSG.to_string()),
         state.captured_candidates,
+        false,
       );
     }
     // Idle/hard timeout or disconnect with partial output: never
-    // present it as a cleanly finished reply.
-    if !state.saw_message_done && state.expected_media_kind.is_none() {
-      if state.reply_text.trim().is_empty() {
-        state.reply_text = MUSE_INCOMPLETE_NOTE.to_string();
-      } else if !state.reply_text.contains(MUSE_INCOMPLETE_NOTE) {
-        if !state.reply_text.ends_with('\n') {
-          state.reply_text.push_str("\n\n");
-        }
-        state.reply_text.push_str(MUSE_INCOMPLETE_NOTE);
-      }
+    // present it as a cleanly finished reply. Partial includes a
+    // finished first bubble while a follow-up bubble/subagent is
+    // still generating (saw_message_done alone is not proof).
+    let complete = muse_state_exit_is_complete(&state);
+    if !complete && state.expected_media_kind.is_none() {
+      append_muse_incomplete_note(&mut state);
     }
     eprintln!(
-      "[muse-stream] exit reason=loop_end elapsed={}s bubbles={} text_len={} media={} saw_done={} malformed={}",
+      "[muse-stream] exit reason=loop_end elapsed={}s bubbles={} text_len={} media={} saw_done={} malformed={} complete={}",
       started_at.elapsed().as_secs(),
       state.root_completed_bubbles,
       state.reply_text.len(),
       state.media.len(),
       state.saw_message_done,
-      state.malformed_event_lines
+      state.malformed_event_lines,
+      complete
     );
     (
       ProtocolOutcome::Ok(ProtocolReply {
@@ -7368,6 +7480,7 @@ async fn stream_muse_reply_core(
         thread_url: None,
       }),
       state.captured_candidates,
+      complete,
     )
   } else {
     eprintln!(
@@ -7380,6 +7493,7 @@ async fn stream_muse_reply_core(
           .to_string(),
       ),
       state.captured_candidates,
+      false,
     )
   }
 }
@@ -7781,6 +7895,69 @@ fn attach_muse_thread_url(
   }
 }
 
+/// Group reply plus its completeness proof. `complete: false` means
+/// partial output collected before a timeout/disconnect while the
+/// turn may still be generating: the caller must NOT solidify it as
+/// Done or clear the receipt/unconfirmed marker — it keeps the
+/// partial text visible, surfaces a sync-able error state, and the
+/// full reply is pulled back read-only via
+/// `sync_muse_reply_from_history` (never resent). Mirrors Dot's
+/// `complete` flag in group execution.
+#[derive(Debug, Clone)]
+pub struct MuseGroupReply {
+  pub reply: ProtocolReply,
+  pub complete: bool,
+}
+
+fn muse_group_outcome(
+  outcome: ProtocolOutcome<ProtocolReply>,
+  complete: bool,
+) -> ProtocolOutcome<MuseGroupReply> {
+  match outcome {
+    ProtocolOutcome::Ok(reply) => ProtocolOutcome::Ok(MuseGroupReply { reply, complete }),
+    ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval {
+      partial_text,
+      thread_url,
+      approval,
+    } => ProtocolOutcome::NeedsApproval {
+      partial_text,
+      thread_url,
+      approval,
+    },
+  }
+}
+
+fn attach_muse_group_thread_url(
+  outcome: ProtocolOutcome<MuseGroupReply>,
+  session_id: &str,
+) -> ProtocolOutcome<MuseGroupReply> {
+  let clean = session_id.trim();
+  if clean.is_empty() {
+    return outcome;
+  }
+  let url = format_muse_session_thread_url(clean);
+  match outcome {
+    ProtocolOutcome::Ok(mut group_reply) => {
+      if group_reply.reply.thread_url.is_none() {
+        group_reply.reply.thread_url = Some(url);
+      }
+      ProtocolOutcome::Ok(group_reply)
+    }
+    ProtocolOutcome::NeedsApproval {
+      partial_text,
+      thread_url,
+      approval,
+    } => ProtocolOutcome::NeedsApproval {
+      partial_text,
+      thread_url: thread_url.or(Some(url)),
+      approval,
+    },
+    other => other,
+  }
+}
+
 /// Group-session send whose pre-send checkpoint also receives the
 /// MuseReceipt (session id + node id + submit time) for durable
 /// storage; see MuseSubmission.
@@ -7796,7 +7973,7 @@ pub async fn send_group_session_stream_reply_with_receipt(
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
   checkpoint: Option<MuseSubmissionCheckpoint<'_>>,
-) -> ProtocolOutcome<ProtocolReply> {
+) -> ProtocolOutcome<MuseGroupReply> {
   send_group_session_stream_reply_inner(
     account_uuid,
     group_title,
@@ -7824,7 +8001,7 @@ async fn send_group_session_stream_reply_inner(
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
   checkpoint: MuseCheckpoint<'_>,
-) -> ProtocolOutcome<ProtocolReply> {
+) -> ProtocolOutcome<MuseGroupReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
   }
@@ -7841,7 +8018,7 @@ async fn send_group_session_stream_reply_inner(
   };
 
   if let Some(bound_sid) = bound_thread_url.and_then(parse_muse_session_id_from_thread_url) {
-    let res = send_on_connected_muse(
+    let (res, complete) = send_on_connected_muse_with_completeness(
       &mut conn,
       proxy_url,
       cookie_header,
@@ -7856,7 +8033,9 @@ async fn send_group_session_stream_reply_inner(
     match res {
       ProtocolOutcome::FallbackWebView(ref msg)
         if msg.contains("404") || msg.to_ascii_lowercase().contains("not found") => {}
-      other => return attach_muse_thread_url(other, &bound_sid),
+      other => {
+        return attach_muse_group_thread_url(muse_group_outcome(other, complete), &bound_sid)
+      }
     }
   }
 
@@ -7868,7 +8047,7 @@ async fn send_group_session_stream_reply_inner(
       Ok(s) => s,
       Err(err) => return ProtocolOutcome::FallbackWebView(err),
     };
-    let res = send_on_connected_muse(
+    let (res, complete) = send_on_connected_muse_with_completeness(
       &mut conn,
       proxy_url,
       cookie_header,
@@ -7889,7 +8068,7 @@ async fn send_group_session_stream_reply_inner(
         }
         continue;
       }
-      other => return attach_muse_thread_url(other, &sid),
+      other => return attach_muse_group_thread_url(muse_group_outcome(other, complete), &sid),
     }
   }
   ProtocolOutcome::FallbackWebView("Muse 群聊专属会话重建失败".to_string())
@@ -8297,6 +8476,36 @@ async fn send_on_connected_muse(
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
   checkpoint: MuseCheckpoint<'_>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  send_on_connected_muse_with_completeness(
+    conn,
+    proxy_url,
+    cookie_header,
+    session_id,
+    prompt,
+    attachments,
+    progress_tx,
+    auto_approve,
+    checkpoint,
+  )
+  .await
+  .0
+}
+
+/// Same send, plus whether an `Ok` reply is proven complete (see
+/// `muse_stream_exit_is_complete`); pre-submit failures are never
+/// complete. Only the group path consumes the flag.
+#[allow(clippy::too_many_arguments)]
+async fn send_on_connected_muse_with_completeness(
+  conn: &mut MuseNoiseConn,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  session_id: Option<&str>,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  checkpoint: MuseCheckpoint<'_>,
+) -> (ProtocolOutcome<ProtocolReply>, bool) {
   let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
   let sub_body = if let Some(sid) = clean_sid {
     serde_json::json!({ "delta_stream": true, "session_id": sid }).to_string()
@@ -8307,7 +8516,10 @@ async fn send_on_connected_muse(
     .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
     .await
   {
-    return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {e}"));
+    return (
+      ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {e}")),
+      false,
+    );
   }
   // Wait for the subscribe ack before sending /chat/stream, matching
   // every other subscribe site; otherwise early delta events for this
@@ -8319,7 +8531,7 @@ async fn send_on_connected_muse(
   } else {
     match upload_muse_attachments(conn, attachments).await {
       Ok(v) => v,
-      Err(e) => return ProtocolOutcome::FallbackWebView(e),
+      Err(e) => return (ProtocolOutcome::FallbackWebView(e), false),
     }
   };
   let effective_prompt = if prompt.trim().is_empty() && !items.is_empty() {
@@ -8360,17 +8572,20 @@ async fn send_on_connected_muse(
       }),
     };
     if let Err(error) = checkpoint.call(submission).await {
-      return ProtocolOutcome::FallbackWebView(error);
+      return (ProtocolOutcome::FallbackWebView(error), false);
     }
   }
   if let Err(e) = conn
     .send_request_with_id(stream_sid, SERVICE_DAEMON, "POST", "/chat/stream", chat_body.as_bytes())
     .await
   {
-    return ProtocolOutcome::FallbackWebView(format!("Muse chat.stream 发送失败: {e}"));
+    return (
+      ProtocolOutcome::FallbackWebView(format!("Muse chat.stream 发送失败: {e}")),
+      false,
+    );
   }
 
-  stream_muse_reply_with_session(
+  stream_muse_reply_with_session_completeness(
     conn,
     proxy_url,
     cookie_header,
@@ -9119,7 +9334,7 @@ where
     max_rounds: 24,
     pick_decision: &default_studio_approval_picker,
   };
-  let (outcome, cands) = stream_muse_reply_core(
+  let (outcome, cands, _complete) = stream_muse_reply_core(
     &mut conn,
     params.proxy_url.as_ref(),
     &params.cookie_header,
@@ -9280,7 +9495,7 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
 
   let mut ignored = HashSet::new();
   ignored.insert(clean_aid.to_string());
-  let (outcome, cands) = stream_muse_reply_core(
+  let (outcome, cands, _complete) = stream_muse_reply_core(
     &mut conn,
     proxy_url,
     cookie_header,
@@ -9444,20 +9659,218 @@ pub(crate) async fn sync_studio_muse_request_result(
 
 
 /// Outcome of a read-only Muse group-reply history sync.
-/// `NotReady` means the turn is still generating (or waiting on
-/// approval) and a later sync may succeed; `Failed` is a real
-/// failure (auth, network, bad receipt). Callers surface NotReady
-/// with the `sync_not_ready:` prefix so the frontend can auto-retry
-/// only that case.
+/// `NotReady` means a later sync may succeed: the turn is still
+/// generating, waiting on approval, or the history pull itself
+/// failed transiently (network/timeout/block/rate-limit/5xx).
+/// `Failed` is reserved for conclusive terminal states (not logged
+/// in, auth expired, session gone, unusable receipt). Callers
+/// surface NotReady with the `sync_not_ready:` prefix so the
+/// frontend auto-retries only that case; the receipt is kept either
+/// way until a Completed reply lands.
 pub enum MuseHistorySyncOutcome {
   Completed(ProtocolReply),
   NotReady(String),
   Failed(String),
 }
 
+/// Explicit completion signal carried by this turn's history window,
+/// if any. 真机未知项 (unverified on a real device): whether
+/// /chat/history replays stream events (`delta.message_done`,
+/// `agent.status`, ...) or only role-shaped message entries, and
+/// whether assistant entries carry a status field. So only
+/// unambiguous signals are trusted, in window order (the last one
+/// wins, so a follow-up bubble after a finished first bubble reads
+/// as Generating again); anything else stays `Unknown` and
+/// completion is proven by the settle re-pulls in
+/// `sync_muse_reply_from_history` instead of guessed here. Mirrors
+/// the Hark/Xiaodou history-sync benchmarks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MuseFinishSignal {
+  Finished,
+  Generating,
+  Unknown,
+}
+
+fn muse_history_entry_has_payload(entry: &Value, payload: &Value) -> bool {
+  if history_entry_role(entry) != "assistant" {
+    return false;
+  }
+  for container in [entry, payload] {
+    for key in ["display_text", "content", "text"] {
+      if container
+        .get(key)
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| !t.trim().is_empty())
+      {
+        return true;
+      }
+    }
+    for key in ["resources", "images", "files", "attachments", "media"] {
+      if container
+        .get(key)
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+      {
+        return true;
+      }
+    }
+  }
+  false
+}
+
+fn muse_history_turn_finish_signal(entries: &[&Value]) -> MuseFinishSignal {
+  let mut signal = MuseFinishSignal::Unknown;
+  let mut payload_seen = false;
+  for entry in entries {
+    let payload = entry.get("payload").unwrap_or(entry);
+    if is_muse_subagent_event(entry, payload) {
+      continue;
+    }
+    let ev_low = muse_event_name(entry).to_ascii_lowercase();
+    if muse_history_entry_has_payload(entry, payload) {
+      payload_seen = true;
+    }
+    if is_muse_terminal_error_event(&ev_low) {
+      // The turn is over; whatever text landed is the final reply
+      // (the stream path likewise delivers it with an interruption
+      // note instead of waiting forever).
+      signal = MuseFinishSignal::Finished;
+      continue;
+    }
+    match ev_low.as_str() {
+      "delta.message_start" => signal = MuseFinishSignal::Generating,
+      "delta.text_append" => {
+        if payload
+          .get("text")
+          .and_then(|v| v.as_str())
+          .is_some_and(|t| !t.is_empty())
+        {
+          signal = MuseFinishSignal::Generating;
+        }
+      }
+      "delta.message_done" | "message.assistant" => {
+        signal = if muse_message_done_has_pending_work(payload) {
+          MuseFinishSignal::Generating
+        } else {
+          MuseFinishSignal::Finished
+        };
+      }
+      "agent.status" => {
+        let count = payload
+          .get("count")
+          .or_else(|| payload.get("subagent_count"))
+          .and_then(|v| v.as_u64())
+          .unwrap_or(0);
+        let code = payload
+          .get("activity_code")
+          .or_else(|| payload.get("status"))
+          .or_else(|| payload.get("state"))
+          .or_else(|| payload.get("phase"))
+          .or_else(|| payload.get("activity"))
+          .and_then(|v| v.as_str())
+          .map(|v| v.trim().to_ascii_lowercase())
+          .unwrap_or_default();
+        if count > 0
+          || is_muse_approval_activity(&code)
+          || is_muse_waiting_activity(&code)
+          || is_muse_active_activity(&code)
+        {
+          signal = MuseFinishSignal::Generating;
+        } else if !code.is_empty() && is_muse_idle_activity(&code) && payload_seen {
+          signal = MuseFinishSignal::Finished;
+        }
+      }
+      _ => {
+        if history_entry_role(entry) == "assistant" {
+          if muse_message_done_has_pending_work(payload) {
+            signal = MuseFinishSignal::Generating;
+          } else {
+            let status = [entry, payload]
+              .iter()
+              .find_map(|c| {
+                c.get("status")
+                  .or_else(|| c.get("state"))
+                  .and_then(|v| v.as_str())
+              })
+              .map(|v| v.trim().to_ascii_lowercase())
+              .unwrap_or_default();
+            match status.as_str() {
+              "streaming" | "generating" | "in_progress" | "running" | "pending" => {
+                signal = MuseFinishSignal::Generating;
+              }
+              "completed" | "complete" | "finished" | "done" => {
+                signal = MuseFinishSignal::Finished;
+              }
+              _ => {}
+            }
+          }
+        }
+      }
+    }
+  }
+  signal
+}
+
+/// Settle signature over this turn's history window: extracted text,
+/// media candidate keys, and per-entry (event/role, id, seq, text
+/// length). Any new bubble/segment or text/media change between two
+/// pulls changes the signature.
+type MuseSyncSignature = (String, Vec<String>, Vec<(String, String, i64, usize)>);
+
+fn muse_sync_signature(
+  entries: &[&Value],
+  text: &str,
+  candidates: &[MuseMediaCandidate],
+) -> MuseSyncSignature {
+  let mut candidate_keys: Vec<String> =
+    candidates.iter().map(|c| c.dedup_key.clone()).collect();
+  candidate_keys.sort();
+  let entry_keys = entries
+    .iter()
+    .map(|entry| {
+      let payload = entry.get("payload").unwrap_or(entry);
+      let kind = {
+        let ev = muse_event_name(entry);
+        if ev.is_empty() {
+          history_entry_role(entry)
+        } else {
+          ev.to_ascii_lowercase()
+        }
+      };
+      let id = muse_field(entry, "message_id")
+        .or_else(|| muse_field(entry, "id"))
+        .unwrap_or("")
+        .to_string();
+      let seq = entry.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+      let text_len = [entry, payload]
+        .iter()
+        .flat_map(|c| ["display_text", "content", "text"].iter().filter_map(|k| c.get(*k)))
+        .filter_map(|v| v.as_str())
+        .map(|t| t.len())
+        .max()
+        .unwrap_or(0);
+      (kind, id, seq, text_len)
+    })
+    .collect();
+  (text.to_string(), candidate_keys, entry_keys)
+}
+
 enum MuseHistoryTurnLookup {
   NotReady { has_user_entry: bool },
-  Found {
+  /// Payload present but an explicit generating signal says the
+  /// turn is still running: never settle-override this, a long
+  /// task pausing with stable partial text is not completion.
+  Generating,
+  /// Payload present but completion unproven (no explicit finish
+  /// signal): the caller must settle re-pull and compare
+  /// signatures before claiming Completed, so a mid-generation
+  /// snapshot is never backfilled as Done.
+  NeedsSettle {
+    text: String,
+    candidates: Vec<MuseMediaCandidate>,
+    signature: MuseSyncSignature,
+  },
+  Finished {
     text: String,
     candidates: Vec<MuseMediaCandidate>,
   },
@@ -9468,19 +9881,156 @@ enum MuseHistoryTurnLookup {
 /// fallback: grabbing another turn's reply would corrupt the group
 /// message, so an unmatched node is simply NotReady.
 fn lookup_muse_history_turn(hist_val: &Value, node_id: &str) -> MuseHistoryTurnLookup {
-  let has_user_entry = muse_history_turn_window(hist_val, node_id).is_some();
+  let window = muse_history_turn_window(hist_val, node_id);
+  let has_user_entry = window.is_some();
+  let entries: Vec<&Value> = window.map(|(_, w)| w).unwrap_or_default();
   let (text, candidates) = collect_studio_history_candidates_and_text(hist_val, node_id);
   let candidates = filter_out_muse_uploaded_candidates(candidates, &HashSet::new());
   if text.trim().is_empty() && candidates.is_empty() {
-    MuseHistoryTurnLookup::NotReady { has_user_entry }
-  } else {
-    MuseHistoryTurnLookup::Found { text, candidates }
+    return MuseHistoryTurnLookup::NotReady { has_user_entry };
+  }
+  match muse_history_turn_finish_signal(&entries) {
+    MuseFinishSignal::Generating => MuseHistoryTurnLookup::Generating,
+    MuseFinishSignal::Finished => MuseHistoryTurnLookup::Finished { text, candidates },
+    MuseFinishSignal::Unknown => {
+      let signature = muse_sync_signature(&entries, &text, &candidates);
+      MuseHistoryTurnLookup::NeedsSettle {
+        text,
+        candidates,
+        signature,
+      }
+    }
+  }
+}
+
+enum MuseSettleStep {
+  /// Explicit finish signal, or signature unchanged across this
+  /// re-pull (same entries, same text/media, no new segment).
+  Settled {
+    text: String,
+    candidates: Vec<MuseMediaCandidate>,
+  },
+  /// Content changed, a new segment appeared, an explicit
+  /// generating signal showed up, or the payload vanished: still
+  /// generating (or not yet visible), stay NotReady.
+  StillGenerating,
+}
+
+fn muse_settle_step(
+  first_signature: &MuseSyncSignature,
+  second: MuseHistoryTurnLookup,
+) -> MuseSettleStep {
+  match second {
+    MuseHistoryTurnLookup::Finished { text, candidates } => {
+      MuseSettleStep::Settled { text, candidates }
+    }
+    MuseHistoryTurnLookup::NeedsSettle {
+      text,
+      candidates,
+      signature,
+    } if &signature == first_signature => MuseSettleStep::Settled { text, candidates },
+    _ => MuseSettleStep::StillGenerating,
+  }
+}
+
+/// Terminal HTTP statuses for a history pull: auth expiry and a
+/// gone session (or another conclusive 4xx) will not heal by
+/// retrying; block/rate-limit/timeout/conflict and 5xx are
+/// transient and stay NotReady for the frontend's bounded
+/// auto-retry. 403 is a block/challenge, never proof of expiry
+/// (see `classify_muse_auth_http`).
+fn muse_sync_http_is_terminal(status: u64) -> bool {
+  match status {
+    401 | 404 | 410 => true,
+    403 | 408 | 409 | 425 | 429 => false,
+    400..=499 => true,
+    _ => false,
+  }
+}
+
+/// Terminal `ok=false` detail from the daemon: explicit auth expiry
+/// or a gone session. Anything else is treated as transient.
+fn muse_sync_detail_is_terminal(detail: &str) -> bool {
+  let low = detail.to_ascii_lowercase();
+  low.contains("401")
+    || low.contains("404")
+    || low.contains("410")
+    || low.contains("unauthorized")
+    || low.contains("not found")
+    || low.contains("登录已过期")
+    || low.contains("登录过期")
+    || (low.contains("session")
+      && (low.contains("invalid") || low.contains("expired") || low.contains("no such")))
+}
+
+/// One read-only /chat/history pull for the sync path (with the
+/// existing one-shot reconnect retry), classifying failures as
+/// terminal `Failed` vs transient `NotReady`. Never resends the
+/// original message.
+async fn fetch_muse_sync_history(
+  conn: &mut MuseNoiseConn,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  session_id: &str,
+  hist_path: &str,
+) -> Result<Value, MuseHistorySyncOutcome> {
+  let mut hist_res = conn
+    .unary_json(SERVICE_DAEMON, "GET", hist_path, &[], Duration::from_secs(12))
+    .await;
+  if hist_res.is_err()
+    && reconnect_and_resubscribe_muse(conn, proxy_url, cookie_header, Some(session_id)).await
+  {
+    hist_res = conn
+      .unary_json(SERVICE_DAEMON, "GET", hist_path, &[], Duration::from_secs(12))
+      .await;
+  }
+  match hist_res {
+    Ok((st, _)) if st == 401 => Err(MuseHistorySyncOutcome::Failed(
+      "Muse 登录已过期，请先重新登录该成员账号".to_string(),
+    )),
+    Ok((st, val)) if (200..300).contains(&st) => match unwrap_muse_api_result(&val) {
+      Ok(_) => Ok(val),
+      Err(detail) if muse_sync_detail_is_terminal(&detail) => {
+        Err(MuseHistorySyncOutcome::Failed(format!(
+          "查询 Muse 会话历史失败: {detail}"
+        )))
+      }
+      Err(detail) => Err(MuseHistorySyncOutcome::NotReady(format!(
+        "暂时无法拉取 Muse 会话记录（{detail}），稍后自动同步"
+      ))),
+    },
+    Ok((st, _)) if muse_sync_http_is_terminal(st) => Err(MuseHistorySyncOutcome::Failed(
+      if matches!(st, 404 | 410) {
+        "Muse 原会话不存在或已失效，无法同步回复".to_string()
+      } else {
+        format!("查询 Muse 会话历史返回 HTTP {st}，请稍后重试同步")
+      },
+    )),
+    Ok((st, _)) => Err(MuseHistorySyncOutcome::NotReady(format!(
+      "暂时无法拉取 Muse 会话记录（HTTP {st}），稍后自动同步"
+    ))),
+    Err(e) => Err(MuseHistorySyncOutcome::NotReady(format!(
+      "暂时无法拉取 Muse 会话记录（{e}），稍后自动同步"
+    ))),
   }
 }
 
 /// Read-only recovery of a Muse group reply from /chat/history using
 /// the persisted receipt (session id + node id). Never resends the
 /// original message and never touches sync credentials.
+///
+/// Completion is claimed only on an explicit finish signal in the
+/// history window, or — when the payload carries no reliable
+/// signal （真机未知项， see `MuseFinishSignal`) — after two settle
+/// re-pulls (2.5s apart, mirroring the Xiaodou content-settle)
+/// whose window signature is unchanged: same entries, same
+/// text/media, no new segment. Any change, or an explicit
+/// generating signal, means the reply is still generating and
+/// stays `NotReady` for the frontend auto-retry. 真机未知项： a
+/// generation pause longer than the settle window with no text
+/// change (e.g. deep thinking between bubbles) cannot be told
+/// apart from completion this way; the explicit-signal path above
+/// is the fix once the real payload fields are calibrated.
 pub async fn sync_muse_reply_from_history(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -9504,49 +10054,27 @@ pub async fn sync_muse_reply_from_history(
   };
   let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(c) => c,
+    // Conclusive auth expiry only; connect classifies everything
+    // else (network/DNS/block/VM starting) as FallbackWebView.
     ProtocolOutcome::NeedsAuth(m) => return MuseHistorySyncOutcome::Failed(m),
-    ProtocolOutcome::FallbackWebView(m) => return MuseHistorySyncOutcome::Failed(m),
+    ProtocolOutcome::FallbackWebView(m) => {
+      return MuseHistorySyncOutcome::NotReady(format!(
+        "暂时无法拉取 Muse 会话记录（{m}），稍后自动同步"
+      ));
+    }
     ProtocolOutcome::NeedsApproval { .. } => {
       return MuseHistorySyncOutcome::Failed("建立 Muse 连接前存在待审批请求".to_string());
     }
   };
 
   let hist_path = muse_history_path_with_limit(Some(clean_sid), 60);
-  let mut hist_res = conn
-    .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
-    .await;
-  if hist_res.is_err()
-    && reconnect_and_resubscribe_muse(&mut conn, proxy_url, cookie_header, Some(clean_sid)).await
-  {
-    hist_res = conn
-      .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
-      .await;
-  }
-  let hist_val = match hist_res {
-    Ok((st, _)) if st == 401 => {
-      return MuseHistorySyncOutcome::Failed(
-        "Muse 登录已过期，请先重新登录该成员账号".to_string(),
-      );
-    }
-    Ok((st, val)) if (200..300).contains(&st) => {
-      if let Err(detail) = unwrap_muse_api_result(&val) {
-        return MuseHistorySyncOutcome::Failed(format!(
-          "查询 Muse 会话历史失败: {detail}"
-        ));
-      }
-      val
-    }
-    Ok((st, _)) => {
-      return MuseHistorySyncOutcome::Failed(format!(
-        "查询 Muse 会话历史返回 HTTP {st}，请稍后重试同步"
-      ));
-    }
-    Err(e) => {
-      return MuseHistorySyncOutcome::Failed(format!(
-        "查询 Muse 会话历史失败: {e}"
-      ));
-    }
-  };
+  let hist_val =
+    match fetch_muse_sync_history(&mut conn, proxy_url, cookie_header, clean_sid, &hist_path)
+      .await
+    {
+      Ok(val) => val,
+      Err(outcome) => return outcome,
+    };
 
   // A pending approval bound to this session/turn means the reply is
   // not complete yet, even if partial text already landed in history.
@@ -9569,7 +10097,55 @@ pub async fn sync_muse_reply_from_history(
         "原会话中暂未查到该请求，回复可能还在生成中，稍后自动同步".to_string()
       });
     }
-    MuseHistoryTurnLookup::Found { text, candidates } => (text, candidates),
+    MuseHistoryTurnLookup::Generating => {
+      return MuseHistorySyncOutcome::NotReady("回复还在生成中，稍后自动同步".to_string());
+    }
+    MuseHistoryTurnLookup::Finished { text, candidates } => (text, candidates),
+    MuseHistoryTurnLookup::NeedsSettle { signature, .. } => {
+      let mut settled: Option<(String, Vec<MuseMediaCandidate>)> = None;
+      for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        let hist_val = match fetch_muse_sync_history(
+          &mut conn,
+          proxy_url,
+          cookie_header,
+          clean_sid,
+          &hist_path,
+        )
+        .await
+        {
+          Ok(val) => val,
+          Err(outcome) => return outcome,
+        };
+        match muse_settle_step(&signature, lookup_muse_history_turn(&hist_val, clean_nid)) {
+          MuseSettleStep::Settled { text, candidates } => settled = Some((text, candidates)),
+          MuseSettleStep::StillGenerating => {
+            return MuseHistorySyncOutcome::NotReady(
+              "回复还在生成中，稍后自动同步".to_string(),
+            );
+          }
+        }
+      }
+      let Some(settled) = settled else {
+        return MuseHistorySyncOutcome::NotReady("回复还在生成中，稍后自动同步".to_string());
+      };
+      // An approval may have appeared while settling; it still
+      // blocks completion even with stable text.
+      if fetch_matching_pending_approval(
+        &mut conn,
+        &HashSet::new(),
+        Some(clean_sid),
+        turn_started_ms,
+      )
+      .await
+      .is_some()
+      {
+        return MuseHistorySyncOutcome::NotReady(
+          "回复等待审批确认，请在原会话处理审批后自动同步".to_string(),
+        );
+      }
+      settled
+    }
   };
 
   let mut media_state = MuseStreamState {
@@ -9608,8 +10184,10 @@ pub async fn sync_muse_reply_from_history(
   }
   let text = strip_muse_sandbox_markdown_placeholders(&text);
   if text.trim().is_empty() && media_state.media.is_empty() {
-    return MuseHistorySyncOutcome::Failed(
-      "已找到该轮回复，但媒体拉取失败，请稍后重试同步".to_string(),
+    // Media may still be landing/fetchable later; keep the receipt
+    // and let the auto-retry pull again instead of erroring out.
+    return MuseHistorySyncOutcome::NotReady(
+      "已找到该轮回复，但媒体拉取失败，稍后自动同步".to_string(),
     );
   }
   MuseHistorySyncOutcome::Completed(ProtocolReply {
@@ -10329,7 +10907,11 @@ mod tests {
       MuseHistoryTurnLookup::NotReady { has_user_entry: true }
     ));
 
-    // Completed turn: exact text for this node only.
+    // Role-shaped reply with no explicit finish signal: exact text
+    // for this node only, but completion is unproven until the
+    // settle re-pulls confirm the signature is stable — a single
+    // snapshot must never claim Finished (mid-generation text would
+    // be backfilled as Done and clear the receipt).
     let hist = serde_json::json!({
       "data": {
         "chat_events": [
@@ -10341,9 +10923,205 @@ mod tests {
       }
     });
     match lookup_muse_history_turn(&hist, "node-cur") {
-      MuseHistoryTurnLookup::Found { text, .. } => assert_eq!(text, "本轮回复"),
-      MuseHistoryTurnLookup::NotReady { .. } => panic!("expected found turn"),
+      MuseHistoryTurnLookup::NeedsSettle { text, .. } => assert_eq!(text, "本轮回复"),
+      _ => panic!("expected needs-settle turn"),
     }
+  }
+
+  #[test]
+  fn muse_history_finish_signal_matrix() {
+    let hist = |events: serde_json::Value| {
+      serde_json::json!({ "data": { "chat_events": events } })
+    };
+    let user = serde_json::json!({ "role": "user", "node_id": "n1", "display_text": "问题" });
+
+    // Explicit message_done after the reply: Finished, no settle.
+    let h = hist(serde_json::json!([
+      user.clone(),
+      { "event": "message.assistant", "payload": { "message_id": "a1", "display_text": "回复" } }
+    ]));
+    assert!(matches!(
+      lookup_muse_history_turn(&h, "n1"),
+      MuseHistoryTurnLookup::Finished { .. }
+    ));
+
+    // First bubble done, follow-up bubble started: Generating wins
+    // (last signal), partial text must not complete.
+    let h = hist(serde_json::json!([
+      user.clone(),
+      { "event": "message.assistant", "payload": { "message_id": "a1", "display_text": "第一段" } },
+      { "event": "delta.message_start", "payload": {} },
+      { "role": "assistant", "message_id": "a2", "display_text": "第二段生成中" }
+    ]));
+    assert!(matches!(
+      lookup_muse_history_turn(&h, "n1"),
+      MuseHistoryTurnLookup::Generating
+    ));
+
+    // Active agent status after the reply: Generating.
+    let h = hist(serde_json::json!([
+      user.clone(),
+      { "role": "assistant", "message_id": "a1", "display_text": "部分回复" },
+      { "event": "agent.status", "payload": { "activity_code": "responding", "count": 0 } }
+    ]));
+    assert!(matches!(
+      lookup_muse_history_turn(&h, "n1"),
+      MuseHistoryTurnLookup::Generating
+    ));
+
+    // Idle agent status after payload: Finished.
+    let h = hist(serde_json::json!([
+      user.clone(),
+      { "role": "assistant", "message_id": "a1", "display_text": "完整回复" },
+      { "event": "agent.status", "payload": { "activity_code": "idle", "count": 0 } }
+    ]));
+    assert!(matches!(
+      lookup_muse_history_turn(&h, "n1"),
+      MuseHistoryTurnLookup::Finished { .. }
+    ));
+
+    // message_done with pending work (tool_use stop): Generating.
+    let h = hist(serde_json::json!([
+      user.clone(),
+      { "role": "assistant", "message_id": "a1", "display_text": "调用工具中" },
+      { "event": "delta.message_done", "payload": { "stop_reason": "tool_use" } }
+    ]));
+    assert!(matches!(
+      lookup_muse_history_turn(&h, "n1"),
+      MuseHistoryTurnLookup::Generating
+    ));
+
+    // Explicit streaming status on the assistant entry: Generating;
+    // explicit completed status: Finished.
+    let h = hist(serde_json::json!([
+      user.clone(),
+      { "role": "assistant", "message_id": "a1", "display_text": "部分", "status": "streaming" }
+    ]));
+    assert!(matches!(
+      lookup_muse_history_turn(&h, "n1"),
+      MuseHistoryTurnLookup::Generating
+    ));
+    let h = hist(serde_json::json!([
+      user,
+      { "role": "assistant", "message_id": "a1", "display_text": "完整", "status": "completed" }
+    ]));
+    assert!(matches!(
+      lookup_muse_history_turn(&h, "n1"),
+      MuseHistoryTurnLookup::Finished { .. }
+    ));
+  }
+
+  #[test]
+  fn muse_sync_settle_requires_unchanged_signature() {
+    let first = serde_json::json!({
+      "data": { "chat_events": [
+        { "role": "user", "node_id": "n1", "display_text": "问题" },
+        { "role": "assistant", "message_id": "a1", "display_text": "回复" }
+      ] }
+    });
+    let signature = match lookup_muse_history_turn(&first, "n1") {
+      MuseHistoryTurnLookup::NeedsSettle { signature, .. } => signature,
+      _ => panic!("expected needs-settle"),
+    };
+    // Unchanged re-pull settles with the same text.
+    match muse_settle_step(&signature, lookup_muse_history_turn(&first, "n1")) {
+      MuseSettleStep::Settled { text, .. } => assert_eq!(text, "回复"),
+      MuseSettleStep::StillGenerating => panic!("unchanged signature must settle"),
+    }
+    // Text grew between pulls: still generating.
+    let grown = serde_json::json!({
+      "data": { "chat_events": [
+        { "role": "user", "node_id": "n1", "display_text": "问题" },
+        { "role": "assistant", "message_id": "a1", "display_text": "回复变长了" }
+      ] }
+    });
+    assert!(matches!(
+      muse_settle_step(&signature, lookup_muse_history_turn(&grown, "n1")),
+      MuseSettleStep::StillGenerating
+    ));
+    // New segment appeared: still generating.
+    let segmented = serde_json::json!({
+      "data": { "chat_events": [
+        { "role": "user", "node_id": "n1", "display_text": "问题" },
+        { "role": "assistant", "message_id": "a1", "display_text": "回复" },
+        { "role": "assistant", "message_id": "a2", "display_text": "第二段" }
+      ] }
+    });
+    assert!(matches!(
+      muse_settle_step(&signature, lookup_muse_history_turn(&segmented, "n1")),
+      MuseSettleStep::StillGenerating
+    ));
+    // Explicit finish signal on the re-pull settles immediately.
+    let finished = serde_json::json!({
+      "data": { "chat_events": [
+        { "role": "user", "node_id": "n1", "display_text": "问题" },
+        { "event": "message.assistant", "payload": { "message_id": "a1", "display_text": "回复" } }
+      ] }
+    });
+    assert!(matches!(
+      muse_settle_step(&signature, lookup_muse_history_turn(&finished, "n1")),
+      MuseSettleStep::Settled { .. }
+    ));
+    // Generating signal on the re-pull never settles.
+    let generating = serde_json::json!({
+      "data": { "chat_events": [
+        { "role": "user", "node_id": "n1", "display_text": "问题" },
+        { "role": "assistant", "message_id": "a1", "display_text": "回复" },
+        { "event": "delta.message_start", "payload": {} }
+      ] }
+    });
+    assert!(matches!(
+      muse_settle_step(&signature, lookup_muse_history_turn(&generating, "n1")),
+      MuseSettleStep::StillGenerating
+    ));
+  }
+
+  #[test]
+  fn muse_sync_transient_vs_terminal_classification() {
+    // Terminal: auth expiry, gone session, conclusive 4xx.
+    for st in [401, 404, 410, 400, 422] {
+      assert!(muse_sync_http_is_terminal(st), "HTTP {st} must be terminal");
+    }
+    // Transient: block/rate-limit/timeout/conflict/5xx stay
+    // NotReady so the auto-retry chain is not broken.
+    for st in [403, 408, 409, 425, 429, 500, 502, 503] {
+      assert!(!muse_sync_http_is_terminal(st), "HTTP {st} must be transient");
+    }
+    assert!(muse_sync_detail_is_terminal("session not found"));
+    assert!(muse_sync_detail_is_terminal("Unauthorized"));
+    assert!(muse_sync_detail_is_terminal("登录已过期"));
+    assert!(!muse_sync_detail_is_terminal("daemon busy, try again"));
+    assert!(!muse_sync_detail_is_terminal("upstream timeout"));
+  }
+
+  #[test]
+  fn muse_stream_exit_complete_matrix() {
+    // Normal complete path: done + idle/no activity.
+    assert!(muse_stream_exit_is_complete(true, 0, "", None, false));
+    assert!(muse_stream_exit_is_complete(true, 0, "idle", None, false));
+    // Timeout with no done signal: partial.
+    assert!(!muse_stream_exit_is_complete(false, 0, "", None, false));
+    assert!(!muse_stream_exit_is_complete(false, 0, "idle", None, false));
+    // First bubble done but follow-up/subagent still working: partial.
+    assert!(!muse_stream_exit_is_complete(true, 1, "idle", None, false));
+    assert!(!muse_stream_exit_is_complete(true, 0, "responding", None, false));
+    assert!(!muse_stream_exit_is_complete(
+      true,
+      0,
+      "waiting_for_subagents",
+      None,
+      false
+    ));
+    assert!(!muse_stream_exit_is_complete(
+      true,
+      0,
+      "waiting_approval",
+      None,
+      false
+    ));
+    // Studio: expected media arrived completes; missing media does not.
+    assert!(muse_stream_exit_is_complete(false, 0, "responding", Some("image"), true));
+    assert!(!muse_stream_exit_is_complete(false, 0, "", Some("image"), false));
   }
 
   #[test]
