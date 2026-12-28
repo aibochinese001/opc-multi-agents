@@ -1,6 +1,89 @@
 use super::*;
 
+/// Whether an unconfirmed protocol reply can be pulled back
+/// automatically, mirroring the frontend `AUTO_SYNC_PROVIDERS`
+/// registry (`isUnconfirmedAutoSyncEligible`): Muse auto-syncs
+/// without a receipt; Dot/Hark/Xiaodou/Cue only with a usable
+/// receipt (the key ids their read-only sync pulls by, same
+/// definition as `task_has_usable_sync_receipt`); Gemini never
+/// auto-syncs (`autoSync: false`, no history pull-back, manual
+/// sync deterministically fails), and unregistered providers have
+/// no pull-back channel at all. Copy for a member without this
+/// eligibility must not promise automatic sync (or a sync button
+/// that cannot work).
+fn unconfirmed_auto_pull_eligible(
+  provider_id: &ProviderId,
+  task: Option<&GroupReplyTask>,
+) -> bool {
+  if provider_id.is_muse() {
+    return true;
+  }
+  let Some(task) = task else {
+    return false;
+  };
+  if provider_id.is_dot() {
+    task
+      .dot_receipt
+      .as_ref()
+      .is_some_and(|receipt| receipt.asb.is_some() || !receipt.room_id.trim().is_empty())
+  } else if provider_id.is_hark() {
+    task
+      .hark_receipt
+      .as_ref()
+      .is_some_and(|receipt| !receipt.cid.trim().is_empty())
+  } else if provider_id.is_xiaodou() {
+    task
+      .xiaodou_receipt
+      .as_ref()
+      .is_some_and(|receipt| !receipt.local_msg_id.trim().is_empty())
+  } else if provider_id.is_cue() {
+    task.cue_receipt.as_ref().is_some_and(|receipt| {
+      !receipt.session_uid.trim().is_empty() && !receipt.user_msg_id.trim().is_empty()
+    })
+  } else {
+    false
+  }
+}
+
+/// Guidance clause for an unconfirmed submission, by auto-pull
+/// eligibility. Only eligible members get the sync/auto-sync
+/// promise; Gemini is pointed at its original conversation (it
+/// has no pull-back at all), and other ineligible members (no
+/// usable receipt, so no sync button either) likewise check the
+/// original conversation by hand. Never invites a resend.
+fn unconfirmed_pull_guidance(provider_id: &ProviderId, auto_pull_eligible: bool) -> &'static str {
+  if auto_pull_eligible {
+    "请点击「同步回复」或等待自动同步，不要重发"
+  } else if provider_id.is_gemini() {
+    "Gemini 暂不支持自动补拉，请前往原会话查看，不要重发"
+  } else {
+    "请前往原会话查看，不要重发"
+  }
+}
+
 impl SessionManager {
+  /// Auto-pull eligibility of this message's unconfirmed task, for
+  /// copy selection only (see `unconfirmed_auto_pull_eligible`).
+  async fn group_unconfirmed_auto_pull_eligible(
+    &self,
+    group_id: &str,
+    msg_id: &str,
+    provider_id: &ProviderId,
+  ) -> bool {
+    if provider_id.is_muse() {
+      return true;
+    }
+    let locked = self.inner.lock().await;
+    let task = locked
+      .store
+      .group_chats
+      .iter()
+      .find(|group| group.id == group_id)
+      .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+      .and_then(|message| message.task.as_deref());
+    unconfirmed_auto_pull_eligible(provider_id, task)
+  }
+
   /// Muse group send with in-flight/activity tracking and a
   /// receipt-carrying pre-send checkpoint.
   #[allow(clippy::too_many_arguments)]
@@ -1085,9 +1168,17 @@ impl SessionManager {
             .is_some_and(|(_, remote_id, _)| remote_id.is_some());
         if clean_text.trim().is_empty() && cached_media.is_empty() && !cue_followup_pending {
           let empty_reply_error = if self.group_submission_unconfirmed(group_id, msg_id).await {
-            "成员返回了空回复，原请求可能已提交，请点击「同步回复」或等待自动同步，不要重发"
+            // Gemini (and receipt-less members) have no auto/manual
+            // pull-back: do not promise sync or automatic sync.
+            let guidance = unconfirmed_pull_guidance(
+              &member_key.provider_id,
+              self
+                .group_unconfirmed_auto_pull_eligible(group_id, msg_id, &member_key.provider_id)
+                .await,
+            );
+            format!("成员返回了空回复，原请求可能已提交，{guidance}")
           } else {
-            "成员返回了空回复，请点击重试"
+            "成员返回了空回复，请点击重试".to_string()
           };
           self
             .update_group_message_state(
@@ -1096,7 +1187,7 @@ impl SessionManager {
               msg_id,
               GroupReplyStatus::Error,
               Some(clean_text),
-              Some(Some(empty_reply_error.to_string())),
+              Some(Some(empty_reply_error)),
               true,
             )
             .await;
@@ -1305,12 +1396,22 @@ impl SessionManager {
           now_ms(),
           recheck,
         ) {
+          // Retry is hidden while unconfirmed; point at sync only
+          // when this member can actually pull the reply back
+          // (Gemini / receipt-less members cannot: no auto-sync
+          // promise, check the original conversation instead).
+          let guidance = unconfirmed_pull_guidance(
+            &member_key.provider_id,
+            submission_unconfirmed
+              && self
+                .group_unconfirmed_auto_pull_eligible(group_id, msg_id, &member_key.provider_id)
+                .await,
+          );
           let msg = if submission_unconfirmed {
-            // Retry is hidden while unconfirmed; point at sync.
             if recheck == AuthRecheck::VerifiedOk {
-              "协议通道校验未通过，但账号登录态复核正常（未判定过期）；原请求可能已提交，请点击「同步回复」或等待自动同步，不要重发".to_string()
+              format!("协议通道校验未通过，但账号登录态复核正常（未判定过期）；原请求可能已提交，{guidance}")
             } else {
-              format!("{reason}（复核未确认登录过期，未判定登出）；原请求可能已提交，请点击「同步回复」或等待自动同步，不要重发")
+              format!("{reason}（复核未确认登录过期，未判定登出）；原请求可能已提交，{guidance}")
             }
           } else if recheck == AuthRecheck::VerifiedOk {
             "协议通道校验未通过，但账号登录态复核正常（未判定过期），请点击重试".to_string()
@@ -1452,9 +1553,14 @@ impl SessionManager {
         {
           // Ambiguous Gemini failure (timeout / 5xx / stream break /
           // empty reply): marker + receipt stay, status lands Error
-          // below, and the wording points at pull-only sync, never
-          // at resending the question.
-          format!("{reason}；原请求可能已提交，请点击「同步回复」或等待自动同步，不要重发")
+          // below. Gemini has no history pull-back (autoSync off,
+          // manual sync deterministically fails), so the wording
+          // must not promise sync/auto-sync: check the original
+          // conversation by hand, never resend the question.
+          format!(
+            "{reason}；原请求可能已提交，{}",
+            unconfirmed_pull_guidance(&member_key.provider_id, false)
+          )
         } else {
           reason
         };
@@ -4918,6 +5024,91 @@ impl SessionManager {
         crate::group_orchestrator::parse_commander_plan(&synth_reply, &workers, &actual_cmd_key);
       plan_source_msg_id = synth_msg_id.clone();
     }
+  }
+}
+
+#[cfg(test)]
+mod unconfirmed_copy_tests {
+  use super::*;
+
+  fn task_with(receipt_field: &str, receipt: serde_json::Value) -> GroupReplyTask {
+    let mut task = GroupReplyTask::new("user-1", "prompt", GroupTaskKind::Reply);
+    task.submission_unconfirmed = true;
+    match receipt_field {
+      "dot" => task.dot_receipt = serde_json::from_value(receipt).ok(),
+      "hark" => task.hark_receipt = serde_json::from_value(receipt).ok(),
+      "xiaodou" => task.xiaodou_receipt = serde_json::from_value(receipt).ok(),
+      "cue" => task.cue_receipt = serde_json::from_value(receipt).ok(),
+      "gemini" => task.gemini_receipt = serde_json::from_value(receipt).ok(),
+      _ => {}
+    }
+    task
+  }
+
+  #[test]
+  fn auto_pull_eligibility_mirrors_frontend_registry() {
+    // Muse: auto-sync without a receipt.
+    assert!(unconfirmed_auto_pull_eligible(&ProviderId::muse(), None));
+    // Gemini: never, even with a usable cid receipt.
+    let gemini = task_with("gemini", serde_json::json!({ "cid": "c-1" }));
+    assert!(!unconfirmed_auto_pull_eligible(
+      &ProviderId::gemini(),
+      Some(&gemini)
+    ));
+    // Receipt-gated providers: usable receipt required.
+    let hark = task_with("hark", serde_json::json!({ "cid": "c-1" }));
+    assert!(unconfirmed_auto_pull_eligible(
+      &ProviderId::hark(),
+      Some(&hark)
+    ));
+    let hark_shell = task_with("hark", serde_json::json!({ "cid": "  " }));
+    assert!(!unconfirmed_auto_pull_eligible(
+      &ProviderId::hark(),
+      Some(&hark_shell)
+    ));
+    assert!(!unconfirmed_auto_pull_eligible(&ProviderId::hark(), None));
+    let cue = task_with(
+      "cue",
+      serde_json::json!({ "sessionUid": "s-1", "userMsgId": "u-1" }),
+    );
+    assert!(unconfirmed_auto_pull_eligible(&ProviderId::cue(), Some(&cue)));
+    let cue_shell = task_with("cue", serde_json::json!({ "sessionUid": "s-1" }));
+    assert!(!unconfirmed_auto_pull_eligible(
+      &ProviderId::cue(),
+      Some(&cue_shell)
+    ));
+    let xiaodou = task_with("xiaodou", serde_json::json!({ "localMsgId": "l-1" }));
+    assert!(unconfirmed_auto_pull_eligible(
+      &ProviderId::xiaodou(),
+      Some(&xiaodou)
+    ));
+    let dot = task_with("dot", serde_json::json!({ "room_id": "r-1" }));
+    assert!(unconfirmed_auto_pull_eligible(&ProviderId::dot(), Some(&dot)));
+    let dot_shell = task_with("dot", serde_json::json!({ "room_id": "" }));
+    assert!(!unconfirmed_auto_pull_eligible(
+      &ProviderId::dot(),
+      Some(&dot_shell)
+    ));
+    // Unregistered providers have no pull-back channel.
+    assert!(!unconfirmed_auto_pull_eligible(
+      &ProviderId::api(),
+      Some(&hark)
+    ));
+  }
+
+  #[test]
+  fn guidance_never_promises_sync_without_eligibility() {
+    assert_eq!(
+      unconfirmed_pull_guidance(&ProviderId::hark(), true),
+      "请点击「同步回复」或等待自动同步，不要重发"
+    );
+    let gemini = unconfirmed_pull_guidance(&ProviderId::gemini(), false);
+    assert_eq!(gemini, "Gemini 暂不支持自动补拉，请前往原会话查看，不要重发");
+    assert!(!gemini.contains("等待自动同步"));
+    assert!(!gemini.contains("同步回复"));
+    let other = unconfirmed_pull_guidance(&ProviderId::hark(), false);
+    assert_eq!(other, "请前往原会话查看，不要重发");
+    assert!(!other.contains("自动同步"));
   }
 }
 

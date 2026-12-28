@@ -55,6 +55,30 @@ impl ExternalTurnError {
     }
   }
 
+  /// Flatten to a user-facing string for entrances without an
+  /// unconfirmed-submission flow (direct chat / translation / IM
+  /// bridges), where the Definite/Ambiguous classification would
+  /// otherwise be lost: an Ambiguous failure may already have
+  /// executed (and, for API members, been billed), so it carries
+  /// the verify-before-resending suffix; Definite stays bare.
+  /// Group chat does NOT go through this -- it calls the
+  /// `*_with_submission` variants directly and appends its own
+  /// abandon-wait guidance, so there is no double suffix. The
+  /// contains-guard keeps a re-wrapped message idempotent.
+  fn into_message_with_ambiguous_suffix(self, ambiguous_suffix: &str) -> String {
+    match self {
+      Self::Definite(message) => message,
+      Self::Ambiguous(message) => {
+        if message.contains(ambiguous_suffix) {
+          message
+        } else {
+          let base = message.trim_end().trim_end_matches(['；', ';']);
+          format!("{base}；{ambiguous_suffix}")
+        }
+      }
+    }
+  }
+
   #[allow(dead_code)]
   pub fn is_definite(&self) -> bool {
     matches!(self, Self::Definite(_))
@@ -73,6 +97,16 @@ impl std::fmt::Display for ExternalTurnError {
 }
 
 impl std::error::Error for ExternalTurnError {}
+
+/// Ambiguous 后缀（API）：原请求可能已执行/计费，先核对用量再决定，
+/// 不得直接重发。仅包装层（直聊/翻译/IM）追加，群聊走
+/// `*_with_submission` 自行追加放弃等待文案，不会双份。
+const API_AMBIGUOUS_SUFFIX: &str = "原请求可能已执行/计费，请先核对服务商用量，不要直接重发";
+
+/// Ambiguous 后缀（本地 CLI）：进程可能已执行并产生副作用，先核对
+/// 输出再决定，不得直接重发。追加范围同上。
+#[cfg_attr(not(desktop), allow(dead_code))]
+const CLI_AMBIGUOUS_SUFFIX: &str = "进程可能已执行并产生副作用，请先核对输出，不要直接重发";
 
 /// API 幂等键请求头。端点不支持该 header 时通常直接忽略、无害；支持时
 /// 同一 key 的重试可由对端去重。
@@ -566,7 +600,7 @@ where
     on_progress,
   )
   .await
-  .map_err(|e| e.into_message())
+  .map_err(|e| e.into_message_with_ambiguous_suffix(API_AMBIGUOUS_SUFFIX))
 }
 
 /// 带提交分类与幂等键的 API 执行：失败按 [`ExternalTurnError`] 区分
@@ -1436,7 +1470,7 @@ where
 {
   execute_local_cli_turn_with_submission(agent, full_prompt, None, on_progress)
     .await
-    .map_err(|e| e.into_message())
+    .map_err(|e| e.into_message_with_ambiguous_suffix(CLI_AMBIGUOUS_SUFFIX))
 }
 
 /// 带提交分类与幂等键的本地 CLI 执行：spawn 失败是 Definite（确定未
@@ -1832,6 +1866,37 @@ mod tests {
     assert!(!ambiguous.is_definite());
     assert_eq!(ambiguous.message(), "可能已生成");
     assert_eq!(ambiguous.to_string(), "可能已生成");
+  }
+
+  #[test]
+  fn ambiguous_suffix_only_for_ambiguous_wrapper_errors() {
+    // Definite: bare message, no suffix.
+    let definite = super::ExternalTurnError::Definite("连接被拒绝".to_string());
+    assert_eq!(
+      definite.into_message_with_ambiguous_suffix(super::API_AMBIGUOUS_SUFFIX),
+      "连接被拒绝"
+    );
+    // Ambiguous API: verify-usage suffix appended once.
+    let api = super::ExternalTurnError::Ambiguous("请求模型 API 失败: timed out".to_string());
+    assert_eq!(
+      api.into_message_with_ambiguous_suffix(super::API_AMBIGUOUS_SUFFIX),
+      "请求模型 API 失败: timed out；原请求可能已执行/计费，请先核对服务商用量，不要直接重发"
+    );
+    // Ambiguous CLI: verify-output suffix appended once.
+    let cli = super::ExternalTurnError::Ambiguous("本地 CLI 执行超时（120 秒）".to_string());
+    assert_eq!(
+      cli.into_message_with_ambiguous_suffix(super::CLI_AMBIGUOUS_SUFFIX),
+      "本地 CLI 执行超时（120 秒）；进程可能已执行并产生副作用，请先核对输出，不要直接重发"
+    );
+    // Idempotent: an already-suffixed message is not suffixed again.
+    let already = super::ExternalTurnError::Ambiguous(format!(
+      "超时；{}",
+      super::API_AMBIGUOUS_SUFFIX
+    ));
+    assert_eq!(
+      already.into_message_with_ambiguous_suffix(super::API_AMBIGUOUS_SUFFIX),
+      format!("超时；{}", super::API_AMBIGUOUS_SUFFIX)
+    );
   }
 
   #[test]

@@ -597,7 +597,7 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "API Base URL 格式无效": "Invalid API Base URL format",
   "HTTP MCP URL 不能为空": "HTTP MCP URL cannot be empty",
   "请输入有效的手机号（11 位大陆手机号或带 +区号）": "Enter a valid phone number (11-digit mainland number or with +country code)",
-  "本地 CLI 执行超时（120 秒）": "Local CLI timed out (120s)",
+  "本地 CLI 执行超时（120 秒）": "Local CLI timed out (120s): the original request may already have executed. Do not resend; check the local process and its output first.",
   "上次授权请求状态不完整": "Previous authorization request state is incomplete",
   "项目进度": "Project progress",
   "方案初稿": "Draft plan",
@@ -661,7 +661,30 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "等待 CLI 进程退出失败：未收到退出状态，回复可能已生成，请勿直接重发": "Failed while waiting for the CLI process to exit: no exit status was received, and a reply may already have been generated. Do not resend directly.",
   "本轮有成员回复待确认（原请求可能已提交），请先核对并处理待确认回复，不要重新派单或汇总": "A member reply in this round is unconfirmed (the original request may already have been submitted). Check and resolve the unconfirmed reply first; do not re-dispatch or summarize yet.",
   "外部成员（API/CLI/内置大脑）没有同步通道，原请求可能已提交；请先核对执行结果，确认后点击「我已核对，放弃等待」再手动重试，不要直接重发": "External members (API/CLI/Built-in Brain) have no sync channel, and the original request may already have been submitted. Check the execution result first; after confirming, use “I checked — stop waiting” and then retry manually. Do not resend directly.",
+  "请点击「同步回复」或等待自动同步，不要重发": "Use Sync reply or wait for automatic sync; do not resend",
+  "Gemini 暂不支持自动补拉，请前往原会话查看，不要重发": "Gemini does not support automatic pull-back yet. Check the original conversation instead, and do not resend",
+  "请前往原会话查看，不要重发": "Check the original conversation instead, and do not resend",
+  "原请求可能已执行/计费，请先核对服务商用量，不要直接重发": "The original request may already have executed or been billed. Check the provider's usage first; do not resend directly",
+  "进程可能已执行并产生副作用，请先核对输出，不要直接重发": "The process may already have executed and produced side effects. Check its output first; do not resend directly",
 };
+
+// Guidance clause appended to unconfirmed-submission errors
+// (unconfirmed_pull_guidance in group_execution.rs): only
+// auto-pull-eligible members get the sync promise; Gemini and
+// receipt-less members check the original conversation by hand.
+// Never invites a resend.
+function unconfirmedGuidanceEn(guidance: string): string {
+  switch (guidance) {
+    case "请点击「同步回复」或等待自动同步，不要重发":
+      return "Use Sync reply or wait for automatic sync; do not resend";
+    case "Gemini 暂不支持自动补拉，请前往原会话查看，不要重发":
+      return "Gemini does not support automatic pull-back yet; check the original conversation instead, and do not resend";
+    case "请前往原会话查看，不要重发":
+      return "Check the original conversation instead, and do not resend";
+    default:
+      return tBackend(guidance);
+  }
+}
 
 const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[]) => string]> = [
   // sync_not_ready contract prefix: strip it and translate the detail
@@ -673,7 +696,48 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
   // Dynamic Xiaodou NotReady detail with the transient pull error inside.
   [/^暂时无法拉取小豆会话记录（(.+)），稍后自动同步$/, (_, err) => `Could not pull the Xiaodou conversation history yet (${tBackend(err)}); it will sync automatically shortly`],
   [/^Gemini 提交前 checkpoint 落盘失败，未发送: (.+)$/, (_, err) => `Gemini pre-send checkpoint could not be saved; nothing was sent: ${tBackend(err)}`],
+  // Unconfirmed-submission sentences composed with a guidance
+  // clause (empty reply / NeedsAuth recheck, both shapes): the
+  // clause varies by auto-pull eligibility, so capture and map it.
+  [/^成员返回了空回复，原请求可能已提交，(.+)$/, (_, guidance) => `The member returned an empty reply; the original request may already have been submitted. ${unconfirmedGuidanceEn(guidance)}`],
+  [/^协议通道校验未通过，但账号登录态复核正常（未判定过期）；原请求可能已提交，(.+)$/, (_, guidance) => `Protocol verification failed, but the account session recheck is normal (not judged expired); the original request may already have been submitted. ${unconfirmedGuidanceEn(guidance)}`],
+  [/^(.+)（复核未确认登录过期，未判定登出）；原请求可能已提交，(.+)$/, (_, reason, guidance) => `${tBackend(reason)} (recheck did not confirm sign-out); the original request may already have been submitted. ${unconfirmedGuidanceEn(guidance)}`],
+  [/^(.+)（复核未确认登录过期，未判定登出），请稍后重试或切网页确认$/, (_, reason) => `${tBackend(reason)} (recheck did not confirm expiry; not judged as signed out). Retry later or confirm on the web page`],
+  // Generic "<reason>; original request may already have been
+  // submitted, <guidance>" with the non-sync clauses (the sync
+  // clause is the rule right below).
+  [/^(.+)；原请求可能已提交，Gemini 暂不支持自动补拉，请前往原会话查看，不要重发$/, (_, reason) => `${tBackend(reason)}; the original request may already have been submitted. Gemini does not support automatic pull-back yet; check the original conversation instead, and do not resend`],
+  [/^(.+)；原请求可能已提交，请前往原会话查看，不要重发$/, (_, reason) => `${tBackend(reason)}; the original request may already have been submitted. Check the original conversation instead, and do not resend`],
+  // External API/CLI ambiguous-failure suffixes appended by the
+  // wrapper entrances (group_transport.rs): the request/process
+  // may already have executed (and been billed / produced side
+  // effects), so verify before any resend.
+  [/^(.+)；原请求可能已执行\/计费，请先核对服务商用量，不要直接重发$/, (_, base) => {
+    const head = tBackend(base);
+    // The API-timeout copy already carries the executed/billed +
+    // check-usage + do-not-resend warning; do not repeat it.
+    if (/may already have executed/i.test(head) && /been billed/i.test(head) && /do not resend/i.test(head)) return head;
+    return `${head.replace(/\.\s*$/, "")}; the original request may already have executed or been billed. Check the provider's usage first; do not resend directly`;
+  }],
+  [/^(.+)；进程可能已执行并产生副作用，请先核对输出，不要直接重发$/, (_, base) => {
+    const head = tBackend(base);
+    // The CLI-timeout copy already carries the executed +
+    // check-output + do-not-resend warning; do not repeat it.
+    if (/may already have executed/i.test(head) && /do not resend/i.test(head)) return head;
+    return `${head.replace(/\.\s*$/, "")}; the process may already have executed and produced side effects. Check its output first; do not resend directly`;
+  }],
+  // Retry entry point surfaces "<detail>, use Sync reply to
+  // confirm, do not resend" (group_chat.rs).
+  [/^(.+)，请点击「同步回复」确认，不要重发$/, (_, detail) => `${tBackend(detail)}; use Sync reply to confirm the original reply, and do not resend`],
+  [/^Dot 原请求生成失败（(.+)），可点击重试$/, (_, detail) => `The original Dot request failed to generate (${tBackend(detail)}); you can retry`],
   [/^(.+)；原请求可能已提交，请点击「同步回复」或等待自动同步，不要重发$/, (_, reason) => `${tBackend(reason)}; the original request may already have been submitted. Use Sync reply or wait for automatic sync instead of resending`],
+  // Dot pending-confirmation terminal errors: wait for / manually sync
+  // the original reply, never resend.
+  [/^Dot 回复待确认（生成出错，请点击「同步回复」确认）: (.+)$/, (_, detail) => `Dot reply awaiting confirmation (generation error; use Sync reply to pull back the original reply, do not resend): ${tBackend(detail)}`],
+  [/^Dot 回复待确认（登录状态已失效，请重新登录后同步回复）: (.+)$/, (_, detail) => `Dot reply awaiting confirmation (session expired; sign in again, then use Sync reply to pull back the original reply, do not resend): ${tBackend(detail)}`],
+  // External API timeout: the request may already have executed/been
+  // billed, so the copy must not read as a plain retryable failure.
+  [/^请求模型 API 失败: (.+)$/, (_, detail) => /timed out|timeout/i.test(detail) ? `Model API request timed out: the original request may already have executed or been billed. Do not resend; check the provider console or usage records first. (${detail})` : `Model API request failed: ${tBackend(detail)}`],
   [/^仅智能组织引擎主界面可以(.+)$/, (_, action) => { const a = tBackend(action); return `Only the Smart Organization Engine main window can ${a.charAt(0).toLowerCase()}${a.slice(1)}`; }],
   [/^身份不一致[:：]\s*(.*)$/, (_, rest) => `Identity mismatch: ${tBackend(rest)}`],
   [/^Gemini 请求被 Google 安全验证拦截（HTTP 403），访问 \/app 时被拦截（([^）]+)），Cookie 已导入保留，请稍后重试校验，仍无法登录再重新导入 Cookie$/, (_, host) => `Gemini request blocked by Google security verification (HTTP 403) while loading /app (${host}). The cookie was imported and kept; retry verification later, and re-import the cookie if sign-in still fails.`],

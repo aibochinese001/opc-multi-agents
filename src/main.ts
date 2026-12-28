@@ -9276,7 +9276,7 @@ function groupNeedsAuthHint(
   msg: GroupChatMessage,
   display: GroupMessageDisplayState
 ): string {
-  if (msg.error) return tBackend(msg.error);
+  if (msg.error) return pendingAwareBackendCopy(msg.sender?.providerId, msg.error);
   if (display.isGemini) return t("Gemini 登录已失效，请导入 Cookie 后重试");
   if (display.isExternal) {
     return t("该成员的配置或凭据可能已失效，请检查配置后重试");
@@ -9319,6 +9319,49 @@ async function jumpToMemberNativeSession(
   }
 }
 
+// Display copy for backend terminal errors whose wording still invites
+// a resend (or promises a Gemini pull-back that does not exist). The
+// backend strings are matched exactly; the replacement keeps the
+// pending-confirmation semantics the hint card uses: wait for / manually
+// sync the original reply (Dot), check the original session by hand
+// (Gemini, autoSync off, no history pull-back), or verify execution
+// before any retry (external API/CLI timeout may already have run or
+// been billed). Backend source wording is tracked separately; once it
+// changes, these exact matches simply stop firing.
+function pendingAwareBackendCopy(
+  providerId: string | undefined,
+  error: string
+): string {
+  if (
+    error === "Dot 暂未返回有效回复，建议稍后重试" ||
+    error === "Dot 聊天房间暂未返回回复，请稍后重试"
+  ) {
+    return t("Dot 回复待确认：原请求可能已提交，暂未返回有效回复。请等待自动同步，或点击「同步回复」手动拉取原回复，不要重新发送，以免重复提问。");
+  }
+  if (
+    error === "Gemini 回复待确认，请同步回复" ||
+    (providerId === "gemini" && /等待自动同步|稍后自动同步/.test(error))
+  ) {
+    return t("Gemini 回复待确认：原请求可能已提交，暂不支持自动或手动补拉回复。请前往 Gemini 原会话手动核对结果，不要重新发送，以免重复提问。");
+  }
+  if (error === "成员回复待确认，请先同步回复或等待自动同步，不要重新派单") {
+    return t("成员回复待确认，不要重新派单：可同步成员请先同步回复或等待自动同步；Gemini 请前往原会话手动核对，外部 API/CLI 成员请核对执行结果，确认未执行后放弃等待。");
+  }
+  if (
+    /^本地 CLI 执行超时（120 秒）/.test(error) &&
+    !/可能已执行/.test(error)
+  ) {
+    return t("本地 CLI 执行超时（120 秒）：原请求可能已执行，不要重新发送，以免重复执行；请先核对本地进程与输出，确认未执行后再重试。");
+  }
+  if (
+    /^请求模型 API 失败/.test(error) &&
+    /timed out|timeout/i.test(error)
+  ) {
+    return t("请求模型 API 超时：原请求可能已执行或已计费，不要重新发送，以免重复执行或重复计费；请先在服务商后台核对控制台或用量记录，确认未执行后再重试。");
+  }
+  return tBackend(error);
+}
+
 // Unconfirmed copy always points at syncing the original reply (or
 // waiting for the automatic pull), never at a retry/resend button that
 // is hidden in this state. Backend error text is not shown here: it may
@@ -9343,6 +9386,14 @@ function unconfirmedReplyHint(
       msg.sender?.providerId === "cli"
         ? t("原请求可能已提交或已执行，提交状态待确认。此类成员没有同步回复通道，请先核对本地进程与输出，确认未执行后再点「我已核对，放弃等待」，不要直接重发，以免重复执行。")
         : t("原请求可能已提交、已执行或已计费，提交状态待确认。此类成员没有同步回复通道，请先在服务商后台核对控制台或用量记录，确认未执行后再点「我已核对，放弃等待」，不要直接重发，以免重复执行或重复计费。");
+  } else if (msg.sender?.providerId === "gemini") {
+    // Gemini has no history pull-back (autoSync off, manual sync returns
+    // the unsupported copy): never promise automatic or manual sync.
+    // Point at checking the original session by hand, and only promise
+    // the abandon escape hatch when its button is actually offered.
+    hint = canAbandon
+      ? t("原请求可能已提交，提交状态待确认。Gemini 暂不支持自动或手动补拉回复，不会等待自动同步；请先前往查看，在 Gemini 原会话手动核对，确认未执行后点「核对后放弃等待」，不要重新发送，以免重复提问。")
+      : t("原请求可能已提交，提交状态待确认。Gemini 暂不支持自动或手动补拉回复，不会等待自动同步；请前往 Gemini 原会话手动核对结果，不要重新发送，以免重复提问。");
   } else if (autoSyncExhausted.has(autoSyncKey(groupId, msg.id))) {
     // Backoff budget spent: never promise automatic sync again here.
     hint = canSyncReply
@@ -9373,7 +9424,7 @@ function unconfirmedReplyHint(
     hint +=
       " " +
       (display.isGemini
-        ? t("该账号登录已失效，请先导入 Cookie，再同步回复。")
+        ? t("该账号登录已失效，请先导入 Cookie，再前往 Gemini 原会话核对。")
         : display.isExternal
           ? t("该成员的配置或凭据可能已失效，请先检查配置。")
           : t("如需授权，请先前往该账号完成授权。"));
@@ -9514,12 +9565,17 @@ async function syncGroupMessageReply(
   } catch (err) {
     if (manual) {
       const raw = String(err);
+      const syncProviderId = snapshot?.groupChats
+        .find((g) => g.id === groupId)
+        ?.messages.find((m) => m.id === msgId)?.sender?.providerId;
       const notReadyPrefix = "sync_not_ready:";
       if (raw.startsWith(notReadyPrefix)) {
         const detail = raw.slice(notReadyPrefix.length).trim();
         const exhausted = autoSyncExhausted.has(autoSyncKey(groupId, msgId));
         showInlineNotice(
-          detail
+          syncProviderId === "gemini"
+            ? t("回复状态待确认：Gemini 不会自动同步，请前往 Gemini 原会话手动核对，不要重新发送")
+            : detail
             ? exhausted
               ? t("回复还在生成中，自动同步已暂停，可稍后手动点「同步回复」：{0}", tBackend(detail))
               : t("回复还在生成中，稍后自动同步：{0}", tBackend(detail))
@@ -9528,7 +9584,7 @@ async function syncGroupMessageReply(
               : t("回复还在生成中，稍后自动同步")
         );
       } else {
-        showInlineNotice(t("同步回复失败：{0}", tBackend(raw)));
+        showInlineNotice(t("同步回复失败：{0}", pendingAwareBackendCopy(syncProviderId, raw)));
       }
     }
     return false;
@@ -11365,10 +11421,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     );
     const resendDesc = hasExternalUnconfirmed
       ? canSyncFirst
-        ? tHtml("本轮有成员的原请求可能已经提交，只是回复尚未确认。此时重发可能造成重复提问、重复执行，甚至重复计费。建议先同步回复（同步只覆盖可同步成员）；外部 API / CLI 成员没有同步通道，请核对服务商后台或本地进程，确认未执行后点「我已核对，放弃等待」，再决定是否重发。")
+        ? tHtml("本轮有成员的原请求可能已经提交，只是回复尚未确认。此时重发可能造成重复提问、重复执行，甚至重复计费。建议先同步回复（同步只覆盖可同步成员，Gemini 暂不支持补拉、请前往原会话手动核对）；外部 API / CLI 成员没有同步通道，请核对服务商后台或本地进程，确认未执行后点「我已核对，放弃等待」，再决定是否重发。")
         : tHtml("本轮有外部 API / CLI 成员的原请求可能已经提交或执行，只是回复尚未确认，且没有同步通道可以拉取。此时重发可能造成重复执行，甚至重复计费。请先核对服务商后台或本地进程，确认未执行后点「我已核对，放弃等待」，再决定是否重发，不要直接重发。")
       : canSyncFirst
-        ? tHtml("本轮有成员的原请求可能已经提交，只是回复尚未确认。此时重发可能造成重复提问，甚至重复计费。建议先同步回复，确认原回复没有返回后再决定是否重发。")
+        ? tHtml("本轮有成员的原请求可能已经提交，只是回复尚未确认。此时重发可能造成重复提问，甚至重复计费。建议先同步回复（Gemini 暂不支持补拉，请前往原会话手动核对），确认原回复没有返回后再决定是否重发。")
         : tHtml("本轮有成员的原请求可能已经提交，只是回复尚未确认。此时重发可能造成重复提问，甚至重复计费。建议先等待原回复确认，再决定是否重发。");
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
@@ -12734,7 +12790,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             (lastMsg.media && lastMsg.media.length > 0
               ? t("[附件 {0}]", lastMsg.media.length)
               : lastMsg.status === "error"
-                ? t("[失败] {0}", lastMsg.error ? tBackend(lastMsg.error) : t("发送失败"))
+                ? t("[失败] {0}", lastMsg.error ? pendingAwareBackendCopy(acc.providerId, lastMsg.error) : t("发送失败"))
                 : t("正在回复…"));
     } else if (!sidebarQuota && acc.quotaText) {
       preview = tBackend(acc.quotaText);
@@ -13738,7 +13794,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               const errHtml =
                 msg.status === "error" || msg.status === "needs_auth"
                   ? `<div class="group-error-box">
-                      ${msg.error ? `<span>${escapeHtml(tBackend(msg.error))}</span>` : cfg.providerId === "gemini" && msg.status === "needs_auth" ? `<span>${tHtml("Gemini 登录已失效，请导入 Cookie 后重试")}</span>` : ""}
+                      ${msg.error ? `<span>${escapeHtml(pendingAwareBackendCopy(cfg.providerId, msg.error))}</span>` : cfg.providerId === "gemini" && msg.status === "needs_auth" ? `<span>${tHtml("Gemini 登录已失效，请导入 Cookie 后重试")}</span>` : ""}
                       <div class="direct-error-inline-actions">
                         <button class="btn mini-test-btn" data-direct-retry-msg-id="${escapeHtml(msg.id)}" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重试")}</button>
                         ${cfg.providerId === "gemini" && msg.status === "needs_auth" ? `<button id="gemini-toggle-paste-btn" data-gemini-open-paste="1" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("导入 Cookie")}</button>` : cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("切回网页端处理")}</button>` : ""}
@@ -15948,7 +16004,7 @@ function renderGroupMessagesHtml(
                           : abandonedHint
                             ? abandonedHint
                             : msg.error
-                              ? tBackend(msg.error)
+                              ? pendingAwareBackendCopy(msg.sender?.providerId, msg.error)
                             : t("发送失败")
                     )}</span>
                     <div class="group-error-ops">

@@ -111,6 +111,51 @@ enum ReceiptSyncOutcome {
     Failed(String),
 }
 
+/// Terminal Dot failure decision across the two read-only sync
+/// views (ASB receipt turn, room items) of one submission.
+/// Returns `(plain reason, partial text)` for the real-failure
+/// tier: no `sync_not_ready:` prefix, so auto-sync stops and the
+/// caller clears the unconfirmed marker + receipt, making the
+/// reply manually retryable.
+///
+/// A terminal signal on either view wins over a completed-looking
+/// partial reply on the other (terminal beats complete), but an
+/// explicit still-generating view wins over the other view's
+/// terminal signal: one segment erroring while the turn is still
+/// running must not kill a long task, so that stays
+/// `sync_not_ready` until the views agree. No terminal signal on
+/// either view returns `None` (ordinary not-ready handling).
+fn dot_terminal_failure_decision(
+    asb: Option<&crate::protocol_dot::RoomReplySnapshot>,
+    room: Option<&crate::protocol_dot::RoomReplySnapshot>,
+) -> Option<(String, String)> {
+    let mut chosen: Option<(&str, &str)> = None;
+    for (snapshot, other) in [(asb, room), (room, asb)] {
+        let Some(snapshot) = snapshot else { continue };
+        let Some(reason) = snapshot.terminal_failure.as_deref() else {
+            continue;
+        };
+        if other.is_some_and(|other| other.in_progress) {
+            continue;
+        }
+        // Both views terminal: keep the fuller partial text.
+        if chosen.is_none_or(|(_, text)| snapshot.text.len() > text.len()) {
+            chosen = Some((reason, snapshot.text.as_str()));
+        }
+    }
+    chosen.map(|(reason, partial)| {
+        let reason = SessionManager::sync_not_ready_detail(reason)
+            .unwrap_or(reason)
+            .trim();
+        let reason = if reason.is_empty() {
+            "Dot 原请求生成失败，可点击重试".to_string()
+        } else {
+            reason.to_string()
+        };
+        (reason, partial.to_string())
+    })
+}
+
 /// Which read-only recovery path an unconfirmed group reply takes,
 /// by provider. `recover_unconfirmed_group_reply` is called
 /// unconditionally from the retry entry point, so it must dispatch
@@ -3372,7 +3417,7 @@ impl SessionManager {
             // failures below.
             if Self::group_reply_chain_has_unconfirmed(group, message) {
                 return Err(Self::sync_not_ready_error(
-                    "成员回复待确认，请先同步回复或等待自动同步，不要重新派单",
+                    "成员回复待确认，请先同步回复或核对后放弃等待，不要重新派单",
                 ));
             }
             let text = Self::completed_group_reply_text(group, message)
@@ -3615,6 +3660,60 @@ impl SessionManager {
         }
     }
 
+    /// Land a terminal Dot generation failure as the real-failure
+    /// tier: clear the unconfirmed marker and every receipt (same
+    /// store as the definite-rejection clear, stamps included) so
+    /// the reply is manually retryable and auto-sync stops, keep
+    /// any partial text as content under Error (never Done), and
+    /// surface the plain reason. A task that changed under us
+    /// (concurrent sync/retry) is left untouched. If the clear
+    /// cannot persist, stay `sync_not_ready` so a later sync can
+    /// re-hit the terminal signal and finish the clear.
+    async fn fail_dot_unconfirmed_terminal(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        group_id: &str,
+        msg_id: &str,
+        task: &GroupReplyTask,
+        reason: String,
+        partial_text: &str,
+    ) -> Result<Option<ManagerSnapshot>, String> {
+        {
+            let locked = self.inner.lock().await;
+            let message = locked
+                .store
+                .group_chats
+                .iter()
+                .find(|group| group.id == group_id)
+                .and_then(|group| group.messages.iter().find(|message| message.id == msg_id));
+            let still_ours = message.is_some_and(|message| {
+                message.task.as_deref() == Some(task)
+                    && matches!(
+                        message.status,
+                        GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+                    )
+            });
+            if !still_ours {
+                return Ok(Some(Self::snapshot_from_locked(&locked)));
+            }
+        }
+        self.store_group_submission(group_id, msg_id, None, None, None, None, None, false, None)
+            .await
+            .map_err(|_| Self::sync_not_ready_error("暂时无法核对原请求"))?;
+        let partial = Self::clean_extracted_reply_text(partial_text);
+        self.update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            (!partial.trim().is_empty()).then_some(partial),
+            Some(Some(reason.clone())),
+            true,
+        )
+        .await;
+        Err(reason)
+    }
+
     async fn recover_unconfirmed_group_reply(
         self: &Arc<Self>,
         app: &AppHandle,
@@ -3745,8 +3844,13 @@ impl SessionManager {
         // fall back to the room poll. `sync_not_ready:` (see
         // SYNC_NOT_READY_PREFIX) means the frontend may auto-retry later;
         // a conclusive auth failure stays plain instead of promising a
-        // later retry will work.
-        let mut response = None;
+        // later retry will work. An explicit terminal generation
+        // failure on either view is the real-failure tier instead:
+        // plain error, marker + receipt cleared, manually retryable
+        // (see `dot_terminal_failure_decision` for the cross-view
+        // precedence; a still-generating other view keeps it
+        // not-ready so a long task is never killed early).
+        let mut asb_snapshot = None;
         let mut asb_unverifiable = false;
         let mut asb_needs_auth = None;
         if receipt.asb.is_some() {
@@ -3758,50 +3862,93 @@ impl SessionManager {
             )
             .await
             {
-                crate::protocol_client::ProtocolOutcome::Ok(snapshot)
-                    if !snapshot.in_progress && !snapshot.text.trim().is_empty() =>
-                {
-                    response = Some(snapshot);
+                crate::protocol_client::ProtocolOutcome::Ok(snapshot) => {
+                    asb_snapshot = Some(snapshot);
                 }
-                crate::protocol_client::ProtocolOutcome::Ok(_) => {}
                 crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
                     asb_needs_auth = Some(reason);
                 }
                 _ => asb_unverifiable = true,
             }
         }
-        let response = match response {
-            Some(response) => response,
-            None if !receipt.room_id.trim().is_empty() => {
-                let room_response = crate::protocol_dot::poll_room_dot_messages(
-                    &profile_dir,
-                    proxy.as_ref(),
-                    &cookie,
-                    receipt,
-                    true,
-                )
-                .await;
-                match room_response {
-                    crate::protocol_client::ProtocolOutcome::Ok(response) => response,
-                    crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
-                        return Err(reason)
+        let asb_completed = asb_snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.terminal_failure.is_none()
+                && !snapshot.in_progress
+                && !snapshot.text.trim().is_empty()
+        });
+        let response = if asb_completed {
+            asb_snapshot.take().expect("checked completed")
+        } else if !receipt.room_id.trim().is_empty() {
+            let room_response = crate::protocol_dot::poll_room_dot_messages(
+                &profile_dir,
+                proxy.as_ref(),
+                &cookie,
+                receipt,
+                true,
+            )
+            .await;
+            match room_response {
+                crate::protocol_client::ProtocolOutcome::Ok(room_snapshot) => {
+                    if let Some((reason, partial)) = dot_terminal_failure_decision(
+                        asb_snapshot.as_ref(),
+                        Some(&room_snapshot),
+                    ) {
+                        return self
+                            .fail_dot_unconfirmed_terminal(
+                                app, group_id, msg_id, &task, reason, &partial,
+                            )
+                            .await;
                     }
-                    crate::protocol_client::ProtocolOutcome::FallbackWebView(_)
-                    | crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
-                        return Err(Self::sync_not_ready_error("暂时无法核对原请求"));
+                    room_snapshot
+                }
+                crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
+                    // A known terminal failure is conclusive even
+                    // when the room view now needs auth: land the
+                    // failure instead of stranding the marker.
+                    if let Some((reason, partial)) =
+                        dot_terminal_failure_decision(asb_snapshot.as_ref(), None)
+                    {
+                        return self
+                            .fail_dot_unconfirmed_terminal(
+                                app, group_id, msg_id, &task, reason, &partial,
+                            )
+                            .await;
                     }
+                    return Err(reason);
+                }
+                crate::protocol_client::ProtocolOutcome::FallbackWebView(_)
+                | crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
+                    if let Some((reason, partial)) =
+                        dot_terminal_failure_decision(asb_snapshot.as_ref(), None)
+                    {
+                        return self
+                            .fail_dot_unconfirmed_terminal(
+                                app, group_id, msg_id, &task, reason, &partial,
+                            )
+                            .await;
+                    }
+                    return Err(Self::sync_not_ready_error("暂时无法核对原请求"));
                 }
             }
-            None if asb_needs_auth.is_some() => {
-                return Err(asb_needs_auth.expect("checked is_some"));
-            }
-            None if asb_unverifiable => {
-                return Err(Self::sync_not_ready_error("暂时无法核对原请求"));
-            }
-            None => {
-                return Err(Self::sync_not_ready_error("原请求尚未返回完整结果"));
-            }
+        } else if let Some((reason, partial)) =
+            dot_terminal_failure_decision(asb_snapshot.as_ref(), None)
+        {
+            return self
+                .fail_dot_unconfirmed_terminal(app, group_id, msg_id, &task, reason, &partial)
+                .await;
+        } else if let Some(reason) = asb_needs_auth {
+            return Err(reason);
+        } else if asb_unverifiable {
+            return Err(Self::sync_not_ready_error("暂时无法核对原请求"));
+        } else {
+            return Err(Self::sync_not_ready_error("原请求尚未返回完整结果"));
         };
+        if response.terminal_failure.is_some() {
+            // Terminal signal suppressed only because the other
+            // view still reports generating: stay not-ready, and
+            // never let the partial text solidify as Done below.
+            return Err(Self::sync_not_ready_error("原请求尚未返回完整结果"));
+        }
         if response.in_progress
             || response.text.trim().is_empty()
             || (task.await_dispatch
@@ -3969,7 +4116,7 @@ impl SessionManager {
             // leaking the raw contract prefix into the notice.
             Err(error) => {
                 return Err(Self::sync_not_ready_detail(&error)
-                    .map(|detail| format!("{detail}，请点击「同步回复」或等待自动同步"))
+                    .map(|detail| format!("{detail}，请点击「同步回复」确认，不要重发"))
                     .unwrap_or(error));
             }
         }
@@ -4017,7 +4164,7 @@ impl SessionManager {
                 return Err(if external {
                     "外部成员（API/CLI/内置大脑）没有同步通道，原请求可能已提交；请先核对执行结果，确认后点击「我已核对，放弃等待」再手动重试，不要直接重发".to_string()
                 } else {
-                    "原请求可能已提交，请点击「同步回复」拉取原回复或等待自动同步，不要重发"
+                    "原请求可能已提交，请点击「同步回复」拉取原回复，不要重发"
                         .to_string()
                 });
             }
@@ -4964,7 +5111,7 @@ impl SessionManager {
                 message.status,
                 GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
             ) {
-                return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
+                return Err(Self::sync_not_ready_error("回复还在生成中，请稍后手动同步"));
             }
             if message.status == GroupReplyStatus::Done && !message.content.trim().is_empty() {
                 return Ok(Some(Self::snapshot_from_locked(&locked)));
@@ -5000,7 +5147,7 @@ impl SessionManager {
 
         let _member_guard = member_lock
             .try_lock()
-            .map_err(|_| Self::sync_not_ready_error("该成员正在处理其他任务，稍后自动同步"))?;
+            .map_err(|_| Self::sync_not_ready_error("该成员正在处理其他任务，请稍后手动同步"))?;
         let base_key = base_account_key(&member);
         let cookie = self
             .read_protocol_cookie_header_for_key(app, &base_key)
@@ -5037,7 +5184,7 @@ impl SessionManager {
             }
         };
         if task.await_dispatch && !crate::group_orchestrator::has_complete_dispatch(&reply.text) {
-            return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
+            return Err(Self::sync_not_ready_error("回复还在生成中，请稍后手动同步"));
         }
         let (clean_text, cached_media) = self
             .process_reply_text_and_media(
@@ -5049,7 +5196,7 @@ impl SessionManager {
             )
             .await;
         if clean_text.trim().is_empty() && cached_media.is_empty() {
-            return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
+            return Err(Self::sync_not_ready_error("回复还在生成中，请稍后手动同步"));
         }
 
         {
@@ -5234,7 +5381,7 @@ impl SessionManager {
                         | GroupReplyStatus::Sending
                         | GroupReplyStatus::Streaming
                 ) {
-                    return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
+                    return Err(Self::sync_not_ready_error("回复还在生成中，请稍后手动同步"));
                 }
                 let member_key = target_msg
                     .sender
@@ -5308,7 +5455,7 @@ impl SessionManager {
 
             let _member_guard = member_lock
                 .try_lock()
-                .map_err(|_| Self::sync_not_ready_error("该成员正在处理其他任务，稍后自动同步"))?;
+                .map_err(|_| Self::sync_not_ready_error("该成员正在处理其他任务，请稍后手动同步"))?;
             let (wv, _) = self
                 .ensure_group_member_webview_ready(app, &member_key)
                 .await?;
@@ -7162,6 +7309,75 @@ mod sync_not_ready_contract_tests {
             SessionManager::sync_not_ready_detail("该成员当前未登录"),
             None
         );
+    }
+
+    fn dot_snapshot(
+        text: &str,
+        in_progress: bool,
+        terminal_failure: Option<&str>,
+    ) -> crate::protocol_dot::RoomReplySnapshot {
+        crate::protocol_dot::RoomReplySnapshot {
+            text: text.to_string(),
+            in_progress,
+            messages: Vec::new(),
+            media: Vec::new(),
+            terminal_failure: terminal_failure.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn dot_terminal_failure_decision_precedence() {
+        let failed = dot_snapshot(
+            "部分回复",
+            false,
+            Some("Dot 原请求生成失败（boom），可点击重试"),
+        );
+        // Terminal alone: real-failure tier, plain reason (no
+        // sync_not_ready prefix, so auto-sync stops), partial kept.
+        let (reason, partial) =
+            super::dot_terminal_failure_decision(Some(&failed), None).expect("terminal");
+        assert!(!SessionManager::is_sync_not_ready_error(&reason), "{reason}");
+        assert!(reason.contains("可点击重试"), "{reason}");
+        assert_eq!(partial, "部分回复");
+
+        // Terminal wins over a completed-looking reply on the
+        // other view (terminal beats complete/partial).
+        let completed = dot_snapshot("看似完整的回复", false, None);
+        assert!(super::dot_terminal_failure_decision(Some(&failed), Some(&completed)).is_some());
+        assert!(super::dot_terminal_failure_decision(Some(&completed), Some(&failed)).is_some());
+
+        // A still-generating other view wins over terminal: one
+        // segment erroring mid-turn must not kill a long task;
+        // this stays sync_not_ready upstream.
+        let running = dot_snapshot("生成中", true, None);
+        assert_eq!(
+            super::dot_terminal_failure_decision(Some(&failed), Some(&running)),
+            None
+        );
+        assert_eq!(
+            super::dot_terminal_failure_decision(Some(&running), Some(&failed)),
+            None
+        );
+
+        // No terminal signal anywhere: ordinary not-ready, never
+        // a fabricated failure.
+        assert_eq!(
+            super::dot_terminal_failure_decision(Some(&running), Some(&completed)),
+            None
+        );
+        assert_eq!(super::dot_terminal_failure_decision(None, None), None);
+
+        // Both views terminal: fuller partial text is kept.
+        let failed_room = dot_snapshot(
+            "更完整的部分回复文本",
+            false,
+            Some("Dot 原请求生成失败（room boom），可点击重试"),
+        );
+        let (reason, partial) =
+            super::dot_terminal_failure_decision(Some(&failed), Some(&failed_room))
+                .expect("terminal");
+        assert!(reason.contains("room boom"), "{reason}");
+        assert_eq!(partial, "更完整的部分回复文本");
     }
 
     #[test]
