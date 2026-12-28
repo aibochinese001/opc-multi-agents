@@ -32,6 +32,30 @@ export function chatFilterDotLabelKey(kind: ChatFilterDotKind): string {
 // dot: submission-unconfirmed and waiting-for-approval. Plain
 // failures ("error") are deliberately excluded: an old failure
 // would keep the dot lit forever with nothing left to act on.
-export function isPendingAttentionKind(kind: string): boolean {
-  return kind === "unconfirmed" || kind === "waiting_approval";
+export function isPendingAttentionKind(
+  kind: string,
+  tier?: UnconfirmedTier
+): boolean {
+  if (kind === "waiting_approval") return true;
+  // Confirming (auto pull-back still in budget) is the system working,
+  // not an anomaly: no red dot until it exhausts into pending.
+  return kind === "unconfirmed" && tier !== "confirming";
+}
+
+// Four-tier status semantics for a settled submission-unconfirmed reply:
+// "confirming" = still generating / auto pull-back in budget (calm blue,
+// no red dot, no retry/abandon); "pending" = budget exhausted or no sync
+// channel (amber, red dot, manual sync / verify / abandon).
+export type UnconfirmedTier = "confirming" | "pending";
+
+export interface UnconfirmedTierInput {
+  autoSyncEligible: boolean;
+  exhausted: boolean;
+  needsAuth: boolean;
+}
+
+export function unconfirmedTier(input: UnconfirmedTierInput): UnconfirmedTier {
+  return input.autoSyncEligible && !input.exhausted && !input.needsAuth
+    ? "confirming"
+    : "pending";
 }
