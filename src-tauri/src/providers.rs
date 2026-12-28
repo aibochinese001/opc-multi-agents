@@ -103,6 +103,19 @@ impl ProviderId {
     self.0 == "gemini"
   }
 
+  /// Generic web providers: no dedicated protocol/session API, login
+  /// state is judged by the generic web probe (or manual confirm).
+  /// Single source of truth for that set -- keepalive manual-confirm
+  /// eligibility and sync green-travels both key off this, so a new
+  /// generic provider added here is covered everywhere at once.
+  pub fn is_generic_web(&self) -> bool {
+    matches!(
+      self.as_str(),
+      "instinct" | "lightvela" | "lingguang" | "today" | "yuanbao" | "qianwen" | "manus"
+        | "grok" | "workbuddy" | "qoder" | "duet"
+    )
+  }
+
   #[allow(dead_code)]
   pub fn is_lightvela(&self) -> bool {
     self.0 == "lightvela"

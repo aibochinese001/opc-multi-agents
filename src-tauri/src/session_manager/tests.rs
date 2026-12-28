@@ -3816,13 +3816,15 @@
     assert_eq!(
       SessionManager::synced_auth_state_after_cookie_write(
         &ProviderId::gemini(),
-        &AuthState::Authenticated
+        &AuthState::Authenticated,
+        &AuthState::Unknown
       ),
       AuthState::Authenticated
     );
     assert_eq!(
       SessionManager::synced_auth_state_after_cookie_write(
         &ProviderId::gemini(),
+        &AuthState::Unknown,
         &AuthState::Unknown
       ),
       AuthState::Unknown
@@ -3832,16 +3834,176 @@
     assert_eq!(
       SessionManager::synced_auth_state_after_cookie_write(
         &ProviderId::muse(),
-        &AuthState::Authenticated
+        &AuthState::Authenticated,
+        &AuthState::Unknown
       ),
       AuthState::Authenticated
     );
     assert_eq!(
       SessionManager::synced_auth_state_after_cookie_write(
         &ProviderId::muse(),
+        &AuthState::Unknown,
         &AuthState::Unknown
       ),
       AuthState::Unknown
+    );
+  }
+
+  #[test]
+  fn synced_generic_web_green_travels_with_cookie() {
+    // Every generic web provider: sender Authenticated + cookie in
+    // bundle -> receiver lands/stays green; without the cookie, or
+    // sender not Authenticated, no green is invented.
+    for raw in [
+      "instinct", "lightvela", "lingguang", "today", "yuanbao", "qianwen", "manus",
+      "grok", "workbuddy", "qoder", "duet",
+    ] {
+      let pid = ProviderId::parse(raw).unwrap();
+      assert!(pid.is_generic_web(), "{raw} must be generic web");
+      assert!(
+        SessionManager::synced_green_travels(&pid, &AuthState::Authenticated, true),
+        "{raw} green must travel with cookie"
+      );
+      assert!(
+        !SessionManager::synced_green_travels(&pid, &AuthState::Authenticated, false),
+        "{raw} must not green without cookie in bundle"
+      );
+      assert!(
+        !SessionManager::synced_green_travels(&pid, &AuthState::Unknown, true),
+        "{raw} must not green from an unverified sender"
+      );
+      assert_eq!(
+        SessionManager::synced_auth_state_after_cookie_write(&pid, &AuthState::Authenticated, &AuthState::Unknown),
+        AuthState::Authenticated,
+        "{raw} cookie write must land green"
+      );
+      assert_eq!(
+        SessionManager::synced_auth_state_after_cookie_write(&pid, &AuthState::LoggedOut, &AuthState::Unknown),
+        AuthState::Unknown,
+        "{raw} logged-out sender must not land green"
+      );
+    }
+    // Protocol providers with their own status check keep the
+    // verify-first reset; Gemini/Muse keep travelling.
+    for raw in ["hark", "cue", "xiaodou", "dot"] {
+      let pid = ProviderId::parse(raw).unwrap();
+      assert!(!pid.is_generic_web(), "{raw} is not generic web");
+      assert!(!SessionManager::synced_green_travels(
+        &pid,
+        &AuthState::Authenticated,
+        true
+      ));
+      assert_eq!(
+        SessionManager::synced_auth_state_after_cookie_write(&pid, &AuthState::Authenticated, &AuthState::Unknown),
+        AuthState::Unknown
+      );
+    }
+    // Receiver already green + newer cookie from an unverified
+    // sender: stay green; only sender LoggedOut downgrades.
+    assert_eq!(
+      SessionManager::synced_auth_state_after_cookie_write(
+        &ProviderId::lightvela(),
+        &AuthState::Unknown,
+        &AuthState::Authenticated
+      ),
+      AuthState::Authenticated
+    );
+    assert_eq!(
+      SessionManager::synced_auth_state_after_cookie_write(
+        &ProviderId::lightvela(),
+        &AuthState::LoggedOut,
+        &AuthState::Authenticated
+      ),
+      AuthState::Unknown
+    );
+    assert!(SessionManager::synced_green_travels(
+      &ProviderId::gemini(),
+      &AuthState::Authenticated,
+      true
+    ));
+    assert!(!SessionManager::synced_green_travels(
+      &ProviderId::gemini(),
+      &AuthState::Authenticated,
+      false
+    ));
+  }
+
+  #[test]
+  fn manual_confirm_stamps_auth_and_clears_synced_hash() {
+    let mut acc = make_test_account(
+      ProviderId::lightvela(),
+      "00000000-0000-4000-8000-0000000000b1",
+      "待登录账号",
+    );
+    acc.auto_alias = true;
+    acc.auth_updated_at_ms = 1_000;
+    acc.synced_cookie_hash = "deadbeef".to_string();
+    SessionManager::apply_manual_confirm(&mut acc, 2_000_000);
+    assert_eq!(acc.auth_state, AuthState::Authenticated);
+    // Stamp must advance so sync adjudication does not lose to an
+    // older copy on another device.
+    assert_eq!(acc.auth_updated_at_ms, 2_000_000);
+    assert_eq!(acc.last_session_verified_at_ms, 2_000_000);
+    assert_eq!(acc.last_auth_event, "manual_confirm");
+    // Hash cleared so the confirmed cookie set re-exports.
+    assert!(acc.synced_cookie_hash.is_empty());
+    assert_eq!(acc.alias, "已登录账号");
+  }
+
+  #[test]
+  fn synced_import_suppresses_stale_probe_logout_briefly() {
+    let now = 1_000_000u64;
+    // Fresh sync import + green + webview probe: suppress.
+    assert!(SessionManager::synced_import_suppresses_probe_logout(
+      "webview_probe",
+      Some(now - 5_000),
+      now,
+      Some(&AuthState::Authenticated)
+    ));
+    // Window expired: a truly dead cookie is judged again.
+    assert!(!SessionManager::synced_import_suppresses_probe_logout(
+      "webview_probe",
+      Some(now - 61_000),
+      now,
+      Some(&AuthState::Authenticated)
+    ));
+    // Protocol verdicts and non-green accounts are never suppressed.
+    assert!(!SessionManager::synced_import_suppresses_probe_logout(
+      "protocol_status",
+      Some(now - 5_000),
+      now,
+      Some(&AuthState::Authenticated)
+    ));
+    assert!(!SessionManager::synced_import_suppresses_probe_logout(
+      "webview_probe",
+      Some(now - 5_000),
+      now,
+      Some(&AuthState::Unknown)
+    ));
+    assert!(!SessionManager::synced_import_suppresses_probe_logout(
+      "webview_probe",
+      None,
+      now,
+      Some(&AuthState::Authenticated)
+    ));
+  }
+
+  #[test]
+  fn cookie_collect_urls_probe_www_variant() {
+    // Host-only www cookies are invisible at the bare-domain URL on
+    // mobile (URL-scoped export); the collect list must probe both.
+    let spec = resolve_provider(&ProviderId::lingguang()).unwrap();
+    let urls: Vec<String> = SessionManager::collect_provider_cookie_urls(&spec)
+      .iter()
+      .map(|u| u.to_string())
+      .collect();
+    assert!(
+      urls.iter().any(|u| u == "https://lingguang.com/"),
+      "bare domain probed: {urls:?}"
+    );
+    assert!(
+      urls.iter().any(|u| u == "https://www.lingguang.com/"),
+      "www variant probed: {urls:?}"
     );
   }
 
@@ -3868,6 +4030,7 @@
     let green = SessionManager::synced_auth_state_after_cookie_write(
       &ProviderId::gemini(),
       &AuthState::Authenticated,
+      &AuthState::Unknown,
     );
     assert_eq!(green, AuthState::Authenticated);
     assert!(SessionManager::gemini_sync_cookie_export_allowed(
@@ -4587,6 +4750,7 @@
     let landed = SessionManager::synced_auth_state_after_cookie_write(
       &ProviderId::muse(),
       &AuthState::Authenticated,
+      &AuthState::Unknown,
     );
     assert_eq!(landed, AuthState::Authenticated);
     assert!(!SessionManager::should_accept_synced_cookie(

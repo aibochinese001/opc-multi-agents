@@ -592,21 +592,51 @@ impl SessionManager {
     *auth_state == AuthState::Authenticated && !identity_mismatch
   }
 
-  /// Auth state after a synced cookie write lands. A Gemini account
-  /// the sender had verified (web page usable) stays
-  /// Authenticated/green on the receiver until a local conclusive
-  /// probe says otherwise; protocol verification not running /
-  /// failing must not downgrade it to pending. Other providers keep
-  /// the verify-first Unknown reset.
+  /// Whether a sender-verified green state travels with the sync
+  /// bundle: the sender had the account Authenticated AND this
+  /// bundle actually carries its cookie. Gemini/Muse (protocol
+  /// providers whose web page the sender verified) and generic web
+  /// providers (no local probe can re-verify them on the receiver,
+  /// so resetting to Unknown left the dot grey forever) travel;
+  /// protocol providers with their own status check (Hark/Cue/
+  /// Xiaodou/Dot) keep the verify-first Unknown reset. A later
+  /// conclusive local probe (logged_out) still overrides the
+  /// travelled green through the normal path.
+  pub(super) fn synced_green_travels(
+    provider_id: &ProviderId,
+    incoming: &AuthState,
+    bundle_has_cookie: bool,
+  ) -> bool {
+    bundle_has_cookie
+      && *incoming == AuthState::Authenticated
+      && (provider_id.is_gemini() || provider_id.is_muse() || provider_id.is_generic_web())
+  }
+
+  /// Auth state after a synced cookie write lands. A sender-verified
+  /// account (see synced_green_travels) stays Authenticated/green on
+  /// the receiver until a local conclusive probe says otherwise;
+  /// protocol verification not running / failing must not downgrade
+  /// it to pending. Other providers keep the verify-first Unknown
+  /// reset. Callers only invoke this for accounts whose cookie (or
+  /// Dot credentials) was just written, so bundle_has_cookie holds.
   pub(super) fn synced_auth_state_after_cookie_write(
     provider_id: &ProviderId,
     incoming: &AuthState,
+    local: &AuthState,
   ) -> AuthState {
     if provider_id.is_custom() {
       return AuthState::Authenticated;
     }
-    if (provider_id.is_gemini() || provider_id.is_muse())
-      && *incoming == AuthState::Authenticated
+    if Self::synced_green_travels(provider_id, incoming, true) {
+      return AuthState::Authenticated;
+    }
+    // Already green here and a newer cookie just landed: an
+    // unverified (Unknown) sender stamp must not grey this device
+    // out -- only a conclusive sender LoggedOut, or a later local
+    // probe, downgrades. Protocol-verified providers still reset.
+    if *local == AuthState::Authenticated
+      && *incoming != AuthState::LoggedOut
+      && (provider_id.is_gemini() || provider_id.is_muse() || provider_id.is_generic_web())
     {
       return AuthState::Authenticated;
     }
@@ -671,6 +701,18 @@ impl SessionManager {
       if let Ok(u) = Url::parse(&format!("https://{clean}/")) {
         if seen.insert(u.as_str().to_string()) {
           urls.push(u);
+        }
+      }
+      // Mobile export is URL-scoped (CookieManager.getCookie): a
+      // host-only cookie set on www.<host> is invisible at the bare
+      // domain URL. Probe the www variant too -- still inside the
+      // already-allowed cookie scope, and the exporter reconstructs
+      // it as a www host-only cookie.
+      if !clean.starts_with("www.") {
+        if let Ok(u) = Url::parse(&format!("https://www.{clean}/")) {
+          if seen.insert(u.as_str().to_string()) {
+            urls.push(u);
+          }
         }
       }
     }
@@ -3248,13 +3290,19 @@ impl SessionManager {
               existing.auth_updated_at_ms,
               incoming.auth_updated_at_ms,
             );
-          // Green travels: a verified Gemini login from the sender
-          // (not older than local) merges as Authenticated.
-          if (existing.provider_id.is_gemini() || existing.provider_id.is_muse())
-            && !bound_conflict
+          // Green travels: a sender-verified login (not older than
+          // local, cookie present in this bundle) merges as
+          // Authenticated. gemini_metadata_only already encodes the
+          // missing-cookie case for Gemini/Muse; generic web
+          // providers check bundle cookie presence directly.
+          if Self::synced_green_travels(
+            &existing.provider_id,
+            &incoming.auth_state,
+            incoming_cookie_keys
+              .contains(&(incoming.provider_id.clone(), incoming.uuid.clone())),
+          ) && !bound_conflict
             && !gemini_metadata_only
             && !incoming.identity_mismatch
-            && incoming.auth_state == AuthState::Authenticated
             && incoming.auth_updated_at_ms >= existing.auth_updated_at_ms
           {
             existing.auth_state = AuthState::Authenticated;
@@ -3425,10 +3473,12 @@ impl SessionManager {
           // the sender's, so the verified snapshot can still switch
           // this device back to web mode.
           rec.auth_state = if rec.provider_id.is_custom()
-            || ((rec.provider_id.is_gemini() || rec.provider_id.is_muse())
-              && !gemini_metadata_only
-              && !rec.identity_mismatch
-              && rec.auth_state == AuthState::Authenticated)
+            || (Self::synced_green_travels(
+              &rec.provider_id,
+              &rec.auth_state,
+              incoming_cookie_keys.contains(&(rec.provider_id.clone(), rec.uuid.clone())),
+            ) && !gemini_metadata_only
+              && !rec.identity_mismatch)
           {
             AuthState::Authenticated
           } else {
@@ -4061,20 +4111,30 @@ impl SessionManager {
           .iter_mut()
           .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         {
-          if let Some(&ts) =
-            accepted_cookie_ts.get(&(key.provider_id.clone(), key.uuid.clone()))
-          {
+          let prev_auth_updated_at_ms = target.auth_updated_at_ms;
+          let incoming_auth_ts = accepted_cookie_ts
+            .get(&(key.provider_id.clone(), key.uuid.clone()))
+            .copied();
+          if let Some(ts) = incoming_auth_ts {
             if ts > target.auth_updated_at_ms {
               target.auth_updated_at_ms = ts;
             }
           }
           // Same-hash trap: skipping the rewrite must not skip the
           // state repair. The identical cookie is already in this
-          // profile, so a sender-verified Gemini login repairs a
-          // local Unknown/LoggedOut back to green, and a sender in
-          // web mode switches this device to web mode too.
-          if (key.provider_id.is_gemini() || key.provider_id.is_muse())
+          // profile, so a sender-verified login repairs a local
+          // Unknown/LoggedOut back to green, and a Gemini sender in
+          // web mode switches this device to web mode too. Generic
+          // web providers additionally require the sender stamp to
+          // be no older than the local one, matching the merge
+          // adjudication (a newer local logged-out verdict stands).
+          let generic_ts_ok = !key.provider_id.is_generic_web()
+            || incoming_auth_ts.is_some_and(|ts| ts >= prev_auth_updated_at_ms);
+          if (key.provider_id.is_gemini()
+            || key.provider_id.is_muse()
+            || key.provider_id.is_generic_web())
             && !target.identity_mismatch
+            && generic_ts_ok
           {
             if accepted_incoming_auth
               .get(&(key.provider_id.clone(), key.uuid.clone()))
@@ -4300,10 +4360,11 @@ impl SessionManager {
             AuthState::Unknown
           } else {
             Self::synced_auth_state_after_cookie_write(
-            &target.provider_id.clone(),
+              &target.provider_id.clone(),
               accepted_incoming_auth
                 .get(&(key.provider_id.clone(), key.uuid.clone()))
                 .unwrap_or(&AuthState::Unknown),
+              &target.auth_state.clone(),
             )
           };
           if let Some(&ts) = accepted_cookie_ts.get(&(key.provider_id.clone(), key.uuid.clone())) {

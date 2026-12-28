@@ -1616,7 +1616,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if (window.__maamNetHooked) return;
     window.__maamNetHooked = true;
     const initHost = (location.hostname || '').toLowerCase();
-    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai');
+    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn') || initHost === 'x.com' || initHost.endsWith('.x.com') || initHost === 'twitter.com' || initHost.endsWith('.twitter.com') || initHost === 'grok.com' || initHost.endsWith('.grok.com') || initHost === 'yuanbao.tencent.com' || initHost === 'qianwen.com' || initHost.endsWith('.qianwen.com') || initHost === 'workbuddy.cn' || initHost.endsWith('.workbuddy.cn') || initHost === 'workbuddy.ai' || initHost.endsWith('.workbuddy.ai') || initHost === 'qoder.com' || initHost.endsWith('.qoder.com') || initHost === 'qoder.cn' || initHost.endsWith('.qoder.cn') || initHost === 'claude.ai' || initHost.endsWith('.claude.ai') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn');
     const authCheck = window.__maamAuthCheck || { status: 'unknown', checkedAt: 0, inflight: false };
     window.__maamAuthCheck = authCheck;
     const markAuthInvalid = () => {
@@ -1911,7 +1911,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     const host = (location.hostname || '').toLowerCase();
     const path = (location.pathname || '').toLowerCase();
     const isMetaCenter = host === 'accountscenter.meta.com';
-    const isPrimary = host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'lightvela.com' || host.endsWith('.lightvela.com') || host === 'lightvela.ai' || host.endsWith('.lightvela.ai');
+    const isPrimary = host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'lightvela.com' || host.endsWith('.lightvela.com') || host === 'lightvela.ai' || host.endsWith('.lightvela.ai') || host === 'instinct.com' || host.endsWith('.instinct.com') || host === 'lingguang.com' || host.endsWith('.lingguang.com') || host === 'today.ai' || host.endsWith('.today.ai') || host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com') || host === 'grok.com' || host.endsWith('.grok.com') || host === 'yuanbao.tencent.com' || host === 'qianwen.com' || host.endsWith('.qianwen.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn') || host === 'claude.ai' || host.endsWith('.claude.ai') || host === 'cue.cn' || host.endsWith('.cue.cn') || host === 'manus.cn' || host.endsWith('.manus.cn');
     const isExtLogin = host === 'meta.com' || host.endsWith('.meta.com') || host === 'facebook.com' || host.endsWith('.facebook.com') || host === 'appleid.apple.com';
     const loginInputs = document.querySelectorAll('input[type="email"], input[type="password"], input[type="tel"], input[autocomplete="one-time-code"], input[autocomplete*="email" i], input[inputmode="email"], input[inputmode="numeric"], input[name*="email" i], input[name*="phone" i], input[name*="code" i], input[name*="otp" i], input[id*="email" i], input[id*="code" i], input[id*="otp" i], input[maxlength="1"], input[maxlength="6"], input[placeholder*="邮箱"], input[placeholder*="手机"], input[placeholder*="验证码"], input[placeholder*="email" i], input[placeholder*="phone" i], input[placeholder*="code" i], input[aria-label*="邮箱"], input[aria-label*="验证码"], input[aria-label*="email" i], input[aria-label*="code" i]');
     const hasLoginInput = Array.from(loginInputs).some((i) => !i.disabled && !i.readOnly && i.getBoundingClientRect().width > 20);
@@ -1995,6 +1995,56 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
     if (/^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
       return JSON.stringify({ auth: false, loggedOut: true, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+    }
+    // Generic web providers (mirror of the Android probe): no
+    // session API, so judge from the DOM. A composer, or an account
+    // feature / substantial page with no prominent login button and
+    // no login input, is authenticated. A visible login input with
+    // no composer and no account feature is logged out. Anything
+    // else is loading -- never downgrade a synced green on ambiguity.
+    const isGenericWebHost =
+      host === 'instinct.com' || host.endsWith('.instinct.com') ||
+      host === 'lightvela.com' || host.endsWith('.lightvela.com') ||
+      host === 'lightvela.ai' || host.endsWith('.lightvela.ai') ||
+      host === 'lingguang.com' || host.endsWith('.lingguang.com') ||
+      host === 'today.ai' || host.endsWith('.today.ai') ||
+      host === 'todayai.cn' || host.endsWith('.todayai.cn') ||
+      host === 'x.com' || host.endsWith('.x.com') ||
+      host === 'twitter.com' || host.endsWith('.twitter.com') ||
+      host === 'grok.com' || host.endsWith('.grok.com') ||
+      host === 'yuanbao.tencent.com' ||
+      host === 'qianwen.com' || host.endsWith('.qianwen.com') ||
+      host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') ||
+      host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') ||
+      host === 'qoder.com' || host.endsWith('.qoder.com') ||
+      host === 'qoder.cn' || host.endsWith('.qoder.cn') ||
+      host === 'claude.ai' || host.endsWith('.claude.ai');
+    if (isGenericWebHost) {
+      const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 4 && r.height > 4; };
+      const hasAccountFeature =
+        ['退出登录', '退出账号', '我的账号', '我的账户', '个人中心', '控制台', '工作台', '新建任务', '新建对话', '历史记录', '任务列表', '我的智能体', '账号设置', '账户设置', 'Log out', 'Sign out', 'My account', 'New task', 'New chat', 'History', 'Settings']
+          .some((w) => bodyText.includes(w)) ||
+        Array.from(document.querySelectorAll('[class*="avatar" i] img, img[alt*="avatar" i], [data-testid*="avatar" i], [class*="avatar" i][role="img"], [role="img"][aria-label*="avatar" i]'))
+          .some((el) => vis(el));
+      const prominentLoginBtn = Array.from(document.querySelectorAll('button, a, [role="button"]')).some((el) => {
+        const label = ((el.innerText || el.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
+        if (!/^(?:登录|立即登录|登录\/注册|注册\/登录|登录账号|账号登录|免费登录|微信登录|手机号登录|注册|免费注册|Log in|Sign in|Sign up|Get started)$/i.test(label)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 36 && r.height >= 18;
+      });
+      const substantial = bodyText.replace(/\s+/g, '').length > 160 &&
+        document.querySelectorAll('a, button, [role="button"]').length >= 4;
+      const logoutFeature = ['退出登录', '退出账号', 'Log out', 'Sign out'].some((w) => bodyText.includes(w));
+      if (hasLoginInput && !hasComposer && !hasAccountFeature) {
+        return JSON.stringify({ auth: false, loggedOut: true, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+      }
+      if (prominentLoginBtn && !logoutFeature && !window.__maamApiEmail) {
+        return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+      }
+      if (hasComposer || ((hasAccountFeature || substantial) && !prominentLoginBtn && !hasLoginInput)) {
+        return JSON.stringify({ auth: true, loggedOut: false, staleSession: false, typed, email: window.__maamApiEmail || '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+      }
+      return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
     }
     const isDomLoginSuspected = (!hasComposer && (hasLoginInput || hasFocusedInput)) || (!hasComposer && /登录或创建账户|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过\s*Google\s*继续|Continue with Google|通过\s*Apple\s*继续|Continue with Apple|Continue with email|使用邮箱继续|输入验证码|验证码|verification code|enter the code|Enter code|check your email|检查你的邮箱|手机号或邮箱/i.test(bodyText));
     if (isDomLoginSuspected) {

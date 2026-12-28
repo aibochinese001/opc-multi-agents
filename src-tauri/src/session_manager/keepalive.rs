@@ -166,11 +166,7 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    const GENERIC: &[&str] = &[
-      "instinct", "lightvela", "lingguang", "today", "yuanbao", "qianwen",
-      "manus", "grok", "workbuddy", "qoder", "duet",
-    ];
-    if !provider_id.is_custom() && !GENERIC.contains(&provider_id.as_str()) {
+    if !provider_id.is_custom() && !provider_id.is_generic_web() {
       return Err("该服务有专用登录判定，无需手动确认".to_string());
     }
     let snap = {
@@ -201,12 +197,7 @@ impl SessionManager {
         .position(|a| a.provider_id == provider_id && a.uuid == uuid)
         .ok_or_else(|| "未找到对应的账号记录".to_string())?;
       let acc = &mut locked.store.accounts[idx];
-      acc.auth_state = AuthState::Authenticated;
-      acc.last_session_verified_at_ms = now_ms();
-      acc.last_auth_event = "manual_confirm".to_string();
-      if acc.auto_alias && (acc.alias == "待登录账号" || acc.alias.trim().is_empty()) {
-        acc.alias = "已登录账号".to_string();
-      }
+      Self::apply_manual_confirm(acc, now_ms());
       locked.account_page_errors.remove(&key);
       locked.manual_confirm_eligible.remove(&key);
       locked.persist_metadata()?;
@@ -219,8 +210,30 @@ impl SessionManager {
       );
       Self::snapshot_from_locked(&locked)
     };
+    // Same push discipline as the probe path: the confirmed green
+    // state (and the cookie behind it) must reach the sync snapshot
+    // promptly, or other devices keep showing grey.
+    self.mark_store_dirty();
+    self.schedule_auth_cloud_push(app);
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+
+  /// Field updates for a manual login confirmation. auth_updated_at_ms
+  /// must advance (sync adjudication compares it -- an unstamped
+  /// confirm lost to every other device's older copy) and
+  /// synced_cookie_hash must clear (the locally confirmed cookie set
+  /// is no longer "identical to what sync imported", so the next
+  /// bundle re-exports it instead of skipping on hash equality).
+  pub(super) fn apply_manual_confirm(acc: &mut AccountRecord, now: u64) {
+    acc.auth_state = AuthState::Authenticated;
+    acc.auth_updated_at_ms = now;
+    acc.last_session_verified_at_ms = now;
+    acc.last_auth_event = "manual_confirm".to_string();
+    acc.synced_cookie_hash = String::new();
+    if acc.auto_alias && (acc.alias == "待登录账号" || acc.alias.trim().is_empty()) {
+      acc.alias = "已登录账号".to_string();
+    }
   }
 
   /// Cold-account session probe. Runs every 30 minutes; an account is due

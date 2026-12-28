@@ -4940,6 +4940,20 @@ impl SessionManager {
     }
   }
 
+  /// 60s post-sync-import window in which a webview probe's
+  /// logged-out verdict (stale pre-sync DOM) must not overwrite a
+  /// travelled green state. Protocol verdicts are never suppressed.
+  pub(super) fn synced_import_suppresses_probe_logout(
+    source: &str,
+    recent_sync_import_ts: Option<u64>,
+    now: u64,
+    auth_state: Option<&AuthState>,
+  ) -> bool {
+    source == "webview_probe"
+      && auth_state == Some(&AuthState::Authenticated)
+      && recent_sync_import_ts.is_some_and(|ts| now.saturating_sub(ts) <= 60_000)
+  }
+
   pub(super) fn apply_logged_out_state_locked(
     locked: &mut InnerState,
     key: &AccountKey,
@@ -4966,6 +4980,28 @@ impl SessionManager {
     http_status: Option<u16>,
   ) -> Option<ManagerSnapshot> {
     if key.provider_id.is_custom() || !Self::is_view_instance_valid(locked, key, view_instance_id) {
+      return None;
+    }
+
+    // A page that was already open when sync imported a fresh
+    // sender-verified cookie still shows the pre-sync (logged-out)
+    // DOM; its probe must not immediately overwrite the travelled
+    // green. Suppress webview-probe logged-out verdicts for 60s
+    // after a sync cookie import while the account is Authenticated
+    // (mobile does not reload the open page on cookie write). A
+    // truly dead cookie is judged again after the window / on the
+    // next page open, so this only defers, never masks, expiry.
+    if Self::synced_import_suppresses_probe_logout(
+      source,
+      locked.recent_synced_cookie_keys.get(key).copied(),
+      now_ms(),
+      locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .map(|a| &a.auth_state),
+    ) {
       return None;
     }
 
