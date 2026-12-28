@@ -695,6 +695,11 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
   [/^(.+)，请点击「同步回复」或等待自动同步$/, (_, detail) => `${tBackend(detail)}; use Sync reply or wait for automatic sync`],
   // Dynamic Xiaodou NotReady detail with the transient pull error inside.
   [/^暂时无法拉取小豆会话记录（(.+)），稍后自动同步$/, (_, err) => `Could not pull the Xiaodou conversation history yet (${tBackend(err)}); it will sync automatically shortly`],
+  [/^暂时无法拉取 Muse 会话记录（(.+)），稍后自动同步$/, (_, err) => `Could not pull the Muse conversation history yet (${tBackend(err)}); it will sync automatically shortly`],
+  [/^暂时无法拉取 Cue 会话记录（(.+)），稍后自动同步$/, (_, err) => `Could not pull the Cue conversation history yet (${tBackend(err)}); it will sync automatically shortly`],
+  [/^暂时无法拉取 Hark 会话历史（(.+)），稍后自动同步$/, (_, err) => `Could not pull the Hark conversation history yet (${tBackend(err)}); it will sync automatically shortly`],
+  [/^(.+)，稍后自动同步$/, (_, detail) => `${tBackend(detail)}; it will sync automatically shortly`],
+  [/^(.+)，原请求已提交、不要重发，回执保留待确认处理: (.+)$/, (_, _prefix, detail) => `Dot reply generation failed (terminal). The original request was submitted; do not resend. The receipt is kept for confirmation handling: ${tBackend(detail)}`],
   [/^Gemini 提交前 checkpoint 落盘失败，未发送: (.+)$/, (_, err) => `Gemini pre-send checkpoint could not be saved; nothing was sent: ${tBackend(err)}`],
   // Unconfirmed-submission sentences composed with a guidance
   // clause (empty reply / NeedsAuth recheck, both shapes): the

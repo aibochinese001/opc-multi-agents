@@ -4,6 +4,7 @@ import {
   chatFilterDotKind,
   chatFilterDotLabelKey,
   isPendingAttentionKind,
+  unconfirmedTier,
 } from "../src/chatFilterDot.ts";
 
 const cases = [
@@ -32,6 +33,25 @@ test("labels", () => {
   assert.equal(chatFilterDotLabelKey(null), "");
 });
 
+test("unconfirmed tier: confirming only while auto pull-back in budget", () => {
+  assert.equal(
+    unconfirmedTier({ autoSyncEligible: true, exhausted: false, needsAuth: false }),
+    "confirming"
+  );
+  assert.equal(
+    unconfirmedTier({ autoSyncEligible: true, exhausted: true, needsAuth: false }),
+    "pending"
+  );
+  assert.equal(
+    unconfirmedTier({ autoSyncEligible: false, exhausted: false, needsAuth: false }),
+    "pending"
+  );
+  assert.equal(
+    unconfirmedTier({ autoSyncEligible: true, exhausted: false, needsAuth: true }),
+    "pending"
+  );
+});
+
 test("pending attention kinds exclude plain errors", () => {
   assert.equal(isPendingAttentionKind("unconfirmed"), true);
   assert.equal(isPendingAttentionKind("waiting_approval"), true);
@@ -39,4 +59,7 @@ test("pending attention kinds exclude plain errors", () => {
   assert.equal(isPendingAttentionKind("needs_auth"), false);
   assert.equal(isPendingAttentionKind("done"), false);
   assert.equal(isPendingAttentionKind("streaming"), false);
+  // Confirming tier is the system working: no red dot; pending lights it.
+  assert.equal(isPendingAttentionKind("unconfirmed", "confirming"), false);
+  assert.equal(isPendingAttentionKind("unconfirmed", "pending"), true);
 });

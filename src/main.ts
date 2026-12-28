@@ -9,7 +9,9 @@ import {
   chatFilterDotKind,
   chatFilterDotLabelKey,
   isPendingAttentionKind,
+  unconfirmedTier,
   type ChatFilterDotKind,
+  type UnconfirmedTier,
 } from "./chatFilterDot";
 import { CUE_AGENT_COLLAPSED_LIMIT, visibleCueAgents } from "./cueAgentBar";
 
@@ -4688,16 +4690,29 @@ function dismissDesktopNoticeNow(): void {
   void invoke("dismiss_notice").catch(() => {});
 }
 
-function showInlineNotice(text: string): void {
+type InlineNoticeKind = "info" | "success" | "warn" | "error";
+let inlineNotice: { text: string; kind: InlineNoticeKind } | null = null;
+
+function showInlineNotice(text: string, kind: InlineNoticeKind = "info"): void {
   if (!snapshot) return;
+  inlineNotice = { text, kind };
   snapshot = { ...snapshot, notice: text };
   rerenderPreservingScroll();
 }
 
+// Explicit kind wins; notices arriving via the backend snapshot (no
+// kind recorded) fall back to the legacy wording guess.
+function inlineNoticeKindFor(text: string): InlineNoticeKind {
+  if (inlineNotice && inlineNotice.text === text) return inlineNotice.kind;
+  return /失败|错误|异常|拒绝|无法|失效|超时|failed|error|denied|invalid|expired|timeout|forbidden/i.test(text)
+    ? "error"
+    : "info";
+}
+
 function scheduleDesktopNoticeDismiss(text: string): void {
   clearDesktopNoticeTimer();
-  const isErr = /失败|错误|异常|拒绝|无法|失效|超时|failed|error|denied|invalid|expired|timeout|forbidden/i.test(text);
-  const delayMs = isErr ? 5000 : 2800;
+  const kind = inlineNoticeKindFor(text);
+  const delayMs = kind === "error" ? 5000 : kind === "warn" ? 4000 : 2800;
   desktopNoticeTimer = window.setTimeout(() => {
     desktopNoticeTimer = undefined;
     if (desktopNoticeHovering) return;
@@ -4726,9 +4741,9 @@ function renderDesktopNoticeToast(state: ManagerSnapshot): string {
   const rawText = state.notice?.trim();
   if (!rawText) return "";
   const text = tBackend(rawText);
-  const isErr = /失败|错误|异常|拒绝|无法|失效|超时|failed|error|denied|invalid|expired|timeout|forbidden/i.test(rawText);
+  const kind = inlineNoticeKindFor(rawText);
   return `
-    <div id="wx-top-toast" class="wx-top-toast ${isErr ? "is-error" : "is-info"}" role="status" aria-live="polite">
+    <div id="wx-top-toast" class="wx-top-toast is-${kind}" role="status" aria-live="polite">
       <span class="wx-top-toast-dot" aria-hidden="true"></span>
       <span class="wx-top-toast-text" title="${escapeHtml(text)}">${escapeHtml(text)}</span>
       <button id="dismiss-notice-btn" class="wx-top-toast-close" type="button" title="${tHtml("关闭提示")}" aria-label="${tHtml("关闭提示")}">×</button>
@@ -5838,15 +5853,19 @@ function chatFilterPagerTip(
 // yet). Plain errors are excluded (see isPendingAttentionKind). The
 // cheap status/marker prefilter keeps this off the hot path for the
 // vast majority of settled messages.
-function messageNeedsAttention(msg: GroupChatMessage): boolean {
+function messageNeedsAttention(msg: GroupChatMessage, groupId?: string): boolean {
   if (msg.status !== "waiting_approval" && !msg.task?.submissionUnconfirmed) {
     return false;
   }
-  return isPendingAttentionKind(groupMessageDisplayState(msg).kind);
+  const display = groupMessageDisplayState(msg, false, groupId);
+  return isPendingAttentionKind(display.kind, display.unconfirmedTier);
 }
 
-function messagesNeedAttention(messages: GroupChatMessage[]): boolean {
-  return messages.some(messageNeedsAttention);
+function messagesNeedAttention(
+  messages: GroupChatMessage[],
+  groupId?: string
+): boolean {
+  return messages.some((m) => messageNeedsAttention(m, groupId));
 }
 
 function buildDefaultChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] {
@@ -5860,7 +5879,7 @@ function buildDefaultChatPlatformFilterPills(state: ManagerSnapshot): ChatFilter
       // Needs-auth members, plus any member reply still awaiting
       // submission/approval confirmation.
       hasAlert: state.groupChats.some(
-        (g) => groupHasNeedsAuth(g) || messagesNeedAttention(g.messages)
+        (g) => groupHasNeedsAuth(g) || messagesNeedAttention(g.messages, g.id)
       ),
     });
   }
@@ -6037,6 +6056,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       : t("{0} 个 AI 成员 · 点击进入协同", g.members.length);
     const active = viewMode === "groups" && state.activeGroupId === g.id;
     const needsAuth = groupHasNeedsAuth(g);
+    const pendingAttention = !needsAuth && messagesNeedAttention(g.messages, g.id);
     const id = `group:${g.id}`;
     const pinned = desktopPinnedIds.has(id);
     const unread = getUnreadCount(unreadKeyForGroup(g.id));
@@ -6053,7 +6073,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
         <div class="wx-chat-row wx-chat-card ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
-            ${unread > 0 ? renderUnreadBadgeHtml(unread) : needsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
+            ${unread > 0 ? renderUnreadBadgeHtml(unread) : needsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : pendingAttention ? `<span class="wx-presence-dot offline" title="${tHtml("有回复提交待确认")}">!</span>` : ""}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
@@ -9051,6 +9071,10 @@ const autoSyncTimers = new Map<string, number>();
 // the reply is still unconfirmed: the card copy must stop promising
 // automatic sync and point at the manual button instead.
 const autoSyncExhausted = new Set<string>();
+// key -> last sync_not_ready detail from any (auto or manual) pull, so
+// "still generating" stays on the message card instead of living only
+// in a transient toast. Cleared on success / prune / abandon.
+const syncNotReadyDetails = new Map<string, string>();
 // msgId -> error text captured when the user abandoned waiting. The
 // backend only clears the unconfirmed marker, so the stale error text
 // would otherwise keep telling the user not to resend after unlocking;
@@ -9190,6 +9214,9 @@ interface GroupMessageDisplayState {
   // Settled unconfirmed is the primary kind; needsAuth stays visible as a
   // secondary flag so the hint/action can still point at re-auth.
   needsAuth: boolean;
+  // Only for kind === "unconfirmed": confirming (calm, auto pull-back
+  // in budget) vs pending (amber, needs the user). See chatFilterDot.
+  unconfirmedTier?: UnconfirmedTier;
   isExternal: boolean;
   isGemini: boolean;
   pillClass: string;
@@ -9201,7 +9228,8 @@ interface GroupMessageDisplayState {
 
 function groupMessageDisplayState(
   msg: GroupChatMessage,
-  waitingDispatch = false
+  waitingDispatch = false,
+  groupId?: string
 ): GroupMessageDisplayState {
   const providerId = msg.sender?.providerId;
   const isExternal = providerId ? isExternalProviderId(providerId) : false;
@@ -9220,6 +9248,18 @@ function groupMessageDisplayState(
           : msg.status === "error"
             ? "error"
             : "done";
+  // Direct chats pass no groupId: they have no auto pull-back, so an
+  // unconfirmed direct reply is always the pending tier.
+  const tier: UnconfirmedTier | undefined =
+    kind === "unconfirmed"
+      ? unconfirmedTier({
+          autoSyncEligible: Boolean(groupId) && isUnconfirmedAutoSyncEligible(msg),
+          exhausted: groupId
+            ? autoSyncExhausted.has(autoSyncKey(groupId, msg.id))
+            : false,
+          needsAuth,
+        })
+      : undefined;
   const pill =
     kind === "queued"
       ? { pillClass: "queued", pillLabelKey: "排队中" }
@@ -9233,9 +9273,9 @@ function groupMessageDisplayState(
           : kind === "waiting_approval"
             ? { pillClass: "warn", pillLabelKey: "待交互确认" }
             : kind === "unconfirmed"
-              ? // Colour keeps the underlying severity (needs_auth = warn,
-                // error/done = err); the label is unified either way.
-                { pillClass: needsAuth ? "warn" : "err", pillLabelKey: "提交待确认" }
+              ? tier === "confirming"
+                ? { pillClass: "confirming", pillLabelKey: "回复确认中" }
+                : { pillClass: "warn", pillLabelKey: "提交待确认" }
               : kind === "needs_auth"
                 ? {
                     pillClass: "warn",
@@ -9251,6 +9291,7 @@ function groupMessageDisplayState(
   return {
     kind,
     needsAuth,
+    unconfirmedTier: tier,
     isExternal,
     isGemini,
     ...pill,
@@ -9326,31 +9367,35 @@ async function jumpToMemberNativeSession(
 // sync the original reply (Dot), check the original session by hand
 // (Gemini, autoSync off, no history pull-back), or verify execution
 // before any retry (external API/CLI timeout may already have run or
-// been billed). Backend source wording is tracked separately; once it
-// changes, these exact matches simply stop firing.
+// been billed). Both the pre-P1b backend wording and the current
+// backend wording are matched, so persisted errors from before the
+// backend copy change and fresh errors render identically.
 function pendingAwareBackendCopy(
   providerId: string | undefined,
   error: string
 ): string {
   if (
     error === "Dot 暂未返回有效回复，建议稍后重试" ||
-    error === "Dot 聊天房间暂未返回回复，请稍后重试"
+    error === "Dot 聊天房间暂未返回回复，请稍后重试" ||
+    error === "Dot 回复待确认（暂未返回有效回复），请点击「同步回复」确认，不要重发" ||
+    error === "Dot 回复待确认（聊天房间暂未返回回复），请前往原会话查看，不要重发"
   ) {
     return t("Dot 回复待确认：原请求可能已提交，暂未返回有效回复。请等待自动同步，或点击「同步回复」手动拉取原回复，不要重新发送，以免重复提问。");
   }
   if (
     error === "Gemini 回复待确认，请同步回复" ||
+    error === "Gemini 暂不支持自动补拉，请前往原会话查看，不要重发" ||
     (providerId === "gemini" && /等待自动同步|稍后自动同步/.test(error))
   ) {
     return t("Gemini 回复待确认：原请求可能已提交，暂不支持自动或手动补拉回复。请前往 Gemini 原会话手动核对结果，不要重新发送，以免重复提问。");
   }
-  if (error === "成员回复待确认，请先同步回复或等待自动同步，不要重新派单") {
+  if (
+    error === "成员回复待确认，请先同步回复或等待自动同步，不要重新派单" ||
+    error === "成员回复待确认，请先同步回复或核对后放弃等待，不要重新派单"
+  ) {
     return t("成员回复待确认，不要重新派单：可同步成员请先同步回复或等待自动同步；Gemini 请前往原会话手动核对，外部 API/CLI 成员请核对执行结果，确认未执行后放弃等待。");
   }
-  if (
-    /^本地 CLI 执行超时（120 秒）/.test(error) &&
-    !/可能已执行/.test(error)
-  ) {
+  if (/^本地 CLI 执行超时（120 秒）/.test(error)) {
     return t("本地 CLI 执行超时（120 秒）：原请求可能已执行，不要重新发送，以免重复执行；请先核对本地进程与输出，确认未执行后再重试。");
   }
   if (
@@ -9375,8 +9420,19 @@ function unconfirmedReplyHint(
   canAbandon: boolean
 ): string {
   const cap = unconfirmedSyncCapability(msg.sender?.providerId);
+  const tierDisplay = groupMessageDisplayState(msg, false, groupId);
   let hint: string;
-  if (isExternal) {
+  if (tierDisplay.unconfirmedTier === "confirming") {
+    const attempts = autoSyncAttempts.get(autoSyncKey(groupId, msg.id)) ?? 0;
+    const n = syncingMsgIds.has(msg.id)
+      ? Math.max(attempts, 1)
+      : Math.min(attempts + 1, AUTO_SYNC_MAX_ATTEMPTS);
+    hint = t(
+      "未返回结果，还在工作中。回复确认中（自动同步第 {0}/{1} 次），请稍候，不要重发，以免重复提问。",
+      n,
+      AUTO_SYNC_MAX_ATTEMPTS
+    );
+  } else if (isExternal) {
     // No sync channel exists for external members: the original request
     // may already have run (API: possibly billed; CLI: a local process
     // may still be going). The only safe path is verifying out-of-band
@@ -9419,7 +9475,14 @@ function unconfirmedReplyHint(
   // Secondary needs_auth under the primary unconfirmed state: same
   // provider split as the pill/action, and never a bare 重试 promise while
   // the original submission is still unconfirmed.
-  const display = groupMessageDisplayState(msg);
+  const notReadyDetail = syncNotReadyDetails.get(autoSyncKey(groupId, msg.id));
+  // Gemini / external members have no pull-back channel: never append a
+  // sync_not_ready detail that could promise automatic/manual sync on
+  // top of the check-by-hand hint above.
+  if (notReadyDetail && !isExternal && msg.sender?.providerId !== "gemini") {
+    hint += " " + t("回复还在生成中：{0}", tBackend(notReadyDetail));
+  }
+  const display = tierDisplay;
   if (display.needsAuth) {
     hint +=
       " " +
@@ -9467,6 +9530,9 @@ function scheduleUnconfirmedAutoSync(): void {
   for (const key of [...autoSyncExhausted]) {
     if (!eligibleKeys.has(key)) autoSyncExhausted.delete(key);
   }
+  for (const key of [...syncNotReadyDetails.keys()]) {
+    if (!eligibleKeys.has(key)) syncNotReadyDetails.delete(key);
+  }
   for (const tgt of targets) {
     const key = autoSyncKey(tgt.groupId, tgt.msgId);
     if (syncingMsgIds.has(tgt.msgId) || autoSyncTimers.has(key)) continue;
@@ -9506,7 +9572,7 @@ async function runUnconfirmedAutoSync(groupId: string, msgId: string): Promise<v
       ?.messages.find((m) => m.id === msgId);
     if (still && isUnconfirmedAutoSyncEligible(still)) {
       autoSyncExhausted.add(key);
-      showInlineNotice(t("自动同步已暂停，可手动点「同步回复」拉取原回复"));
+      showInlineNotice(t("自动同步已暂停，可手动点「同步回复」拉取原回复"), "warn");
       rerenderPreservingScroll();
     }
   }
@@ -9548,7 +9614,7 @@ async function syncGroupMessageReply(
 ): Promise<boolean> {
   if (!groupId || !msgId || syncingMsgIds.has(msgId)) return false;
   if (busy) {
-    if (manual) showInlineNotice(t("正在处理上一项操作，请稍后再试"));
+    if (manual) showInlineNotice(t("正在处理上一项操作，请稍后再试"), "warn");
     return false;
   }
   busy = true;
@@ -9560,15 +9626,24 @@ async function syncGroupMessageReply(
       msgId,
     });
     syncViewModeFromSnapshot(snapshot);
-    if (manual) showInlineNotice(t("已同步最新回复"));
+    syncNotReadyDetails.delete(autoSyncKey(groupId, msgId));
+    if (manual) showInlineNotice(t("已同步最新回复"), "success");
     return true;
   } catch (err) {
+    const raw = String(err);
+    const notReadyPrefix = "sync_not_ready:";
+    if (raw.startsWith(notReadyPrefix)) {
+      // Record on the message card for auto and manual pulls alike;
+      // the toast is only a transient echo of the persistent state.
+      syncNotReadyDetails.set(
+        autoSyncKey(groupId, msgId),
+        raw.slice(notReadyPrefix.length).trim()
+      );
+    }
     if (manual) {
-      const raw = String(err);
       const syncProviderId = snapshot?.groupChats
         .find((g) => g.id === groupId)
         ?.messages.find((m) => m.id === msgId)?.sender?.providerId;
-      const notReadyPrefix = "sync_not_ready:";
       if (raw.startsWith(notReadyPrefix)) {
         const detail = raw.slice(notReadyPrefix.length).trim();
         const exhausted = autoSyncExhausted.has(autoSyncKey(groupId, msgId));
@@ -9581,10 +9656,14 @@ async function syncGroupMessageReply(
               : t("回复还在生成中，稍后自动同步：{0}", tBackend(detail))
             : exhausted
               ? t("回复还在生成中，自动同步已暂停，可稍后手动点「同步回复」")
-              : t("回复还在生成中，稍后自动同步")
+              : t("回复还在生成中，稍后自动同步"),
+          "warn"
         );
       } else {
-        showInlineNotice(t("同步回复失败：{0}", pendingAwareBackendCopy(syncProviderId, raw)));
+        showInlineNotice(
+          t("同步回复失败：{0}", pendingAwareBackendCopy(syncProviderId, raw)),
+          "error"
+        );
       }
     }
     return false;
@@ -12730,7 +12809,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
         <div class="wx-chat-row wx-mob-chat-row wx-chat-card ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
-            ${unread > 0 ? renderUnreadBadgeHtml(unread) : hasNeedsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
+            ${unread > 0 ? renderUnreadBadgeHtml(unread) : hasNeedsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : messagesNeedAttention(g.messages, g.id) ? `<span class="wx-presence-dot offline" title="${tHtml("有回复提交待确认")}">!</span>` : ""}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
@@ -13742,8 +13821,11 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                   </div>
                 `;
               }
-              const statusPill =
-                msg.status === "queued"
+              const directDisplay = groupMessageDisplayState(msg);
+              const directUnconfirmed = directDisplay.kind === "unconfirmed";
+              const statusPill = directUnconfirmed
+                ? `<span class="group-status-pill ${directDisplay.pillClass}">${escapeHtml(directDisplay.pillLabel)}</span>`
+                : msg.status === "queued"
                   ? `<span class="group-status-pill queued">${tHtml("排队中")}</span>`
                   : msg.status === "sending"
                     ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
@@ -13772,9 +13854,11 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                       ? `<div class="group-msg-pending">${tHtml("排队中：等待上一条回复完成，轮到后自动开始…")}</div>`
                       : msg.status === "sending"
                         ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}</div>`
-                      : msg.status === "streaming"
-                        ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
-                        : "";
+                        : msg.status === "streaming"
+                          ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
+                        : directUnconfirmed
+                          ? `<div class="group-msg-pending">${tHtml("回复待确认，尚未拉取到内容")}</div>`
+                          : "";
               const approvalHtml =
                 msg.status === "waiting_approval" && msg.pendingApproval
                   ? `<div class="direct-approval-card">
@@ -13791,8 +13875,14 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                       </div>
                     </div>`
                   : "";
-              const errHtml =
-                msg.status === "error" || msg.status === "needs_auth"
+              const errHtml = directUnconfirmed
+                ? `<div class="group-auth-card">
+                      <span>${tHtml("原请求可能已提交，提交状态待确认。请先前往该账号核对，确认未执行前不要重发，以免重复提问。")}${msg.content.trim() ? ` ${tHtml("已拉取部分，完整回复待确认…")}` : ""}</span>
+                      <div class="direct-error-inline-actions">
+                        ${cfg.providerId === "gemini" && msg.status === "needs_auth" ? `<button id="gemini-toggle-paste-btn" data-gemini-open-paste="1" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("导入 Cookie")}</button>` : cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("切回网页端处理")}</button>` : ""}
+                      </div>
+                    </div>`
+                : msg.status === "error" || msg.status === "needs_auth"
                   ? `<div class="group-error-box">
                       ${msg.error ? `<span>${escapeHtml(pendingAwareBackendCopy(cfg.providerId, msg.error))}</span>` : cfg.providerId === "gemini" && msg.status === "needs_auth" ? `<span>${tHtml("Gemini 登录已失效，请导入 Cookie 后重试")}</span>` : ""}
                       <div class="direct-error-inline-actions">
@@ -13821,7 +13911,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                   <div class="group-msg-avatar">${cfg.avatarHtml}</div>
                   <div class="group-msg-main">
                     ${metaParts ? `<div class="group-msg-meta">${metaParts}</div>` : ""}
-                    <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
+                    <div class="group-bubble assistant ${directUnconfirmed || msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
                       ${bodyContent}
                       ${approvalHtml}
                       ${noteActionsHtml}
@@ -15655,7 +15745,7 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
       const name = resolveGroupMessageSenderName(state, m);
       // Same derivation as the message pill/hint: unconfirmed and
       // needs_auth (incl. Gemini/external labels) read identically here.
-      const display = groupMessageDisplayState(m);
+      const display = groupMessageDisplayState(m, false, group.id);
       let cls = "done";
       let badge = t("已说完");
       if (display.kind === "queued") {
@@ -15671,7 +15761,7 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
         cls = "warn";
         badge = t("待确认");
       } else if (display.kind === "unconfirmed") {
-        cls = display.needsAuth ? "warn" : "err";
+        cls = display.unconfirmedTier === "confirming" ? "active" : "warn";
         badge = display.pillLabel;
       } else if (display.kind === "needs_auth") {
         cls = "warn";
@@ -15689,23 +15779,26 @@ function renderGroupRoundStatusBarHtml(state: ManagerSnapshot, group: GroupChatR
     .join("");
   const quickStop = renderGroupStopButtonHtml(group, true);
   if (isMobilePlatform(state.platform)) {
-    const displays = entries.map((m) => groupMessageDisplayState(m));
+    const displays = entries.map((m) => groupMessageDisplayState(m, false, group.id));
     const activeN = displays.filter(
       (d) => d.kind === "sending" || d.kind === "streaming" || d.kind === "queued"
+    ).length;
+    const confirmingN = displays.filter(
+      (d) => d.kind === "unconfirmed" && d.unconfirmedTier === "confirming"
     ).length;
     const warnN = entries.filter(
       (m, i) =>
         displays[i].kind === "waiting_approval" ||
         displays[i].kind === "needs_auth" ||
-        (displays[i].kind === "unconfirmed" && displays[i].needsAuth) ||
+        (displays[i].kind === "unconfirmed" &&
+          displays[i].unconfirmedTier !== "confirming") ||
         (displays[i].kind === "done" && m.stageLabel === "已拦截空转")
     ).length;
-    const errN = displays.filter(
-      (d) => d.kind === "error" || (d.kind === "unconfirmed" && !d.needsAuth)
-    ).length;
-    const doneN = entries.length - activeN - warnN - errN;
+    const errN = displays.filter((d) => d.kind === "error").length;
+    const doneN = entries.length - activeN - confirmingN - warnN - errN;
     const parts = [
       activeN > 0 ? `<span class="group-round-sum active">${escapeHtml(t("{0} 进行中", activeN))}</span>` : "",
+      confirmingN > 0 ? `<span class="group-round-sum active">${escapeHtml(t("{0} 确认中", confirmingN))}</span>` : "",
       warnN > 0 ? `<span class="group-round-sum warn">${escapeHtml(t("{0} 待确认", warnN))}</span>` : "",
       errN > 0 ? `<span class="group-round-sum err">${escapeHtml(t("{0} 受阻", errN))}</span>` : "",
     ].join("");
@@ -15838,7 +15931,7 @@ function renderGroupMessagesHtml(
             const isRunning = (message: GroupChatMessage) =>
               message.status === "queued" || message.status === "sending" || message.status === "streaming";
             const waitingDispatch = msg.task?.awaitDispatch && isRunning(msg);
-            const display = groupMessageDisplayState(msg, Boolean(waitingDispatch));
+            const display = groupMessageDisplayState(msg, Boolean(waitingDispatch), activeGroup.id);
             const unconfirmed = display.kind === "unconfirmed";
             const isCommanderSummary = msg.task?.kind === "commander_summary";
             const canContinueCommander = msg.status === "done" && msg.task?.hasDispatch &&
@@ -15885,7 +15978,9 @@ function renderGroupMessagesHtml(
                       ? `<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}</div>`
                       : msg.status === "streaming"
                         ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
-                        : "";
+                        : display.kind === "unconfirmed"
+                          ? `<div class="group-msg-pending">${tHtml(display.unconfirmedTier === "confirming" ? "未返回结果，还在工作中…" : "回复待确认，尚未拉取到内容")}</div>`
+                          : "";
 
             const canSyncReply = canManuallySyncGroupReply(
               msg,
@@ -15931,7 +16026,8 @@ function renderGroupMessagesHtml(
             // Entry copy must not claim the check already happened: it
             // points at checking first; only the confirm dialog's button
             // (after 前往查看) asserts 我已核对.
-            const abandonBtnHtml = canAbandonUnconfirmed
+            const abandonBtnHtml =
+              canAbandonUnconfirmed && display.unconfirmedTier !== "confirming"
               ? `<button class="mini-btn" data-abandon-unconfirmed-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("核对后放弃等待")}</button>`
               : "";
             const isSyncing = syncingMsgIds.has(msg.id);
@@ -15995,7 +16091,7 @@ function renderGroupMessagesHtml(
               display.kind === "needs_auth" ||
               display.kind === "error"
                 ? `
-                  <div class="${display.needsAuth ? "group-auth-card" : "group-error-box"}">
+                  <div class="${display.unconfirmedTier === "confirming" ? "group-confirming-card" : display.kind === "error" ? "group-error-box" : "group-auth-card"}">
                     <span>${escapeHtml(
                       display.kind === "unconfirmed"
                         ? unconfirmedHint
@@ -16008,10 +16104,11 @@ function renderGroupMessagesHtml(
                             : t("发送失败")
                     )}</span>
                     <div class="group-error-ops">
-                      ${display.kind !== "unconfirmed" ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
-                      ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
-                      ${senderKey ? `<button class="mini-btn ${display.needsAuth ? "warn-btn" : ""}" type="button" ${jumpAttrs}>${escapeHtml(display.needsAuth ? groupNeedsAuthActionLabel(display) : meta?.isExternal ? t("检查配置") : t("前往查看"))}</button>` : ""}
+                      ${senderKey && display.needsAuth ? `<button class="mini-btn warn-btn" type="button" ${jumpAttrs}>${escapeHtml(groupNeedsAuthActionLabel(display))}</button>` : ""}
+                      ${canSyncReply ? `<button class="mini-btn ${display.unconfirmedTier === "confirming" ? "" : "primary-text"}" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
+                      ${senderKey && !display.needsAuth ? `<button class="mini-btn" type="button" ${jumpAttrs}>${escapeHtml(meta?.isExternal ? t("检查配置") : t("前往查看"))}</button>` : ""}
                       ${abandonBtnHtml}
+                      ${display.kind !== "unconfirmed" ? `<button class="mini-btn" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
                     </div>
                   </div>
                 `
@@ -16031,8 +16128,9 @@ function renderGroupMessagesHtml(
                     ${stagePill}
                     ${statusPill}
                   </div>
-                  <div class="group-bubble assistant ${display.kind === "needs_auth" || display.kind === "waiting_approval" || (display.kind === "unconfirmed" && display.needsAuth) ? "needs-auth" : display.kind === "error" || display.kind === "unconfirmed" ? "has-error" : ""}">
+                  <div class="group-bubble assistant ${display.unconfirmedTier === "confirming" ? "is-confirming" : display.kind === "needs_auth" || display.kind === "waiting_approval" || display.kind === "unconfirmed" ? "needs-auth" : display.kind === "error" ? "has-error" : ""}">
                     ${bodyContent}
+                    ${unconfirmed && msg.content.trim() ? `<div class="group-partial-note">${tHtml(display.unconfirmedTier === "confirming" ? "已拉取部分，完整回复确认中…" : "已拉取部分，完整回复待确认…")}</div>` : ""}
                     ${noteActionsHtml}
                     ${groupApprovalCard}
                     ${statusCard}
@@ -26860,6 +26958,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         abandonedUnconfirmedErrors.set(currentModal.msgId, abandonedErrorText);
         autoSyncAttempts.delete(autoSyncKey(currentModal.groupId, currentModal.msgId));
         autoSyncExhausted.delete(autoSyncKey(currentModal.groupId, currentModal.msgId));
+        syncNotReadyDetails.delete(autoSyncKey(currentModal.groupId, currentModal.msgId));
         await setModal({ kind: "none" });
         showInlineNotice(t("已放弃等待，可重试这条回复"));
       }

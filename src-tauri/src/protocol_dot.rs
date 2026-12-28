@@ -1835,18 +1835,90 @@ pub struct DotSendResult {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RoomReplySnapshot {
   pub text: String,
+  /// Still generating / explicitly incomplete: not solidifiable
+  /// as a completed reply, so partial text stays on the
+  /// sync_not_ready / 待确认 path instead of marking Done and
+  /// clearing the receipt. A terminally failed snapshot instead
+  /// carries `terminal_failure` with `in_progress == false`;
+  /// solidify paths must check `terminal_failure` first.
   pub in_progress: bool,
   pub messages: Vec<DotRoomMessage>,
   pub media: Vec<GroupMediaAttachment>,
   /// Explicit terminal generation failure for this submission
   /// (terminal error/failed status, or a concrete error
-  /// code/message field), as a plain user-facing reason. `Some`
-  /// wins over any partial `text` and over `in_progress == false`:
-  /// the reply must land as a real, retryable failure, never as
-  /// Done and never as forever-`sync_not_ready`. `None` means no
-  /// terminal signal was seen; absence of a signal must never be
-  /// read as failure (a long task without one stays not-ready).
+  /// code/message field), as a plain user-facing reason. This is
+  /// the single terminal channel: every terminal detector (room
+  /// generation, ASB turn/item, error-code and enum-prefixed
+  /// status shapes) funnels into this field. `Some` wins over any
+  /// partial `text` and over complete markers: the reply must
+  /// land as a real, retryable failure, never as Done and never
+  /// as forever-`sync_not_ready`. `None` means no terminal signal
+  /// was seen; absence of a signal must never be read as failure
+  /// (a long task without one stays not-ready). Terminal
+  /// snapshots carry `in_progress == false` (an end state, so the
+  /// cross-view sync decision is not suppressed by the other
+  /// view); every solidify path therefore checks this field
+  /// before treating `!in_progress` as complete.
   pub terminal_failure: Option<String>,
+}
+
+/// Anchored prefix for a terminal Dot generation failure. The
+/// formatted message deliberately contains 待确认 so
+/// `dot_definite_unsubmitted` can never classify it (or a server
+/// detail appended after it, e.g. a spoofed trailing "(HTTP 401)")
+/// as provably unsubmitted: the request WAS submitted and the
+/// receipt must survive for read-only sync / manual handling.
+pub const DOT_TERMINAL_ERROR_PREFIX: &str = "Dot 回复生成失败（终态）";
+
+/// Surface a terminal failure on a send path, where the receipt
+/// is still persisted and read-only sync must land the Failed
+/// state from `terminal_failure`: the 待确认 marker keeps the
+/// submission unconfirmed (never definite-unsubmitted, never
+/// resent) until that sync runs. Accepts either a raw detail or
+/// an already-formatted `terminal_failure` reason. The group
+/// sync path itself uses the `terminal_failure` reason directly.
+pub fn dot_terminal_error_message(detail: &str) -> String {
+  let detail = detail.trim();
+  if detail.starts_with("Dot 原请求生成失败") {
+    return format!(
+      "Dot 回复待确认（{detail}），请点击「同步回复」确认，不要重发"
+    );
+  }
+  let detail = if detail.is_empty() {
+    "生成已终止"
+  } else {
+    detail
+  };
+  format!(
+    "{DOT_TERMINAL_ERROR_PREFIX}，原请求已提交、不要重发，回执保留待确认处理: {detail}"
+  )
+}
+
+pub fn is_dot_terminal_error(err: &str) -> bool {
+  err.trim_start().starts_with(DOT_TERMINAL_ERROR_PREFIX)
+}
+
+/// 待确认 wording for an explicitly incomplete Dot reply in a
+/// group turn: the receipt stays persisted and the reply is
+/// pulled back read-only, never resent and never solidified.
+const DOT_PENDING_CONFIRM_MSG: &str =
+  "Dot 回复待确认（回复还在生成中，请点击「同步回复」拉取原请求结果或等待自动同步）";
+
+/// Completion signal carried by one room item / generation object
+/// / ASB turn / agent item. `None` = no usable signal at all;
+/// callers decide what absence means in their channel (room:
+/// settled-poll stability; ASB receipt: agentMessage presence).
+/// `Terminal` carries the formatted `terminal_failure` reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DotCompletionSignal {
+  None,
+  InProgress,
+  Complete,
+  Terminal(String),
+}
+
+fn dot_status_normalized(raw: &str) -> String {
+  normalize_dot_status(raw)
 }
 
 fn normalize_dot_status(raw: &str) -> String {
@@ -2056,6 +2128,331 @@ fn dot_nodes_terminal_failure(nodes: &[&Value]) -> Option<String> {
   detail.map(|detail| dot_terminal_failure_reason(Some(&detail), None))
 }
 
+/// Wrap a raw terminal detail into the `terminal_failure` reason,
+/// unless it already is one.
+fn dot_terminal_reason_from_detail(detail: &str) -> String {
+  let detail = detail.trim();
+  if detail.starts_with("Dot 原请求生成失败") {
+    detail.to_string()
+  } else {
+    dot_terminal_failure_reason(Some(detail), None)
+  }
+}
+
+/// Concrete explicit error detail on one object, if any: error /
+/// failure string, bool or object, errorMessage-style fields, and
+/// error-code fields (success/empty codes and `willRetry` errors
+/// are not signals; see `dot_error_detail`).
+fn dot_explicit_error_detail(obj: &Value) -> Option<String> {
+  dot_error_detail(obj)
+}
+
+/// Classify one object's completion fields. Precedence is
+/// safe-sided and unified across both detectors:
+/// `willRetry` first (a retrying generation is still running,
+/// never terminal); then a terminal status (exact or
+/// enum-prefixed), which wins over complete/partial markers;
+/// then explicit incomplete markers (`complete=false`, running /
+/// partial / incomplete status), which win over complete markers
+/// and suppress error-detail terminal judgement while generation
+/// is still running; then a concrete error detail/code, which
+/// wins over complete markers and timestamps (the
+/// TurnCompleted-with-error shape); then an unrecognized trusted
+/// status (still running until proven otherwise); finally
+/// complete markers. `trust_status` is set only where the status
+/// field is known to describe generation (room
+/// `generation.status`, ASB turn status). Item-level `status`
+/// may describe something else entirely ("sent", "active", ...),
+/// so item-level callers pass `trust_status=false` and only
+/// their error / complete-flag / timestamp fields count.
+fn dot_object_completion_signal(
+  obj: &Value,
+  trust_status: bool,
+) -> DotCompletionSignal {
+  if dot_node_or_error_will_retry(obj) {
+    return DotCompletionSignal::InProgress;
+  }
+  let status = if trust_status {
+    asb_status_string(obj)
+  } else {
+    None
+  };
+  let norm = status.as_deref().map(dot_status_normalized);
+  let mut status_in_progress = false;
+  let mut status_complete = false;
+  let mut status_unknown = false;
+  if let (Some(raw), Some(norm)) = (status.as_deref(), norm.as_deref()) {
+    if dot_status_is_terminal_failure(norm) {
+      let detail = dot_explicit_error_detail(obj);
+      return DotCompletionSignal::Terminal(dot_terminal_failure_reason(
+        detail.as_deref(),
+        Some(raw.trim()),
+      ));
+    }
+    if matches!(
+      norm,
+      "inprogress"
+        | "queued"
+        | "queueing"
+        | "pending"
+        | "running"
+        | "streaming"
+        | "generating"
+        | "processing"
+        | "waiting"
+        | "created"
+        | "started"
+        | "starting"
+        | "partial"
+        | "incomplete"
+        | "notcompleted"
+        | "unfinished"
+        | "active"
+    ) {
+      status_in_progress = true;
+    } else if matches!(
+      norm,
+      "completed"
+        | "complete"
+        | "done"
+        | "finished"
+        | "finish"
+        | "succeeded"
+        | "success"
+        | "successful"
+        | "ok"
+    ) {
+      status_complete = true;
+    } else if [
+      "incomplete",
+      "notcompleted",
+      "notdone",
+      "undone",
+      "inprogress",
+      "generating",
+      "streaming",
+      "running",
+      "pending",
+      "queued",
+      "partial",
+    ]
+    .iter()
+    .any(|m| norm.contains(m))
+    {
+      // Enum-prefixed shapes ("GENERATION_STATUS_COMPLETED",
+      // "turn_failed", ...): incomplete markers are checked
+      // before complete ones ("incomplete" contains "complete").
+      status_in_progress = true;
+    } else if [
+      "failed",
+      "failure",
+      "error",
+      "cancelled",
+      "canceled",
+      "aborted",
+      "terminated",
+      "interrupted",
+    ]
+    .iter()
+    .any(|m| norm.contains(m))
+    {
+      let detail = dot_explicit_error_detail(obj);
+      return DotCompletionSignal::Terminal(dot_terminal_failure_reason(
+        detail.as_deref(),
+        Some(raw.trim()),
+      ));
+    } else if ["completed", "complete", "finished", "succeeded", "success"]
+      .iter()
+      .any(|m| norm.contains(m))
+    {
+      status_complete = true;
+    } else {
+      status_unknown = true;
+    }
+  }
+  let mut flag: Option<bool> = None;
+  for key in [
+    "complete",
+    "completed",
+    "isComplete",
+    "is_complete",
+    "isCompleted",
+    "is_completed",
+    "done",
+    "finished",
+    "isFinished",
+    "is_finished",
+  ] {
+    if let Some(b) = obj.get(key).and_then(|v| v.as_bool()) {
+      // An explicit false anywhere beats a true elsewhere.
+      flag = Some(flag.map_or(b, |prev| prev && b));
+    }
+  }
+  if flag == Some(false) || status_in_progress {
+    return DotCompletionSignal::InProgress;
+  }
+  if let Some(detail) = dot_explicit_error_detail(obj) {
+    return DotCompletionSignal::Terminal(dot_terminal_failure_reason(
+      Some(&detail),
+      None,
+    ));
+  }
+  if status_unknown {
+    // Trusted status field with an unrecognized value: still
+    // running until proven otherwise.
+    return DotCompletionSignal::InProgress;
+  }
+  if flag == Some(true) || status_complete {
+    return DotCompletionSignal::Complete;
+  }
+  for key in [
+    "completedAt",
+    "completed_at",
+    "finishedAt",
+    "finished_at",
+    "endedAt",
+    "ended_at",
+  ] {
+    match obj.get(key) {
+      Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v > 0) => {
+        return DotCompletionSignal::Complete;
+      }
+      Some(Value::String(s)) if !s.trim().is_empty() => {
+        return DotCompletionSignal::Complete;
+      }
+      _ => {}
+    }
+  }
+  DotCompletionSignal::None
+}
+
+/// Merge two signals describing the SAME item/object:
+/// Terminal > InProgress > Complete > None.
+fn dot_merge_signal(
+  a: DotCompletionSignal,
+  b: DotCompletionSignal,
+) -> DotCompletionSignal {
+  use DotCompletionSignal::*;
+  match (a, b) {
+    (Terminal(d), _) | (_, Terminal(d)) => Terminal(d),
+    (InProgress, _) | (_, InProgress) => InProgress,
+    (Complete, _) | (_, Complete) => Complete,
+    (None, None) => None,
+  }
+}
+
+/// Unified signal over the nodes describing one generation (a
+/// room item plus its `generation` object, or an ASB item plus
+/// its agentMessage), each with its own status-trust flag.
+/// `willRetry` on any node wins over everything. A terminal
+/// judgement from `dot_nodes_terminal_failure` (terminal status
+/// on any node, or error detail with nothing running) wins over
+/// complete/partial markers; an error-detail terminal signal
+/// that detector suppresses because another node explicitly
+/// reports running stays InProgress instead of killing a
+/// retrying long task. All terminal outcomes funnel into the
+/// single `terminal_failure` reason.
+fn dot_nodes_completion_signal(
+  nodes: &[(&Value, bool)],
+) -> DotCompletionSignal {
+  if nodes
+    .iter()
+    .any(|(node, _)| dot_node_or_error_will_retry(node))
+  {
+    return DotCompletionSignal::InProgress;
+  }
+  let values: Vec<&Value> = nodes.iter().map(|(node, _)| *node).collect();
+  let nodes_terminal = dot_nodes_terminal_failure(&values);
+  let mut merged = DotCompletionSignal::None;
+  for (node, trust_status) in nodes {
+    merged = dot_merge_signal(
+      merged,
+      dot_object_completion_signal(node, *trust_status),
+    );
+  }
+  match merged {
+    DotCompletionSignal::Terminal(detail) => match nodes_terminal {
+      Some(reason) => DotCompletionSignal::Terminal(reason),
+      None => {
+        let explicit_running = values.iter().any(|node| {
+          dot_status_string(node).is_some_and(|st| {
+            dot_status_is_running(&normalize_dot_status(&st))
+          })
+        });
+        if explicit_running {
+          DotCompletionSignal::InProgress
+        } else {
+          DotCompletionSignal::Terminal(dot_terminal_reason_from_detail(
+            &detail,
+          ))
+        }
+      }
+    },
+    other => match nodes_terminal {
+      Some(reason) => DotCompletionSignal::Terminal(reason),
+      None => other,
+    },
+  }
+}
+
+/// Apply one attributed item's unified signal to the snapshot
+/// trackers, last-signal-wins: a terminal item fails the turn
+/// (partial text is kept for display, never as a completed
+/// reply); a later in-progress or explicitly-complete item, or
+/// (with no explicit signal) a later running/content item, means
+/// generation recovered or continued past an earlier error
+/// segment, so the earlier terminal signal is dropped. Any
+/// in-progress signal is sticky for `any_in_progress`: an
+/// earlier segment still generating blocks solidifying a later
+/// one, while a terminal end state clears `in_progress` at
+/// snapshot construction.
+fn dot_apply_item_signal(
+  signal: &DotCompletionSignal,
+  item_terminal_failure: Option<String>,
+  gen_in_progress: bool,
+  contributed: bool,
+  any_in_progress: &mut bool,
+  terminal_failure: &mut Option<String>,
+) {
+  match signal {
+    DotCompletionSignal::InProgress => {
+      *any_in_progress = true;
+      *terminal_failure = None;
+    }
+    DotCompletionSignal::Terminal(detail) => {
+      *terminal_failure = Some(
+        item_terminal_failure
+          .unwrap_or_else(|| dot_terminal_reason_from_detail(detail)),
+      );
+    }
+    DotCompletionSignal::Complete => {
+      *terminal_failure = None;
+    }
+    DotCompletionSignal::None => {
+      if item_terminal_failure.is_some() {
+        *terminal_failure = item_terminal_failure;
+      } else if gen_in_progress || contributed {
+        *terminal_failure = None;
+      }
+    }
+  }
+  if gen_in_progress && terminal_failure.is_none() {
+    *any_in_progress = true;
+  }
+}
+
+/// Signal for one attributed room item: its `generation` object
+/// (status describes generation, unknown = still running) merged
+/// with item-level complete/error fields.
+fn dot_room_item_signal(item: &Value) -> DotCompletionSignal {
+  match item.get("generation").filter(|g| g.is_object()) {
+    Some(generation) => {
+      dot_nodes_completion_signal(&[(item, false), (generation, true)])
+    }
+    None => dot_nodes_completion_signal(&[(item, false)]),
+  }
+}
+
 fn parse_iso8601_utc_ms(raw: &str) -> Option<u64> {
   let s = raw.trim();
   let (date_part, rest) = s.split_once('T')?;
@@ -2164,7 +2561,14 @@ fn extract_room_dot_reply_inner(
   let mut all_media: Vec<GroupMediaAttachment> = Vec::new();
   let mut media_seen: HashSet<String> = HashSet::new();
   let mut seen_ids: HashSet<String> = HashSet::new();
-  let mut in_progress = false;
+  // Any explicit in-progress signal keeps the snapshot
+  // in_progress (existing semantics: an earlier segment still
+  // generating blocks solidifying a later one). A terminal
+  // signal is tracked as the LATEST explicit state instead: a
+  // later completed/running segment supersedes an earlier failed
+  // one, while a terminal signal with nothing after it surfaces
+  // as terminal_failure, not as a completed partial reply.
+  let mut any_in_progress = false;
   let mut terminal_failure: Option<String> = None;
 
   let is_descending = if items.len() >= 2 {
@@ -2251,14 +2655,12 @@ fn extract_room_dot_reply_inner(
       Some(g) => dot_nodes_terminal_failure(&[item, g]),
       None => dot_nodes_terminal_failure(&[item]),
     };
+    let item_signal = dot_room_item_signal(item);
 
     let created_at_ms = parse_dot_item_created_at_ms(item);
     let mut item_media = extract_dot_item_media(item);
 
     if let Some(raw_msgs) = item.get("raw_messages").and_then(|v| v.as_array()) {
-      if gen_in_progress {
-        in_progress = true;
-      }
       let segs: Vec<String> = raw_msgs
         .iter()
         .map(extract_raw_message_text)
@@ -2287,16 +2689,19 @@ fn extract_room_dot_reply_inner(
           parts.push(joined);
         }
       }
-      // Last attributed signal wins: a terminal item fails the
-      // turn (partial text above is kept for display, never as a
-      // completed reply); a later running/content item means the
-      // generation recovered or continued past an earlier error
-      // segment, so the earlier terminal signal is dropped.
-      if item_terminal_failure.is_some() {
-        terminal_failure = item_terminal_failure;
-      } else if gen_in_progress || contributed {
-        terminal_failure = None;
-      }
+      // Last attributed signal wins (see `dot_apply_item_signal`):
+      // a terminal item fails the turn, a later running/content
+      // item drops the earlier terminal signal. An error item
+      // with no text/media still lands here and fails the turn
+      // instead of being silently dropped.
+      dot_apply_item_signal(
+        &item_signal,
+        item_terminal_failure.clone(),
+        gen_in_progress,
+        contributed,
+        &mut any_in_progress,
+        &mut terminal_failure,
+      );
       continue;
     }
 
@@ -2306,9 +2711,6 @@ fn extract_room_dot_reply_inner(
       || has_aeon_sender
       || (role.is_empty() && has_generation && req_id.as_deref() != Some(sent_req_id))
     {
-      if gen_in_progress {
-        in_progress = true;
-      }
       let text = non_empty_str(item.get("content").and_then(|c| c.get("text"))).unwrap_or_default();
       if !text.is_empty() {
         let mut md_seen: HashSet<String> = item_media.iter().map(|m| m.url.clone()).collect();
@@ -2332,21 +2734,28 @@ fn extract_room_dot_reply_inner(
           parts.push(text);
         }
       }
-      // Same last-signal-wins rule as the raw_messages branch. An
-      // error item with no text/media still lands here and fails
-      // the turn instead of being silently dropped.
-      if item_terminal_failure.is_some() {
-        terminal_failure = item_terminal_failure;
-      } else if gen_in_progress || contributed {
-        terminal_failure = None;
-      }
+      // Last attributed signal wins (see `dot_apply_item_signal`):
+      // a terminal item fails the turn, a later running/content
+      // item drops the earlier terminal signal. An error item
+      // with no text/media still lands here and fails the turn
+      // instead of being silently dropped.
+      dot_apply_item_signal(
+        &item_signal,
+        item_terminal_failure.clone(),
+        gen_in_progress,
+        contributed,
+        &mut any_in_progress,
+        &mut terminal_failure,
+      );
     }
   }
 
   RoomReplySnapshot {
     text: parts.join("\n\n"),
-    // Terminal failure is an end state, not "still generating".
-    in_progress: in_progress && terminal_failure.is_none(),
+    // Terminal failure is an end state, not "still generating":
+    // in_progress stays true only for partial/incomplete replies
+    // with no terminal signal, which must never solidify as Done.
+    in_progress: any_in_progress && terminal_failure.is_none(),
     messages,
     media: all_media,
     terminal_failure,
@@ -2439,6 +2848,11 @@ async fn send_and_receive_via_messaging_room(
   let mut last_media: Vec<GroupMediaAttachment> = Vec::new();
   let mut last_remote_ids: Vec<String> = Vec::new();
   let mut last_msg_count: usize = 0;
+  // Completion state of the last content-bearing (or terminal)
+  // snapshot. An empty/transient page must not clear an explicit
+  // in-progress or terminal signal seen on the partial reply.
+  let mut last_content_in_progress = false;
+  let mut last_terminal_failure: Option<String> = None;
   let mut settled_polls: u8 = 0;
   let mut poll_iter: u32 = 0;
   let mut dispatch_deadline = None;
@@ -2554,6 +2968,14 @@ async fn send_and_receive_via_messaging_room(
     if !snap.messages.is_empty() {
       last_remote_ids = snap.messages.iter().map(|m| m.id.clone()).collect();
     }
+    if !snap.text.trim().is_empty()
+      || !snap.media.is_empty()
+      || !snap.messages.is_empty()
+      || snap.terminal_failure.is_some()
+    {
+      last_content_in_progress = snap.in_progress;
+      last_terminal_failure = snap.terminal_failure.clone();
+    }
     let text_changed = !snap.text.is_empty() && snap.text != last_pushed;
     let media_changed = snap.media != last_media;
     let count_changed = snap.messages.len() != last_msg_count;
@@ -2584,15 +3006,25 @@ async fn send_and_receive_via_messaging_room(
       }
     }
 
-    if snap.terminal_failure.is_some() {
+    if let Some(reason) = &snap.terminal_failure {
       // Explicit terminal generation failure: stop polling now
       // instead of settling the partial text as a completed reply
-      // (or burning the whole deadline when there is no text).
-      // `complete: false` is the not-complete signal: group chat
-      // keeps the submission 待确认 and the read-only sync then
-      // lands the terminal Failed (clearing marker + receipt);
-      // terminal wins over complete/partial-text handling.
-      return ProtocolOutcome::Ok(build_result(last_pushed, last_media, last_remote_ids, false));
+      // (or burning the whole deadline when there is no text);
+      // terminal wins over complete/partial-text handling. A
+      // group turn returns `complete: false`: the submission
+      // stays 待确认 and the read-only sync then lands the
+      // terminal Failed from `terminal_failure` (clearing marker
+      // + receipt). Single/studio still shows the partial,
+      // marked incomplete, or surfaces the terminal reason with
+      // the 待确认 marker when there is nothing to show.
+      if group_checkpoint.is_some() {
+        return ProtocolOutcome::Ok(build_result(last_pushed, last_media, last_remote_ids, false));
+      }
+      if last_pushed.trim().is_empty() && last_media.is_empty() {
+        return ProtocolOutcome::FallbackWebView(dot_terminal_error_message(reason));
+      }
+      let resolved_media = resolve_dot_media_items(client, proxy_url, session, last_media).await;
+      return ProtocolOutcome::Ok(build_result(last_pushed, resolved_media, last_remote_ids, false));
     }
 
     if await_media && last_media.is_empty() && snap.in_progress {
@@ -2602,7 +3034,7 @@ async fn send_and_receive_via_messaging_room(
 
     let has_content = !last_pushed.is_empty() || !last_media.is_empty();
     let media_satisfied = !await_media || !last_media.is_empty();
-    if !snap.in_progress && has_content && media_satisfied
+    if !snap.in_progress && snap.terminal_failure.is_none() && has_content && media_satisfied
       && (!await_dispatch || crate::group_orchestrator::has_complete_dispatch(&last_pushed))
     {
       settled_polls = settled_polls.saturating_add(1);
@@ -2656,6 +3088,14 @@ async fn send_and_receive_via_messaging_room(
             &receipt.baseline_msg_ids,
           )
         };
+        if !snap.text.trim().is_empty()
+          || !snap.media.is_empty()
+          || !snap.messages.is_empty()
+          || snap.terminal_failure.is_some()
+        {
+          last_content_in_progress = snap.in_progress;
+          last_terminal_failure = snap.terminal_failure.clone();
+        }
         if !snap.text.is_empty() {
           last_pushed = snap.text;
         }
@@ -2670,10 +3110,28 @@ async fn send_and_receive_via_messaging_room(
   }
 
   if !last_pushed.trim().is_empty() || !last_media.is_empty() {
-    let complete = (!await_dispatch || crate::group_orchestrator::has_complete_dispatch(&last_pushed))
+    // An explicit in-progress/terminal signal on the partial
+    // reply means it is NOT complete, whatever dispatch/media
+    // say. A group turn goes 待确认 with the receipt kept for
+    // read-only sync instead of Done clearing it; single/studio
+    // shows the partial marked incomplete.
+    if group_checkpoint.is_some()
+      && (last_content_in_progress || last_terminal_failure.is_some())
+    {
+      return ProtocolOutcome::FallbackWebView(match &last_terminal_failure {
+        Some(detail) => dot_terminal_error_message(detail),
+        None => DOT_PENDING_CONFIRM_MSG.to_string(),
+      });
+    }
+    let complete = !last_content_in_progress
+      && last_terminal_failure.is_none()
+      && (!await_dispatch || crate::group_orchestrator::has_complete_dispatch(&last_pushed))
       && (!await_media || !last_media.is_empty());
     let resolved_media = resolve_dot_media_items(client, proxy_url, session, last_media).await;
     return ProtocolOutcome::Ok(build_result(last_pushed, resolved_media, last_remote_ids, complete));
+  }
+  if let Some(detail) = &last_terminal_failure {
+    return ProtocolOutcome::FallbackWebView(dot_terminal_error_message(detail));
   }
   if group_checkpoint.is_some() {
     if sent_msg_id.is_none() {
@@ -2907,69 +3365,38 @@ fn asb_status_string(turn: &Value) -> Option<String> {
   dot_status_string(turn)
 }
 
-/// Completion judgement for the receipt turn. Explicit terminal
-/// markers (completed flag/timestamp, terminal status) end the
-/// turn; an explicit running status keeps it in progress; an
-/// unrecognized status string is treated as still running (safe
-/// side: never solidify a partial reply as final). Error fields
-/// are judged separately by `dot_nodes_terminal_failure`: a
-/// terminal error ends the turn as Failed, not as a completion,
-/// and an error with `willRetry`/a running status stays here as
-/// in-progress instead of killing a retrying long task.
+/// Completion judgement for the receipt turn, as
+/// (in_progress, terminal_failure). Explicit terminal markers
+/// (error field/code, failed/error/cancelled status, including
+/// enum-prefixed shapes) end the turn in failure: in_progress is
+/// false and terminal_failure lets sync surface a real,
+/// retryable failure instead of sync_not_ready forever or a
+/// solidified partial. `willRetry`, an explicit complete=false,
+/// or a running/partial/unknown status keeps it in progress
+/// (safe side: never solidify a partial reply as final, never
+/// kill a retrying long task), and wins over complete markers
+/// when both appear; a concrete error detail wins over complete
+/// markers and timestamps.
 ///
-/// With NO status fields at all, an existing agentMessage counts as
-/// complete. This mirrors the existing ASB stream fallback, where a
-/// ReadThread agentMessage after the last user message is accepted
-/// as the reply when the stream ends empty. It is NOT yet verified
-/// on a real device that ReadThread only exposes agentMessage items
-/// once finished; the alternative (forever in_progress) would make
-/// read-only sync never succeed for receipts whose turn carries no
-/// status fields, so completion-on-agentMessage is the chosen
-/// trade-off until real-device evidence says otherwise.
-fn asb_turn_in_progress(turn: &Value, has_agent_text: bool) -> bool {
-  if dot_node_or_error_will_retry(turn) {
-    return true;
+/// With NO status fields at all, an existing agentMessage counts
+/// as complete. This mirrors the existing ASB stream fallback,
+/// where a ReadThread agentMessage after the last user message
+/// is accepted as the reply when the stream ends empty. It is
+/// NOT yet verified on a real device that ReadThread only
+/// exposes agentMessage items once finished; the alternative
+/// (forever in_progress) would make read-only sync never succeed
+/// for receipts whose turn carries no status fields, so
+/// completion-on-agentMessage is the chosen trade-off until
+/// real-device evidence says otherwise. Absence of a signal is
+/// never treated as terminal: a long task must not be
+/// misjudged as failed.
+fn asb_turn_signal(turn: &Value, has_agent_text: bool) -> (bool, Option<String>) {
+  match dot_object_completion_signal(turn, true) {
+    DotCompletionSignal::Terminal(reason) => (false, Some(reason)),
+    DotCompletionSignal::InProgress => (true, None),
+    DotCompletionSignal::Complete => (false, None),
+    DotCompletionSignal::None => (!has_agent_text, None),
   }
-  for key in ["completed", "isCompleted", "is_complete", "done"] {
-    if turn.get(key).and_then(|v| v.as_bool()) == Some(true) {
-      return false;
-    }
-  }
-  for key in [
-    "completedAt",
-    "completed_at",
-    "finishedAt",
-    "finished_at",
-    "endedAt",
-    "ended_at",
-  ] {
-    match turn.get(key) {
-      Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v > 0) => return false,
-      Some(Value::String(s)) if !s.trim().is_empty() => return false,
-      _ => {}
-    }
-  }
-  if let Some(status) = asb_status_string(turn) {
-    let norm: String = status
-      .to_ascii_lowercase()
-      .chars()
-      .filter(|c| c.is_ascii_alphanumeric())
-      .collect();
-    let completed = matches!(
-      norm.as_str(),
-      "completed"
-        | "complete"
-        | "done"
-        | "finished"
-        | "finish"
-        | "succeeded"
-        | "success"
-        | "successful"
-        | "ok"
-    );
-    return !completed && !dot_status_is_terminal_failure(&norm);
-  }
-  !has_agent_text
 }
 
 /// Strict receipt-turn extraction from a ReadThread response.
@@ -3012,9 +3439,12 @@ fn extract_asb_receipt_snapshot(val: &Value, receipt: &DotAsbReceipt) -> RoomRep
     });
   let mut parts: Vec<String> = Vec::new();
   let mut messages: Vec<DotRoomMessage> = Vec::new();
-  // Item-level terminal signal (error item / agentMessage error),
-  // last-signal-wins like the room path: a later agent segment
-  // means generation continued past an earlier error item.
+  // Item-level signals (error item / agentMessage error or
+  // complete=false), last-signal-wins like the room path: any
+  // in-progress item blocks solidifying, and a later agent
+  // segment means generation continued past an earlier error
+  // item. Terminal outcomes funnel into terminal_failure.
+  let mut item_any_in_progress = false;
   let mut item_terminal_failure: Option<String> = None;
   for (idx, item) in asb_turn_items(turn).iter().enumerate() {
     let agent_node = item
@@ -3026,16 +3456,24 @@ fn extract_asb_receipt_snapshot(val: &Value, receipt: &DotAsbReceipt) -> RoomRep
       Some(agent) => dot_nodes_terminal_failure(&[item, agent]),
       None => dot_nodes_terminal_failure(&[item]),
     };
-    let has_terminal_failure = this_terminal_failure.is_some();
-    if has_terminal_failure {
-      item_terminal_failure = this_terminal_failure;
-    }
-    let Some((id, text)) = asb_agent_message(item) else {
+    let agent_message = asb_agent_message(item);
+    let contributed = agent_message.is_some();
+    let item_signal = match agent_node {
+      Some(agent) => dot_nodes_completion_signal(&[(item, false), (agent, false)]),
+      None => dot_nodes_completion_signal(&[(item, false)]),
+    };
+    dot_apply_item_signal(
+      &item_signal,
+      this_terminal_failure.clone(),
+      dot_node_or_error_will_retry(item)
+        || agent_node.is_some_and(dot_node_or_error_will_retry),
+      contributed,
+      &mut item_any_in_progress,
+      &mut item_terminal_failure,
+    );
+    let Some((id, text)) = agent_message else {
       continue;
     };
-    if !has_terminal_failure {
-      item_terminal_failure = None;
-    }
     // Mirror the stream path: consecutive duplicate agent items are
     // one segment, distinct segments join with a blank line.
     if parts.last().map(String::as_str) == Some(text.as_str()) {
@@ -3060,11 +3498,23 @@ fn extract_asb_receipt_snapshot(val: &Value, receipt: &DotAsbReceipt) -> RoomRep
   let text = parts.join("\n\n");
   // Turn-level terminal signal is authoritative and is never
   // cleared by partial agent text; it also wins over a completed
-  // status/flag (the TurnCompleted-with-error shape).
-  let terminal_failure =
-    dot_nodes_terminal_failure(&[turn]).or(item_terminal_failure);
+  // status/flag (the TurnCompleted-with-error shape). An
+  // explicitly still-generating turn (willRetry / running /
+  // complete=false) suppresses an item-level terminal signal
+  // instead: stay sync_not_ready until the turn settles rather
+  // than killing a long task. Item terminal wins over a
+  // completed turn.
+  let (turn_in_progress, turn_terminal) =
+    asb_turn_signal(turn, !text.trim().is_empty());
+  let terminal_failure = if turn_in_progress {
+    None
+  } else {
+    turn_terminal
+      .or(item_terminal_failure)
+      .or_else(|| dot_nodes_terminal_failure(&[turn]))
+  };
   let in_progress =
-    terminal_failure.is_none() && asb_turn_in_progress(turn, !text.trim().is_empty());
+    terminal_failure.is_none() && (turn_in_progress || item_any_in_progress);
   RoomReplySnapshot {
     text,
     in_progress,
@@ -4690,16 +5140,25 @@ async fn send_and_stream_via_asb(
   };
   // Record the server turn id on the persisted receipt (best
   // effort: the client id already identifies the turn for polling).
-  if let (Some(checkpoint), Some(turn_id)) = (group_checkpoint, target_turn_id.as_ref()) {
+  if let Some(turn_id) = target_turn_id.as_ref() {
     if let Some(asb) = asb_receipt_meta.asb.as_mut() {
       asb.turn_id = Some(turn_id.clone());
     }
-    let _ = checkpoint(Some(asb_receipt_meta.clone())).await;
+  }
+  if let Some(checkpoint) = group_checkpoint {
+    if target_turn_id.is_some() {
+      let _ = checkpoint(Some(asb_receipt_meta.clone())).await;
+    }
   }
 
   let mut buf = String::new();
   let mut completed_items: Vec<String> = Vec::new();
   let mut current_delta = String::new();
+  // Only a clean stream close (or an explicit TurnCompleted)
+  // proves completion. Idle/total timeout and chunk errors are
+  // interruptions: the accumulated text may be partial and must
+  // be classified via ReadThread instead of solidified complete.
+  let mut stream_closed_cleanly = false;
   let started = Instant::now();
   let total_limit = Duration::from_secs(240);
   let idle_limit = Duration::from_secs(90);
@@ -4728,6 +5187,7 @@ async fn send_and_stream_via_asb(
       _ => break,
     };
     let Some(bytes) = next_chunk else {
+      stream_closed_cleanly = true;
       break;
     };
     buf.push_str(&String::from_utf8_lossy(&bytes));
@@ -4777,6 +5237,9 @@ async fn send_and_stream_via_asb(
                 if joined.trim().is_empty() {
                   return ProtocolOutcome::FallbackWebView(err_msg);
                 }
+                // Terminal error with partial text: show the
+                // partial, but never mark it complete.
+                return ProtocolOutcome::Ok(ok_result(joined, false));
               }
               return ProtocolOutcome::Ok(ok_result(joined, true));
             }
@@ -4792,12 +5255,15 @@ async fn send_and_stream_via_asb(
           DotAttachEvent::AuthError(m) => return ProtocolOutcome::NeedsAuth(m),
           DotAttachEvent::Error(m) => {
             let joined = assemble_asb_turn_text(&completed_items, &current_delta);
+            if group_checkpoint.is_some() {
+              // Submitted already; partial text must not solidify
+              // as Done and clear the receipt. Read-only sync
+              // classifies the turn (terminal vs still running).
+              return ProtocolOutcome::FallbackWebView(format!(
+                "Dot 回复待确认（生成出错，请点击「同步回复」确认）: {m}"
+              ));
+            }
             if joined.trim().is_empty() {
-              if group_checkpoint.is_some() {
-                return ProtocolOutcome::FallbackWebView(format!(
-                  "Dot 回复待确认（生成出错，请点击「同步回复」确认）: {m}"
-                ));
-              }
               return ProtocolOutcome::FallbackWebView(m);
             }
             return ProtocolOutcome::Ok(ok_result(joined, false));
@@ -4807,17 +5273,77 @@ async fn send_and_stream_via_asb(
     }
   }
 
-  let mut accumulated = assemble_asb_turn_text(&completed_items, &current_delta);
-  if accumulated.trim().is_empty() {
-    if let ProtocolOutcome::Ok(read_val) = asb_unary_rpc(
-      &client,
+  let accumulated = assemble_asb_turn_text(&completed_items, &current_delta);
+  if stream_closed_cleanly && !accumulated.trim().is_empty() {
+    // Existing calibrated behaviour: a clean Attach close after
+    // agent text counts as completion even without an explicit
+    // turnCompleted event (whether the server always sends one
+    // is not yet verified on a real device).
+    return ProtocolOutcome::Ok(ok_result(accumulated, true));
+  }
+
+  // Interrupted stream (idle/total timeout, chunk error) or a
+  // clean close with no text: classify the receipt turn strictly
+  // via ReadThread. Transient ReadThread failure is incomplete,
+  // never terminal and never definite-unsubmitted.
+  let read_val = match tokio::time::timeout(
+    Duration::from_secs(25),
+    asb_unary_rpc(
+      client,
       session,
       "ReadThread",
       serde_json::json!({ "threadId": thread_id, "includeTurns": true }),
-    )
-    .await
-    {
-      let msgs = parse_read_thread_messages(&read_val);
+    ),
+  )
+  .await
+  {
+    Ok(ProtocolOutcome::Ok(v)) => Some(v),
+    _ => None,
+  };
+  let strict = read_val.as_ref().and_then(|v| {
+    asb_receipt_meta
+      .asb
+      .as_ref()
+      .map(|receipt| extract_asb_receipt_snapshot(v, receipt))
+  });
+  if let Some(snap) = strict {
+    if let Some(detail) = &snap.terminal_failure {
+      if group_checkpoint.is_some() {
+        return ProtocolOutcome::FallbackWebView(dot_terminal_error_message(detail));
+      }
+      let text = if snap.text.trim().is_empty() {
+        accumulated
+      } else {
+        snap.text
+      };
+      if text.trim().is_empty() {
+        return ProtocolOutcome::FallbackWebView(dot_terminal_error_message(detail));
+      }
+      return ProtocolOutcome::Ok(ok_result(text, false));
+    }
+    if !snap.text.trim().is_empty() {
+      let text = if accumulated.chars().count() > snap.text.chars().count() {
+        accumulated
+      } else {
+        snap.text
+      };
+      if !snap.in_progress {
+        return ProtocolOutcome::Ok(ok_result(text, true));
+      }
+      if group_checkpoint.is_some() {
+        return ProtocolOutcome::FallbackWebView(DOT_PENDING_CONFIRM_MSG.to_string());
+      }
+      return ProtocolOutcome::Ok(ok_result(text, false));
+    }
+  }
+
+  // No strictly-attributed text: fall back to the previous
+  // after-last-user recovery only when the stream produced
+  // nothing, and never mark that unattributed text complete.
+  let mut recovered = accumulated;
+  if recovered.trim().is_empty() {
+    if let Some(read_val) = &read_val {
+      let msgs = parse_read_thread_messages(read_val);
       let after_last_user_start = msgs
         .iter()
         .rposition(|m| m.role == "user")
@@ -4829,18 +5355,24 @@ async fn send_and_stream_via_asb(
         .map(|m| m.content.trim().to_string())
         .collect();
       if !asst_parts.is_empty() {
-        accumulated = asst_parts.join("\n\n");
+        recovered = asst_parts.join("\n\n");
       }
     }
   }
-
-  if accumulated.trim().is_empty() {
+  if recovered.trim().is_empty() {
+    if group_checkpoint.is_some() {
+      return ProtocolOutcome::FallbackWebView(DOT_PENDING_CONFIRM_MSG.to_string());
+    }
     return ProtocolOutcome::FallbackWebView(
       "Dot 回复待确认（暂未返回有效回复），请点击「同步回复」确认，不要重发".to_string(),
     );
   }
-
-  ProtocolOutcome::Ok(ok_result(accumulated, true))
+  if group_checkpoint.is_some() {
+    // Partial/unattributed text with a persisted receipt: keep
+    // the receipt and let read-only sync pull the real result.
+    return ProtocolOutcome::FallbackWebView(DOT_PENDING_CONFIRM_MSG.to_string());
+  }
+  ProtocolOutcome::Ok(ok_result(recovered, false))
 }
 
 async fn send_and_stream_with_session(
@@ -6236,7 +6768,7 @@ mod tests {
     let snap = extract_asb_receipt_snapshot(&read_thread_fixture(), &asb_receipt(Some("turn_1")));
     assert_eq!(snap.text, "第一段\n\n第二段");
     // No status fields on turn_1 + agentMessage present = complete
-    // (documented trade-off in asb_turn_in_progress).
+    // (documented trade-off in asb_turn_signal).
     assert!(!snap.in_progress);
     assert_eq!(snap.messages.len(), 2);
     assert_eq!(snap.messages[0].id, "am_1");
@@ -6313,6 +6845,24 @@ mod tests {
     assert_eq!(snap.text, "已完成");
     assert!(!snap.in_progress);
   }
+  fn room_items_with_generation(generation: Value) -> Vec<Value> {
+    vec![
+      serde_json::json!({
+        "id": "msg_user",
+        "role": "user",
+        "account_user_id": "au_user",
+        "request_id": "req_1",
+        "content": { "text": "问题" }
+      }),
+      serde_json::json!({
+        "id": "msg_dot_1",
+        "account_user_id": "au_dot",
+        "generation": generation,
+        "content": { "text": "部分回复" }
+      }),
+    ]
+  }
+
   #[test]
   fn room_terminal_error_with_partial_text_is_failed_not_done() {
     let dot_uids = HashSet::from(["au_dot".to_string()]);
@@ -6469,6 +7019,153 @@ mod tests {
     assert!(!snap.in_progress);
   }
 
+  #[test]
+  fn room_partial_signals_stay_in_progress_not_terminal() {
+    let dot_uids = HashSet::from(["au_dot".to_string()]);
+    let baseline = HashSet::new();
+    // Explicit incomplete markers and running/unknown generation
+    // statuses: partial text is never a completed reply, and
+    // absence of a terminal signal is never a failure.
+    for generation in [
+      serde_json::json!({ "complete": false }),
+      serde_json::json!({ "completed": false, "status": "completed" }),
+      serde_json::json!({ "is_complete": false, "completedAt": 1_700_000_100u64 }),
+      serde_json::json!({ "status": "in-progress" }),
+      serde_json::json!({ "status": "generating" }),
+      serde_json::json!({ "status": "partial" }),
+      serde_json::json!({ "status": "some_future_state" }),
+      serde_json::json!({ "status": "running", "complete": true }),
+    ] {
+      let snap = extract_room_dot_reply(
+        &room_items_with_generation(generation.clone()),
+        Some("msg_user"),
+        "req_1",
+        &dot_uids,
+        &baseline,
+      );
+      assert_eq!(snap.text, "部分回复", "{generation}");
+      assert!(snap.in_progress, "{generation}");
+      assert_eq!(snap.terminal_failure, None, "{generation}");
+    }
+    // Item-level complete=false without a generation object.
+    let items = vec![
+      serde_json::json!({
+        "id": "msg_user", "role": "user", "request_id": "req_1",
+        "content": { "text": "问题" }
+      }),
+      serde_json::json!({
+        "id": "msg_dot_1", "account_user_id": "au_dot", "complete": false,
+        "content": { "text": "部分回复" }
+      }),
+    ];
+    let snap = extract_room_dot_reply(&items, Some("msg_user"), "req_1", &dot_uids, &baseline);
+    assert!(snap.in_progress);
+    assert_eq!(snap.terminal_failure, None);
+    // Enum-prefixed running status stays in progress.
+    let snap = extract_room_dot_reply(
+      &room_items_with_generation(serde_json::json!({ "status": "STATUS_IN_PROGRESS" })),
+      Some("msg_user"),
+      "req_1",
+      &dot_uids,
+      &baseline,
+    );
+    assert!(snap.in_progress);
+    assert_eq!(snap.terminal_failure, None);
+    // Completed generation: solidifiable (incl. enum-prefixed).
+    for status in ["completed", "GENERATION_STATUS_COMPLETED"] {
+      let snap = extract_room_dot_reply(
+        &room_items_with_generation(serde_json::json!({ "status": status })),
+        Some("msg_user"),
+        "req_1",
+        &dot_uids,
+        &baseline,
+      );
+      assert!(!snap.in_progress, "{status}");
+      assert_eq!(snap.terminal_failure, None, "{status}");
+    }
+    let snap = extract_room_dot_reply(
+      &room_items_with_generation(serde_json::json!({ "status": "completed" })),
+      Some("msg_user"),
+      "req_1",
+      &dot_uids,
+      &baseline,
+    );
+    assert!(!snap.in_progress);
+    assert_eq!(snap.terminal_failure, None);
+  }
+
+  #[test]
+  fn room_terminal_signals_surface_terminal_error() {
+    let dot_uids = HashSet::from(["au_dot".to_string()]);
+    let baseline = HashSet::new();
+    for generation in [
+      serde_json::json!({ "status": "failed" }),
+      serde_json::json!({ "status": "generation_status_failed" }),
+      serde_json::json!({ "status": "error" }),
+      serde_json::json!({ "status": "cancelled" }),
+      serde_json::json!({ "status": "completed", "error": "boom" }),
+      serde_json::json!({ "error": { "message": "generation exploded" } }),
+      serde_json::json!({ "error_message": "generation exploded" }),
+    ] {
+      let snap = extract_room_dot_reply(
+        &room_items_with_generation(generation.clone()),
+        Some("msg_user"),
+        "req_1",
+        &dot_uids,
+        &baseline,
+      );
+      assert_eq!(snap.text, "部分回复", "{generation}");
+      // Terminal is an end state: in_progress is false and
+      // terminal_failure is the explicit signal every solidify
+      // path checks first, so the partial is never Done and the
+      // cross-view sync decision is not suppressed.
+      assert!(!snap.in_progress, "{generation}");
+      assert!(snap.terminal_failure.is_some(), "{generation}");
+    }
+    // A later explicitly-completed segment supersedes an earlier
+    // failed segment.
+    let items = vec![
+      serde_json::json!({
+        "id": "msg_user", "role": "user", "request_id": "req_1",
+        "content": { "text": "问题" }
+      }),
+      serde_json::json!({
+        "id": "msg_dot_1", "account_user_id": "au_dot",
+        "generation": { "status": "failed" },
+        "content": { "text": "第一段失败" }
+      }),
+      serde_json::json!({
+        "id": "msg_dot_2", "account_user_id": "au_dot",
+        "generation": { "status": "completed" },
+        "content": { "text": "第二段完整回复" }
+      }),
+    ];
+    let snap = extract_room_dot_reply(&items, Some("msg_user"), "req_1", &dot_uids, &baseline);
+    assert_eq!(snap.terminal_failure, None);
+    assert!(!snap.in_progress);
+    // An earlier still-running segment still blocks solidifying
+    // a later completed one (existing any-in-progress semantics).
+    let items = vec![
+      serde_json::json!({
+        "id": "msg_user", "role": "user", "request_id": "req_1",
+        "content": { "text": "问题" }
+      }),
+      serde_json::json!({
+        "id": "msg_dot_1", "account_user_id": "au_dot",
+        "generation": { "status": "running" },
+        "content": { "text": "第一段生成中" }
+      }),
+      serde_json::json!({
+        "id": "msg_dot_2", "account_user_id": "au_dot",
+        "generation": { "status": "completed" },
+        "content": { "text": "第二段" }
+      }),
+    ];
+    let snap = extract_room_dot_reply(&items, Some("msg_user"), "req_1", &dot_uids, &baseline);
+    assert!(snap.in_progress);
+    assert_eq!(snap.terminal_failure, None);
+  }
+
   fn asb_turn_fixture(turn_extra: Value, agent_text: Option<&str>) -> Value {
     let mut items = vec![serde_json::json!({
       "userMessage": { "clientUserMessageId": "client_1" }
@@ -6480,6 +7177,32 @@ mod tests {
     if let (Some(turn_obj), Some(extra_obj)) = (turn.as_object_mut(), turn_extra.as_object()) {
       for (k, v) in extra_obj {
         turn_obj.insert(k.clone(), v.clone());
+      }
+    }
+    serde_json::json!({ "thread": { "turns": [turn] } })
+  }
+
+  fn asb_turn_fixture_agent(turn_extra: Value, agent_extra: Value) -> Value {
+    let mut turn = serde_json::json!({
+      "id": "turn_1",
+      "items": [
+        { "userMessage": { "clientUserMessageId": "client_1" } },
+        { "agentMessage": { "id": "am_1", "text": "部分回复" } }
+      ]
+    });
+    if let (Some(dst), Some(src)) = (turn.as_object_mut(), turn_extra.as_object()) {
+      for (k, v) in src {
+        dst.insert(k.clone(), v.clone());
+      }
+    }
+    if let Some(src) = agent_extra.as_object() {
+      if let Some(am) = turn
+        .pointer_mut("/items/1/agentMessage")
+        .and_then(|v| v.as_object_mut())
+      {
+        for (k, v) in src {
+          am.insert(k.clone(), v.clone());
+        }
       }
     }
     serde_json::json!({ "thread": { "turns": [turn] } })
@@ -6567,4 +7290,92 @@ mod tests {
     assert_eq!(snap.text, "完整回复");
   }
 
+  #[test]
+  fn asb_partial_signals_stay_in_progress_not_terminal() {
+    for (turn_extra, agent_extra) in [
+      (serde_json::json!({ "complete": false }), serde_json::json!({})),
+      (
+        serde_json::json!({ "completed": true, "status": "in_progress" }),
+        serde_json::json!({}),
+      ),
+      (
+        serde_json::json!({ "complete": false, "completedAt": 1_700_000_100u64 }),
+        serde_json::json!({}),
+      ),
+      (serde_json::json!({ "status": "some_future_state" }), serde_json::json!({})),
+      (serde_json::json!({}), serde_json::json!({ "complete": false })),
+      (serde_json::json!({ "status": "completed" }), serde_json::json!({ "complete": false })),
+    ] {
+      let snap = extract_asb_receipt_snapshot(
+        &asb_turn_fixture_agent(turn_extra.clone(), agent_extra.clone()),
+        &asb_receipt(Some("turn_1")),
+      );
+      assert_eq!(snap.text, "部分回复", "{turn_extra} {agent_extra}");
+      assert!(snap.in_progress, "{turn_extra} {agent_extra}");
+      assert_eq!(snap.terminal_failure, None, "{turn_extra} {agent_extra}");
+    }
+  }
+
+  #[test]
+  fn asb_terminal_signals_surface_terminal_error() {
+    for turn_extra in [
+      serde_json::json!({ "status": "failed" }),
+      serde_json::json!({ "status": { "type": "error" } }),
+      serde_json::json!({ "error": "boom" }),
+      serde_json::json!({ "error": { "message": "turn exploded" } }),
+      serde_json::json!({ "errorMessage": "turn exploded" }),
+      serde_json::json!({ "status": "completed", "error": "boom" }),
+    ] {
+      let snap = extract_asb_receipt_snapshot(
+        &asb_turn_fixture_agent(turn_extra.clone(), serde_json::json!({})),
+        &asb_receipt(Some("turn_1")),
+      );
+      assert_eq!(snap.text, "部分回复", "{turn_extra}");
+      assert!(!snap.in_progress, "{turn_extra}");
+      assert!(snap.terminal_failure.is_some(), "{turn_extra}");
+    }
+    // Terminal with no agent text at all is still terminal, not
+    // an endless NotReady.
+    let failed_empty = serde_json::json!({
+      "thread": { "turns": [
+        {
+          "id": "turn_1",
+          "status": "failed",
+          "items": [
+            { "userMessage": { "clientUserMessageId": "client_1" } }
+          ]
+        }
+      ] }
+    });
+    let snap = extract_asb_receipt_snapshot(&failed_empty, &asb_receipt(Some("turn_1")));
+    assert_eq!(snap.text, "");
+    assert!(!snap.in_progress);
+    assert!(snap.terminal_failure.is_some());
+  }
+
+  #[test]
+  fn dot_terminal_message_never_definite_unsubmitted() {
+    // Server detail must not spoof the definite whitelist via a
+    // trailing HTTP status or transport wording: the request was
+    // submitted and the receipt must survive.
+    for detail in [
+      "boom (HTTP 401)",
+      "dns error: failed to lookup (HTTP 403)",
+      "网络连接失败",
+      "未能定位当前 Dot 助手的聊天房间",
+    ] {
+      let msg = dot_terminal_error_message(detail);
+      assert!(is_dot_terminal_error(&msg), "{msg}");
+      assert!(!dot_definite_unsubmitted(&msg), "{msg}");
+    }
+    // A formatted terminal_failure reason surfaced on the send
+    // path keeps the 待确认 marker, so a spoofed detail inside it
+    // can never be classified definite-unsubmitted either.
+    let reason = dot_terminal_failure_reason(Some("boom (HTTP 401)"), None);
+    let msg = dot_terminal_error_message(&reason);
+    assert!(msg.contains("待确认"), "{msg}");
+    assert!(!dot_definite_unsubmitted(&msg), "{msg}");
+    assert!(!dot_definite_unsubmitted(DOT_PENDING_CONFIRM_MSG));
+    assert!(!is_dot_terminal_error(DOT_PENDING_CONFIRM_MSG));
+  }
 }
