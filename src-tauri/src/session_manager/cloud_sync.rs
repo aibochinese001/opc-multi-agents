@@ -843,6 +843,12 @@ impl SessionManager {
       if include_history {
         locked.storage.include_history(&mut group_chats, &mut cue_direct_chats)?;
       }
+      // Archived rows below the clear watermark (e.g. a database
+      // written before the watermark existed) must not ride out in
+      // an export and resurrect the cleared history elsewhere.
+      for grp in &mut group_chats {
+        Self::prune_group_below_clear_watermark(grp);
+      }
       let app_config = if include_full_config {
         let s = &locked.store.settings;
         Some(crate::sync_bundle::SyncAppConfigBundle {
@@ -1147,12 +1153,47 @@ impl SessionManager {
 
   fn group_metadata_fingerprint(g: &GroupChatRecord) -> String {
     format!(
-      "{:?}|{:?}|{:?}|{:?}|{}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}",
+      "{:?}|{:?}|{:?}|{:?}|{}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}|{:020}",
       g.name, g.members, g.member_roles, g.workflow_mode, g.max_relay_hops,
       g.commander, g.shared_context, g.shared_skills, g.cross_member_context,
       g.allow_relay_return, g.max_revisits_per_member, g.automation,
-      g.thread_bindings, g.relay_templates
+      g.thread_bindings, g.relay_templates, g.messages_cleared_at_ms
     )
+  }
+
+  /// Drop every message/task card at or below the group's clear
+  /// watermark. Also strips any stale watermark copy riding in the
+  /// flattened `extra` (legacy snake_case key, or an old client's
+  /// round-tripped unknown field) so serialization never emits the
+  /// key twice with different values.
+  pub(super) fn prune_group_below_clear_watermark(g: &mut GroupChatRecord) {
+    g.extra.remove("messagesClearedAtMs");
+    g.extra.remove("messages_cleared_at_ms");
+    let watermark = g.messages_cleared_at_ms;
+    if watermark == 0 {
+      return;
+    }
+    g.messages.retain(|m| m.created_at_ms > watermark);
+    g.task_cards.retain(|c| c.created_at_ms > watermark);
+  }
+
+  /// Advance the clear watermark monotonically for a local
+  /// clear/new-topic: max(now, previous + 1), so a second clear in
+  /// the same millisecond (or a backwards clock) still strictly
+  /// raises the tombstone past everything cleared before it.
+  pub(super) fn bump_group_clear_watermark(g: &mut GroupChatRecord, now: u64) -> u64 {
+    let watermark = now.max(g.messages_cleared_at_ms.saturating_add(1));
+    g.messages_cleared_at_ms = watermark;
+    watermark
+  }
+
+  /// Realtime/local-append intercept: a message created at or
+  /// below the clear watermark is cleared history replaying.
+  pub(super) fn group_message_blocked_by_clear_watermark(
+    g: &GroupChatRecord,
+    message: &GroupChatMessage,
+  ) -> bool {
+    g.messages_cleared_at_ms > 0 && message.created_at_ms <= g.messages_cleared_at_ms
   }
 
   pub(super) fn group_metadata_equal(a: &GroupChatRecord, b: &GroupChatRecord) -> bool {
@@ -1189,6 +1230,19 @@ impl SessionManager {
   ) -> bool {
     let local_ts = existing.metadata_updated_at_ms;
     let incoming_ts = incoming.metadata_updated_at_ms;
+    // Clear tombstone merges unconditionally as max(local, incoming)
+    // BEFORE any union: a stale bundle/event must not resurrect
+    // cleared messages or task cards, and an incoming watermark
+    // must prune old local copies even when its metadata stamp
+    // loses the LWW comparison below. Messages created after the
+    // watermark (post-clear traffic from either side) survive.
+    let watermark = existing
+      .messages_cleared_at_ms
+      .max(incoming.messages_cleared_at_ms);
+    existing.messages_cleared_at_ms = watermark;
+    incoming.messages_cleared_at_ms = watermark;
+    Self::prune_group_below_clear_watermark(existing);
+    Self::prune_group_below_clear_watermark(&mut incoming);
     let apply = incoming_ts > local_ts
       || (incoming_ts == 0 && local_ts == 0)
       || (incoming_ts == local_ts
@@ -1267,6 +1321,8 @@ impl SessionManager {
     } else {
       Self::merge_extra_fill_missing(&mut existing.extra, &incoming.extra);
     }
+    existing.extra.remove("messagesClearedAtMs");
+    existing.extra.remove("messages_cleared_at_ms");
     // Group snapshots normalize in-flight copies exactly like
     // direct snapshots; the rewritten-Error flag feeds the echo
     // guard so a snapshot echo cannot kill a local live stream.
@@ -3665,6 +3721,7 @@ impl SessionManager {
         if let Some(existing) = locked.store.group_chats.iter_mut().find(|g| g.id == grp.id) {
           Self::merge_group_record(existing, grp);
         } else if !grp.members.is_empty() {
+          Self::prune_group_below_clear_watermark(&mut grp);
           for message in &mut grp.messages {
             Self::normalize_incoming_message(message);
           }
@@ -6195,6 +6252,7 @@ impl SessionManager {
               Self::merge_group_record(existing, group);
               changed = true;
             } else {
+              Self::prune_group_below_clear_watermark(&mut group);
               for message in &mut group.messages {
                 Self::normalize_incoming_message(message);
               }
@@ -6211,6 +6269,13 @@ impl SessionManager {
               .iter_mut()
               .find(|g| g.id == group_id)
             {
+              // Clear tombstone: a realtime upsert for a message
+              // created at or below the watermark is a replay of
+              // cleared history (other device / queued event) and
+              // must not resurrect it. Post-clear messages pass.
+              if Self::group_message_blocked_by_clear_watermark(existing_grp, &message) {
+                continue;
+              }
               // Same healing + matching as direct upserts: collapse
               // a pre-existing remote_id duplicate pair, match by
               // id else remote_id, then pair-merge instead of
@@ -9495,8 +9560,155 @@ mod sync_safety_tests {
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms,
+      messages_cleared_at_ms: 0,
       extra: Default::default(),
     }
+  }
+
+
+  fn msg_at(id: &str, created_at_ms: u64) -> GroupChatMessage {
+    let mut m = msg(id, GroupReplyStatus::Done, id);
+    m.created_at_ms = created_at_ms;
+    m
+  }
+
+  fn card_at(id: &str, created_at_ms: u64) -> GroupTaskCard {
+    serde_json::from_value(serde_json::json!({
+      "id": id, "title": id,
+      "createdAtMs": created_at_ms, "updatedAtMs": created_at_ms,
+    }))
+    .unwrap()
+  }
+
+  #[test]
+  fn clear_watermark_blocks_old_bundle_resurrection() {
+    // Device A cleared at 2000 and has one post-clear message/card.
+    let mut local = group_record(300);
+    local.messages_cleared_at_ms = 2000;
+    local.messages = vec![msg_at("new", 2500)];
+    local.task_cards = vec![card_at("card-new", 2600)];
+    // Device B still holds the pre-clear snapshot (older stamp).
+    let mut stale = group_record(100);
+    stale.messages = vec![msg_at("old", 1000), msg_at("boundary", 2000)];
+    stale.task_cards = vec![card_at("card-old", 900)];
+    SessionManager::merge_group_record(&mut local, stale);
+    assert_eq!(local.messages_cleared_at_ms, 2000);
+    assert_eq!(
+      local.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+      vec!["new"]
+    );
+    assert_eq!(
+      local.task_cards.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+      vec!["card-new"]
+    );
+  }
+
+  #[test]
+  fn incoming_watermark_prunes_local_even_when_metadata_stale() {
+    // Incoming metadata loses LWW (older stamp, different name) but
+    // its clear watermark must still prune old local history, and
+    // then propagate onward to a third stale device.
+    let mut local = group_record(500);
+    local.name = "local-name".to_string();
+    local.messages = vec![msg_at("old", 1000), msg_at("new", 2500)];
+    local.task_cards = vec![card_at("card-old", 900), card_at("card-new", 2600)];
+    let mut incoming = group_record(100);
+    incoming.name = "stale-name".to_string();
+    incoming.messages_cleared_at_ms = 2000;
+    assert!(!SessionManager::merge_group_record(&mut local, incoming));
+    assert_eq!(local.name, "local-name");
+    assert_eq!(local.messages_cleared_at_ms, 2000);
+    assert_eq!(
+      local.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+      vec!["new"]
+    );
+    assert_eq!(local.task_cards.len(), 1);
+    assert_eq!(local.task_cards[0].id, "card-new");
+
+    // Cross-device propagation: the pruned copy clears a third
+    // device that never saw the original clear event.
+    let mut third = group_record(600);
+    third.messages = vec![msg_at("old", 1000), msg_at("new", 2500)];
+    SessionManager::merge_group_record(&mut third, local);
+    assert_eq!(third.messages_cleared_at_ms, 2000);
+    assert_eq!(
+      third.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+      vec!["new"]
+    );
+  }
+
+  #[test]
+  fn post_watermark_messages_from_both_sides_survive() {
+    let mut local = group_record(300);
+    local.messages_cleared_at_ms = 2000;
+    local.messages = vec![msg_at("a-new", 2100)];
+    let mut incoming = group_record(300);
+    incoming.messages_cleared_at_ms = 2000;
+    incoming.messages = vec![msg_at("b-new", 2200), msg_at("b-old", 1500)];
+    SessionManager::merge_group_record(&mut local, incoming);
+    let ids: Vec<&str> = local.messages.iter().map(|m| m.id.as_str()).collect();
+    assert!(ids.contains(&"a-new") && ids.contains(&"b-new"), "{ids:?}");
+    assert!(!ids.contains(&"b-old"), "{ids:?}");
+  }
+
+  #[test]
+  fn clear_watermark_bump_is_monotonic_and_stamps_metadata() {
+    let mut g = group_record(100);
+    assert_eq!(SessionManager::bump_group_clear_watermark(&mut g, 2000), 2000);
+    // Same millisecond / backwards clock still strictly advances.
+    assert_eq!(SessionManager::bump_group_clear_watermark(&mut g, 2000), 2001);
+    assert_eq!(SessionManager::bump_group_clear_watermark(&mut g, 1500), 2002);
+    // Watermark is part of the metadata fingerprint, so a clear
+    // stamps the group even when nothing else changed.
+    let before = group_record(100);
+    let mut cleared = before.clone();
+    SessionManager::bump_group_clear_watermark(&mut cleared, 2000);
+    assert!(SessionManager::stamp_group_metadata_if_changed(
+      &mut cleared, &before, 2000
+    ));
+    assert!(cleared.metadata_updated_at_ms > 100);
+  }
+
+  #[test]
+  fn realtime_upsert_blocked_at_or_below_watermark() {
+    let mut g = group_record(300);
+    g.messages_cleared_at_ms = 2000;
+    assert!(SessionManager::group_message_blocked_by_clear_watermark(
+      &g,
+      &msg_at("old", 1000)
+    ));
+    assert!(SessionManager::group_message_blocked_by_clear_watermark(
+      &g,
+      &msg_at("boundary", 2000)
+    ));
+    assert!(!SessionManager::group_message_blocked_by_clear_watermark(
+      &g,
+      &msg_at("new", 2001)
+    ));
+    let never_cleared = group_record(300);
+    assert!(!SessionManager::group_message_blocked_by_clear_watermark(
+      &never_cleared,
+      &msg_at("old", 1000)
+    ));
+  }
+
+  #[test]
+  fn clear_watermark_serde_old_and_new_compat() {
+    // Old payload without the field reads as never-cleared.
+    let old: GroupChatRecord =
+      serde_json::from_str(r#"{"id":"g1","name":"g"}"#).unwrap();
+    assert_eq!(old.messages_cleared_at_ms, 0);
+    // New payload round-trips through the typed field, not extra.
+    let mut g = group_record(300);
+    g.messages_cleared_at_ms = 2000;
+    let json = serde_json::to_string(&g).unwrap();
+    assert!(json.contains("\"messagesClearedAtMs\":2000"), "{json}");
+    let back: GroupChatRecord = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.messages_cleared_at_ms, 2000);
+    assert!(!back.extra.contains_key("messagesClearedAtMs"));
+    // Zero watermark stays off the wire (old clients see no change).
+    let json0 = serde_json::to_string(&group_record(300)).unwrap();
+    assert!(!json0.contains("messagesClearedAtMs"), "{json0}");
   }
 
   #[test]

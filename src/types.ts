@@ -787,6 +787,7 @@ export interface GroupChatRecord {
   relayTemplates?: GroupRelayTemplate[];
   automation?: GroupAutomationConfig;
   metadataUpdatedAtMs?: number;
+  messagesClearedAtMs?: number;
 }
 
 export interface NoteRecord {

@@ -1675,6 +1675,12 @@ impl SessionManager {
                   continue;
                 }
                 let created_at_ms = if created_ms > 0 { created_ms } else { now_ms() };
+                if g.messages_cleared_at_ms > 0
+                  && created_at_ms <= g.messages_cleared_at_ms
+                {
+                  // Cleared while watching: do not re-import.
+                  continue;
+                }
                 let new_msg = GroupChatMessage {
                   id: msg_id.clone(),
                   role: "assistant".to_string(),
@@ -2084,6 +2090,11 @@ impl SessionManager {
                         .any(|gm| gm.id == format!("cue-grp-{}", m.id))
                       {
                         // Already imported under this remote id.
+                      } else if g.messages_cleared_at_ms > 0
+                        && m.created_at_ms > 0
+                        && m.created_at_ms <= g.messages_cleared_at_ms
+                      {
+                        // Cleared while watching: do not re-import.
                       } else {
                         let created_at_ms = if m.created_at_ms > 0 { m.created_at_ms } else { now_ms() };
                         g.messages.push(GroupChatMessage {

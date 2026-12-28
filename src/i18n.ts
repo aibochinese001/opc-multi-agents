@@ -2617,6 +2617,7 @@ const BACKEND_FRAGMENT_EN: ReadonlyArray<readonly [string, string]> = [
   ["正在回复", "replying"],
   ["等待审批", "waiting for approval"],
   ["请等待完成后再开启新话题", "wait for completion before starting a new topic"],
+  ["请等待完成后再清空群聊记录", "wait for completion before clearing the group history"],
   ["开启新话题", "start new topic"],
   ["渠道", "channel"],
   ["下暂无可用且未登录失效的成员", "has no available members with valid sign-in"],

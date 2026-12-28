@@ -3056,6 +3056,7 @@ async fn abandon_unconfirmed_group_reply(
 
 #[tauri::command]
 async fn clear_group_messages(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   group_id: String,
@@ -3063,11 +3064,17 @@ async fn clear_group_messages(
   if webview.label() != "manager" {
     return Err("仅智能组织引擎主界面可以清空群聊记录".to_string());
   }
-  mgr.clear_group_messages(group_id).await
+  let snap = mgr.clear_group_messages(group_id.clone()).await?;
+  // Realtime group_upsert carries the clear watermark so other
+  // devices prune their copies immediately instead of waiting for
+  // the next bundle sync (and resurrecting the history meanwhile).
+  mgr.enqueue_group_upsert_by_id(&app, &group_id).await;
+  Ok(snap)
 }
 
 #[tauri::command]
 async fn start_group_new_topic(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   group_id: String,
@@ -3076,7 +3083,11 @@ async fn start_group_new_topic(
   if webview.label() != "manager" {
     return Err("仅智能组织引擎主界面可以开启新话题".to_string());
   }
-  mgr.start_group_new_topic(group_id, keep_shared_context).await
+  let snap = mgr
+    .start_group_new_topic(group_id.clone(), keep_shared_context)
+    .await?;
+  mgr.enqueue_group_upsert_by_id(&app, &group_id).await;
+  Ok(snap)
 }
 
 #[tauri::command]

@@ -694,6 +694,7 @@
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: 0,
+      messages_cleared_at_ms: 0,
       messages: vec![
         GroupChatMessage {
           id: "msg-old-removed".to_string(),
@@ -1068,6 +1069,7 @@
         relay_templates: Vec::new(),
         automation: Default::default(),
         metadata_updated_at_ms: 0,
+        messages_cleared_at_ms: 0,
         extra: Default::default(),
       });
     }
@@ -1219,6 +1221,7 @@
         relay_templates: Vec::new(),
         automation: Default::default(),
         metadata_updated_at_ms: 0,
+        messages_cleared_at_ms: 0,
         extra: Default::default(),
       });
       locked.store.settings.computer_use.local_brain_agent_keys =
@@ -1399,6 +1402,7 @@
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: 0,
+      messages_cleared_at_ms: 0,
       extra: Default::default(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
@@ -1533,6 +1537,7 @@
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: 0,
+      messages_cleared_at_ms: 0,
       extra: Default::default(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
@@ -1669,6 +1674,7 @@
         relay_templates: Vec::new(),
         automation: Default::default(),
         metadata_updated_at_ms: 0,
+        messages_cleared_at_ms: 0,
         extra: Default::default(),
       }],
       deleted_group_chats: Vec::new(),
@@ -2275,6 +2281,7 @@
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: 0,
+      messages_cleared_at_ms: 0,
       extra: Default::default(),
     });
 
@@ -2387,6 +2394,7 @@
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: 0,
+      messages_cleared_at_ms: 0,
       extra: Default::default(),
     });
 
@@ -2715,6 +2723,7 @@
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: 0,
+      messages_cleared_at_ms: 0,
       messages: vec![
         GroupChatMessage {
           id: "u1".to_string(),
@@ -3278,6 +3287,7 @@
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: 0,
+      messages_cleared_at_ms: 0,
       messages: vec![
         msg("msg-u-1", "user", "请评审", GroupReplyStatus::Done),
         msg("msg-a-2", "assistant", "", GroupReplyStatus::Queued),
@@ -4215,6 +4225,7 @@
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: stamp,
+      messages_cleared_at_ms: 0,
       extra: Default::default(),
     }
   }
@@ -5314,4 +5325,114 @@
       cue_already_local(&mut active, &mut archived, &known, "ru-old", "user", "继续", 1_000);
     assert!(!handled);
     assert!(active[0].remote_id.is_none());
+  }
+
+  #[tokio::test]
+  async fn clear_group_messages_tombstones_and_guards_in_flight() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-clear-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let store_path = temp_dir.join("accounts.json");
+    let u1 = "00000000-0000-4000-8000-0000000000c1";
+    let k1 = AccountKey { provider_id: ProviderId::muse(), uuid: u1.to_string() };
+    let msg = |id: &str, status: GroupReplyStatus| GroupChatMessage {
+      id: id.to_string(),
+      role: "assistant".to_string(),
+      sender: Some(k1.clone()),
+      sender_name: "m1".to_string(),
+      content: "x".to_string(),
+      created_at_ms: 100,
+      status,
+      targets: Vec::new(),
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+      remote_ids: Vec::new(),
+      note_actions: Vec::new(),
+      reply_to_id: None,
+      task: None,
+      extra: Default::default(),
+    };
+    let group = |id: &str, messages: Vec<GroupChatMessage>| GroupChatRecord {
+      id: id.to_string(),
+      name: id.to_string(),
+      members: vec![k1.clone()],
+      created_at_ms: 50,
+      messages,
+      shared_context: "ctx".to_string(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      commander: None,
+      thread_bindings: vec![GroupThreadBinding {
+        member: k1.clone(),
+        thread_url: "https://example.com/thread".to_string(),
+        updated_at_ms: 60,
+      }],
+      cross_member_context: true,
+      allow_relay_return: true,
+      max_revisits_per_member: 3,
+      task_cards: vec![serde_json::from_value(serde_json::json!({
+        "id": "card-1", "title": "t", "createdAtMs": 90, "updatedAtMs": 90,
+      })).unwrap()],
+      relay_templates: Vec::new(),
+      automation: Default::default(),
+      metadata_updated_at_ms: 70,
+      messages_cleared_at_ms: 0,
+      extra: Default::default(),
+    };
+    let mut initial = make_test_store(vec![make_test_account(ProviderId::muse(), u1, "m1")]);
+    initial.group_chats = vec![
+      group("g-done", vec![msg("m1", GroupReplyStatus::Done)]),
+      group("g-live", vec![msg("m2", GroupReplyStatus::Streaming)]),
+    ];
+    save_store_atomic(&store_path, &initial).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+
+    // In-flight round refuses clear (same guard as new topic).
+    // (Set Streaming after load: startup recovery would otherwise
+    // settle the persisted Streaming copy to Done/Error.)
+    {
+      let mut locked = mgr.inner.lock().await;
+      let live = locked
+        .store
+        .group_chats
+        .iter_mut()
+        .find(|g| g.id == "g-live")
+        .unwrap();
+      live.messages[0].status = GroupReplyStatus::Streaming;
+    }
+    assert!(mgr.clear_group_messages("g-live".to_string()).await.is_err());
+
+    let snap = mgr.clear_group_messages("g-done".to_string()).await.unwrap();
+    let cleared = snap.group_chats.iter().find(|g| g.id == "g-done").unwrap();
+    assert!(cleared.messages.is_empty());
+    assert!(cleared.task_cards.is_empty());
+    assert!(cleared.messages_cleared_at_ms > 100);
+    assert!(cleared.metadata_updated_at_ms > 70);
+    // Clear keeps bindings and shared context (unlike new topic).
+    assert_eq!(cleared.thread_bindings.len(), 1);
+    assert_eq!(cleared.shared_context, "ctx");
+    let first_watermark = cleared.messages_cleared_at_ms;
+
+    // New topic advances the watermark again and drops bindings.
+    let snap = mgr
+      .start_group_new_topic("g-done".to_string(), true)
+      .await
+      .unwrap();
+    let topic = snap.group_chats.iter().find(|g| g.id == "g-done").unwrap();
+    assert!(topic.messages_cleared_at_ms > first_watermark);
+    assert!(topic.thread_bindings.is_empty());
+    assert_eq!(topic.shared_context, "ctx");
+
+    // Watermark persists across reload.
+    let reloaded = SessionManager::new(temp_dir.clone()).get_snapshot().await;
+    let persisted = reloaded.group_chats.iter().find(|g| g.id == "g-done").unwrap();
+    assert_eq!(persisted.messages_cleared_at_ms, topic.messages_cleared_at_ms);
+    assert!(persisted.messages.is_empty() && persisted.task_cards.is_empty());
+    let _ = std::fs::remove_dir_all(&temp_dir);
   }

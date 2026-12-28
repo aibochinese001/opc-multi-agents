@@ -113,6 +113,10 @@ struct Writer<'a> {
   messages: MessageWrites<'a>,
   prev: Option<&'a AccountsStoreFile>,
   changed: bool,
+  // Owners whose archived rows were explicitly purged for a clear
+  // watermark advance: their surviving messages must be rewritten
+  // even when the fingerprint matches, because the row is gone.
+  force_owners: HashSet<String>,
 }
 
 fn group_head(group: &GroupChatRecord) -> GroupChatRecord {
@@ -128,6 +132,7 @@ fn group_head(group: &GroupChatRecord) -> GroupChatRecord {
     relay_templates: group.relay_templates.clone(),
     automation: group.automation.clone(),
     metadata_updated_at_ms: group.metadata_updated_at_ms,
+    messages_cleared_at_ms: group.messages_cleared_at_ms,
     extra: group.extra.clone(),
     members: Vec::new(), messages: Vec::new(),
   }
@@ -159,7 +164,7 @@ impl Writer<'_> {
     let payload = serde_json::to_string(record)?;
     let key = (table, owner.to_owned(), id.to_owned());
     let stamp = (position, Sha256::digest(payload.as_bytes()).into());
-    if self.old.rows.get(&key) != Some(&stamp) {
+    if self.force_owners.contains(owner) || self.old.rows.get(&key) != Some(&stamp) {
       self.changed = true;
       if table == "tasks" {
         self.connection.prepare_cached(
@@ -214,12 +219,33 @@ impl Writer<'_> {
 
   fn messages(
     &mut self, owner: String, messages: &[GroupChatMessage], limit: usize,
-    prev_by_id: Option<&HashMap<&str, &GroupChatMessage>>,
+    prev_by_id: Option<&HashMap<&str, &GroupChatMessage>>, reset_history: bool,
   ) -> DbResult<()> {
+    if reset_history {
+      // Clear watermark advanced since the last persisted store:
+      // explicitly purge every row for this owner, including the
+      // archived window (position < first_live) that the in-memory
+      // index does not track and the row-deletion sweep below can
+      // therefore never reach. Without this, history pagination /
+      // include_history export would resurrect cleared messages
+      // whenever some post-clear messages survive the prune (the
+      // empty case is covered by the thread sweep). Scoped to this
+      // owner only; other groups and direct chats are untouched.
+      // Surviving messages are rewritten from position 0.
+      self.changed = true;
+      self.force_owners.insert(owner.clone());
+      self.connection.prepare_cached("DELETE FROM tasks WHERE owner=?1")?.execute([&owner])?;
+      self.connection.prepare_cached("DELETE FROM messages WHERE owner=?1")?.execute([&owner])?;
+      self.connection.prepare_cached("DELETE FROM threads WHERE owner=?1")?.execute([&owner])?;
+    }
     if messages.is_empty() {
       return Ok(());
     }
-    let base = self.old.starts.get(&owner).copied().unwrap_or_default();
+    let base = if reset_history {
+      0
+    } else {
+      self.old.starts.get(&owner).copied().unwrap_or_default()
+    };
     let start = base + cache_start(messages, limit);
     if self.next.starts.insert(owner.clone(), start).is_some() {
       return Err("会话标识重复，已取消保存".into());
@@ -236,7 +262,9 @@ impl Writer<'_> {
       // Record-level dirty check against the last persisted store: an
       // unchanged message (body + task) at the same position reuses its
       // fingerprints without serialization, even under MessageWrites::All.
-      if prev_by_id.and_then(|map| map.get(message.id.as_str()).copied()) == Some(message) {
+      if !reset_history
+        && prev_by_id.and_then(|map| map.get(message.id.as_str()).copied()) == Some(message)
+      {
         let key = ("messages", owner.clone(), message.id.clone());
         if let Some(stamp) = self.old.rows.get(&key).filter(|stamp| stamp.0 == position) {
           if self.next.rows.insert(key, *stamp).is_some() {
@@ -254,7 +282,7 @@ impl Writer<'_> {
         MessageWrites::Only(id) => message.id != id,
         MessageWrites::Unchanged => true,
       };
-      if unchanged && position >= start {
+      if !reset_history && unchanged && position >= start {
         let key = ("messages", owner.clone(), message.id.clone());
         if let Some(stamp) = self.old.rows.get(&key).filter(|stamp| stamp.0 == position) {
           if self.next.rows.insert(key, *stamp).is_some() {
@@ -365,7 +393,9 @@ impl Writer<'_> {
         |member| account_id(&member.provider_id, &member.uuid))?;
       let owner = format!("group:{}", group.id);
       let prev_msgs = prev_messages.get(&owner);
-      self.messages(owner, &group.messages, GROUP_WINDOW, prev_msgs)?;
+      let reset_history = group.messages_cleared_at_ms
+        > prev_group.map_or(0, |g| g.messages_cleared_at_ms);
+      self.messages(owner, &group.messages, GROUP_WINDOW, prev_msgs, reset_history)?;
     }
     for (position, chat) in store.cue_direct_chats.iter().enumerate() {
       let id = chat_id(chat);
@@ -375,7 +405,7 @@ impl Writer<'_> {
       self.put_eq("conversations", "", &id, position, &head, prev_head.as_ref())?;
       let owner = direct_owner(&id, chat.active_topic_id.as_deref());
       let prev_msgs = prev_messages.get(&owner);
-      self.messages(owner, &chat.messages, DIRECT_WINDOW, prev_msgs)?;
+      self.messages(owner, &chat.messages, DIRECT_WINDOW, prev_msgs, false)?;
       let prev_topics: HashMap<&str, &DirectChatTopic> = prev_chat
         .map(|c| c.archived_topics.iter().map(|t| (t.id.as_str(), t)).collect())
         .unwrap_or_default();
@@ -386,7 +416,7 @@ impl Writer<'_> {
         self.put_eq("topics", &id, &topic.id, topic_position, &head, prev_head.as_ref())?;
         let owner = direct_owner(&id, Some(&topic.id));
         let prev_msgs = prev_messages.get(&owner);
-        self.messages(owner, &topic.messages, DIRECT_WINDOW, prev_msgs)?;
+        self.messages(owner, &topic.messages, DIRECT_WINDOW, prev_msgs, false)?;
       }
     }
 
@@ -396,6 +426,11 @@ impl Writer<'_> {
       for owner in self.old.starts.keys() {
         if !self.next.starts.contains_key(owner) {
           self.changed = true;
+          // Explicit child deletes (incl. archived rows) instead of
+          // relying on FK cascade, which depends on the connection
+          // pragma. Owner-scoped: other conversations keep theirs.
+          self.connection.prepare_cached("DELETE FROM tasks WHERE owner=?1")?.execute([owner])?;
+          self.connection.prepare_cached("DELETE FROM messages WHERE owner=?1")?.execute([owner])?;
           self.connection.prepare_cached("DELETE FROM threads WHERE owner=?1")?.execute([owner])?;
         }
       }
@@ -662,7 +697,7 @@ impl Database {
         let mut source = if migrated { read_legacy(&legacy)? } else { AccountsStoreFile::default() };
         prepare_topics(&mut source);
         create_schema(&transaction)?;
-        let writer = Writer { connection: &transaction, old: &Index::default(), next: Index::default(), messages: MessageWrites::All, prev: None, changed: false };
+        let writer = Writer { connection: &transaction, old: &Index::default(), next: Index::default(), messages: MessageWrites::All, prev: None, changed: false, force_owners: HashSet::new() };
         writer.write(&source)?;
         let (copy, index) = Reader::load(&transaction, true)?;
         if copy != source {
@@ -703,7 +738,7 @@ impl Database {
     let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let writer = Writer {
       connection: &transaction, old: &self.index, next: Index::default(), messages,
-      prev: self.saved.as_ref(), changed: false,
+      prev: self.saved.as_ref(), changed: false, force_owners: HashSet::new(),
     };
     let (next, changed) = writer.write(store)?;
     if changed {
@@ -1007,6 +1042,7 @@ mod tests {
       relay_templates: Vec::new(),
       automation: Default::default(),
       metadata_updated_at_ms: 0,
+      messages_cleared_at_ms: 0,
       extra: Default::default(),
     }
   }
@@ -1192,6 +1228,111 @@ mod tests {
     assert_eq!(restored.group_chats.len(), 1);
     assert_eq!(restored.group_chats[0].messages[1].content, "changed");
     assert_eq!(restored.notes[0].content, "edited");
+  }
+
+
+  fn raw_count(dir: &Path, sql: &str, owner: &str) -> i64 {
+    let connection = Connection::open(dir.join("accounts.db")).unwrap();
+    connection.query_row(sql, [owner], |row| row.get(0)).unwrap()
+  }
+
+  #[test]
+  fn clear_watermark_purges_archived_rows_beyond_window() {
+    let dir = TempDir::new("clear-archive");
+    let legacy = dir.0.join("accounts.json");
+    let (mut storage, mut store, _) = AccountStorage::open(&legacy);
+    let msgs: Vec<GroupChatMessage> = (0..135)
+      .map(|i| {
+        let mut m = make_msg(&format!("m{i}"), "user", "x", GroupReplyStatus::Done);
+        m.created_at_ms = 1_000 + i as u64;
+        m
+      })
+      .collect();
+    store.group_chats.push(make_group("g1", msgs));
+    store.group_chats.push(make_group(
+      "g2",
+      (0..5)
+        .map(|i| make_msg(&format!("o{i}"), "user", "y", GroupReplyStatus::Done))
+        .collect(),
+    ));
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    assert_eq!(storage.history_starts().get("group:g1").copied(), Some(15));
+
+    // Incoming clear watermark prunes all but the last 3 live
+    // messages; the 15 archived rows must be purged too, and the
+    // other group must keep every row.
+    let watermark = 1_000 + 131;
+    store.group_chats[0].messages_cleared_at_ms = watermark;
+    store.group_chats[0]
+      .messages
+      .retain(|m| m.created_at_ms > watermark);
+    assert_eq!(store.group_chats[0].messages.len(), 3);
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    assert_eq!(
+      raw_count(&dir.0, "SELECT COUNT(*) FROM messages WHERE owner=?1", "group:g1"),
+      3
+    );
+    assert_eq!(
+      raw_count(&dir.0, "SELECT COUNT(*) FROM messages WHERE owner=?1", "group:g2"),
+      5
+    );
+    assert!(!storage.history_starts().contains_key("group:g1"));
+
+    drop(storage);
+    let (reopened, restored, _) = AccountStorage::open(&legacy);
+    assert_eq!(restored.group_chats[0].messages.len(), 3);
+    assert_eq!(restored.group_chats[0].messages[0].id, "m132");
+    assert_eq!(restored.group_chats[0].messages_cleared_at_ms, watermark);
+    assert_eq!(restored.group_chats[1].messages.len(), 5);
+    // include_history must not resurrect the archived window.
+    let mut groups_copy = restored.group_chats.clone();
+    let mut chats_copy = restored.cue_direct_chats.clone();
+    reopened.include_history(&mut groups_copy, &mut chats_copy).unwrap();
+    assert_eq!(groups_copy[0].messages.len(), 3);
+  }
+
+  #[test]
+  fn clear_to_empty_purges_all_rows_including_archive() {
+    let dir = TempDir::new("clear-empty");
+    let legacy = dir.0.join("accounts.json");
+    let (mut storage, mut store, _) = AccountStorage::open(&legacy);
+    let msgs: Vec<GroupChatMessage> = (0..135)
+      .map(|i| {
+        let mut m = make_msg(&format!("m{i}"), "user", "x", GroupReplyStatus::Done);
+        m.created_at_ms = 1_000 + i as u64;
+        m
+      })
+      .collect();
+    store.group_chats.push(make_group("g1", msgs));
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    assert_eq!(storage.history_starts().get("group:g1").copied(), Some(15));
+
+    store.group_chats[0].messages.clear();
+    store.group_chats[0].messages_cleared_at_ms = 2_000;
+    storage.save(&mut store, MessageWrites::Unchanged).unwrap();
+    assert_eq!(
+      raw_count(&dir.0, "SELECT COUNT(*) FROM messages WHERE owner=?1", "group:g1"),
+      0
+    );
+    assert_eq!(
+      raw_count(&dir.0, "SELECT COUNT(*) FROM tasks WHERE owner=?1", "group:g1"),
+      0
+    );
+    assert_eq!(
+      raw_count(&dir.0, "SELECT COUNT(*) FROM threads WHERE owner=?1", "group:g1"),
+      0
+    );
+
+    // A post-clear message starts a fresh thread at position 0.
+    let mut fresh = make_msg("fresh", "user", "hi", GroupReplyStatus::Done);
+    fresh.created_at_ms = 2_001;
+    store.group_chats[0].messages.push(fresh);
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    drop(storage);
+    let (_reopened, restored, _) = AccountStorage::open(&legacy);
+    assert_eq!(restored.group_chats[0].messages.len(), 1);
+    assert_eq!(restored.group_chats[0].messages[0].id, "fresh");
+    assert_eq!(restored.group_chats[0].messages_cleared_at_ms, 2_000);
   }
 
   #[test]

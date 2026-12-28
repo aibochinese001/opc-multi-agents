@@ -1027,6 +1027,7 @@ impl SessionManager {
                 relay_templates: Vec::new(),
                 automation: Default::default(),
                 metadata_updated_at_ms: now_ms(),
+                messages_cleared_at_ms: 0,
                 extra: Default::default(),
             };
             let new_id = record.id.clone();
@@ -2120,11 +2121,49 @@ impl SessionManager {
             .iter()
             .position(|g| g.id == group_id)
             .ok_or_else(|| "未找到对应的群聊".to_string())?;
+        // Same in-flight guard as start_group_new_topic: clearing
+        // under a live reply would let the execution write its
+        // result back into the emptied group (or strand approval
+        // waiters), so refuse until the round settles instead of
+        // cancelling execution tokens mid-flight. Settled
+        // unconfirmed replies may be cleared: the watermark below
+        // blocks any later re-pull/upsert from resurrecting them.
+        if locked.store.group_chats[idx].messages.iter().any(|m| {
+            matches!(
+                m.status,
+                GroupReplyStatus::Queued
+                    | GroupReplyStatus::Sending
+                    | GroupReplyStatus::Streaming
+                    | GroupReplyStatus::WaitingApproval
+            )
+        }) {
+            return Err("有成员正在回复或等待审批，请等待完成后再清空群聊记录".to_string());
+        }
+        let before_group = locked.store.group_chats[idx].clone();
         let prev = std::mem::take(&mut locked.store.group_chats[idx].messages);
+        let prev_cards = std::mem::take(&mut locked.store.group_chats[idx].task_cards);
+        // Tombstone watermark + metadata stamp: without these the
+        // next bundle merge / realtime upsert from another device
+        // union-merges the cleared history straight back. Thread
+        // bindings are deliberately kept (clearing history must not
+        // reset member sessions); only start_group_new_topic drops
+        // them.
+        Self::bump_group_clear_watermark(&mut locked.store.group_chats[idx], now_ms());
+        Self::prune_group_below_clear_watermark(&mut locked.store.group_chats[idx]);
+        Self::stamp_group_metadata_if_changed(
+            &mut locked.store.group_chats[idx],
+            &before_group,
+            now_ms(),
+        );
         if let Err(err) = locked.persist_metadata() {
-            locked.store.group_chats[idx].messages = prev;
+            let g = &mut locked.store.group_chats[idx];
+            g.messages = prev;
+            g.task_cards = prev_cards;
+            g.messages_cleared_at_ms = before_group.messages_cleared_at_ms;
+            g.metadata_updated_at_ms = before_group.metadata_updated_at_ms;
             return Err(err);
         }
+        self.mark_store_dirty();
         if let Ok(mut map) = self.group_webview_interactions.lock() {
             for m in &prev {
                 map.remove(&m.id);
@@ -2168,11 +2207,18 @@ impl SessionManager {
         }
         let before_group = locked.store.group_chats[idx].clone();
         let prev_msgs = std::mem::take(&mut locked.store.group_chats[idx].messages);
+        let prev_cards = std::mem::take(&mut locked.store.group_chats[idx].task_cards);
         let prev_bindings = std::mem::take(&mut locked.store.group_chats[idx].thread_bindings);
         let prev_ctx = locked.store.group_chats[idx].shared_context.clone();
         if !keep_shared_context {
             locked.store.group_chats[idx].shared_context.clear();
         }
+        // Same clear tombstone as clear_group_messages: a new topic
+        // must not let another device's older copy union-merge the
+        // previous topic's messages/task cards back in. Bindings
+        // and shared-context semantics are unchanged.
+        Self::bump_group_clear_watermark(&mut locked.store.group_chats[idx], now_ms());
+        Self::prune_group_below_clear_watermark(&mut locked.store.group_chats[idx]);
         let metadata_changed = Self::stamp_group_metadata_if_changed(
             &mut locked.store.group_chats[idx],
             &before_group,
@@ -2181,7 +2227,9 @@ impl SessionManager {
         if let Err(err) = locked.persist_metadata() {
             let g = &mut locked.store.group_chats[idx];
             g.metadata_updated_at_ms = before_group.metadata_updated_at_ms;
+            g.messages_cleared_at_ms = before_group.messages_cleared_at_ms;
             g.messages = prev_msgs;
+            g.task_cards = prev_cards;
             g.thread_bindings = prev_bindings;
             g.shared_context = prev_ctx;
             return Err(err);

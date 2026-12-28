@@ -2195,6 +2195,18 @@ pub struct GroupChatRecord {
   /// 0 = legacy record never stamped by a metadata write.
   #[serde(default, skip_serializing_if = "is_zero_u64")]
   pub metadata_updated_at_ms: u64,
+  /// Clear/new-topic tombstone watermark: every message and task card
+  /// created at or before this instant was deliberately cleared, so
+  /// sync merges must prune (never resurrect) copies at or below it
+  /// from older bundles, other devices, or realtime upserts. Merged
+  /// as max(local, incoming) unconditionally, independent of the
+  /// metadata LWW clock. 0 = never cleared. `serde(default)` keeps
+  /// old stores/bundles/events readable; old clients carry the
+  /// unknown `messagesClearedAtMs` key through their flattened
+  /// `extra` when pushing back, so the watermark survives a round
+  /// trip through an old client instead of being stripped.
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub messages_cleared_at_ms: u64,
   #[serde(default, flatten)]
   pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -4296,6 +4308,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
           .or_else(|| item_obj.get("metadata_updated_at_ms"))
           .and_then(|v| v.as_u64())
           .unwrap_or(0),
+        messages_cleared_at_ms: item_obj
+          .get("messagesClearedAtMs")
+          .or_else(|| item_obj.get("messages_cleared_at_ms"))
+          .and_then(|v| v.as_u64())
+          .unwrap_or(0),
         // memberModels/member_models is listed as known on purpose: the
         // migration above deliberately drops that legacy field, so it
         // must not be resurrected through `extra`.
@@ -4310,7 +4327,8 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
             "allowRelayReturn", "allow_relay_return", "maxRevisitsPerMember",
             "max_revisits_per_member", "taskCards", "task_cards",
             "relayTemplates", "relay_templates", "automation",
-            "metadataUpdatedAtMs", "metadata_updated_at_ms", "memberModels",
+            "metadataUpdatedAtMs", "metadata_updated_at_ms",
+            "messagesClearedAtMs", "messages_cleared_at_ms", "memberModels",
             "member_models",
           ],
         ),
