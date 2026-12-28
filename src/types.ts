@@ -735,6 +735,14 @@ export interface GroupChatMessage {
       responseMessageId?: string | null;
       idempotencyKey?: string | null;
       submittedAtMs: number;
+      // Pre-send baseline message ids (history-sync attribution
+      // anchor); only usable when beforeMessageIdsComplete is true.
+      beforeMessageIds?: string[];
+      beforeMessageIdsComplete?: boolean;
+      // Candidate message ids observed during the live poll;
+      // history sync strict-matches these plus responseMessageId.
+      observedMessageIds?: string[];
+      submittedPromptFingerprint?: string | null;
     };
     xiaodouReceipt?: {
       localMsgId: string;

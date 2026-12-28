@@ -291,7 +291,13 @@ impl SessionManager {
     /// - External (API/CLI/brain): never usable — there is no
     ///   read-only sync channel, so an `external_receipt` must
     ///   not block abandoning; it is only cleared by abandon.
-    pub(super) fn task_has_usable_sync_receipt(task: &GroupReplyTask) -> bool {
+    fn hark_receipt_usable(task: &GroupReplyTask) -> bool {
+        task.hark_receipt
+            .as_ref()
+            .is_some_and(|receipt| !receipt.cid.trim().is_empty())
+    }
+
+    fn non_hark_usable_sync_receipt(task: &GroupReplyTask) -> bool {
         let dot_usable = task
             .dot_receipt
             .as_ref()
@@ -299,10 +305,6 @@ impl SessionManager {
         let muse_usable = task.muse_receipt.as_ref().is_some_and(|receipt| {
             !receipt.session_id.trim().is_empty() && !receipt.node_id.trim().is_empty()
         });
-        let hark_usable = task
-            .hark_receipt
-            .as_ref()
-            .is_some_and(|receipt| !receipt.cid.trim().is_empty());
         let xiaodou_usable = task
             .xiaodou_receipt
             .as_ref()
@@ -314,7 +316,38 @@ impl SessionManager {
             .gemini_receipt
             .as_ref()
             .is_some_and(Self::gemini_receipt_usable);
-        dot_usable || muse_usable || hark_usable || xiaodou_usable || cue_usable || gemini_usable
+        dot_usable || muse_usable || xiaodou_usable || cue_usable || gemini_usable
+    }
+
+    pub(super) fn task_has_usable_sync_receipt(task: &GroupReplyTask) -> bool {
+        Self::hark_receipt_usable(task) || Self::non_hark_usable_sync_receipt(task)
+    }
+
+    /// Minimum age of a Hark submission before the user may abandon
+    /// waiting despite holding a usable Hark receipt. The live poll
+    /// caps at 600s and the frontend auto-sync budget (5 attempts,
+    /// ~4 minutes of backoff) runs after it, so by 15 minutes both
+    /// are long exhausted; a reply still unverifiable then (anchor
+    /// ambiguity, deterministic sync failure, server-side loss)
+    /// must not deadlock the message forever. The frontend only
+    /// offers the button once its auto-sync budget is exhausted
+    /// AND this age is reached, and the confirm modal still
+    /// requires manual verification first; this backend age check
+    /// is what a direct command call cannot bypass. Scoped to
+    /// Hark-only receipts: any other provider's usable receipt
+    /// still blocks abandoning outright.
+    pub(super) const HARK_ABANDON_MIN_AGE_MS: u64 = 15 * 60 * 1000;
+
+    fn hark_abandon_age_escape(task: &GroupReplyTask, now_ms: u64) -> bool {
+        if Self::non_hark_usable_sync_receipt(task) {
+            return false;
+        }
+        task.hark_receipt.as_ref().is_some_and(|receipt| {
+            !receipt.cid.trim().is_empty()
+                && receipt.submitted_at_ms > 0
+                && now_ms.saturating_sub(receipt.submitted_at_ms)
+                    >= Self::HARK_ABANDON_MIN_AGE_MS
+        })
     }
 
     /// Guard for abandoning an unconfirmed submission. Pure decision
@@ -326,6 +359,7 @@ impl SessionManager {
         status: GroupReplyStatus,
         task: Option<&GroupReplyTask>,
         confirmed: bool,
+        now_ms: u64,
     ) -> Result<(), String> {
         if !confirmed {
             return Err("请先确认放弃该待确认请求".to_string());
@@ -339,7 +373,9 @@ impl SessionManager {
         let task = task
             .filter(|task| task.submission_unconfirmed)
             .ok_or_else(|| "该请求不是待确认状态".to_string())?;
-        if Self::task_has_usable_sync_receipt(task) {
+        if Self::task_has_usable_sync_receipt(task)
+            && !Self::hark_abandon_age_escape(task, now_ms)
+        {
             return Err("该请求已有同步回执，请使用同步回复，不能放弃".to_string());
         }
         Ok(())
@@ -4105,7 +4141,12 @@ impl SessionManager {
                 .position(|message| message.id == msg_id)
                 .ok_or_else(|| "未找到原任务".to_string())?;
             let message = &locked.store.group_chats[group_index].messages[message_index];
-            Self::abandon_unconfirmed_guard(message.status, message.task.as_deref(), confirmed)?;
+            Self::abandon_unconfirmed_guard(
+                message.status,
+                message.task.as_deref(),
+                confirmed,
+                crate::storage::now_ms(),
+            )?;
             let previous_task = message.task.clone();
             let previous_error = message.error.clone();
             let message = &mut locked.store.group_chats[group_index].messages[message_index];
@@ -4704,6 +4745,7 @@ impl SessionManager {
                     proxy.as_ref(),
                     &cookie,
                     receipt,
+                    task.submitted_prompt.as_deref(),
                 )
                 .await
                 {
@@ -7637,6 +7679,10 @@ mod sync_not_ready_contract_tests {
             response_message_id: Some("resp-1".to_string()),
             idempotency_key: Some("idem-1".to_string()),
             submitted_at_ms: 1,
+            before_message_ids: Vec::new(),
+            before_message_ids_complete: false,
+            observed_message_ids: Vec::new(),
+            submitted_prompt_fingerprint: None,
             extra: Default::default(),
         });
         task.xiaodou_receipt = Some(crate::storage::XiaodouReceipt {
@@ -7677,12 +7723,14 @@ mod sync_not_ready_contract_tests {
             GroupReplyStatus::Error,
             Some(&task),
             true,
+            1_000,
         )
         .is_ok());
         assert!(SessionManager::abandon_unconfirmed_guard(
             GroupReplyStatus::NeedsAuth,
             Some(&task),
             true,
+            1_000,
         )
         .is_ok());
     }
@@ -7719,9 +7767,66 @@ mod sync_not_ready_contract_tests {
                 GroupReplyStatus::Error,
                 Some(&task),
                 true,
+                1_000,
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn hark_receipt_abandon_escape_requires_age_and_hark_only() {
+        let mut task = shell_task();
+        let hark = task.hark_receipt.as_mut().expect("hark");
+        hark.cid = "cid-1".to_string();
+        hark.submitted_at_ms = 1_000_000;
+        let young = 1_000_000 + SessionManager::HARK_ABANDON_MIN_AGE_MS - 1;
+        let old = 1_000_000 + SessionManager::HARK_ABANDON_MIN_AGE_MS;
+        // Young usable Hark receipt: sync, never abandon.
+        assert!(SessionManager::abandon_unconfirmed_guard(
+            GroupReplyStatus::Error,
+            Some(&task),
+            true,
+            young,
+        )
+        .is_err());
+        // Old Hark-only receipt: abandon escape opens (confirm
+        // modal still required by the caller).
+        assert!(SessionManager::abandon_unconfirmed_guard(
+            GroupReplyStatus::Error,
+            Some(&task),
+            true,
+            old,
+        )
+        .is_ok());
+        // Confirmation is still mandatory at any age.
+        assert!(SessionManager::abandon_unconfirmed_guard(
+            GroupReplyStatus::Error,
+            Some(&task),
+            false,
+            old,
+        )
+        .is_err());
+        // Another provider's usable receipt blocks even when the
+        // Hark receipt is old.
+        let mut mixed = task.clone();
+        mixed.cue_receipt.as_mut().expect("cue").user_msg_id = "user-1".to_string();
+        assert!(SessionManager::abandon_unconfirmed_guard(
+            GroupReplyStatus::Error,
+            Some(&mixed),
+            true,
+            old,
+        )
+        .is_err());
+        // Unknown submit time never opens the escape.
+        let mut unstamped = task.clone();
+        unstamped.hark_receipt.as_mut().expect("hark").submitted_at_ms = 0;
+        assert!(SessionManager::abandon_unconfirmed_guard(
+            GroupReplyStatus::Error,
+            Some(&unstamped),
+            true,
+            old,
+        )
+        .is_err());
     }
 
     #[test]
@@ -7731,18 +7836,21 @@ mod sync_not_ready_contract_tests {
             GroupReplyStatus::Error,
             Some(&task),
             false,
+            1_000,
         )
         .is_err());
         assert!(SessionManager::abandon_unconfirmed_guard(
             GroupReplyStatus::Done,
             Some(&task),
             true,
+            1_000,
         )
         .is_err());
         assert!(SessionManager::abandon_unconfirmed_guard(
             GroupReplyStatus::Streaming,
             Some(&task),
             true,
+            1_000,
         )
         .is_err());
         let mut confirmed_task = shell_task();
@@ -7751,10 +7859,11 @@ mod sync_not_ready_contract_tests {
             GroupReplyStatus::Error,
             Some(&confirmed_task),
             true,
+            1_000,
         )
         .is_err());
         assert!(
-            SessionManager::abandon_unconfirmed_guard(GroupReplyStatus::Error, None, true,)
+            SessionManager::abandon_unconfirmed_guard(GroupReplyStatus::Error, None, true, 1_000)
                 .is_err()
         );
     }

@@ -1699,6 +1699,19 @@ fn tolerant_string_items(value: Value) -> Vec<String> {
   }
 }
 
+pub(crate) fn de_tolerant_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  let value = Value::deserialize(deserializer)?;
+  Ok(match &value {
+    Value::Bool(b) => *b,
+    Value::Number(n) => n.as_i64().is_some_and(|v| v != 0),
+    Value::String(s) => matches!(s.trim(), "true" | "1" | "yes"),
+    _ => false,
+  })
+}
+
 pub(crate) fn de_tolerant_string_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
   D: serde::Deserializer<'de>,
@@ -1780,6 +1793,54 @@ pub struct HarkReceipt {
   pub idempotency_key: Option<String>,
   #[serde(default, deserialize_with = "de_tolerant_u64")]
   pub submitted_at_ms: u64,
+  /// Message ids already present in the conversation at the
+  /// pre-send snapshot (all roles). This is the same attribution
+  /// baseline the live poll uses: the server is not known to echo
+  /// our client-generated `responseMessageId`, so history sync
+  /// claims this turn's reply as the assistant message(s) that are
+  /// NOT in this set (bounded by the surrounding user messages).
+  /// Empty on old receipts. Only meaningful when
+  /// `before_message_ids_complete` is true: if the snapshot had
+  /// more ids than the storage cap, the list is dropped entirely
+  /// and the flag stays false, so a truncated baseline can never
+  /// mis-claim an old reply; sync then falls back to the
+  /// submitted-prompt anchor instead.
+  #[serde(
+    default,
+    skip_serializing_if = "Vec::is_empty",
+    deserialize_with = "de_tolerant_string_vec"
+  )]
+  pub before_message_ids: Vec<String>,
+  #[serde(
+    default,
+    skip_serializing_if = "std::ops::Not::not",
+    deserialize_with = "de_tolerant_bool"
+  )]
+  pub before_message_ids_complete: bool,
+  /// Assistant/panel/document message ids actually observed for
+  /// this turn during the live poll, checkpointed as they appear.
+  /// History sync strict-matches `responseMessageId` union this
+  /// set, so a reply the live poll already saw is claimable even
+  /// when the server never echoes our response id and the
+  /// baseline/prompt anchors are unavailable. Empty until the
+  /// first candidate is observed (and on old receipts).
+  #[serde(
+    default,
+    skip_serializing_if = "Vec::is_empty",
+    deserialize_with = "de_tolerant_string_vec"
+  )]
+  pub observed_message_ids: Vec<String>,
+  /// SHA-256 hex of the whitespace-normalized submitted prompt.
+  /// Lets history sync exact-match the submitted user message
+  /// even when the task's submitted_prompt copy was lost in a
+  /// merge, without storing another copy of the prompt in the
+  /// receipt.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "de_tolerant_option_string"
+  )]
+  pub submitted_prompt_fingerprint: Option<String>,
   #[serde(default, flatten)]
   pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -5802,6 +5863,10 @@ mod tests {
       response_message_id: Some("r1".into()),
       idempotency_key: None,
       submitted_at_ms: 1_700_000_000_001,
+      before_message_ids: vec!["old-1".into(), "old-2".into()],
+      before_message_ids_complete: true,
+      observed_message_ids: vec!["obs-1".into()],
+      submitted_prompt_fingerprint: Some("fp-1".into()),
       extra: Default::default(),
     });
     task.xiaodou_receipt = Some(super::XiaodouReceipt {
@@ -5821,6 +5886,8 @@ mod tests {
     assert_eq!(value["museReceipt"]["sessionId"], "s1");
     assert_eq!(value["museReceipt"]["nodeId"], "n1");
     assert_eq!(value["harkReceipt"]["cid"], "c1");
+    assert_eq!(value["harkReceipt"]["beforeMessageIds"][0], "old-1");
+    assert_eq!(value["harkReceipt"]["beforeMessageIdsComplete"], true);
     assert!(value["harkReceipt"].get("idempotencyKey").is_none());
     assert_eq!(value["xiaodouReceipt"]["localMsgId"], "l1");
     assert_eq!(value["cueReceipt"]["sessionUid"], "su1");

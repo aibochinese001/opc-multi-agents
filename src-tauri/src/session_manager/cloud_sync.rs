@@ -1758,6 +1758,44 @@ impl SessionManager {
       (Some(a), Some(b)) => {
         let mut extra = a.extra.clone();
         Self::merge_extra_by_stamp(&mut extra, a.submitted_at_ms, &b.extra, b.submitted_at_ms);
+        // The before-ids baseline belongs to one exact submission:
+        // take it whole from the newer receipt (an older complete
+        // baseline must never be paired with a newer turn, or old
+        // replies could be mis-claimed). Equal stamps (same
+        // submission seen by two devices, one possibly on an old
+        // build without the field) prefer the complete baseline,
+        // then the lexicographically larger id list, so the merge
+        // stays commutative.
+        let anchor_key = |r: &crate::storage::HarkReceipt| {
+          (
+            r.submitted_at_ms,
+            r.before_message_ids_complete,
+            r.before_message_ids.join("\n"),
+          )
+        };
+        let anchor = if anchor_key(&b) > anchor_key(&a) { &b } else { &a };
+        let (before_message_ids, before_message_ids_complete) = (
+          anchor.before_message_ids.clone(),
+          anchor.before_message_ids_complete,
+        );
+        // Observed candidate ids belong to the same submission:
+        // the newer receipt's set wins whole (a retry's set must
+        // never inherit the previous turn's ids); equal stamps
+        // union both devices' observations, sorted for
+        // commutativity.
+        let observed_message_ids = if a.submitted_at_ms == b.submitted_at_ms {
+          let mut union: Vec<String> = a
+            .observed_message_ids
+            .iter()
+            .chain(b.observed_message_ids.iter())
+            .cloned()
+            .collect();
+          union.sort();
+          union.dedup();
+          union
+        } else {
+          anchor.observed_message_ids.clone()
+        };
         Some(crate::storage::HarkReceipt {
           cid: Self::merged_string(&a.cid, &b.cid, a.submitted_at_ms, b.submitted_at_ms),
           response_message_id: Self::merged_option_string(
@@ -1773,6 +1811,15 @@ impl SessionManager {
             b.submitted_at_ms,
           ),
           submitted_at_ms: a.submitted_at_ms.max(b.submitted_at_ms),
+          before_message_ids,
+          before_message_ids_complete,
+          observed_message_ids,
+          submitted_prompt_fingerprint: Self::merged_option_string(
+            &a.submitted_prompt_fingerprint,
+            &b.submitted_prompt_fingerprint,
+            a.submitted_at_ms,
+            b.submitted_at_ms,
+          ),
           extra,
         })
       }
@@ -9233,6 +9280,10 @@ mod sync_safety_tests {
       response_message_id: None,
       idempotency_key: Some("idem-1".to_string()),
       submitted_at_ms: 120,
+      before_message_ids: vec!["old-1".to_string()],
+      before_message_ids_complete: true,
+      observed_message_ids: vec!["obs-1".to_string()],
+      submitted_prompt_fingerprint: Some("fp-1".to_string()),
       extra: Default::default(),
     });
     b_task.extra.insert("fromB".to_string(), serde_json::json!(2));
@@ -9266,6 +9317,11 @@ mod sync_safety_tests {
     let merged = ab.task.as_ref().unwrap();
     assert!(merged.muse_receipt.is_some());
     assert!(merged.hark_receipt.is_some());
+    let hark = merged.hark_receipt.as_ref().unwrap();
+    assert_eq!(hark.before_message_ids, vec!["old-1".to_string()]);
+    assert!(hark.before_message_ids_complete);
+    assert_eq!(hark.observed_message_ids, vec!["obs-1".to_string()]);
+    assert_eq!(hark.submitted_prompt_fingerprint.as_deref(), Some("fp-1"));
     let dot = merged.dot_receipt.as_ref().unwrap();
     assert_eq!(dot.room_id, "room-1", "room part unions with ASB part");
     assert!(dot.asb.is_some());

@@ -9065,6 +9065,13 @@ const AUTO_SYNC_PROVIDERS: Record<string, UnconfirmedSyncCapability> = {
 };
 
 const AUTO_SYNC_MAX_ATTEMPTS = 5;
+// Hark-only abandon escape: a usable Hark receipt normally blocks
+// abandoning (sync instead), but once auto-sync is exhausted and
+// the submission is at least this old, the reply may be
+// unverifiable for good and the message must not deadlock. The
+// backend enforces the same age (HARK_ABANDON_MIN_AGE_MS in
+// group_chat.rs), so this only controls when the button shows.
+const HARK_ABANDON_MIN_AGE_MS = 15 * 60 * 1000;
 const AUTO_SYNC_DELAYS_MS = [15_000, 30_000, 60_000, 60_000, 60_000];
 const autoSyncAttempts = new Map<string, number>();
 const autoSyncTimers = new Map<string, number>();
@@ -9132,6 +9139,18 @@ function hasAnyUsableUnconfirmedReceipt(msg: GroupChatMessage): boolean {
   return Object.values(AUTO_SYNC_PROVIDERS).some((cap) =>
     hasUnconfirmedSyncReceipt(msg, cap)
   );
+}
+
+// True when the only usable receipt is Hark's and it is old
+// enough for the abandon escape (see HARK_ABANDON_MIN_AGE_MS).
+// Any other provider's usable receipt still blocks abandoning.
+function harkAbandonAgeEscape(msg: GroupChatMessage): boolean {
+  const receipt = msg.task?.harkReceipt;
+  if (!receipt?.cid?.trim() || !receipt.submittedAtMs) return false;
+  if (Date.now() - receipt.submittedAtMs < HARK_ABANDON_MIN_AGE_MS) return false;
+  return Object.values(AUTO_SYNC_PROVIDERS)
+    .filter((cap) => cap.receiptKey !== "harkReceipt")
+    .every((cap) => !hasUnconfirmedSyncReceipt(msg, cap));
 }
 
 function isUnconfirmedAutoSyncEligible(msg: GroupChatMessage): boolean {
@@ -9457,7 +9476,9 @@ function unconfirmedReplyHint(
   } else if (autoSyncExhausted.has(autoSyncKey(groupId, msg.id))) {
     // Backoff budget spent: never promise automatic sync again here.
     hint = canSyncReply
-      ? t("原请求可能已提交，提交状态待确认。自动同步已暂停，请点击「同步回复」手动拉取原回复，不要重发，以免重复提问。")
+      ? canAbandon
+        ? t("原请求可能已提交，提交状态待确认。自动同步已暂停，请点击「同步回复」手动拉取原回复；若已在原会话核对，也可放弃等待，不要重发，以免重复提问。")
+        : t("原请求可能已提交，提交状态待确认。自动同步已暂停，请点击「同步回复」手动拉取原回复，不要重发，以免重复提问。")
       : t("原请求可能已提交，提交状态待确认。自动同步已暂停，请稍后再查看，不要重发，以免重复提问。");
   } else if (
     isMobilePlatform(platform) &&
@@ -16015,7 +16036,9 @@ function renderGroupMessagesHtml(
             // never auto-resend.
             const canAbandonUnconfirmed = Boolean(
               unconfirmed &&
-                !hasAnyUsableUnconfirmedReceipt(msg) &&
+                (!hasAnyUsableUnconfirmedReceipt(msg) ||
+                  (autoSyncExhausted.has(autoSyncKey(activeGroup.id, msg.id)) &&
+                    harkAbandonAgeEscape(msg))) &&
                 !isRunning(msg) &&
                 msg.status !== "waiting_approval"
             );
