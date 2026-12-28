@@ -9072,6 +9072,11 @@ const AUTO_SYNC_MAX_ATTEMPTS = 5;
 // backend enforces the same age (HARK_ABANDON_MIN_AGE_MS in
 // group_chat.rs), so this only controls when the button shows.
 const HARK_ABANDON_MIN_AGE_MS = 15 * 60 * 1000;
+// Far past the minimum age, the in-memory auto-sync-exhausted
+// flag is not required to offer abandon: it resets on restart /
+// foreground return, which would otherwise hide the escape
+// hatch for a reply that has been unverifiable for an hour.
+const HARK_ABANDON_EXHAUSTED_EXEMPT_AGE_MS = 60 * 60 * 1000;
 const AUTO_SYNC_DELAYS_MS = [15_000, 30_000, 60_000, 60_000, 60_000];
 const autoSyncAttempts = new Map<string, number>();
 const autoSyncTimers = new Map<string, number>();
@@ -9079,6 +9084,7 @@ const autoSyncTimers = new Map<string, number>();
 // the reply is still unconfirmed: the card copy must stop promising
 // automatic sync and point at the manual button instead.
 const autoSyncExhausted = new Set<string>();
+const harkAbandonRerenderTimers = new Map<string, number>();
 // key -> last sync_not_ready detail from any (auto or manual) pull, so
 // "still generating" stays on the message card instead of living only
 // in a transient toast. Cleared on success / prune / abandon.
@@ -9144,13 +9150,44 @@ function hasAnyUsableUnconfirmedReceipt(msg: GroupChatMessage): boolean {
 // True when the only usable receipt is Hark's and it is old
 // enough for the abandon escape (see HARK_ABANDON_MIN_AGE_MS).
 // Any other provider's usable receipt still blocks abandoning.
+function harkAbandonSubmittedAtMs(msg: GroupChatMessage): number {
+  // Legacy receipt without a submission stamp: the task stamp
+  // (written at/after the checkpoint) lower-bounds its age,
+  // matching the backend guard.
+  return msg.task?.harkReceipt?.submittedAtMs || msg.task?.taskUpdatedAtMs || 0;
+}
+
 function harkAbandonAgeEscape(msg: GroupChatMessage): boolean {
   const receipt = msg.task?.harkReceipt;
-  if (!receipt?.cid?.trim() || !receipt.submittedAtMs) return false;
-  if (Date.now() - receipt.submittedAtMs < HARK_ABANDON_MIN_AGE_MS) return false;
+  const submittedAtMs = harkAbandonSubmittedAtMs(msg);
+  if (!receipt?.cid?.trim() || !submittedAtMs) return false;
+  if (Date.now() - submittedAtMs < HARK_ABANDON_MIN_AGE_MS) return false;
   return Object.values(AUTO_SYNC_PROVIDERS)
     .filter((cap) => cap.receiptKey !== "harkReceipt")
     .every((cap) => !hasUnconfirmedSyncReceipt(msg, cap));
+}
+
+// When auto-sync exhausts before the abandon age is reached,
+// nothing re-renders the card at the age boundary if the user
+// stays on the page; schedule one rerender for that moment
+// (and for the exhausted-exempt boundary after a restart).
+function scheduleHarkAbandonRerender(groupId: string, msg: GroupChatMessage): void {
+  const key = autoSyncKey(groupId, msg.id);
+  if (harkAbandonRerenderTimers.has(key)) return;
+  if (!msg.task?.harkReceipt?.cid?.trim()) return;
+  const submittedAtMs = harkAbandonSubmittedAtMs(msg);
+  if (!submittedAtMs) return;
+  const exhausted = autoSyncExhausted.has(key);
+  const boundary = exhausted
+    ? HARK_ABANDON_MIN_AGE_MS
+    : HARK_ABANDON_EXHAUSTED_EXEMPT_AGE_MS;
+  const delay = submittedAtMs + boundary - Date.now();
+  if (delay <= 0) return;
+  const timer = window.setTimeout(() => {
+    harkAbandonRerenderTimers.delete(key);
+    rerenderPreservingScroll();
+  }, delay + 250);
+  harkAbandonRerenderTimers.set(key, timer);
 }
 
 function isUnconfirmedAutoSyncEligible(msg: GroupChatMessage): boolean {
@@ -9560,6 +9597,10 @@ function scheduleUnconfirmedAutoSync(): void {
   }
   for (const tgt of targets) {
     const key = autoSyncKey(tgt.groupId, tgt.msgId);
+    const targetMsg = snapshot.groupChats
+      .find((g) => g.id === tgt.groupId)
+      ?.messages.find((m) => m.id === tgt.msgId);
+    if (targetMsg) scheduleHarkAbandonRerender(tgt.groupId, targetMsg);
     if (syncingMsgIds.has(tgt.msgId) || autoSyncTimers.has(key)) continue;
     const attempts = autoSyncAttempts.get(key) ?? 0;
     if (attempts >= AUTO_SYNC_MAX_ATTEMPTS) continue;
@@ -16037,8 +16078,10 @@ function renderGroupMessagesHtml(
             const canAbandonUnconfirmed = Boolean(
               unconfirmed &&
                 (!hasAnyUsableUnconfirmedReceipt(msg) ||
-                  (autoSyncExhausted.has(autoSyncKey(activeGroup.id, msg.id)) &&
-                    harkAbandonAgeEscape(msg))) &&
+                  (harkAbandonAgeEscape(msg) &&
+                    (autoSyncExhausted.has(autoSyncKey(activeGroup.id, msg.id)) ||
+                      Date.now() - harkAbandonSubmittedAtMs(msg) >=
+                        HARK_ABANDON_EXHAUSTED_EXEMPT_AGE_MS))) &&
                 !isRunning(msg) &&
                 msg.status !== "waiting_approval"
             );

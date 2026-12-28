@@ -316,7 +316,9 @@ fn extract_hark_text(value: &Value) -> String {
         for item in items {
           let part = inner(item, depth + 1);
           let part = part.trim();
-          if part.is_empty() || out.contains(part) {
+          // No substring dedup: a legitimately repeated
+          // paragraph/row is body content, not a duplicate.
+          if part.is_empty() {
             continue;
           }
           if !out.is_empty() {
@@ -336,7 +338,17 @@ fn extract_hark_text(value: &Value) -> String {
         {
           if matches!(
             kind.as_str(),
-            "image" | "video" | "audio" | "file" | "attachment" | "tool_use" | "tool_call"
+            "image"
+            | "video"
+            | "audio"
+            | "file"
+            | "attachment"
+            | "tool_use"
+            | "tool_call"
+            | "tool_result"
+            | "thinking"
+            | "reasoning"
+            | "redacted_thinking"
           ) {
             return String::new();
           }
@@ -399,19 +411,51 @@ fn merge_hark_body_text(base: String, extra: &str) -> String {
 /// any shape, plus inline artifact/attachment bodies and nested
 /// panel/document/canvas entries.
 fn extract_hark_message_text(m: &Value) -> String {
+  extract_hark_message_text_inner(m, true)
+}
+
+/// `include_inline` is false for user messages: attachment /
+/// panel bodies merged into a user message would pollute the
+/// submitted-prompt anchor (the stored user content must stay
+/// the prompt itself).
+fn extract_hark_message_text_inner(m: &Value, include_inline: bool) -> String {
+  // Merge complementary body fields instead of letting the
+  // longest single field replace the rest: a field that
+  // contains the accumulated text replaces it, a contained
+  // field is dropped, anything else is a complementary part.
   let mut best = String::new();
   for key in ["content", "text", "message", "markdown", "body", "parts", "blocks"] {
     if let Some(field) = m.get(key) {
       let candidate = extract_hark_text(field);
-      if candidate.trim().chars().count() > best.trim().chars().count() {
+      if candidate.trim().is_empty() {
+        continue;
+      }
+      if best.trim().is_empty() || candidate.contains(best.trim()) {
         best = candidate;
+      } else if !best.contains(candidate.trim()) {
+        best = merge_hark_body_text(best, &candidate);
       }
     }
+  }
+  if !include_inline {
+    return best;
   }
   for list_key in ["artifacts", "attachments"] {
     if let Some(items) = m.get(list_key).and_then(|v| v.as_array()) {
       for item in items {
-        best = merge_hark_body_text(best, &extract_hark_inline_body(item));
+        // An item with a downloadable URL is media; its inline
+        // text is a caption/preview, not reply body.
+        let has_url = ["url", "downloadUrl", "download_url", "href", "src"]
+          .iter()
+          .any(|key| {
+            item
+              .get(*key)
+              .and_then(|v| v.as_str())
+              .is_some_and(|v| !v.trim().is_empty())
+          });
+        if !has_url {
+          best = merge_hark_body_text(best, &extract_hark_inline_body(item));
+        }
       }
     }
   }
@@ -503,8 +547,26 @@ fn join_hark_candidate_text(candidates: &[&HarkMsgState], force_join: bool) -> S
       .map(|m| m.content.clone())
       .unwrap_or_default();
   }
+  // An entry (panel/document) segment beside regular segments
+  // does not prove every regular segment is a body part: an
+  // early non-terminal draft followed by a final answer would
+  // be duplicated by joining all. Keep entry segments plus the
+  // latest regular payload segment in that case.
+  let latest_regular_seq = segments
+    .iter()
+    .filter(|m| m.entry_kind.is_empty())
+    .map(|m| m.seq)
+    .max();
   let mut out = String::new();
   for segment in segments {
+    if !force_join
+      && !all_terminal_or_entry
+      && has_entry_segment
+      && segment.entry_kind.is_empty()
+      && Some(segment.seq) != latest_regular_seq
+    {
+      continue;
+    }
     out = merge_hark_body_text(out, &segment.content);
   }
   out
@@ -520,8 +582,6 @@ fn hark_created_at_ms(m: &Value) -> Option<i64> {
     "created_at",
     "timestamp",
     "ts",
-    "updatedAt",
-    "updated_at",
   ] {
     let Some(field) = m.get(key) else { continue };
     let raw = match field {
@@ -1278,11 +1338,16 @@ fn upsert_hark_entry_state(
       body = inline;
     }
   }
-  if body.trim().is_empty() {
-    return false;
-  }
   let id = [
-    "id", "entryId", "panelId", "documentId", "canvasId", "toolUseId", "messageId",
+    "id",
+    "entryId",
+    "panelId",
+    "documentId",
+    "canvasId",
+    "toolUseId",
+    "messageId",
+    "key",
+    "entryKey",
   ]
   .iter()
   .find_map(|key| {
@@ -1295,9 +1360,14 @@ fn upsert_hark_entry_state(
       .map(ToString::to_string)
   })
   .unwrap_or_else(|| {
+    // Stable synthetic key: hash of the body's opening, not
+    // the whole body, so a growing panel/document keeps one
+    // candidate id instead of minting a new candidate (and a
+    // new observed-id checkpoint) on every growth step.
     use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(format!("{entry_kind}\n{body}").as_bytes());
-    format!("hark-{entry_kind}-{:x}", digest)[..24].to_string()
+    let head: String = body.chars().take(128).collect();
+    let digest = sha2::Sha256::digest(format!("{entry_kind}\n{head}").as_bytes());
+    format!("hark-{entry_kind}-{:x}", digest)[..40].to_string()
   });
   let raw_status = nested
     .and_then(|v| v.get("jobStatus").or_else(|| v.get("status")))
@@ -1312,20 +1382,28 @@ fn upsert_hark_entry_state(
   let is_streaming = nested
     .and_then(|v| v.get("isStreaming"))
     .or_else(|| patch.get("isStreaming"))
-    .and_then(|v| v.as_bool())
-    .unwrap_or(false);
+    .and_then(|v| v.as_bool());
   let echoed = hark_echoed_response_id(patch)
     .or_else(|| nested.and_then(hark_echoed_response_id));
   let created = hark_created_at_ms(patch).or_else(|| nested.and_then(hark_created_at_ms));
   if let Some(existing) = messages.get_mut(&id) {
     // Same id as a regular message: fold the entry body in
-    // without dropping either text.
-    existing.content =
-      merge_hark_body_text(std::mem::take(&mut existing.content), &body);
+    // without dropping either text. A status-only update (no
+    // body) still lands here: dropping it left is_streaming
+    // stuck true and the sync NotReady forever.
+    if !body.trim().is_empty() {
+      existing.content =
+        merge_hark_body_text(std::mem::take(&mut existing.content), &body);
+    }
     if !job_status.is_empty() {
       existing.job_status = job_status;
     }
-    existing.is_streaming = is_streaming;
+    // Absent isStreaming is not false: a panel_update carrying
+    // only a status must not reset the streaming flag either
+    // way.
+    if let Some(streaming) = is_streaming {
+      existing.is_streaming = streaming;
+    }
     if existing.echoed_response_id.is_none() {
       existing.echoed_response_id = echoed;
     }
@@ -1337,6 +1415,11 @@ fn upsert_hark_entry_state(
     }
     return true;
   }
+  if body.trim().is_empty() {
+    // Status-only update for an entry we have never seen:
+    // nothing to create (the caller logs the shape).
+    return false;
+  }
   let seq = next_hark_seq(messages);
   messages.insert(
     id.clone(),
@@ -1344,7 +1427,7 @@ fn upsert_hark_entry_state(
       id,
       role: "assistant".to_string(),
       content: body,
-      is_streaming,
+      is_streaming: is_streaming.unwrap_or(false),
       job_status,
       error: None,
       artifacts: Vec::new(),
@@ -1530,8 +1613,20 @@ fn apply_hark_frame_val_with_ctx(
                   existing.artifacts = arts.clone();
                 }
                 for item in arts {
-                  existing.content =
-                    merge_hark_body_text(std::mem::take(&mut existing.content), &extract_hark_inline_body(item));
+                  let has_url = ["url", "downloadUrl", "download_url", "href", "src"]
+                    .iter()
+                    .any(|key| {
+                      item
+                        .get(*key)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|v| !v.trim().is_empty())
+                    });
+                  if !has_url {
+                    existing.content = merge_hark_body_text(
+                      std::mem::take(&mut existing.content),
+                      &extract_hark_inline_body(item),
+                    );
+                  }
                 }
               }
               if let Some(atts) = fields.get("attachments").and_then(|v| v.as_array()) {
@@ -1539,8 +1634,20 @@ fn apply_hark_frame_val_with_ctx(
                   existing.attachments = atts.clone();
                 }
                 for item in atts {
-                  existing.content =
-                    merge_hark_body_text(std::mem::take(&mut existing.content), &extract_hark_inline_body(item));
+                  let has_url = ["url", "downloadUrl", "download_url", "href", "src"]
+                    .iter()
+                    .any(|key| {
+                      item
+                        .get(*key)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|v| !v.trim().is_empty())
+                    });
+                  if !has_url {
+                    existing.content = merge_hark_body_text(
+                      std::mem::take(&mut existing.content),
+                      &extract_hark_inline_body(item),
+                    );
+                  }
                 }
               }
               if existing.created_at_ms.is_none() {
@@ -1553,14 +1660,32 @@ fn apply_hark_frame_val_with_ctx(
               upsert_hark_approval_state(messages, req);
             }
           }
-          "panel_add" | "panel_update" | "tool_use_add" | "tool_use_update" => {
+          "panel_add"
+          | "panel_update"
+          | "tool_use_add"
+          | "tool_use_update"
+          | "entry_update"
+          | "document_add"
+          | "document_update"
+          | "canvas_add"
+          | "canvas_update" => {
             if let Some(req) = extract_hark_pending_approval(p, cid, ignored_request_ids) {
               upsert_hark_approval_state(messages, req);
             } else {
               // Panel/tool body: keep it as a candidate segment
               // (tool bodies are fallback-only payload). Approval
               // resolution handling below still runs.
-              let entry_kind = if op.starts_with("tool") { "tool" } else { "panel" };
+              let entry_kind = if op.starts_with("tool") {
+                "tool"
+              } else if op.starts_with("document") {
+                "document"
+              } else if op.starts_with("canvas") {
+                "canvas"
+              } else if op == "entry_update" {
+                p.get("entry").and_then(|v| v.as_str()).unwrap_or("panel")
+              } else {
+                "panel"
+              };
               if !upsert_hark_entry_state(entry_kind, p, messages) {
                 log_hark_unknown_shape(op, p);
               }
@@ -1658,7 +1783,8 @@ fn upsert_hark_msg_with_ctx(
     return;
   };
   let id = id.to_string();
-  let extracted = extract_hark_message_text(m);
+  let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+  let extracted = extract_hark_message_text_inner(m, !hark_is_user_role(role));
   if extracted.trim().is_empty()
     && ["content", "text", "message", "markdown", "body", "parts", "blocks"]
       .iter()
@@ -1668,13 +1794,27 @@ fn upsert_hark_msg_with_ctx(
   }
   let pending_approval = extract_hark_pending_approval(m, cid, ignored_request_ids);
   if let Some(existing) = messages.get_mut(&id) {
-    let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
     if !role.is_empty() {
       existing.role = role.to_string();
     }
     // A snapshot preview (empty / substring / summary) must not
-    // overwrite the fuller body already accumulated.
-    existing.content = merge_hark_content(&existing.content, &extracted);
+    // overwrite the fuller body already accumulated -- unless
+    // the incoming state is terminal-success, whose concise
+    // final rewrite is authoritative over an earlier draft.
+    let incoming_status = m
+      .get("jobStatus")
+      .or_else(|| m.get("status"))
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .to_ascii_lowercase();
+    if is_hark_terminal_success_status(&incoming_status)
+      && !extracted.trim().is_empty()
+      && !extracted.trim_end().ends_with('\u{2026}')
+    {
+      existing.content = extracted.clone();
+    } else {
+      existing.content = merge_hark_content(&existing.content, &extracted);
+    }
     if let Some(streaming) = m.get("isStreaming").and_then(|v| v.as_bool()) {
       existing.is_streaming = streaming;
     }
@@ -1699,7 +1839,16 @@ fn upsert_hark_msg_with_ctx(
         existing.attachments = attachments.clone();
       }
     }
-    existing.pending_approval = pending_approval;
+    // A snapshot frame without approval data must not clear a
+    // structured approval learned from a patch; only a new
+    // request or a terminal status replaces it.
+    if pending_approval.is_some() {
+      existing.pending_approval = pending_approval;
+    } else if is_hark_terminal_success_status(&incoming_status)
+      || is_hark_terminal_error_status(&incoming_status)
+    {
+      existing.pending_approval = None;
+    }
     if existing.echoed_response_id.is_none() {
       existing.echoed_response_id = hark_echoed_response_id(m);
     }
@@ -2204,14 +2353,62 @@ fn hark_send_rejection_message(status: u16, detail: &str) -> String {
 /// This turn's assistant candidates: new messages only, narrowed to
 /// the echoed responseMessageId when the server echoes it (same
 /// attribution as `evaluate_hark_poll_state_inner`).
+/// The second user message that was not in the pre-send snapshot
+/// bounds this turn: the first new user message is the submitted
+/// prompt, so regular assistant messages at/after a second new
+/// user message belong to a later (native) turn and must never
+/// be claimed or checkpointed as observed ids. Entry segments
+/// carry arrival-order seq, so they are bounded by timestamp
+/// evidence only. Only applied when an expected response id is
+/// present (normal send poll, where before_ids is the full
+/// pre-send snapshot); the approval-resume poll passes no
+/// expected id and a partial before set, so it is exempt.
+fn hark_second_new_user<'a>(
+  messages: &'a HashMap<String, HarkMsgState>,
+  before_ids: &HashSet<String>,
+) -> Option<&'a HarkMsgState> {
+  let mut new_users: Vec<&HarkMsgState> = messages
+    .values()
+    .filter(|m| hark_is_user_role(&m.role) && !before_ids.contains(&m.id))
+    .collect();
+  new_users.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+  new_users.get(1).copied()
+}
+
+fn hark_within_turn_bound(
+  m: &HarkMsgState,
+  second_new_user: Option<&HarkMsgState>,
+) -> bool {
+  let Some(bound) = second_new_user else {
+    return true;
+  };
+  if m.entry_kind.is_empty() {
+    m.seq < bound.seq
+  } else {
+    !matches!(
+      (m.created_at_ms, bound.created_at_ms),
+      (Some(created), Some(bound_created)) if created >= bound_created
+    )
+  }
+}
+
 fn hark_turn_candidates<'a>(
   messages: &'a HashMap<String, HarkMsgState>,
   before_ids: &HashSet<String>,
   expected_response_id: Option<&str>,
 ) -> Vec<&'a HarkMsgState> {
+  let second_new_user = if expected_response_id.is_some() {
+    hark_second_new_user(messages, before_ids)
+  } else {
+    None
+  };
   let mut candidates: Vec<&HarkMsgState> = messages
     .values()
-    .filter(|m| m.role.eq_ignore_ascii_case("assistant") && !before_ids.contains(&m.id))
+    .filter(|m| {
+      m.role.eq_ignore_ascii_case("assistant")
+        && !before_ids.contains(&m.id)
+        && hark_within_turn_bound(m, second_new_user)
+    })
     .collect();
   if let Some(expected) = expected_response_id {
     let matched: Vec<&HarkMsgState> = candidates
@@ -2506,17 +2703,25 @@ async fn poll_hark_reply(
               .map(|m| m.id.clone())
               .filter(|id| !id.starts_with("hark-approval-"))
               .collect();
-          ids.truncate(64);
+          ids.truncate(256);
           if !ids.is_empty() && ids != receipt.observed_message_ids {
-            receipt.observed_message_ids = ids;
-            if let Err(error) = checkpoint
+            // Only adopt the new set after the checkpoint lands:
+            // adopting it in memory first would make the next
+            // poll see no change and never retry a failed
+            // persist, silently losing the observed anchor.
+            let mut updated = receipt.clone();
+            updated.observed_message_ids = ids;
+            match checkpoint
               .call(HarkSubmission {
                 unconfirmed: true,
-                receipt: Some(receipt.clone()),
+                receipt: Some(updated.clone()),
               })
               .await
             {
-              eprintln!("[hark-poll] failed to checkpoint observed candidate ids: {error}");
+              Ok(()) => *receipt = updated,
+              Err(error) => {
+                eprintln!("[hark-poll] failed to checkpoint observed candidate ids: {error}");
+              }
             }
           }
         }
@@ -3211,8 +3416,8 @@ enum HarkHistoryLookup {
   },
   /// Payload present but no terminal flag yet: completion needs a
   /// content-settle proof (signature unchanged across re-polls),
-  /// mirroring the live poll. `settle_polls` is 1 for the
-  /// unknown-status case and 3 for a long-resident known-active
+  /// mirroring the live poll. `settle_polls` is 3 for the
+  /// unknown-status case and 6 for a long-resident known-active
   /// status with a complete-looking body and no streaming.
   NeedsSettle {
     text: String,
@@ -3299,19 +3504,94 @@ enum HarkPromptAnchor {
   NotFound,
 }
 
+/// A submitted user message is created just after the pre-send
+/// checkpoint (small clock skew allowed); a match created long
+/// before or long after that window is another turn's identical
+/// prompt, never ours.
+const HARK_ANCHOR_SKEW_MS: i64 = 5_000;
+const HARK_ANCHOR_MAX_DELTA_MS: i64 = 15 * 60 * 1000;
+
+fn hark_provably_before_submission(m: &HarkMsgState, submitted_at_ms: u64) -> bool {
+  submitted_at_ms > 0
+    && m.created_at_ms
+      .is_some_and(|created| created < submitted_at_ms as i64 - HARK_ANCHOR_SKEW_MS)
+}
+
+fn hark_provably_after_submission_window(m: &HarkMsgState, submitted_at_ms: u64) -> bool {
+  submitted_at_ms > 0
+    && m.created_at_ms.is_some_and(|created| {
+      created - submitted_at_ms as i64 > HARK_ANCHOR_MAX_DELTA_MS
+    })
+}
+
+/// Whether an assistant segment sits inside the turn bounded by
+/// `start_seq`/`end_seq`. Regular messages use seq order; entry
+/// segments (panel/document/canvas/tool) carry arrival-order
+/// seq from the snapshot lists, so a timestamped entry is
+/// bounded by creation time instead, and an untimestamped entry
+/// keeps the seq bound.
+fn hark_segment_in_turn(
+  m: &HarkMsgState,
+  start_seq: u64,
+  end_seq: u64,
+  start_created_ms: Option<i64>,
+  end_created_ms: Option<i64>,
+  entry_new_since_baseline: bool,
+) -> bool {
+  if m.entry_kind.is_empty() {
+    return m.seq > start_seq && m.seq < end_seq;
+  }
+  match m.created_at_ms {
+    Some(created) => {
+      !start_created_ms.is_some_and(|start| created < start - HARK_ANCHOR_SKEW_MS)
+        && !end_created_ms.is_some_and(|end| created >= end)
+    }
+    // Snapshot entry lists are appended after every message, so
+    // seq alone would exclude this turn's panel behind the next
+    // user message. When a complete baseline proves the entry
+    // is new since the pre-send snapshot, that proof bounds it
+    // instead; without a baseline, keep the seq bound.
+    None => entry_new_since_baseline || (m.seq > start_seq && m.seq < end_seq),
+  }
+}
+
 fn hark_prompt_anchor_segment(
   ordered: &[&HarkMsgState],
   submitted_prompt: Option<&str>,
   submitted_prompt_fingerprint: Option<&str>,
   submitted_at_ms: u64,
+  before_message_ids: Option<&[String]>,
 ) -> HarkPromptAnchor {
   let target = submitted_prompt.map(normalize_hark_prompt).unwrap_or_default();
-  let fingerprint = submitted_prompt_fingerprint
-    .map(str::trim)
-    .filter(|v| !v.is_empty());
+  // The fingerprint is only a fallback for a lost submitted
+  // prompt copy. Matching prompt OR fingerprint would let a
+  // cloud-merged receipt pair one turn's prompt with another
+  // turn's fingerprint and claim either turn.
+  let fingerprint = if target.is_empty() {
+    submitted_prompt_fingerprint
+      .map(str::trim)
+      .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+  } else {
+    None
+  };
   if target.is_empty() && fingerprint.is_none() {
     return HarkPromptAnchor::NotFound;
   }
+  let before: HashSet<&str> = before_message_ids
+    .unwrap_or(&[])
+    .iter()
+    .map(String::as_str)
+    .collect();
+  // A match that was already in the pre-send baseline, or whose
+  // creation time is provably outside the submission window, is
+  // an old/later identical prompt -- even when it is the only
+  // match in history (our submission may not have landed, or
+  // may be wrapped differently). It must never be claimed.
+  let eligible = |m: &HarkMsgState| {
+    !before.contains(m.id.as_str())
+      && !hark_provably_before_submission(m, submitted_at_ms)
+      && !hark_provably_after_submission_window(m, submitted_at_ms)
+  };
   let users: Vec<&HarkMsgState> = ordered
     .iter()
     .copied()
@@ -3324,17 +3604,19 @@ fn hark_prompt_anchor_segment(
       (!target.is_empty() && normalize_hark_prompt(&m.content) == target)
         || fingerprint.is_some_and(|fp| hark_prompt_fingerprint(&m.content) == fp)
     })
+    .filter(|m| eligible(m))
     .collect();
   let matches = if !exact.is_empty() {
     exact
   } else if target.chars().count() >= 20 {
     // Server wrapped the prompt (context prefix/suffix): a
     // containment match may only locate the turn when it is
-    // unique in the whole history.
+    // unique among eligible user messages in the whole history.
     users
       .iter()
       .copied()
       .filter(|m| normalize_hark_prompt(&m.content).contains(&target))
+      .filter(|m| eligible(m))
       .collect()
   } else {
     Vec::new()
@@ -3346,37 +3628,62 @@ fn hark_prompt_anchor_segment(
     matches[0]
   } else {
     // Repeated identical prompts: only server timestamps can
-    // prove which user message is ours — the one created just
+    // prove which user message is ours -- the one created just
     // after our pre-send checkpoint, uniquely closest to it.
-    let mut timed: Vec<(i64, &HarkMsgState)> = matches
+    // An eligible match without a timestamp could equally be
+    // ours, so its presence keeps the anchor ambiguous.
+    if submitted_at_ms == 0 || matches.iter().any(|m| m.created_at_ms.is_none()) {
+      return HarkPromptAnchor::Ambiguous;
+    }
+    let timed: Vec<(i64, &HarkMsgState)> = matches
       .iter()
       .filter_map(|m| {
         m.created_at_ms
           .map(|created| (created - submitted_at_ms as i64, *m))
       })
-      .filter(|(delta, _)| *delta >= -5_000 && *delta <= 15 * 60 * 1000)
+      .filter(|(delta, _)| *delta >= -HARK_ANCHOR_SKEW_MS && *delta <= HARK_ANCHOR_MAX_DELTA_MS)
       .collect();
-    timed.sort_by_key(|(delta, _)| *delta);
-    match timed.as_slice() {
+    // The submitted message is created at/after the checkpoint:
+    // a match 4s before it (skew or an old identical prompt)
+    // must not beat the first match after it. Only when no
+    // at/after match exists does the closest pre-submission
+    // skew match count.
+    let after: Vec<(i64, &HarkMsgState)> =
+      timed.iter().copied().filter(|(delta, _)| *delta >= 0).collect();
+    let pool = if after.is_empty() { &timed } else { &after };
+    let mut pool: Vec<(i64, &HarkMsgState)> = pool.clone();
+    pool.sort_by_key(|(delta, _)| delta.abs());
+    match pool.as_slice() {
       [(_, only)] => *only,
       [(first_delta, first), (second_delta, _), ..]
-        if submitted_at_ms > 0 && second_delta - first_delta >= 1_000 =>
+        if (second_delta.abs() - first_delta.abs()) >= 1_000 =>
       {
         *first
       }
       _ => return HarkPromptAnchor::Ambiguous,
     }
   };
-  let end_seq = users
+  let next_user = users
     .iter()
     .filter(|m| m.seq > chosen.seq)
-    .map(|m| m.seq)
-    .min()
-    .unwrap_or(u64::MAX);
+    .min_by_key(|m| m.seq);
+  let end_seq = next_user.map_or(u64::MAX, |m| m.seq);
   let segment: Vec<String> = ordered
     .iter()
     .filter(|m| {
-      hark_is_assistant_role(&m.role) && m.seq > chosen.seq && m.seq < end_seq
+      hark_is_assistant_role(&m.role)
+        && !before.contains(m.id.as_str())
+        && !hark_provably_before_submission(m, submitted_at_ms)
+        && hark_segment_in_turn(
+          m,
+          chosen.seq,
+          end_seq,
+          chosen.created_at_ms.or_else(|| {
+            (submitted_at_ms > 0).then_some(submitted_at_ms as i64)
+          }),
+          next_user.and_then(|m| m.created_at_ms),
+          before_message_ids.is_some(),
+        )
     })
     .map(|m| m.id.clone())
     .collect();
@@ -3386,26 +3693,47 @@ fn hark_prompt_anchor_segment(
 /// Assistant candidates that are new since the pre-send baseline,
 /// bounded to the first new user turn: assistant messages after
 /// the first new user message and before the next one. A later
-/// native turn in the same conversation is never claimed.
+/// native turn in the same conversation is never claimed. User
+/// messages provably created before the submission are baseline
+/// truncation artifacts (present pre-send but missing from a
+/// truncated snapshot), not this turn; a first new user message
+/// provably created long after the submission window is a later
+/// native turn while our submission never landed, so the
+/// segment stays empty instead of claiming it.
 fn hark_before_ids_segment(
   ordered: &[&HarkMsgState],
   before_message_ids: &[String],
+  submitted_at_ms: u64,
 ) -> Vec<String> {
   let before: HashSet<&str> = before_message_ids.iter().map(String::as_str).collect();
   let new_users: Vec<&HarkMsgState> = ordered
     .iter()
     .copied()
-    .filter(|m| hark_is_user_role(&m.role) && !before.contains(m.id.as_str()))
+    .filter(|m| {
+      hark_is_user_role(&m.role)
+        && !before.contains(m.id.as_str())
+        && !hark_provably_before_submission(m, submitted_at_ms)
+    })
     .collect();
+  if let Some(first) = new_users.first() {
+    if hark_provably_after_submission_window(first, submitted_at_ms) {
+      return Vec::new();
+    }
+  }
   let start_seq = new_users.first().map_or(0, |m| m.seq);
   let end_seq = new_users.get(1).map_or(u64::MAX, |m| m.seq);
+  let start_created = new_users
+    .first()
+    .and_then(|m| m.created_at_ms)
+    .or_else(|| (submitted_at_ms > 0).then_some(submitted_at_ms as i64));
+  let end_created = new_users.get(1).and_then(|m| m.created_at_ms);
   ordered
     .iter()
     .filter(|m| {
       hark_is_assistant_role(&m.role)
         && !before.contains(m.id.as_str())
-        && m.seq > start_seq
-        && m.seq < end_seq
+        && !hark_provably_before_submission(m, submitted_at_ms)
+        && hark_segment_in_turn(m, start_seq, end_seq, start_created, end_created, true)
     })
     .map(|m| m.id.clone())
     .collect()
@@ -3437,11 +3765,24 @@ fn lookup_hark_history_reply(
     .iter()
     .map(String::as_str)
     .collect();
+  let before_set: HashSet<&str> = anchor
+    .before_message_ids
+    .unwrap_or(&[])
+    .iter()
+    .map(String::as_str)
+    .collect();
+  // Strict matches that were already in the pre-send baseline,
+  // or were provably created before this submission, belong to
+  // an earlier turn (a cloud-merged receipt can pair this
+  // turn's anchors with an earlier turn's response/observed
+  // ids); they are never this turn's reply.
   let strict: Vec<&HarkMsgState> = ordered
     .iter()
     .copied()
     .filter(|m| {
       hark_is_assistant_role(&m.role)
+        && !before_set.contains(m.id.as_str())
+        && !hark_provably_before_submission(m, anchor.submitted_at_ms)
         && (observed.contains(m.id.as_str())
           || anchor.response_message_id.is_some_and(|expected| {
             !expected.trim().is_empty()
@@ -3450,82 +3791,88 @@ fn lookup_hark_history_reply(
           }))
     })
     .collect();
-  let strict_has_payload = strict.iter().any(|m| {
+  let has_payload = |m: &HarkMsgState| {
     !m.content.trim().is_empty() || !m.artifacts.is_empty() || !m.attachments.is_empty()
-  });
-  let strict_decisive = strict_has_payload
-    || strict.iter().any(|m| {
-      let low = m.job_status.to_ascii_lowercase();
-      m.pending_approval.is_some()
-        || m.is_streaming
-        || is_hark_known_active_status(&low)
-        || is_hark_approval_status(&low)
-        || is_hark_terminal_error_status(&low)
-    });
+  };
+  let strict_has_payload = strict.iter().any(|m| has_payload(m));
 
-  let mut force_join = false;
-  let matched: Vec<&HarkMsgState> = if strict_decisive {
-    force_join = true;
-    strict.clone()
+  // Fallback anchors are always computed: a strict shell with
+  // no payload (stuck running/approval/error status) must not
+  // block a body segment the prompt/baseline anchor can prove,
+  // and a strict payload segment must not truncate away body
+  // segments (e.g. a panel document) that the fallback segment
+  // proves belong to the same turn (the segments intersect).
+  // A disjoint fallback segment is a different turn and is
+  // never merged into a strict payload.
+  let prompt_result = if anchor.submitted_prompt.is_some()
+    || anchor.submitted_prompt_fingerprint.is_some()
+  {
+    Some(hark_prompt_anchor_segment(
+      &ordered,
+      anchor.submitted_prompt,
+      anchor.submitted_prompt_fingerprint,
+      anchor.submitted_at_ms,
+      anchor.before_message_ids,
+    ))
   } else {
-    // Fallback anchors. A uniquely provable prompt segment is
-    // exact-turn evidence and wins over the baseline; an
-    // ambiguous/unfound prompt defers to a complete baseline.
-    let prompt_result = if anchor.submitted_prompt.is_some()
-      || anchor.submitted_prompt_fingerprint.is_some()
-    {
-      Some(hark_prompt_anchor_segment(
-        &ordered,
-        anchor.submitted_prompt,
-        anchor.submitted_prompt_fingerprint,
-        anchor.submitted_at_ms,
-      ))
-    } else {
-      None
-    };
-    let fallback: Option<(Vec<String>, bool)> = match &prompt_result {
-      Some(HarkPromptAnchor::Found(ids)) => Some((ids.clone(), true)),
-      _ => anchor
-        .before_message_ids
-        .map(|ids| (hark_before_ids_segment(&ordered, ids), false)),
-    };
-    match fallback {
-      Some((ids, prompt_forced)) => {
-        force_join = prompt_forced;
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut candidates: Vec<&HarkMsgState> = Vec::new();
-        for id in &ids {
-          if seen.insert(id.clone()) {
-            if let Some(m) = by_id.get(id.as_str()) {
-              candidates.push(m);
-            }
-          }
-        }
-        // Keep a strict-matched shell's status evidence alongside
-        // the fallback body segments.
-        for m in &strict {
-          if seen.insert(m.id.clone()) {
-            candidates.push(m);
-          }
-        }
-        candidates.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
-        candidates
-      }
-      None => {
-        if matches!(prompt_result, Some(HarkPromptAnchor::Ambiguous)) {
-          return HarkHistoryLookup::NotReady(
-            "原会话中有多处相同提问，暂时无法唯一核实该请求的回复，稍后自动同步".to_string(),
-          );
-        }
-        if strict.is_empty() {
-          return HarkHistoryLookup::NotReady(
-            "原会话中暂未查到该请求的回复，回复可能还在生成中，稍后自动同步".to_string(),
-          );
-        }
-        force_join = true;
-        strict.clone()
+    None
+  };
+  let before_ids_segment: Option<Vec<String>> = anchor
+    .before_message_ids
+    .map(|ids| hark_before_ids_segment(&ordered, ids, anchor.submitted_at_ms));
+  // A uniquely proven prompt segment wins over the baseline
+  // (a native turn may have intervened between snapshot and
+  // submission, making the baseline's first new turn native),
+  // but an empty prompt segment must not hide a baseline
+  // segment that already carries the reply (entry seq bounds
+  // can empty the prompt segment while the baseline proves it).
+  let prompt_found = matches!(&prompt_result, Some(HarkPromptAnchor::Found(ids)) if !ids.is_empty());
+  let fallback_ids: Option<Vec<String>> = match &prompt_result {
+    Some(HarkPromptAnchor::Found(ids)) if !ids.is_empty() => Some(ids.clone()),
+    _ => before_ids_segment,
+  };
+  let fallback: Vec<&HarkMsgState> = fallback_ids
+    .as_deref()
+    .unwrap_or(&[])
+    .iter()
+    .filter_map(|id| by_id.get(id.as_str()).copied())
+    .collect();
+  let fallback_has_payload = fallback.iter().any(|m| has_payload(m));
+  let segments_intersect = fallback
+    .iter()
+    .any(|m| strict.iter().any(|s| s.id == m.id));
+
+  // Both fallback anchors bound the segment to one exact turn,
+  // so their segments join whole (multi-part long replies);
+  // substring dedup in the join collapses draft/final overlap.
+  let force_join = true;
+  let matched: Vec<&HarkMsgState> = if strict_has_payload
+    && !segments_intersect
+    && !prompt_found
+  {
+    strict.clone()
+  } else if !fallback.is_empty() || fallback_has_payload {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<&HarkMsgState> = Vec::new();
+    for m in fallback.iter().chain(strict.iter()) {
+      if seen.insert(m.id.clone()) {
+        candidates.push(m);
       }
     }
+    candidates.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+    candidates
+  } else if matches!(prompt_result, Some(HarkPromptAnchor::Ambiguous))
+    && !strict_has_payload
+  {
+    return HarkHistoryLookup::NotReady(
+      "原会话中有多处相同提问，暂时无法唯一核实该请求的回复，稍后自动同步".to_string(),
+    );
+  } else if strict.is_empty() {
+    return HarkHistoryLookup::NotReady(
+      "原会话中暂未查到该请求的回复，回复可能还在生成中，稍后自动同步".to_string(),
+    );
+  } else {
+    strict.clone()
   };
   if matched.is_empty() {
     return HarkHistoryLookup::NotReady(
@@ -3537,9 +3884,6 @@ fn lookup_hark_history_reply(
       "回复等待审批确认，请在原会话处理审批后自动同步".to_string(),
     );
   }
-  let has_payload = |m: &HarkMsgState| {
-    !m.content.trim().is_empty() || !m.artifacts.is_empty() || !m.attachments.is_empty()
-  };
   let latest_payload = matched.iter().rev().find(|m| has_payload(m)).copied();
   let text = join_hark_candidate_text(&matched, force_join);
   let mut media_items = Vec::new();
@@ -3562,18 +3906,45 @@ fn lookup_hark_history_reply(
     })
     .collect::<Vec<_>>();
 
-  // Approval status (without a structured request) and streaming
-  // are strong still-generating evidence.
+  // Streaming payload is strong still-generating evidence. An
+  // empty streaming/approval shell beside a terminal body
+  // segment (split job/text turn, or an approval step that a
+  // later terminal segment superseded) must not deadlock the
+  // sync forever; it blocks only with no terminal body after it.
+  let has_non_tool_payload_lookup = matched
+    .iter()
+    .any(|m| m.entry_kind != "tool" && has_payload(m));
+  let terminal_payload_seq = matched
+    .iter()
+    .filter(|m| {
+      has_payload(m)
+        && !m.is_streaming
+        && is_hark_terminal_success_status(&m.job_status.to_ascii_lowercase())
+    })
+    .map(|m| m.seq)
+    .max();
   if matched.iter().any(|m| {
-    m.is_streaming || is_hark_approval_status(&m.job_status.to_ascii_lowercase())
+    m.is_streaming && has_payload(m) && !(m.entry_kind == "tool" && has_non_tool_payload_lookup)
+  }) {
+    return HarkHistoryLookup::NotReady("回复还在生成中，稍后自动同步".to_string());
+  }
+  if matched.iter().any(|m| {
+    (m.is_streaming
+      || is_hark_approval_status(&m.job_status.to_ascii_lowercase()))
+      && !terminal_payload_seq.is_some_and(|seq| seq > m.seq)
   }) {
     return HarkHistoryLookup::NotReady("回复还在生成中，稍后自动同步".to_string());
   }
   // Terminal error on the latest non-tool candidate fails the
-  // turn, unless a payload segment after it recovered.
+  // turn, unless it is an empty shell after a terminal body
+  // segment (a later sub-job failing does not un-complete the
+  // answer already produced).
   if let Some(latest) = matched.iter().rev().find(|m| m.entry_kind != "tool") {
     let low = latest.job_status.to_ascii_lowercase();
-    if is_hark_terminal_error_status(&low) {
+    if is_hark_terminal_error_status(&low)
+      && !(!has_payload(latest)
+        && terminal_payload_seq.is_some_and(|seq| seq < latest.seq))
+    {
       return HarkHistoryLookup::Failed(
         normalize_hark_error(latest.error.as_deref())
           .unwrap_or_else(|| format!("Hark 任务状态异常: {}", latest.job_status)),
@@ -3583,9 +3954,15 @@ fn lookup_hark_history_reply(
   let Some(best) = latest_payload else {
     return HarkHistoryLookup::NotReady("回复还在生成中，稍后自动同步".to_string());
   };
+  let has_non_tool_payload = matched
+    .iter()
+    .any(|m| m.entry_kind != "tool" && has_payload(m));
   let known_active: Vec<&&HarkMsgState> = matched
     .iter()
-    .filter(|m| is_hark_known_active_status(&m.job_status.to_ascii_lowercase()))
+    .filter(|m| {
+      is_hark_known_active_status(&m.job_status.to_ascii_lowercase())
+        && !(m.entry_kind == "tool" && has_non_tool_payload)
+    })
     .collect();
   if !known_active.is_empty() {
     let terminal_payload = matched.iter().any(|m| {
@@ -3595,21 +3972,40 @@ fn lookup_hark_history_reply(
     let active_shells_only = known_active.iter().all(|m| !has_payload(m));
     if terminal_payload && active_shells_only {
       // Split job/text turn: the body segment is terminal, only
-      // an empty job shell still reports active.
-      return HarkHistoryLookup::Completed { text, media_items };
-    }
-    let age_ms = anchor
-      .now_ms
-      .saturating_sub(anchor.submitted_at_ms);
-    if anchor.submitted_at_ms > 0 && age_ms >= 180_000 && !text.trim().is_empty() {
-      // Known-active status resident long past submission with a
-      // complete-looking, non-streaming body: prove it settled
-      // across several re-polls instead of NotReady forever.
+      // an empty job shell still reports active. Completing
+      // immediately could truncate a next segment the shell is
+      // still producing; prove the content settled first.
       return HarkHistoryLookup::NeedsSettle {
         text,
         media_items,
         signature,
         settle_polls: 3,
+      };
+    }
+    // Age evidence: submission stamp, or (legacy receipt with
+    // no stamp) the earliest candidate creation time. A
+    // known-active status is explicit still-generating
+    // evidence, so it is only overridden once the turn is older
+    // than the live poll cap (600s) and the body then proves
+    // settled across a longer re-poll window; overriding it at
+    // 180s froze long replies that were merely pausing.
+    let age_ms = if anchor.submitted_at_ms > 0 {
+      anchor.now_ms.saturating_sub(anchor.submitted_at_ms)
+    } else {
+      matched
+        .iter()
+        .filter_map(|m| m.created_at_ms)
+        .min()
+        .map_or(0, |created| {
+          anchor.now_ms.saturating_sub(created.max(0) as u64)
+        })
+    };
+    if age_ms >= 600_000 && !text.trim().is_empty() {
+      return HarkHistoryLookup::NeedsSettle {
+        text,
+        media_items,
+        signature,
+        settle_polls: 6,
       };
     }
     return HarkHistoryLookup::NotReady("回复还在生成中，稍后自动同步".to_string());
@@ -3619,11 +4015,14 @@ fn lookup_hark_history_reply(
   if best_terminal {
     return HarkHistoryLookup::Completed { text, media_items };
   }
+  // Unknown status with a non-streaming body: a single 2.5s
+  // unchanged re-poll is too weak for a long reply pausing
+  // between segments; require a longer stable window.
   HarkHistoryLookup::NeedsSettle {
     text,
     media_items,
     signature,
-    settle_polls: 1,
+    settle_polls: 3,
   }
 }
 
@@ -3846,15 +4245,25 @@ pub async fn sync_hark_reply_from_history(
       // status): prove the content settled — signature unchanged
       // across `settle_polls` re-polls with no new generating
       // signal — before claiming completion.
+      // Each re-poll fetches a fresh snapshot map: accumulating
+      // into the first map replays delta patches (duplicating
+      // content) and lets overwrite protection freeze a stale
+      // fuller draft over the server's current body. A changed
+      // signature restarts the stable count instead of failing
+      // the whole sync, bounded so a perpetually changing body
+      // still returns NotReady for the auto-retry chain.
+      let mut signature = signature;
+      let mut stable_polls: u8 = 0;
       let mut settled: Option<(String, Vec<Value>)> = None;
-      for _ in 0..settle_polls.max(1) {
+      for _ in 0..12 {
         tokio::time::sleep(Duration::from_millis(2_500)).await;
+        let mut fresh: HashMap<String, HarkMsgState> = HashMap::new();
         if let Err(outcome) =
-          fetch_hark_sync_snapshot(&client, cookie_header, cid, &manager_id, &mut messages).await
+          fetch_hark_sync_snapshot(&client, cookie_header, cid, &manager_id, &mut fresh).await
         {
           return outcome;
         }
-        match lookup_hark_history_reply(&messages, &anchor) {
+        match lookup_hark_history_reply(&fresh, &anchor) {
           HarkHistoryLookup::Completed { text, media_items } => {
             settled = Some((text, media_items));
             break;
@@ -3864,13 +4273,17 @@ pub async fn sync_hark_reply_from_history(
             media_items,
             signature: signature2,
             ..
-          } if signature2 == signature => {
-            settled = Some((text, media_items));
-          }
-          HarkHistoryLookup::NeedsSettle { .. } => {
-            return HarkHistorySyncOutcome::NotReady(
-              "回复还在生成中，稍后自动同步".to_string(),
-            );
+          } => {
+            if signature2 == signature {
+              stable_polls = stable_polls.saturating_add(1);
+              if stable_polls >= settle_polls.max(1) {
+                settled = Some((text, media_items));
+                break;
+              }
+            } else {
+              signature = signature2;
+              stable_polls = 0;
+            }
           }
           HarkHistoryLookup::NotReady(reason) => {
             return HarkHistorySyncOutcome::NotReady(reason);
@@ -4205,9 +4618,18 @@ fn evaluate_hark_poll_state_inner(
   tracker: &mut HarkPollTracker,
   now: Instant,
 ) -> Option<HarkPollDecision> {
+  let second_new_user = if tracker.expected_response_id.is_some() {
+    hark_second_new_user(messages, before_ids)
+  } else {
+    None
+  };
   let raw_candidates: Vec<&HarkMsgState> = messages
     .values()
-    .filter(|m| m.role.eq_ignore_ascii_case("assistant") && !before_ids.contains(&m.id))
+    .filter(|m| {
+      m.role.eq_ignore_ascii_case("assistant")
+        && !before_ids.contains(&m.id)
+        && (m.pending_approval.is_some() || hark_within_turn_bound(m, second_new_user))
+    })
     .collect();
 
   if raw_candidates.is_empty() {
@@ -4284,11 +4706,24 @@ fn evaluate_hark_poll_state_inner(
       && !m.is_streaming
       && is_hark_terminal_success_status(&m.job_status.to_ascii_lowercase())
   });
+  let has_non_tool_payload = ordered
+    .iter()
+    .any(|m| m.entry_kind != "tool" && has_payload(m));
   let known_active_blocking = ordered.iter().any(|m| {
-    m.is_streaming
+    (m.is_streaming && has_payload(m) && !(m.entry_kind == "tool" && has_non_tool_payload))
       || (is_hark_known_active_status(&m.job_status.to_ascii_lowercase())
+        && !(m.entry_kind == "tool" && has_non_tool_payload)
         && (has_payload(m) || !terminal_payload))
   });
+  // An empty active/streaming shell beside a terminal body may
+  // still produce a next segment: completion then needs the
+  // content-settle proof, not the terminal flag alone.
+  let active_empty_shell = terminal_payload
+    && ordered.iter().any(|m| {
+      !has_payload(m)
+        && (m.is_streaming
+          || is_hark_known_active_status(&m.job_status.to_ascii_lowercase()))
+    });
   let joined_text = join_hark_candidate_text(&ordered, false);
   let terminal_success_any = ordered.iter().any(|m| {
     !m.is_streaming && is_hark_terminal_success_status(&m.job_status.to_ascii_lowercase())
@@ -4392,13 +4827,20 @@ fn evaluate_hark_poll_state_inner(
   let latest_is_old_resume = defer_old_status
     .1
     .is_some_and(|pt| pt.contains_key(&latest.id));
-  if is_hark_approval_status(&latest_low) && !(defer_old_status.0 && latest_is_old_resume) {
+  if is_hark_approval_status(&latest_low)
+    && !(latest.entry_kind == "tool" && has_non_tool_payload)
+    && !(defer_old_status.0 && latest_is_old_resume)
+  {
     tracker.log_reason("decision: error (latest message requires approval)");
     return Some(HarkPollDecision::Error(
       latest_error.unwrap_or_else(|| "Hark 当前操作需要授权或交互确认，请切回「网页端」处理".to_string()),
     ));
   }
-  if is_hark_terminal_error_status(&latest_low) && !latest.is_streaming {
+  if is_hark_terminal_error_status(&latest_low)
+    && !latest.is_streaming
+    && !(latest.entry_kind == "tool" && has_non_tool_payload)
+    && !(!has_payload(latest) && terminal_payload)
+  {
     tracker.log_reason("decision: error (latest message terminal error status)");
     return Some(HarkPollDecision::Error(
       latest_error.unwrap_or_else(|| format!("Hark 任务状态异常: {}", latest.job_status)),
@@ -4433,7 +4875,9 @@ fn evaluate_hark_poll_state_inner(
     let latest_terminal = !best.is_streaming
       && (is_hark_terminal_success_status(&best.job_status.to_ascii_lowercase())
         || tracker.streaming_finished_ids.contains(&best.id));
-    if !known_active_blocking && (latest_terminal || settled) {
+    if !known_active_blocking
+      && (settled || (latest_terminal && !active_empty_shell))
+    {
       tracker.log_reason(if latest_terminal {
         "decision: complete (terminal state)"
       } else {
@@ -5936,14 +6380,15 @@ mod tests {
     };
     match lookup_hark_history_reply(&msgs, &old) {
       HarkHistoryLookup::NeedsSettle { settle_polls, text, .. } => {
-        assert_eq!(settle_polls, 3);
+        assert_eq!(settle_polls, 6);
         assert_eq!(text, long_text);
       }
       _ => panic!("expected NeedsSettle for long-resident known-active"),
     }
 
     // Split job/text: terminal body + known-active empty shell
-    // completes immediately.
+    // needs a settle proof (the shell may produce a next
+    // segment), not immediate completion.
     let mut msgs = HashMap::new();
     msgs.insert(
       "job".to_string(),
@@ -5965,8 +6410,8 @@ mod tests {
     // Strict match is only the body segment here; also verify the
     // baseline segment (job shell + body) completes.
     match lookup_hark_history_reply(&msgs, &anchor) {
-      HarkHistoryLookup::Completed { text, .. } => assert_eq!(text, "final body"),
-      _ => panic!("expected Completed for terminal body"),
+      HarkHistoryLookup::NeedsSettle { text, .. } => assert_eq!(text, "final body"),
+      _ => panic!("expected NeedsSettle for terminal body beside active shell"),
     }
     let anchor_no_echo = HarkHistoryAnchor {
       response_message_id: Some("resp-never-echoed"),
@@ -5981,8 +6426,8 @@ mod tests {
       }
     };
     match lookup_hark_history_reply(&msgs, &anchor_no_echo) {
-      HarkHistoryLookup::Completed { text, .. } => assert_eq!(text, "final body"),
-      _ => panic!("expected Completed via baseline with active shell"),
+      HarkHistoryLookup::NeedsSettle { text, .. } => assert_eq!(text, "final body"),
+      _ => panic!("expected NeedsSettle via baseline with active shell"),
     }
   }
 
@@ -6094,6 +6539,320 @@ mod tests {
       hark_created_at_ms(&value),
       Some(parse_iso8601_utc_secs("2026-12-28T06:00:00Z").unwrap() * 1000)
     );
+  }
+
+  fn hark_anchor<'a>(
+    before: Option<&'a [String]>,
+    prompt: Option<&'a str>,
+    observed: &'a [String],
+    submitted_at_ms: u64,
+    now_ms: u64,
+  ) -> HarkHistoryAnchor<'a> {
+    HarkHistoryAnchor {
+      response_message_id: Some("resp-never-echoed"),
+      before_message_ids: before,
+      submitted_prompt: prompt,
+      submitted_prompt_fingerprint: None,
+      observed_message_ids: observed,
+      submitted_at_ms,
+      now_ms,
+    }
+  }
+
+  #[test]
+  fn hark_prompt_anchor_single_match_must_be_this_submission() {
+    // P0-1: the only identical prompt in history is an old turn
+    // (in the baseline / created long before submission) and our
+    // submission never landed: never claim the old reply.
+    let mut msgs = HashMap::new();
+    let mut u0 = hark_user_msg("u0", 1, "same question");
+    u0.created_at_ms = Some(100_000);
+    msgs.insert("u0".to_string(), u0);
+    msgs.insert(
+      "a0".to_string(),
+      hark_test_msg("a0", 2, "old reply", "completed", None),
+    );
+    let before = vec!["u0".to_string(), "a0".to_string()];
+    assert!(matches!(
+      lookup_hark_history_reply(
+        &msgs,
+        &hark_anchor(Some(&before), Some("same question"), &[], 1_000_000, 1_060_000),
+      ),
+      HarkHistoryLookup::NotReady(_)
+    ));
+    // No baseline either: creation time alone proves it old.
+    assert!(matches!(
+      lookup_hark_history_reply(
+        &msgs,
+        &hark_anchor(None, Some("same question"), &[], 1_000_000, 1_060_000),
+      ),
+      HarkHistoryLookup::NotReady(_)
+    ));
+    // A single match created long after the submission window is
+    // a later native turn, not ours.
+    msgs.get_mut("u0").unwrap().created_at_ms = Some(1_000_000 + 3_600_000);
+    assert!(matches!(
+      lookup_hark_history_reply(
+        &msgs,
+        &hark_anchor(None, Some("same question"), &[], 1_000_000, 5_000_000),
+      ),
+      HarkHistoryLookup::NotReady(_)
+    ));
+  }
+
+  #[test]
+  fn hark_repeated_prompt_prefers_first_after_submission() {
+    // P0-1: a match 4s before the checkpoint must not beat the
+    // first match 2s after it.
+    let mut msgs = HashMap::new();
+    let mut u1 = hark_user_msg("u1", 1, "same question");
+    u1.created_at_ms = Some(996_000);
+    msgs.insert("u1".to_string(), u1);
+    msgs.insert(
+      "a1".to_string(),
+      hark_test_msg("a1", 2, "skew reply", "completed", None),
+    );
+    let mut u2 = hark_user_msg("u2", 3, "same question");
+    u2.created_at_ms = Some(1_002_000);
+    msgs.insert("u2".to_string(), u2);
+    msgs.insert(
+      "a2".to_string(),
+      hark_test_msg("a2", 4, "our reply", "completed", None),
+    );
+    match lookup_hark_history_reply(
+      &msgs,
+      &hark_anchor(None, Some("same question"), &[], 1_000_000, 1_060_000),
+    ) {
+      HarkHistoryLookup::Completed { text, .. } => assert_eq!(text, "our reply"),
+      _ => panic!("expected the after-submission match to win"),
+    }
+    // An eligible match without a timestamp keeps it ambiguous.
+    msgs.get_mut("u1").unwrap().created_at_ms = None;
+    assert!(matches!(
+      lookup_hark_history_reply(
+        &msgs,
+        &hark_anchor(None, Some("same question"), &[], 1_000_000, 1_060_000),
+      ),
+      HarkHistoryLookup::NotReady(_)
+    ));
+  }
+
+  #[test]
+  fn hark_strict_observed_expands_to_prompt_segment() {
+    // P0-2: observed ids only cover the first segment seen
+    // before the poll timeout; the second segment appeared
+    // afterwards. The prompt segment expands the strict set
+    // instead of freezing the first segment as complete.
+    let mut msgs = HashMap::new();
+    let mut u1 = hark_user_msg("u1", 1, "write the report");
+    u1.created_at_ms = Some(1_001_000);
+    msgs.insert("u1".to_string(), u1);
+    msgs.insert(
+      "a1".to_string(),
+      hark_test_msg("a1", 2, "part one", "completed", None),
+    );
+    msgs.insert(
+      "a2".to_string(),
+      hark_test_msg("a2", 3, "part two", "completed", None),
+    );
+    let observed = vec!["a1".to_string()];
+    match lookup_hark_history_reply(
+      &msgs,
+      &hark_anchor(None, Some("write the report"), &observed, 1_000_000, 1_060_000),
+    ) {
+      HarkHistoryLookup::Completed { text, .. } => {
+        assert_eq!(text, "part one\n\npart two")
+      }
+      _ => panic!("expected expanded union completion"),
+    }
+    // A strict shell with no payload does not block the
+    // baseline body segment.
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "shell".to_string(),
+      hark_test_msg("shell", 1, "", "running", None),
+    );
+    msgs.insert(
+      "a1".to_string(),
+      hark_test_msg("a1", 2, "body segment", "completed", None),
+    );
+    let before = vec!["old".to_string()];
+    let observed = vec!["shell".to_string()];
+    match lookup_hark_history_reply(
+      &msgs,
+      &hark_anchor(Some(&before), None, &observed, 1_000, 2_000),
+    ) {
+      HarkHistoryLookup::NeedsSettle { text, .. } => assert_eq!(text, "body segment"),
+      _ => panic!("expected settle over baseline body beside strict shell"),
+    }
+    // Observed id from an earlier turn (in the baseline) is
+    // never claimed.
+    let observed = vec!["a1".to_string()];
+    let before = vec!["a1".to_string()];
+    assert!(matches!(
+      lookup_hark_history_reply(
+        &msgs,
+        &hark_anchor(Some(&before), None, &observed, 1_000, 2_000),
+      ),
+      HarkHistoryLookup::NotReady(_)
+    ));
+  }
+
+  #[test]
+  fn hark_panel_entry_bounded_by_baseline_not_seq() {
+    // P1-3: snapshot panels sort after every message; a panel
+    // proven new by the baseline belongs to this turn even
+    // though its seq is behind the next user message.
+    let mut msgs = HashMap::new();
+    msgs.insert("u0".to_string(), hark_user_msg("u0", 1, "old q"));
+    msgs.insert(
+      "a0".to_string(),
+      hark_test_msg("a0", 2, "old reply", "completed", None),
+    );
+    let mut u1 = hark_user_msg("u1", 3, "write the report");
+    u1.created_at_ms = Some(1_001_000);
+    msgs.insert("u1".to_string(), u1);
+    msgs.insert(
+      "a1".to_string(),
+      hark_test_msg("a1", 4, "intro", "completed", None),
+    );
+    msgs.insert("u2".to_string(), hark_user_msg("u2", 5, "later native"));
+    msgs.insert(
+      "a2".to_string(),
+      hark_test_msg("a2", 6, "native reply", "completed", None),
+    );
+    let mut panel = hark_test_msg("panel-1", 7, "panel long body", "completed", None);
+    panel.entry_kind = "panel".to_string();
+    msgs.insert("panel-1".to_string(), panel);
+    let before = vec!["u0".to_string(), "a0".to_string()];
+    match lookup_hark_history_reply(
+      &msgs,
+      &hark_anchor(Some(&before), Some("write the report"), &[], 1_000_000, 1_060_000),
+    ) {
+      HarkHistoryLookup::Completed { text, .. } => {
+        assert!(text.contains("intro"), "{text}");
+        assert!(text.contains("panel long body"), "{text}");
+        assert!(!text.contains("native reply"), "{text}");
+      }
+      _ => panic!("expected panel body via baseline proof"),
+    }
+  }
+
+  #[test]
+  fn hark_entry_status_only_update_and_stable_synthetic_id() {
+    // P1-4/P1-5: a growing id-less panel keeps one candidate;
+    // a status-only entry_update clears streaming.
+    let mut map = HashMap::new();
+    let head = "面板正文开头".repeat(30);
+    for body in [head.clone(), format!("{head}继续增长")] {
+      let frame = serde_json::json!({
+        "type": "patches",
+        "data": [{ "op": "panel_add", "fields": {
+          "status": "running", "isStreaming": true, "content": body
+        }}]
+      })
+      .to_string();
+      apply_hark_frame(&frame, &mut map);
+    }
+    assert_eq!(map.len(), 1, "growing panel must not mint candidates");
+    let id = map.keys().next().unwrap().clone();
+    assert!(map.get(&id).unwrap().is_streaming);
+    let frame = serde_json::json!({
+      "type": "patches",
+      "data": [{ "op": "entry_update", "entry": "panel", "id": id,
+        "fields": { "status": "completed", "isStreaming": false } }]
+    })
+    .to_string();
+    apply_hark_frame(&frame, &mut map);
+    let entry = map.get(&id).unwrap();
+    assert!(!entry.is_streaming);
+    assert_eq!(entry.job_status, "completed");
+    assert!(entry.content.contains("继续增长"));
+  }
+
+  #[test]
+  fn hark_extraction_excludes_thinking_and_url_artifact_caption() {
+    // P1-8: thinking/tool_result blocks, URL artifact captions
+    // and user attachment bodies never pollute the reply or
+    // the prompt anchor; legit repeated paragraphs survive.
+    let mut map = HashMap::new();
+    let snap = serde_json::json!({
+      "type": "snapshot",
+      "data": { "messages": [
+        { "id": "u1", "role": "user", "content": "write the report",
+          "attachments": [{ "markdown": "attachment body" }] },
+        { "id": "a1", "role": "assistant", "jobStatus": "completed",
+          "content": [
+            { "type": "thinking", "text": "secret reasoning" },
+            { "type": "tool_result", "content": "tool dump" },
+            { "type": "text", "text": "same paragraph" },
+            { "type": "text", "text": "same paragraph" }
+          ],
+          "artifacts": [{ "url": "https://example.invalid/f.pdf",
+                          "markdown": "caption text" }] }
+      ]}
+    })
+    .to_string();
+    apply_hark_frame(&snap, &mut map);
+    assert_eq!(map.get("u1").unwrap().content, "write the report");
+    let body = &map.get("a1").unwrap().content;
+    assert!(!body.contains("secret reasoning"), "{body}");
+    assert!(!body.contains("tool dump"), "{body}");
+    assert!(!body.contains("caption text"), "{body}");
+    assert_eq!(body.matches("same paragraph").count(), 2, "{body}");
+  }
+
+  #[test]
+  fn hark_snapshot_keeps_pending_approval_and_terminal_rewrite() {
+    // P1-8: a snapshot without approval data keeps the
+    // structured approval; a terminal concise rewrite replaces
+    // an earlier longer draft.
+    let mut map = HashMap::new();
+    let draft = "草稿长文".repeat(100);
+    let snap = serde_json::json!({
+      "type": "snapshot",
+      "data": { "messages": [{
+        "id": "a1", "role": "assistant", "content": draft,
+        "jobStatus": "running"
+      }]}
+    })
+    .to_string();
+    apply_hark_frame(&snap, &mut map);
+    map.get_mut("a1").unwrap().pending_approval =
+      Some(DirectApprovalRequest {
+        provider: "hark".to_string(),
+        approval_id: "ap-1".to_string(),
+        conversation_id: None,
+        dispatch_id: None,
+        display_hint: None,
+        message_revision: None,
+        allow_always_scope: None,
+        input_mode: None,
+        input_placeholder: None,
+        summary: "approve?".to_string(),
+        options: Vec::new(),
+      });
+    let snap2 = serde_json::json!({
+      "type": "snapshot",
+      "data": { "messages": [{
+        "id": "a1", "role": "assistant", "content": draft,
+        "jobStatus": "running"
+      }]}
+    })
+    .to_string();
+    apply_hark_frame(&snap2, &mut map);
+    assert!(map.get("a1").unwrap().pending_approval.is_some());
+    let snap3 = serde_json::json!({
+      "type": "snapshot",
+      "data": { "messages": [{
+        "id": "a1", "role": "assistant", "content": "最终精简版",
+        "jobStatus": "completed"
+      }]}
+    })
+    .to_string();
+    apply_hark_frame(&snap3, &mut map);
+    assert_eq!(map.get("a1").unwrap().content, "最终精简版");
+    assert!(map.get("a1").unwrap().pending_approval.is_none());
   }
 
   #[test]

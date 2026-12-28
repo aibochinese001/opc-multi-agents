@@ -1752,78 +1752,118 @@ impl SessionManager {
     let local = local.filter(|r| Self::receipt_survives_tombstone(r.submitted_at_ms, cleared_at_ms));
     let incoming =
       incoming.filter(|r| Self::receipt_survives_tombstone(r.submitted_at_ms, cleared_at_ms));
-    match (local, incoming) {
-      (None, other) => other,
-      (other, None) => other,
-      (Some(a), Some(b)) => {
-        let mut extra = a.extra.clone();
-        Self::merge_extra_by_stamp(&mut extra, a.submitted_at_ms, &b.extra, b.submitted_at_ms);
-        // The before-ids baseline belongs to one exact submission:
-        // take it whole from the newer receipt (an older complete
-        // baseline must never be paired with a newer turn, or old
-        // replies could be mis-claimed). Equal stamps (same
-        // submission seen by two devices, one possibly on an old
-        // build without the field) prefer the complete baseline,
-        // then the lexicographically larger id list, so the merge
-        // stays commutative.
-        let anchor_key = |r: &crate::storage::HarkReceipt| {
-          (
-            r.submitted_at_ms,
-            r.before_message_ids_complete,
-            r.before_message_ids.join("\n"),
-          )
-        };
-        let anchor = if anchor_key(&b) > anchor_key(&a) { &b } else { &a };
-        let (before_message_ids, before_message_ids_complete) = (
-          anchor.before_message_ids.clone(),
-          anchor.before_message_ids_complete,
-        );
-        // Observed candidate ids belong to the same submission:
-        // the newer receipt's set wins whole (a retry's set must
-        // never inherit the previous turn's ids); equal stamps
-        // union both devices' observations, sorted for
-        // commutativity.
-        let observed_message_ids = if a.submitted_at_ms == b.submitted_at_ms {
-          let mut union: Vec<String> = a
-            .observed_message_ids
-            .iter()
-            .chain(b.observed_message_ids.iter())
-            .cloned()
-            .collect();
-          union.sort();
-          union.dedup();
-          union
-        } else {
-          anchor.observed_message_ids.clone()
-        };
-        Some(crate::storage::HarkReceipt {
-          cid: Self::merged_string(&a.cid, &b.cid, a.submitted_at_ms, b.submitted_at_ms),
-          response_message_id: Self::merged_option_string(
-            &a.response_message_id,
-            &b.response_message_id,
-            a.submitted_at_ms,
-            b.submitted_at_ms,
-          ),
-          idempotency_key: Self::merged_option_string(
-            &a.idempotency_key,
-            &b.idempotency_key,
-            a.submitted_at_ms,
-            b.submitted_at_ms,
-          ),
-          submitted_at_ms: a.submitted_at_ms.max(b.submitted_at_ms),
-          before_message_ids,
-          before_message_ids_complete,
-          observed_message_ids,
-          submitted_prompt_fingerprint: Self::merged_option_string(
-            &a.submitted_prompt_fingerprint,
-            &b.submitted_prompt_fingerprint,
-            a.submitted_at_ms,
-            b.submitted_at_ms,
-          ),
-          extra,
-        })
-      }
+    let (a, b) = match (local, incoming) {
+      (None, other) => return other,
+      (other, None) => return other,
+      (Some(a), Some(b)) => (a, b),
+    };
+    // A Hark receipt is one exact submission: cid, response id,
+    // idempotency key, baseline, observed ids and prompt
+    // fingerprint are only meaningful as a whole group. Merging
+    // them field-by-field across two submissions (a retry, a
+    // cid switch, two devices) splices a Frankenstein receipt
+    // that can claim another turn's reply, so a different
+    // submission stamp wins whole -- including `extra`, whose
+    // unknown fields may carry future anchor data.
+    if a.submitted_at_ms != b.submitted_at_ms {
+      return Some(if b.submitted_at_ms > a.submitted_at_ms { b } else { a });
     }
+    // Equal stamps: the same submission seen by two devices
+    // (one possibly on an old build without the anchor fields)
+    // merges complementarily, but only when the identity fields
+    // are compatible. Conflicting cid / idempotency key /
+    // fingerprint means two different submissions landed in the
+    // same millisecond; pick one whole receipt deterministically
+    // so the merge stays commutative.
+    let compatible = |x: &str, y: &str| x.is_empty() || y.is_empty() || x == y;
+    let opt_compatible = |x: &Option<String>, y: &Option<String>| {
+      compatible(
+        x.as_deref().unwrap_or(""),
+        y.as_deref().unwrap_or(""),
+      )
+    };
+    if !compatible(&a.cid, &b.cid)
+      || !opt_compatible(&a.idempotency_key, &b.idempotency_key)
+      || !opt_compatible(
+        &a.submitted_prompt_fingerprint,
+        &b.submitted_prompt_fingerprint,
+      )
+    {
+      let key = |r: &crate::storage::HarkReceipt| {
+        (
+          r.cid.clone(),
+          r.idempotency_key.clone().unwrap_or_default(),
+          r.submitted_prompt_fingerprint.clone().unwrap_or_default(),
+          r.response_message_id.clone().unwrap_or_default(),
+          r.before_message_ids_complete,
+          r.before_message_ids.join("\n"),
+          r.observed_message_ids.join("\n"),
+        )
+      };
+      return Some(if key(&b) > key(&a) { b } else { a });
+    }
+    let mut extra = a.extra.clone();
+    Self::merge_extra_by_stamp(&mut extra, a.submitted_at_ms, &b.extra, b.submitted_at_ms);
+    // Baseline: a complete baseline beats an incomplete one;
+    // two complete baselines union (more exclusion can only
+    // refuse an old reply, never claim one). Two incomplete
+    // baselines stay incomplete and empty.
+    let (before_message_ids, before_message_ids_complete) =
+      match (a.before_message_ids_complete, b.before_message_ids_complete) {
+        (true, true) => {
+          let mut union = a.before_message_ids.clone();
+          for id in &b.before_message_ids {
+            if !union.contains(id) {
+              union.push(id.clone());
+            }
+          }
+          (union, true)
+        }
+        (true, false) => (a.before_message_ids.clone(), true),
+        (false, true) => (b.before_message_ids.clone(), true),
+        (false, false) => (Vec::new(), false),
+      };
+    // Observed ids union for the same submission, capped so a
+    // pathological merge cannot grow the receipt without bound.
+    let mut observed_message_ids: Vec<String> = a
+      .observed_message_ids
+      .iter()
+      .chain(b.observed_message_ids.iter())
+      .cloned()
+      .collect();
+    observed_message_ids.sort();
+    observed_message_ids.dedup();
+    observed_message_ids.truncate(256);
+    Some(crate::storage::HarkReceipt {
+      cid: Self::merged_string(&a.cid, &b.cid, a.submitted_at_ms, b.submitted_at_ms),
+      // Response id conflict within one submission is the
+      // server-adopted id replacing the client-generated one;
+      // either value is unique to this submission, and the
+      // fallback anchors rescue a stale pick.
+      response_message_id: Self::merged_option_string(
+        &a.response_message_id,
+        &b.response_message_id,
+        a.submitted_at_ms,
+        b.submitted_at_ms,
+      ),
+      idempotency_key: Self::merged_option_string(
+        &a.idempotency_key,
+        &b.idempotency_key,
+        a.submitted_at_ms,
+        b.submitted_at_ms,
+      ),
+      submitted_at_ms: a.submitted_at_ms,
+      before_message_ids,
+      before_message_ids_complete,
+      observed_message_ids,
+      submitted_prompt_fingerprint: Self::merged_option_string(
+        &a.submitted_prompt_fingerprint,
+        &b.submitted_prompt_fingerprint,
+        a.submitted_at_ms,
+        b.submitted_at_ms,
+      ),
+      extra,
+    })
   }
 
   fn merge_xiaodou_receipt(
@@ -9339,6 +9379,58 @@ mod sync_safety_tests {
     let mut itself = ab.clone();
     SessionManager::merge_message_pair(&mut itself, ab.clone());
     assert_eq!(itself, ab);
+  }
+
+  #[test]
+  fn hark_receipt_merge_never_splices_submissions() {
+    // P1-6: different submission stamps win whole; no field is
+    // filled from the older submission (Frankenstein receipt).
+    let receipt = |cid: &str, submitted: u64| crate::storage::HarkReceipt {
+      cid: cid.to_string(),
+      response_message_id: Some(format!("resp-{cid}")),
+      idempotency_key: Some(format!("idem-{cid}")),
+      submitted_at_ms: submitted,
+      before_message_ids: vec![format!("before-{cid}")],
+      before_message_ids_complete: true,
+      observed_message_ids: vec![format!("obs-{cid}")],
+      submitted_prompt_fingerprint: Some(format!("fp-{cid}")),
+      extra: Default::default(),
+    };
+    let older = receipt("old", 100);
+    let mut newer = receipt("new", 200);
+    newer.response_message_id = None;
+    newer.submitted_prompt_fingerprint = None;
+    for merged in [
+      SessionManager::merge_hark_receipt(Some(older.clone()), Some(newer.clone()), 0),
+      SessionManager::merge_hark_receipt(Some(newer.clone()), Some(older.clone()), 0),
+    ] {
+      let merged = merged.unwrap();
+      assert_eq!(merged.cid, "new");
+      assert_eq!(merged.response_message_id, None, "no fill from older turn");
+      assert_eq!(merged.submitted_prompt_fingerprint, None);
+      assert_eq!(merged.before_message_ids, vec!["before-new".to_string()]);
+      assert_eq!(merged.observed_message_ids, vec!["obs-new".to_string()]);
+    }
+    // Equal stamps with conflicting identity: one whole winner,
+    // commutative, observed ids never unioned across submissions.
+    let a = receipt("aaa", 100);
+    let b = receipt("bbb", 100);
+    let ab = SessionManager::merge_hark_receipt(Some(a.clone()), Some(b.clone()), 0).unwrap();
+    let ba = SessionManager::merge_hark_receipt(Some(b), Some(a), 0).unwrap();
+    assert_eq!(ab, ba);
+    assert_eq!(ab.observed_message_ids.len(), 1);
+    // Equal stamps, same submission, complementary anchors merge
+    // with a capped observed union.
+    let mut a = receipt("same", 100);
+    a.before_message_ids = Vec::new();
+    a.before_message_ids_complete = false;
+    a.observed_message_ids = (0..300).map(|i| format!("obs-{i}")).collect();
+    let mut b = receipt("same", 100);
+    b.observed_message_ids = vec!["obs-extra".to_string()];
+    let merged = SessionManager::merge_hark_receipt(Some(a), Some(b), 0).unwrap();
+    assert!(merged.before_message_ids_complete);
+    assert_eq!(merged.before_message_ids, vec!["before-same".to_string()]);
+    assert!(merged.observed_message_ids.len() <= 256);
   }
 
   #[test]

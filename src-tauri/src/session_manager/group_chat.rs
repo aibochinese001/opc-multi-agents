@@ -343,9 +343,19 @@ impl SessionManager {
             return false;
         }
         task.hark_receipt.as_ref().is_some_and(|receipt| {
+            // Legacy receipt with no submission stamp: the task
+            // stamp was written at/after the submission checkpoint
+            // and only moves forward, so its age is a lower bound
+            // on the submission age and cannot open the escape
+            // early. Without either stamp the escape stays shut.
+            let submitted_at_ms = if receipt.submitted_at_ms > 0 {
+                receipt.submitted_at_ms
+            } else {
+                task.task_updated_at_ms
+            };
             !receipt.cid.trim().is_empty()
-                && receipt.submitted_at_ms > 0
-                && now_ms.saturating_sub(receipt.submitted_at_ms)
+                && submitted_at_ms > 0
+                && now_ms.saturating_sub(submitted_at_ms)
                     >= Self::HARK_ABANDON_MIN_AGE_MS
         })
     }
@@ -387,6 +397,46 @@ impl SessionManager {
     /// retry, plus the external receipt) and the submitted
     /// prompt. Never resends anything.
     pub(super) fn clear_abandoned_unconfirmed_task(task: &mut GroupReplyTask) {
+        Self::clear_abandoned_unconfirmed_task_at(task, crate::storage::now_ms());
+    }
+
+    pub(super) fn clear_abandoned_unconfirmed_task_at(
+        task: &mut GroupReplyTask,
+        now_ms: u64,
+    ) {
+        // Stamp the clear like every other checkpoint clear:
+        // without a newer task stamp + tombstone, a stale cloud
+        // copy merges the unconfirmed marker and receipt right
+        // back (equal-stamp OR / receipt survival), resurrecting
+        // the abandoned submission. The stamp must also exceed
+        // every cleared receipt's submission stamp so the
+        // tombstone actually kills them under clock skew.
+        let receipt_stamp = [
+            task.dot_receipt.as_ref().map_or(0, |r| r.submitted_at_ms),
+            task.muse_receipt.as_ref().map_or(0, |r| r.submitted_at_ms),
+            task.hark_receipt.as_ref().map_or(0, |r| r.submitted_at_ms),
+            task.xiaodou_receipt
+                .as_ref()
+                .map_or(0, |r| r.submitted_at_ms),
+            task.cue_receipt.as_ref().map_or(0, |r| r.submitted_at_ms),
+            task.gemini_receipt
+                .as_ref()
+                .map_or(0, |r| r.submitted_at_ms.max(0) as u64),
+            task.external_receipt
+                .as_ref()
+                .map_or(0, |r| r.submitted_at_ms),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        let stamp = Self::next_metadata_stamp(
+            task.task_updated_at_ms
+                .max(task.submission_cleared_at_ms)
+                .max(receipt_stamp),
+            now_ms,
+        );
+        task.task_updated_at_ms = stamp;
+        task.submission_cleared_at_ms = stamp;
         task.submission_unconfirmed = false;
         task.dot_receipt = None;
         task.muse_receipt = None;
@@ -7817,9 +7867,10 @@ mod sync_not_ready_contract_tests {
             old,
         )
         .is_err());
-        // Unknown submit time never opens the escape.
+        // No submit stamp and no task stamp: escape stays shut.
         let mut unstamped = task.clone();
         unstamped.hark_receipt.as_mut().expect("hark").submitted_at_ms = 0;
+        unstamped.task_updated_at_ms = 0;
         assert!(SessionManager::abandon_unconfirmed_guard(
             GroupReplyStatus::Error,
             Some(&unstamped),
@@ -7827,6 +7878,16 @@ mod sync_not_ready_contract_tests {
             old,
         )
         .is_err());
+        // Legacy receipt: an old task stamp lower-bounds the
+        // submission age and opens the escape.
+        unstamped.task_updated_at_ms = 1_000_000;
+        assert!(SessionManager::abandon_unconfirmed_guard(
+            GroupReplyStatus::Error,
+            Some(&unstamped),
+            true,
+            old,
+        )
+        .is_ok());
     }
 
     #[test]
@@ -7876,7 +7937,12 @@ mod sync_not_ready_contract_tests {
         task.hark_receipt.as_mut().expect("hark").cid = "cid-1".to_string();
         task.cue_receipt.as_mut().expect("cue").user_msg_id = "user-1".to_string();
         task.gemini_receipt.as_mut().expect("gemini").cid = Some("cid-1".to_string());
-        SessionManager::clear_abandoned_unconfirmed_task(&mut task);
+        task.task_updated_at_ms = 500;
+        SessionManager::clear_abandoned_unconfirmed_task_at(&mut task, 1_000);
+        // The clear stamps a tombstone exceeding the receipt
+        // stamp so a stale cloud copy cannot resurrect it.
+        assert!(task.task_updated_at_ms >= 1_000);
+        assert_eq!(task.submission_cleared_at_ms, task.task_updated_at_ms);
         assert!(!task.submission_unconfirmed);
         assert!(task.dot_receipt.is_none());
         assert!(task.muse_receipt.is_none());
