@@ -3826,9 +3826,20 @@ fn lookup_hark_history_reply(
   // but an empty prompt segment must not hide a baseline
   // segment that already carries the reply (entry seq bounds
   // can empty the prompt segment while the baseline proves it).
-  let prompt_found = matches!(&prompt_result, Some(HarkPromptAnchor::Found(ids)) if !ids.is_empty());
+  // Exception: a prompt segment disjoint from a strict payload
+  // is a different turn (cloud-merged anchors), never unioned
+  // with it; the baseline segment then gets its chance, since
+  // it may intersect and expand the strict set. If it is also
+  // disjoint, the guard below keeps the strict segment alone.
+  let strict_ids: HashSet<&str> = strict.iter().map(|m| m.id.as_str()).collect();
   let fallback_ids: Option<Vec<String>> = match &prompt_result {
-    Some(HarkPromptAnchor::Found(ids)) if !ids.is_empty() => Some(ids.clone()),
+    Some(HarkPromptAnchor::Found(ids))
+      if !ids.is_empty()
+        && !(strict_has_payload
+          && !ids.iter().any(|id| strict_ids.contains(id.as_str()))) =>
+    {
+      Some(ids.clone())
+    }
     _ => before_ids_segment,
   };
   let fallback: Vec<&HarkMsgState> = fallback_ids
@@ -3846,10 +3857,7 @@ fn lookup_hark_history_reply(
   // so their segments join whole (multi-part long replies);
   // substring dedup in the join collapses draft/final overlap.
   let force_join = true;
-  let matched: Vec<&HarkMsgState> = if strict_has_payload
-    && !segments_intersect
-    && !prompt_found
-  {
+  let matched: Vec<&HarkMsgState> = if strict_has_payload && !segments_intersect {
     strict.clone()
   } else if !fallback.is_empty() || fallback_has_payload {
     let mut seen: HashSet<String> = HashSet::new();
@@ -3928,8 +3936,13 @@ fn lookup_hark_history_reply(
   }) {
     return HarkHistoryLookup::NotReady("回复还在生成中，稍后自动同步".to_string());
   }
+  // The tool-streaming exemption above must hold here too: a
+  // tool entry stuck streaming beside a non-tool body would
+  // otherwise block completion forever (no settle escape on
+  // this path). Approval status is not exempted.
   if matched.iter().any(|m| {
-    (m.is_streaming
+    ((m.is_streaming
+      && !(m.entry_kind == "tool" && has_non_tool_payload_lookup))
       || is_hark_approval_status(&m.job_status.to_ascii_lowercase()))
       && !terminal_payload_seq.is_some_and(|seq| seq > m.seq)
   }) {
@@ -6694,6 +6707,157 @@ mod tests {
         &msgs,
         &hark_anchor(Some(&before), None, &observed, 1_000, 2_000),
       ),
+      HarkHistoryLookup::NotReady(_)
+    ));
+  }
+
+
+  #[test]
+  fn hark_disjoint_prompt_segment_never_unions_with_strict() {
+    // P0-A: prompt segment and strict payload are disjoint
+    // (different turns, e.g. cloud-merged anchors): never splice
+    // both replies together; the strict segment stands alone.
+    let mut msgs = HashMap::new();
+    let mut u1 = hark_user_msg("u1", 1, "write the report");
+    u1.created_at_ms = Some(1_001_000);
+    msgs.insert("u1".to_string(), u1);
+    msgs.insert(
+      "a-prompt".to_string(),
+      hark_test_msg("a-prompt", 2, "prompt turn reply", "completed", None),
+    );
+    msgs.insert("u2".to_string(), hark_user_msg("u2", 3, "another question"));
+    msgs.insert(
+      "a-strict".to_string(),
+      hark_test_msg("a-strict", 4, "strict reply", "completed", None),
+    );
+    let observed = vec!["a-strict".to_string()];
+    match lookup_hark_history_reply(
+      &msgs,
+      &hark_anchor(None, Some("write the report"), &observed, 1_000_000, 1_060_000),
+    ) {
+      HarkHistoryLookup::Completed { text, .. } => assert_eq!(text, "strict reply"),
+      _ => panic!("expected strict segment alone, no disjoint union"),
+    }
+
+    // Disjoint prompt, but the baseline segment intersects the
+    // strict set: baseline expansion still applies and the
+    // prompt turn is dropped, not spliced in.
+    let mut msgs = HashMap::new();
+    msgs.insert("u0".to_string(), hark_user_msg("u0", 10, "old question"));
+    msgs.insert(
+      "a0".to_string(),
+      hark_test_msg("a0", 20, "old reply", "completed", None),
+    );
+    msgs.insert("u1".to_string(), hark_user_msg("u1", 30, "native question"));
+    msgs.insert(
+      "a1".to_string(),
+      hark_test_msg("a1", 40, "strict part one", "completed", None),
+    );
+    msgs.insert(
+      "a1b".to_string(),
+      hark_test_msg("a1b", 45, "strict part two", "completed", None),
+    );
+    let mut u2 = hark_user_msg("u2", 50, "write the report");
+    u2.created_at_ms = Some(1_001_000);
+    msgs.insert("u2".to_string(), u2);
+    msgs.insert(
+      "a2".to_string(),
+      hark_test_msg("a2", 60, "prompt turn reply", "completed", None),
+    );
+    let before = vec!["u0".to_string(), "a0".to_string()];
+    let observed = vec!["a1".to_string()];
+    match lookup_hark_history_reply(
+      &msgs,
+      &hark_anchor(
+        Some(&before),
+        Some("write the report"),
+        &observed,
+        1_000_000,
+        1_060_000,
+      ),
+    ) {
+      HarkHistoryLookup::Completed { text, .. } => {
+        assert_eq!(text, "strict part one\n\nstrict part two")
+      }
+      _ => panic!("expected baseline expansion without prompt turn"),
+    }
+  }
+
+  #[test]
+  fn hark_stuck_streaming_tool_does_not_block_completion() {
+    // P0-B: empty tool entry stuck streaming after a terminal
+    // body completes; the second streaming gate must honour the
+    // tool exemption instead of NotReady forever.
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "body".to_string(),
+      hark_test_msg("body", 1, "final body", "completed", None),
+    );
+    let mut tool = hark_test_msg("tool-1", 2, "", "tool_running", None);
+    tool.entry_kind = "tool".to_string();
+    tool.is_streaming = true;
+    msgs.insert("tool-1".to_string(), tool);
+    let before = vec!["old".to_string()];
+    match lookup_hark_history_reply(
+      &msgs,
+      &hark_anchor(Some(&before), None, &[], 1_000, 2_000),
+    ) {
+      HarkHistoryLookup::Completed { text, .. } => assert_eq!(text, "final body"),
+      _ => panic!("expected Completed beside stuck streaming tool shell"),
+    }
+
+    // Tool payload stuck streaming beside an unknown-status
+    // body: settle proof, not permanent NotReady; tool text
+    // never shadows the body.
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "body".to_string(),
+      hark_test_msg("body", 1, "body text", "", None),
+    );
+    let mut tool = hark_test_msg("tool-1", 2, "tool output dump", "", None);
+    tool.entry_kind = "tool".to_string();
+    tool.is_streaming = true;
+    msgs.insert("tool-1".to_string(), tool);
+    match lookup_hark_history_reply(
+      &msgs,
+      &hark_anchor(Some(&before), None, &[], 1_000, 2_000),
+    ) {
+      HarkHistoryLookup::NeedsSettle { text, .. } => assert_eq!(text, "body text"),
+      _ => panic!("expected NeedsSettle beside stuck streaming tool payload"),
+    }
+
+    // Guards: tool-only streaming payload still blocks, a
+    // streaming non-tool segment still blocks, and tool
+    // approval status is not exempted.
+    let mut msgs = HashMap::new();
+    let mut tool = hark_test_msg("tool-1", 1, "tool output dump", "running", None);
+    tool.entry_kind = "tool".to_string();
+    tool.is_streaming = true;
+    msgs.insert("tool-1".to_string(), tool);
+    assert!(matches!(
+      lookup_hark_history_reply(&msgs, &hark_anchor(Some(&before), None, &[], 1_000, 2_000)),
+      HarkHistoryLookup::NotReady(_)
+    ));
+    msgs.insert(
+      "body".to_string(),
+      hark_test_msg("body", 2, "final body", "completed", None),
+    );
+    msgs.get_mut("tool-1").unwrap().job_status = "waiting_approval".to_string();
+    msgs.get_mut("tool-1").unwrap().seq = 3;
+    assert!(matches!(
+      lookup_hark_history_reply(&msgs, &hark_anchor(Some(&before), None, &[], 1_000, 2_000)),
+      HarkHistoryLookup::NotReady(_)
+    ));
+    let mut msgs = HashMap::new();
+    msgs.insert(
+      "body".to_string(),
+      hark_test_msg("body", 1, "final body", "completed", None),
+    );
+    let mut draft = hark_test_msg("draft", 2, "still writing", "running", None);
+    draft.is_streaming = true;
+    msgs.insert("draft".to_string(), draft);
+    assert!(matches!(
+      lookup_hark_history_reply(&msgs, &hark_anchor(Some(&before), None, &[], 1_000, 2_000)),
       HarkHistoryLookup::NotReady(_)
     ));
   }
