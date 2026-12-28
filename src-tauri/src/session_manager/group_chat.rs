@@ -164,6 +164,28 @@ fn persist_failure_state(
     }
 }
 
+/// Whether a pulled-back group reply may be solidified as Done:
+/// the protocol layer must report it complete (`complete`; for Dot
+/// that is `!snapshot.in_progress`, for the receipt-history syncs
+/// the `Completed` outcome itself is the completeness proof --
+/// Muse/Cue/Hark/Xiaodou/Gemini only claim `Completed` after their
+/// terminal/settle gates, partial output stays `NotReady`, and
+/// their reply types carry no separate complete flag), and a
+/// commander reply still awaiting its dispatch block must actually
+/// carry a complete one. Callers apply this BEFORE flipping the
+/// placeholder to Streaming: a `sync_not_ready` raised after that
+/// flip would strand the message in Streaming, which the sync
+/// entry points reject as still-generating, deadlocking auto
+/// re-pull. Empty text is deliberately not judged here: a
+/// media-only reply (empty text, non-empty media) is solidifiable,
+/// so callers keep their existing empty-text-and-no-media guard
+/// (Dot, which has no media-only completion, checks empty text
+/// itself) alongside this one, also before Streaming.
+fn group_reply_solidifiable(complete: bool, await_dispatch: bool, text: &str) -> bool {
+    complete
+        && (!await_dispatch || crate::group_orchestrator::has_complete_dispatch(text))
+}
+
 impl SessionManager {
     /// Error contract shared by every group-reply sync path (Muse
     /// protocol history, Dot room poll, desktop WebView scrape):
@@ -3758,6 +3780,24 @@ impl SessionManager {
             )
             .await
             {
+                // Terminal generation failure: plain error (never
+                // sync_not_ready, so auto-sync does not spin on a
+                // reply that will never complete), no fallback to
+                // the room poll, and the unconfirmed marker/receipt
+                // stay untouched for manual handling. Checked
+                // before the in_progress arm: terminal snapshots
+                // also carry in_progress=true so unaware consumers
+                // cannot solidify the partial text.
+                crate::protocol_client::ProtocolOutcome::Ok(
+                    crate::protocol_dot::RoomReplySnapshot {
+                        terminal_error: Some(detail),
+                        ..
+                    },
+                ) => {
+                    return Err(crate::protocol_dot::dot_terminal_error_message(
+                        &detail,
+                    ));
+                }
                 crate::protocol_client::ProtocolOutcome::Ok(snapshot)
                     if !snapshot.in_progress && !snapshot.text.trim().is_empty() =>
                 {
@@ -3782,6 +3822,19 @@ impl SessionManager {
                 )
                 .await;
                 match room_response {
+                    // Terminal generation failure: plain error,
+                    // marker/receipt retained, never sync_not_ready
+                    // (see the ASB arm above).
+                    crate::protocol_client::ProtocolOutcome::Ok(
+                        crate::protocol_dot::RoomReplySnapshot {
+                            terminal_error: Some(detail),
+                            ..
+                        },
+                    ) => {
+                        return Err(
+                            crate::protocol_dot::dot_terminal_error_message(&detail),
+                        )
+                    }
                     crate::protocol_client::ProtocolOutcome::Ok(response) => response,
                     crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
                         return Err(reason)
@@ -3802,10 +3855,16 @@ impl SessionManager {
                 return Err(Self::sync_not_ready_error("原请求尚未返回完整结果"));
             }
         };
-        if response.in_progress
-            || response.text.trim().is_empty()
-            || (task.await_dispatch
-                && !crate::group_orchestrator::has_complete_dispatch(&response.text))
+        // Partial-reply guard, before the Streaming flip below:
+        // in_progress (complete=false) or a missing dispatch block
+        // stays sync_not_ready for auto re-pull; terminal_error was
+        // already returned as a plain error above, so an
+        // in_progress snapshot here is ordinary still-generating.
+        if !group_reply_solidifiable(
+            !response.in_progress,
+            task.await_dispatch,
+            &response.text,
+        ) || response.text.trim().is_empty()
         {
             return Err(Self::sync_not_ready_error("原请求尚未返回完整结果"));
         }
@@ -4340,7 +4399,13 @@ impl SessionManager {
                 return Err(reason);
             }
         };
-        if task.await_dispatch && !crate::group_orchestrator::has_complete_dispatch(&reply.text) {
+        // Partial-reply guard before the Streaming flip below.
+        // `Completed` is the protocol completeness proof (no
+        // separate complete flag on the reply; partial output
+        // stays NotReady), so complete=true here; the dispatch
+        // half still blocks solidifying a commander reply whose
+        // dispatch block has not fully arrived.
+        if !group_reply_solidifiable(true, task.await_dispatch, &reply.text) {
             return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
         }
         let (clean_text, cached_media) = self
@@ -4560,7 +4625,13 @@ impl SessionManager {
                 return Err(reason);
             }
         };
-        if task.await_dispatch && !crate::group_orchestrator::has_complete_dispatch(&reply.text) {
+        // Partial-reply guard before the Streaming flip below.
+        // `Completed` is the protocol completeness proof (no
+        // separate complete flag on the reply; partial output
+        // stays NotReady), so complete=true here; the dispatch
+        // half still blocks solidifying a commander reply whose
+        // dispatch block has not fully arrived.
+        if !group_reply_solidifiable(true, task.await_dispatch, &reply.text) {
             return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
         }
         let (clean_text, cached_media) = self
@@ -4750,7 +4821,13 @@ impl SessionManager {
         // watcher below only needs segments appended after this
         // point, not a replay of everything since submission.
         let sync_fetched_at_ms = now_ms();
-        if task.await_dispatch && !crate::group_orchestrator::has_complete_dispatch(&reply.text) {
+        // Partial-reply guard before the Streaming flip below.
+        // `Completed` is the protocol completeness proof (no
+        // separate complete flag on the reply; partial output
+        // stays NotReady), so complete=true here; the dispatch
+        // half still blocks solidifying a commander reply whose
+        // dispatch block has not fully arrived.
+        if !group_reply_solidifiable(true, task.await_dispatch, &reply.text) {
             return Err("sync_not_ready:回复还在生成中，稍后自动同步".to_string());
         }
         let (clean_text, cached_media) = self
@@ -5036,7 +5113,13 @@ impl SessionManager {
                 return Err(reason);
             }
         };
-        if task.await_dispatch && !crate::group_orchestrator::has_complete_dispatch(&reply.text) {
+        // Partial-reply guard before the Streaming flip below.
+        // `Completed` is the protocol completeness proof (no
+        // separate complete flag on the reply; partial output
+        // stays NotReady), so complete=true here; the dispatch
+        // half still blocks solidifying a commander reply whose
+        // dispatch block has not fully arrived.
+        if !group_reply_solidifiable(true, task.await_dispatch, &reply.text) {
             return Err(Self::sync_not_ready_error("回复还在生成中，稍后自动同步"));
         }
         let (clean_text, cached_media) = self
@@ -7180,6 +7263,36 @@ mod sync_not_ready_contract_tests {
         assert_eq!(route("dot"), super::UnconfirmedRecoverRoute::Dot);
         // Non-receipt providers never fall into the Dot path.
         assert_eq!(route("api"), super::UnconfirmedRecoverRoute::Unsupported);
+    }
+
+    #[test]
+    fn group_reply_solidifiable_requires_complete_and_dispatch() {
+        // Incomplete (complete=false) never solidifies, however
+        // finished the partial text looks.
+        assert!(!super::group_reply_solidifiable(false, false, "完整回复"));
+        assert!(!super::group_reply_solidifiable(
+            false,
+            true,
+            "```dispatch\n{\"tasks\":[]}\n```"
+        ));
+        // Complete, no dispatch awaited: solidifiable (empty text
+        // included -- media-only replies are judged by the
+        // caller's empty-text-and-no-media guard, not here).
+        assert!(super::group_reply_solidifiable(true, false, "完整回复"));
+        assert!(super::group_reply_solidifiable(true, false, ""));
+        // Complete but the awaited dispatch block has not fully
+        // arrived: stays sync_not_ready for auto re-pull.
+        assert!(!super::group_reply_solidifiable(
+            true,
+            true,
+            "正在派单\u{2026}"
+        ));
+        assert!(!super::group_reply_solidifiable(true, true, ""));
+        assert!(super::group_reply_solidifiable(
+            true,
+            true,
+            "```dispatch\n{\"tasks\":[]}\n```"
+        ));
     }
 
     #[test]

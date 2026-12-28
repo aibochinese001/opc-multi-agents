@@ -15,7 +15,7 @@ impl SessionManager {
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     checkpoint: Option<crate::protocol_muse::MuseSubmissionCheckpoint<'_>>,
-  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_muse::MuseGroupReply> {
     let base_key = base_account_key(key);
     {
       let mut locked = self.inner.lock().await;
@@ -682,6 +682,16 @@ impl SessionManager {
     let mut cue_followup_meta: Option<(Option<String>, Option<String>, Vec<String>)> = None;
     let mut dot_followup_meta: Option<crate::protocol_dot::DotFollowupMeta> = None;
     let mut dot_complete = true;
+    // Send-side completeness proofs (Muse/Cue/Hark), mirroring
+    // dot_complete: default true, set only by their own branch on
+    // Ok, reset on the fresh-cookie retry below. A false flag on
+    // the final Ok means partial output while the original request
+    // may still be generating — the unified guard in the Ok branch
+    // holds it as a sync-able Error (marker/receipt retained, no
+    // followup watcher, never resent) instead of Done.
+    let mut muse_complete = true;
+    let mut cue_complete = true;
+    let mut hark_complete = true;
     let checkpoint = |unconfirmed: bool| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
       Box::pin(self.store_group_submission(
         group_id,
@@ -706,7 +716,7 @@ impl SessionManager {
        -> futures_util::future::BoxFuture<'_, Result<(), String>> {
         Box::pin(self.store_hark_group_submission(group_id, msg_id, submission, prompt.as_str()))
       };
-      crate::protocol_hark::send_and_poll_reply_with_receipt(
+      match crate::protocol_hark::send_and_poll_reply_with_receipt(
         proxy_url.as_ref(),
         &cookie_header,
         timezone.as_deref(),
@@ -717,6 +727,27 @@ impl SessionManager {
         Some(&hark_checkpoint),
       )
       .await
+      {
+        crate::protocol_client::ProtocolOutcome::Ok(group_reply) => {
+          hark_complete = group_reply.complete;
+          crate::protocol_client::ProtocolOutcome::Ok(group_reply.reply)
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
+          crate::protocol_client::ProtocolOutcome::NeedsAuth(m)
+        }
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => {
+          crate::protocol_client::ProtocolOutcome::FallbackWebView(m)
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsApproval {
+          partial_text,
+          thread_url,
+          approval,
+        } => crate::protocol_client::ProtocolOutcome::NeedsApproval {
+          partial_text,
+          thread_url,
+          approval,
+        },
+      }
     } else if member_key.provider_id.is_cue() {
       let _cue_guard = self.acquire_cue_ws_turn(&base_key.uuid).await;
       // Persist submission_unconfirmed together with the Cue
@@ -750,6 +781,7 @@ impl SessionManager {
       .await
       {
         crate::protocol_client::ProtocolOutcome::Ok(res) => {
+          cue_complete = res.complete;
           cue_followup_meta = Some((
             res.last_event_id,
             res.assistant_remote_id,
@@ -904,7 +936,7 @@ impl SessionManager {
           submission.unconfirmed.then_some(prompt.as_str()),
         ))
       };
-      self
+      match self
         .send_muse_group_protocol_with_receipt_tracking(
           &base_key,
           &muse_group_title,
@@ -917,6 +949,27 @@ impl SessionManager {
           Some(&muse_checkpoint),
         )
         .await
+      {
+        crate::protocol_client::ProtocolOutcome::Ok(group_reply) => {
+          muse_complete = group_reply.complete;
+          crate::protocol_client::ProtocolOutcome::Ok(group_reply.reply)
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
+          crate::protocol_client::ProtocolOutcome::NeedsAuth(m)
+        }
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => {
+          crate::protocol_client::ProtocolOutcome::FallbackWebView(m)
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsApproval {
+          partial_text,
+          thread_url,
+          approval,
+        } => crate::protocol_client::ProtocolOutcome::NeedsApproval {
+          partial_text,
+          thread_url,
+          approval,
+        },
+      }
     };
     let outcome = auto_resolve_protocol_approvals(
       &member_key.provider_id,
@@ -994,6 +1047,9 @@ impl SessionManager {
         cue_followup_meta = None;
         dot_followup_meta = None;
         dot_complete = true;
+        muse_complete = true;
+        cue_complete = true;
+        hark_complete = true;
         continue;
       }
       _ => break outcome,
@@ -1017,21 +1073,10 @@ impl SessionManager {
             .save_group_thread_url_binding(app, group_id, member_key, new_thread_url)
             .await;
         }
-        if member_key.provider_id.is_dot()
-          && (reply.text.trim().is_empty()
-            || (await_dispatch
-              && (!dot_complete || !crate::group_orchestrator::has_complete_dispatch(&reply.text))))
-        {
-          self.update_group_message_state(
-            app, group_id, msg_id, GroupReplyStatus::Error, Some(reply.text),
-            Some(Some(if await_dispatch {
-              "派单超时，请点击「同步回复」拉取原请求结果或等待自动同步"
-            } else {
-              "原请求尚未返回回复，请点击「同步回复」拉取原请求结果或等待自动同步"
-            }.to_string())), true,
-          ).await;
-          return Some(None);
-        }
+        let dot_empty_text =
+          member_key.provider_id.is_dot() && reply.text.trim().is_empty();
+        let dispatch_complete = !await_dispatch
+          || crate::group_orchestrator::has_complete_dispatch(&reply.text);
         self
           .record_group_context_delivery(group_id, member_key, msg_id, 0, fingerprint, context_ids)
           .await;
@@ -1078,6 +1123,40 @@ impl SessionManager {
           self
             .update_group_message_media(app, group_id, msg_id, cached_media.clone())
             .await;
+        }
+        if let Some(guard_error) = Self::group_partial_guard_error(
+          !muse_complete,
+          !dot_complete,
+          !cue_complete,
+          !hark_complete,
+          dot_empty_text,
+          await_dispatch,
+          dispatch_complete,
+        ) {
+          eprintln!(
+            "[protocol] {:?} {} -> partial guard (muse_complete={} dot_complete={} cue_complete={} hark_complete={} dot_empty={} await_dispatch={} dispatch_complete={}); holding as sync-able Error, marker/receipt retained",
+            member_key.provider_id,
+            member_key.uuid,
+            muse_complete,
+            dot_complete,
+            cue_complete,
+            hark_complete,
+            dot_empty_text,
+            await_dispatch,
+            dispatch_complete
+          );
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              Some(Self::group_partial_guard_content(clean_text)),
+              Some(Some(guard_error.to_string())),
+              true,
+            )
+            .await;
+          return Some(None);
         }
         let cue_followup_pending = member_key.provider_id.is_cue()
           && cue_followup_meta
@@ -2824,6 +2903,52 @@ impl SessionManager {
   #[cfg_attr(not(desktop), allow(dead_code))]
   pub(super) fn webview_done_is_empty_reply(clean_text: &str, media_empty: bool) -> bool {
     clean_text.trim().is_empty() && media_empty
+  }
+
+  /// Unified send-side partial guard for group protocol turns.
+  /// Each `*_incomplete` flag is set only by its own provider
+  /// branch (Muse/Dot/Cue/Hark completeness proof); `dot_empty_text`
+  /// preserves the legacy Dot empty-reply hold; an awaited dispatch
+  /// that is not provably complete also holds. Returns the error
+  /// wording when the turn must land as a sync-able Error with the
+  /// submission marker/receipt retained (never Done, which is the
+  /// only place they are cleared; no followup watcher; pull-only
+  /// sync, never resent), or `None` when the reply is proven
+  /// complete and the Done path proceeds unchanged.
+  pub(super) fn group_partial_guard_error(
+    muse_incomplete: bool,
+    dot_incomplete: bool,
+    cue_incomplete: bool,
+    hark_incomplete: bool,
+    dot_empty_text: bool,
+    await_dispatch: bool,
+    dispatch_complete: bool,
+  ) -> Option<&'static str> {
+    let incomplete = muse_incomplete
+      || dot_incomplete
+      || cue_incomplete
+      || hark_incomplete
+      || dot_empty_text
+      || (await_dispatch && !dispatch_complete);
+    if !incomplete {
+      return None;
+    }
+    Some(if await_dispatch {
+      "派单超时，请点击「同步回复」拉取原请求结果或等待自动同步"
+    } else {
+      "原请求尚未返回完整回复，请点击「同步回复」拉取原请求结果或等待自动同步"
+    })
+  }
+
+  /// Guard content must stay non-empty (an empty Error bubble can
+  /// be mistaken for a failover-able empty reply): keep the partial
+  /// text visible, or fill an incomplete note when there is none.
+  pub(super) fn group_partial_guard_content(clean_text: String) -> String {
+    if clean_text.trim().is_empty() {
+      "（原请求尚未返回完整回复，等待同步拉取）".to_string()
+    } else {
+      clean_text
+    }
   }
 
   #[cfg(desktop)]
@@ -4929,6 +5054,80 @@ mod webview_empty_done_tests {
   fn empty_text_and_no_media_is_empty_reply() {
     assert!(SessionManager::webview_done_is_empty_reply("", true));
     assert!(SessionManager::webview_done_is_empty_reply("  \n ", true));
+  }
+
+  #[test]
+  fn group_partial_guard_holds_each_provider_partial() {
+    let normal =
+      Some("原请求尚未返回完整回复，请点击「同步回复」拉取原请求结果或等待自动同步");
+    // Proven complete everywhere: Done path unchanged.
+    assert_eq!(
+      SessionManager::group_partial_guard_error(false, false, false, false, false, false, true),
+      None
+    );
+    // Each provider's partial signal holds on its own.
+    assert_eq!(
+      SessionManager::group_partial_guard_error(true, false, false, false, false, false, true),
+      normal
+    );
+    assert_eq!(
+      SessionManager::group_partial_guard_error(false, true, false, false, false, false, true),
+      normal
+    );
+    assert_eq!(
+      SessionManager::group_partial_guard_error(false, false, true, false, false, false, true),
+      normal
+    );
+    assert_eq!(
+      SessionManager::group_partial_guard_error(false, false, false, true, false, false, true),
+      normal
+    );
+    // Legacy Dot empty-text hold.
+    assert_eq!(
+      SessionManager::group_partial_guard_error(false, false, false, false, true, false, true),
+      normal
+    );
+  }
+
+  #[test]
+  fn group_partial_guard_dispatch_wording_and_completion() {
+    let dispatch = Some("派单超时，请点击「同步回复」拉取原请求结果或等待自动同步");
+    // Awaited dispatch not provably complete, even if Dot itself
+    // reported complete.
+    assert_eq!(
+      SessionManager::group_partial_guard_error(false, false, false, false, false, true, false),
+      dispatch
+    );
+    // Awaited dispatch incomplete via Dot partial keeps dispatch
+    // wording (legacy behaviour).
+    assert_eq!(
+      SessionManager::group_partial_guard_error(false, true, false, false, false, true, true),
+      dispatch
+    );
+    // Awaited dispatch proven complete: no hold.
+    assert_eq!(
+      SessionManager::group_partial_guard_error(false, false, false, false, false, true, true),
+      None
+    );
+    // dispatch_complete is only consulted while awaiting dispatch.
+    assert_eq!(
+      SessionManager::group_partial_guard_error(false, false, false, false, false, false, false),
+      None
+    );
+  }
+
+  #[test]
+  fn group_partial_guard_content_never_empty() {
+    assert_eq!(
+      SessionManager::group_partial_guard_content("部分回复".to_string()),
+      "部分回复"
+    );
+    assert!(!SessionManager::group_partial_guard_content(String::new())
+      .trim()
+      .is_empty());
+    assert!(!SessionManager::group_partial_guard_content("  \n ".to_string())
+      .trim()
+      .is_empty());
   }
 
   #[test]

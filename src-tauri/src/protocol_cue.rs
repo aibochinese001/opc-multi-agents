@@ -1009,6 +1009,35 @@ pub struct CueSendResult {
   /// so history/listener merges must skip the whole set or the
   /// non-bound segments re-import as duplicate bubbles.
   pub assistant_remote_ids: Vec<String>,
+  /// Proven-complete flag for group chat, mirroring Muse/Dot:
+  /// `settled && error_msg.is_none()`. `false` means partial output
+  /// collected before the stream settled (timeout / WS close / idle
+  /// break) while the turn may still be generating: the group caller
+  /// must NOT solidify it as Done or clear the receipt/unconfirmed
+  /// marker — it keeps the partial visible, surfaces a sync-able
+  /// error state, and the full reply is pulled back read-only
+  /// (never resent). Direct/side chat ignores this flag.
+  pub complete: bool,
+}
+
+/// A Cue send is proven complete only when the stream settled
+/// (terminal `stopped`) with no terminal error recorded.
+fn cue_send_is_complete(settled: bool, error_msg: Option<&str>) -> bool {
+  settled && error_msg.is_none()
+}
+
+/// Terminal error with a partial payload already collected (the
+/// caller guarantees text/attachments are non-empty): group sends
+/// (checkpoint present) report Fallback, never Ok, so the partial
+/// is not frozen as Done and the receipt/marker stay for read-only
+/// sync. Direct/side chat (no checkpoint) keeps the legacy Ok
+/// partial return unchanged.
+fn cue_terminal_error_partial(
+  settled: bool,
+  error_msg: Option<&str>,
+  group_checkpoint: bool,
+) -> bool {
+  settled && error_msg.is_some() && group_checkpoint
 }
 
 fn extract_event_content(ev: &serde_json::Map<String, Value>) -> String {
@@ -1747,6 +1776,7 @@ pub async fn send_and_stream_reply_with_meta(
       "content": prompt
     }
   ]);
+  let group_checkpoint = checkpoint.is_some();
   if let Some(checkpoint) = checkpoint {
     let submission = CueSubmission {
       unconfirmed: true,
@@ -1864,6 +1894,20 @@ pub async fn send_and_stream_reply_with_meta(
     return ProtocolOutcome::FallbackWebView("Cue 未返回有效回复".to_string());
   }
 
+  // Terminal error with partial payload: never report Ok to group
+  // chat (see `cue_terminal_error_partial`); the marker + receipt
+  // persisted at the checkpoint stay put for read-only sync.
+  if cue_terminal_error_partial(acc.settled, acc.error_msg.as_deref(), group_checkpoint) {
+    let err = acc
+      .error_msg
+      .clone()
+      .unwrap_or_else(|| "Cue 任务运行出错".to_string());
+    return ProtocolOutcome::FallbackWebView(format!(
+      "{err}；原请求可能已提交，请点击「同步回复」拉取原请求结果或等待自动同步，不要重发"
+    ));
+  }
+  let complete = cue_send_is_complete(acc.settled, acc.error_msg.as_deref());
+
   let last_event_id = acc.last_event_id.clone();
   let assistant_remote_ids = acc.assistant_msg_ids.clone();
   let assistant_remote_id = assistant_remote_ids.last().cloned();
@@ -1879,7 +1923,19 @@ pub async fn send_and_stream_reply_with_meta(
     user_remote_id: acc.expected_user_msg_id,
     assistant_remote_id,
     assistant_remote_ids,
+    complete,
   })
+}
+
+/// Terminal `messageStatus` values for a chat segment. 真机未知项：
+/// only `pending` is observed in the wild so far; these are the
+/// unambiguous failure spellings, trusted only on the history-sync
+/// path (`collect_failed`), never on direct import / listener.
+fn cue_message_status_is_terminal_failure(status: &str) -> bool {
+  matches!(
+    status.trim().to_ascii_lowercase().as_str(),
+    "failed" | "error" | "cancelled" | "canceled" | "timeout" | "timed_out" | "aborted"
+  )
 }
 
 fn scan_session_view_node(
@@ -1889,11 +1945,22 @@ fn scan_session_view_node(
   latest_ts: &mut u64,
   pending_parent: bool,
   pending_chat: &mut Vec<(String, u64)>,
+  failed_chat: &mut Vec<(String, u64, String)>,
+  collect_failed: bool,
 ) {
   match node {
     Value::Array(arr) => {
       for item in arr {
-        scan_session_view_node(item, msgs, latest_event_id, latest_ts, pending_parent, pending_chat);
+        scan_session_view_node(
+          item,
+          msgs,
+          latest_event_id,
+          latest_ts,
+          pending_parent,
+          pending_chat,
+          failed_chat,
+          collect_failed,
+        );
       }
     }
     Value::Object(map) => {
@@ -1902,6 +1969,9 @@ fn scan_session_view_node(
         .and_then(|v| v.as_str())
         .unwrap_or("");
       let is_pending = pending_parent || msg_status == "pending";
+      let is_failed = collect_failed
+        && !is_pending
+        && cue_message_status_is_terminal_failure(msg_status);
       let ev_type = map.get("type").and_then(|v| v.as_str()).unwrap_or("");
       let ev_ts = map.get("timestamp").and_then(|v| v.as_u64()).unwrap_or(0);
       if let Some(id) = map
@@ -1928,7 +1998,21 @@ fn scan_session_view_node(
           pending_chat.push((id.to_string(), ev_ts));
         }
       }
-      if ev_type == "chat" && !is_pending {
+      if ev_type == "chat" && is_failed {
+        // Explicit terminal failure: excluded from the message
+        // list (its partial content must not be frozen as a
+        // completed reply) and recorded so history sync can
+        // surface a real failure instead of retrying forever.
+        if let Some(id) = map
+          .get("id")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+        {
+          failed_chat.push((id.to_string(), ev_ts, msg_status.trim().to_string()));
+        }
+      }
+      if ev_type == "chat" && !is_pending && !is_failed {
         let sender = map.get("sender").and_then(|v| v.as_str()).unwrap_or("");
         let role = if sender == "user" {
           Some("user")
@@ -1977,7 +2061,16 @@ fn scan_session_view_node(
       }
       for (k, v) in map {
         if k == "turns" || k == "events" || k == "event" || k == "blocks" || k == "items" || k == "page" || k == "result" || k == "results" {
-          scan_session_view_node(v, msgs, latest_event_id, latest_ts, is_pending, pending_chat);
+          scan_session_view_node(
+            v,
+            msgs,
+            latest_event_id,
+            latest_ts,
+            is_pending,
+            pending_chat,
+            failed_chat,
+            collect_failed,
+          );
         }
       }
     }
@@ -2003,10 +2096,32 @@ pub fn parse_session_view_full(
 fn parse_session_view_full_with_latest_ts(
   root: &Value,
 ) -> (Vec<CueRemoteMessage>, Option<String>, u64, Vec<(String, u64)>) {
+  let (list, latest_event_id, latest_ts, pending_chat, _failed_chat) =
+    parse_session_view_full_with_latest_ts_ex(root, false);
+  (list, latest_event_id, latest_ts, pending_chat)
+}
+
+/// Like `parse_session_view_full_with_latest_ts`, plus the
+/// (id, timestamp, status) of chat segments carrying an explicit
+/// terminal-failure `messageStatus`. Only the history-sync path
+/// passes `collect_failed = true`; direct import and the listener
+/// keep the legacy behavior (failed segments with content are
+/// ordinary messages there).
+fn parse_session_view_full_with_latest_ts_ex(
+  root: &Value,
+  collect_failed: bool,
+) -> (
+  Vec<CueRemoteMessage>,
+  Option<String>,
+  u64,
+  Vec<(String, u64)>,
+  Vec<(String, u64, String)>,
+) {
   let mut by_id: BTreeMap<String, CueRemoteMessage> = BTreeMap::new();
   let mut latest_event_id: Option<String> = None;
   let mut latest_ts: u64 = 0;
   let mut pending_chat: Vec<(String, u64)> = Vec::new();
+  let mut failed_chat: Vec<(String, u64, String)> = Vec::new();
   scan_session_view_node(
     root,
     &mut by_id,
@@ -2014,6 +2129,8 @@ fn parse_session_view_full_with_latest_ts(
     &mut latest_ts,
     false,
     &mut pending_chat,
+    &mut failed_chat,
+    collect_failed,
   );
   let mut list: Vec<CueRemoteMessage> = by_id.into_values().collect();
   list.sort_by(|a, b| {
@@ -2021,7 +2138,7 @@ fn parse_session_view_full_with_latest_ts(
       .cmp(&b.created_at_ms)
       .then_with(|| a.id.cmp(&b.id))
   });
-  (list, latest_event_id, latest_ts, pending_chat)
+  (list, latest_event_id, latest_ts, pending_chat, failed_chat)
 }
 
 /// Union one layout's messages into the accumulator, deduped by id.
@@ -2067,6 +2184,20 @@ pub(crate) fn union_cue_pending_chat(
     match pending_chat.iter_mut().find(|(pid, _)| *pid == id) {
       Some((_, prev_ts)) => *prev_ts = (*prev_ts).max(ts),
       None => pending_chat.push((id, ts)),
+    }
+  }
+}
+
+/// Union terminal-failure segments from both layouts, deduped by
+/// id, keeping the largest timestamp seen (same rule as pending).
+pub(crate) fn union_cue_failed_chat(
+  failed_chat: &mut Vec<(String, u64, String)>,
+  failed: Vec<(String, u64, String)>,
+) {
+  for (id, ts, status) in failed {
+    match failed_chat.iter_mut().find(|(fid, _, _)| *fid == id) {
+      Some((_, prev_ts, _)) => *prev_ts = (*prev_ts).max(ts),
+      None => failed_chat.push((id, ts, status)),
     }
   }
 }
@@ -2194,8 +2325,15 @@ pub async fn fetch_session_messages(
 pub enum CueHistorySyncOutcome {
   Completed(CueHistoryReply),
   /// Reply not complete yet (anchor not in history yet, no assistant
-  /// segment yet, or a segment is still pending). Caller may retry.
+  /// segment yet, a segment is still pending, the segment signature
+  /// has not settled across a re-pull, or the history pull itself
+  /// hit a transient failure: network jitter, timeout, 403 block,
+  /// 429, 5xx, unparseable body, or only one of the two layouts
+  /// could be pulled). Caller surfaces this with the
+  /// `sync_not_ready:` prefix for auto-retry and keeps the receipt.
   NotReady(String),
+  /// Conclusive failure only: auth expiry, session gone, explicit
+  /// terminal-failure segment status, unusable receipt.
   Failed(String),
 }
 
@@ -2208,59 +2346,94 @@ pub struct CueHistoryReply {
   pub latest_event_id: Option<String>,
 }
 
+/// Result of matching one submitted turn in a history snapshot.
+/// `Segments` is only a candidate completion: the sync path still
+/// applies the settle gate (signature unchanged across a re-pull)
+/// before claiming `Completed`, because the history payload has
+/// no explicit finished flag -- absence of a pending segment alone
+/// does not prove the last segment stopped growing.
+#[derive(Debug)]
+enum CueTurnMatch {
+  Segments(Vec<CueRemoteMessage>),
+  NotReady(String),
+  Failed(String),
+}
+
+/// Whether a pending/failed status entry belongs to the anchored
+/// turn's window. The turn ends at the next user message: an entry
+/// from the NEXT turn must not block/fail this (already complete)
+/// turn. Boundary cases:
+/// - ts == 0 (timestamp missing in the payload): its turn cannot be
+///   proven, so it counts -- treating 0 as "before the anchor"
+///   leaked a premature completion with partial segments.
+/// - the entry id already has a completed copy in the unioned
+///   messages (one layout stale, the other settled): it no longer
+///   counts, whatever its timestamp (dual-layout union invariant).
+fn cue_status_entry_in_turn_window(
+  msgs: &[CueRemoteMessage],
+  id: &str,
+  ts: u64,
+  anchor_ts: u64,
+  next_user_ts: Option<u64>,
+) -> bool {
+  if msgs.iter().any(|m| m.id == id) {
+    return false;
+  }
+  if ts == 0 {
+    return true;
+  }
+  if ts < anchor_ts {
+    return false;
+  }
+  match next_user_ts {
+    // At/before the next user message it can still belong to this
+    // turn (next prompt sent while this reply generates, or
+    // same-millisecond placeholder); strictly after it is the
+    // next turn's. A next-user ts of 0 proves nothing, so count it.
+    Some(next_ts) if next_ts > 0 => ts <= next_ts,
+    _ => true,
+  }
+}
+
 /// Pure turn matcher: anchor on the client user_message id, collect
 /// the assistant segments after it up to the next user message.
 /// Strictly by id -- never falls back to prompt/content matching, so
 /// a repeated identical prompt can never pull the wrong turn.
-pub fn match_cue_history_turn(
+fn match_cue_history_turn_outcome(
   msgs: &[CueRemoteMessage],
   pending_chat: &[(String, u64)],
+  failed_chat: &[(String, u64, String)],
   user_msg_id: &str,
-) -> Result<Vec<CueRemoteMessage>, String> {
+) -> CueTurnMatch {
   let Some(anchor) = msgs
     .iter()
     .position(|m| m.role == "user" && m.id == user_msg_id)
   else {
-    return Err("回复还在生成中，稍后自动同步".to_string());
+    return CueTurnMatch::NotReady("回复还在生成中，稍后自动同步".to_string());
   };
   let anchor_ts = msgs[anchor].created_at_ms;
-  // The turn ends at the next user message: a pending segment from
-  // the NEXT turn must not block this (already complete) turn.
   let next_user_ts = msgs[anchor + 1..]
     .iter()
     .find(|m| m.role == "user")
     .map(|m| m.created_at_ms);
-  // A pending segment inside this turn's window means generation is
-  // still running; segments already visible may only be
-  // intermediate. Two boundary cases:
-  // - ts == 0 (timestamp missing in the payload): its turn cannot be
-  //   proven, so it blocks -- treating 0 as "before the anchor"
-  //   leaked a premature completion with partial segments.
-  // - the pending id already has a completed copy in the unioned
-  //   messages (one layout stale-pending, the other settled): it no
-  //   longer blocks, whatever its timestamp.
-  let pending_blocks = pending_chat.iter().any(|(id, ts)| {
-    if msgs.iter().any(|m| &m.id == id) {
-      return false;
-    }
-    if *ts == 0 {
-      return true;
-    }
-    if *ts < anchor_ts {
-      return false;
-    }
-    match next_user_ts {
-      // Pending at/before the next user message can still belong to
-      // this turn (next prompt sent while this reply generates, or
-      // same-millisecond placeholder); strictly after it is the
-      // next turn's and does not block. A next-user ts of 0 proves
-      // nothing, so keep blocking.
-      Some(next_ts) if next_ts > 0 => *ts <= next_ts,
-      _ => true,
-    }
-  });
-  if pending_blocks {
-    return Err("回复还在生成中，稍后自动同步".to_string());
+  // A pending segment inside this turn's window means generation
+  // is still running; segments already visible may only be
+  // intermediate. Checked before terminal failure: while another
+  // segment is still generating, a failed sibling may yet be
+  // superseded, so stay NotReady and let the next round decide.
+  if pending_chat.iter().any(|(id, ts)| {
+    cue_status_entry_in_turn_window(msgs, id, *ts, anchor_ts, next_user_ts)
+  }) {
+    return CueTurnMatch::NotReady("回复还在生成中，稍后自动同步".to_string());
+  }
+  // Explicit terminal failure inside the window (and no completed
+  // copy in either layout): a real failure, not a retry candidate.
+  if let Some((_, _, status)) = failed_chat.iter().find(|(id, ts, _)| {
+    cue_status_entry_in_turn_window(msgs, id, *ts, anchor_ts, next_user_ts)
+  }) {
+    return CueTurnMatch::Failed(format!(
+      "Cue 回复生成失败（状态 {status}），请前往原会话查看"
+    ));
   }
   let mut segments = Vec::new();
   for msg in &msgs[anchor + 1..] {
@@ -2272,14 +2445,267 @@ pub fn match_cue_history_turn(
     }
   }
   if segments.is_empty() {
-    return Err("回复还在生成中，稍后自动同步".to_string());
+    return CueTurnMatch::NotReady("回复还在生成中，稍后自动同步".to_string());
   }
-  Ok(segments)
+  // Placeholder-only segments (no text, no attachments) are a
+  // partial, never a completion.
+  if segments
+    .iter()
+    .all(|seg| seg.content.trim().is_empty() && seg.attachments.is_empty())
+  {
+    return CueTurnMatch::NotReady("回复还在生成中，稍后自动同步".to_string());
+  }
+  CueTurnMatch::Segments(segments)
+}
+
+/// Legacy wrapper keeping the original signature for existing
+/// callers/tests; the sync path uses the outcome form so a
+/// terminal failure is not flattened into NotReady.
+pub fn match_cue_history_turn(
+  msgs: &[CueRemoteMessage],
+  pending_chat: &[(String, u64)],
+  user_msg_id: &str,
+) -> Result<Vec<CueRemoteMessage>, String> {
+  match match_cue_history_turn_outcome(msgs, pending_chat, &[], user_msg_id) {
+    CueTurnMatch::Segments(segments) => Ok(segments),
+    CueTurnMatch::NotReady(reason) | CueTurnMatch::Failed(reason) => Err(reason),
+  }
+}
+
+/// Segment signature for the settle gate: ids in order, full
+/// content, attachments and timestamps. Any growth, new segment
+/// or attachment change across the re-pull changes the signature.
+type CueTurnSignature = Vec<(
+  String,
+  String,
+  Vec<(String, Option<String>, Option<String>)>,
+  u64,
+)>;
+
+fn cue_turn_signature(segments: &[CueRemoteMessage]) -> CueTurnSignature {
+  segments
+    .iter()
+    .map(|seg| {
+      (
+        seg.id.clone(),
+        seg.content.clone(),
+        seg.attachments.clone(),
+        seg.created_at_ms,
+      )
+    })
+    .collect()
+}
+
+/// Settle decision for the second snapshot: completion is claimed
+/// only when the segment signature is byte-identical to the first
+/// snapshot (and the second match itself is not pending/failed).
+/// A changed signature means the reply was still generating when
+/// first pulled -- stay NotReady for the next auto-retry round
+/// instead of freezing a partial as Done. With no generating
+/// signal at all this is one bounded re-pull, so a finished long
+/// task is not held back beyond it.
+fn cue_settle_decision(
+  first_signature: &CueTurnSignature,
+  second: CueTurnMatch,
+) -> CueTurnMatch {
+  match second {
+    CueTurnMatch::Segments(segments) => {
+      if &cue_turn_signature(&segments) == first_signature {
+        CueTurnMatch::Segments(segments)
+      } else {
+        CueTurnMatch::NotReady("回复还在生成中，稍后自动同步".to_string())
+      }
+    }
+    other => other,
+  }
+}
+
+/// Classification of a non-2xx getSessionView response for the
+/// sync path. Only 401 conclusively proves auth expiry; a 403
+/// block, 408/425, 429 and 5xx are transient; 404/410 (session
+/// gone) and other 4xx are terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CueSyncHttpClass {
+  Auth,
+  Transient,
+  Terminal,
+}
+
+fn classify_cue_sync_http(status: u16) -> CueSyncHttpClass {
+  if status == 401 {
+    CueSyncHttpClass::Auth
+  } else if matches!(status, 403 | 408 | 425 | 429) || status >= 500 {
+    CueSyncHttpClass::Transient
+  } else {
+    CueSyncHttpClass::Terminal
+  }
+}
+
+/// Aggregate outcome when neither layout could be pulled. Auth
+/// expiry is conclusive; a terminal error is conclusive only when
+/// no layout failed transiently (a transiently-failed layout might
+/// still hold the session); anything else stays NotReady so the
+/// auto-retry chain does not break on network jitter.
+fn cue_sync_no_success_outcome(
+  auth_err: Option<String>,
+  transient_err: Option<String>,
+  terminal_err: Option<String>,
+) -> CueHistorySyncOutcome {
+  if let Some(err) = auth_err {
+    return CueHistorySyncOutcome::Failed(err);
+  }
+  if transient_err.is_none() {
+    if let Some(err) = terminal_err {
+      return CueHistorySyncOutcome::Failed(err);
+    }
+  }
+  let detail = transient_err
+    .or(terminal_err)
+    .unwrap_or_else(|| "Cue getSessionView 请求失败".to_string());
+  CueHistorySyncOutcome::NotReady(format!(
+    "暂时无法拉取 Cue 会话记录（{detail}），稍后自动同步"
+  ))
+}
+
+struct CueSyncSnapshot {
+  list: Vec<CueRemoteMessage>,
+  pending_chat: Vec<(String, u64)>,
+  failed_chat: Vec<(String, u64, String)>,
+  latest_event_id: Option<String>,
+  /// One layout succeeded but the other failed transiently, so
+  /// segment completeness is unproven this round: a candidate
+  /// completion (or terminal failure, whose settled copy may sit
+  /// in the missing layout) must not be claimed yet. An auth or
+  /// terminal error on the other layout does not set this: the
+  /// successful layout proves auth, and a permanently-gone layout
+  /// keeps the legacy any-layout fallback.
+  incomplete_transient: bool,
+}
+
+/// One read-only getSessionView snapshot for the sync path:
+/// fetches BOTH layouts and unions by id (the events layout can
+/// truncate a multi-segment reply), collecting pending and
+/// terminal-failure segments. Never resends.
+async fn fetch_cue_sync_snapshot(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  token: Option<&str>,
+  session_uid: &str,
+) -> Result<CueSyncSnapshot, CueHistorySyncOutcome> {
+  let mut by_id: BTreeMap<String, CueRemoteMessage> = BTreeMap::new();
+  let mut pending_chat: Vec<(String, u64)> = Vec::new();
+  let mut failed_chat: Vec<(String, u64, String)> = Vec::new();
+  let mut latest_event: Option<(String, u64)> = None;
+  let mut any_success = false;
+  let mut auth_err: Option<String> = None;
+  let mut transient_err: Option<String> = None;
+  let mut terminal_err: Option<String> = None;
+  for suffix in ["&layout=events", ""] {
+    let url = format!(
+      "{CUE_API_ORIGIN}/api/chat/getSessionView?sessionId={session_uid}&type=private{suffix}"
+    );
+    let resp = match client
+      .get(&url)
+      .headers(cue_rpc_headers(cookie_header, token))
+      .send()
+      .await
+    {
+      Ok(r) => r,
+      Err(e) => {
+        transient_err = Some(format!("Cue 会话拉取失败: {e}"));
+        continue;
+      }
+    };
+    let status = resp.status();
+    if !status.is_success() {
+      match classify_cue_sync_http(status.as_u16()) {
+        CueSyncHttpClass::Auth => {
+          // Still try the other layout; only surface the auth
+          // failure when neither layout succeeded (one success
+          // proves auth is fine).
+          auth_err = Some(format!("Cue 登录已失效 (HTTP {})", status.as_u16()));
+        }
+        CueSyncHttpClass::Transient if status.as_u16() == 403 => {
+          transient_err = Some(
+            "Cue getSessionView 被拦截或无权限（HTTP 403），未判定登录过期".to_string(),
+          );
+        }
+        CueSyncHttpClass::Transient => {
+          transient_err = Some(format!("Cue getSessionView HTTP {}", status.as_u16()));
+        }
+        CueSyncHttpClass::Terminal if matches!(status.as_u16(), 404 | 410) => {
+          terminal_err = Some(format!(
+            "原 Cue 会话不存在或已被删除（HTTP {}），无法同步回复，请前往原会话查看",
+            status.as_u16()
+          ));
+        }
+        CueSyncHttpClass::Terminal => {
+          terminal_err = Some(format!("Cue getSessionView HTTP {}", status.as_u16()));
+        }
+      }
+      continue;
+    }
+    let text = match resp.text().await {
+      Ok(t) => t,
+      Err(e) => {
+        transient_err = Some(format!("Cue 会话拉取失败: {e}"));
+        continue;
+      }
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+      transient_err = Some("Cue getSessionView JSON 无效".to_string());
+      continue;
+    };
+    any_success = true;
+    let (msgs, latest, latest_ts, pending, failed) =
+      parse_session_view_full_with_latest_ts_ex(&parsed, true);
+    pick_latest_cue_event(&mut latest_event, latest, latest_ts);
+    union_cue_pending_chat(&mut pending_chat, pending);
+    union_cue_failed_chat(&mut failed_chat, failed);
+    union_cue_layout_messages(&mut by_id, msgs);
+    // Never early-exit on a first-layout match: the events layout
+    // can match the anchor with only the first segment(s) while
+    // the remaining segments exist only in the other layout, so
+    // always fetch both and match on the union.
+  }
+  if !any_success {
+    return Err(cue_sync_no_success_outcome(
+      auth_err,
+      transient_err,
+      terminal_err,
+    ));
+  }
+  let mut list: Vec<CueRemoteMessage> = by_id.into_values().collect();
+  list.sort_by(|a, b| {
+    a.created_at_ms
+      .cmp(&b.created_at_ms)
+      .then_with(|| a.id.cmp(&b.id))
+  });
+  Ok(CueSyncSnapshot {
+    list,
+    pending_chat,
+    failed_chat,
+    latest_event_id: latest_event.map(|(id, _)| id),
+    incomplete_transient: transient_err.is_some(),
+  })
 }
 
 /// Read-only recovery of a submitted Cue turn from getSessionView,
-/// anchored on the persisted receipt. Fetches both layouts and
-/// unions by id (the events layout can truncate); never resends.
+/// anchored on the persisted receipt. Never resends.
+///
+/// Completion gate: a candidate segment set (anchor matched, no
+/// pending segment in the turn window, no terminal failure) is
+/// claimed only after a settle re-pull 2.5s later (mirroring the
+/// Hark content-settle) whose segment signature is unchanged --
+/// the history payload carries no explicit finished flag, so a
+/// first pull can catch the last segment still growing or a
+/// further segment not yet visible. Any change, a newly pending
+/// segment, a transient pull failure, or a one-layout-only
+/// snapshot stays `NotReady` for the frontend auto-retry; the
+/// receipt is kept and no partial is frozen as Done. 真机未知项：
+/// a generation pause longer than the settle window with no
+/// pending segment and no text change (e.g. deep thinking between
+/// segments) cannot be told apart from completion this way.
 pub async fn sync_cue_reply_from_history(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -2293,97 +2719,102 @@ pub async fn sync_cue_reply_from_history(
     Ok(c) => c,
     Err(e) => return CueHistorySyncOutcome::Failed(e),
   };
-  let mut by_id: BTreeMap<String, CueRemoteMessage> = BTreeMap::new();
-  let mut pending_chat: Vec<(String, u64)> = Vec::new();
-  let mut latest_event: Option<(String, u64)> = None;
-  let mut last_err: Option<String> = None;
-  let mut auth_err: Option<String> = None;
-  let mut any_success = false;
-  for suffix in ["&layout=events", ""] {
-    let url = format!(
-      "{CUE_API_ORIGIN}/api/chat/getSessionView?sessionId={}&type=private{suffix}",
-      receipt.session_uid
-    );
-    let resp = match client
-      .get(&url)
-      .headers(cue_rpc_headers(cookie_header, token.as_deref()))
-      .send()
-      .await
-    {
-      Ok(r) => r,
-      Err(e) => {
-        last_err = Some(format!("Cue 会话拉取失败: {e}"));
-        continue;
+  let first = match fetch_cue_sync_snapshot(
+    &client,
+    cookie_header,
+    token.as_deref(),
+    &receipt.session_uid,
+  )
+  .await
+  {
+    Ok(snapshot) => snapshot,
+    Err(outcome) => return outcome,
+  };
+  let first_segments = match match_cue_history_turn_outcome(
+    &first.list,
+    &first.pending_chat,
+    &first.failed_chat,
+    &receipt.user_msg_id,
+  ) {
+    CueTurnMatch::Segments(segments) => segments,
+    CueTurnMatch::NotReady(reason) => return CueHistorySyncOutcome::NotReady(reason),
+    CueTurnMatch::Failed(reason) => {
+      // A settled copy may sit in the transiently-failed layout;
+      // only a complete snapshot proves the failure is terminal.
+      if first.incomplete_transient {
+        return CueHistorySyncOutcome::NotReady(
+          "暂时只拉到部分 Cue 会话记录，稍后自动同步".to_string(),
+        );
       }
-    };
-    let status = resp.status();
-    if classify_cue_rpc_http(status.as_u16(), "") == CueAuthClass::NeedsAuth {
-      // Still try the other layout; only surface the auth failure
-      // when neither layout succeeded (one success proves auth).
-      auth_err = Some(format!("Cue 登录已失效 (HTTP {})", status.as_u16()));
-      continue;
+      return CueHistorySyncOutcome::Failed(reason);
     }
-    if status.as_u16() == 403 {
-      last_err = Some(
-        "Cue getSessionView 被拦截或无权限（HTTP 403），未判定登录过期".to_string(),
-      );
-      continue;
-    }
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-      last_err = Some(format!("Cue getSessionView HTTP {}", status.as_u16()));
-      continue;
-    }
-    let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
-      last_err = Some("Cue getSessionView JSON 无效".to_string());
-      continue;
-    };
-    any_success = true;
-    let (msgs, latest, latest_ts, pending) = parse_session_view_full_with_latest_ts(&parsed);
-    pick_latest_cue_event(&mut latest_event, latest, latest_ts);
-    union_cue_pending_chat(&mut pending_chat, pending);
-    union_cue_layout_messages(&mut by_id, msgs);
-    // Never early-exit on a first-layout match: the events layout
-    // can match the anchor with only the first segment(s) while the
-    // remaining segments exist only in the other layout, so always
-    // fetch both and match on the union.
-  }
-  if !any_success {
-    return CueHistorySyncOutcome::Failed(
-      auth_err
-        .or(last_err)
-        .unwrap_or_else(|| "Cue getSessionView 请求失败".to_string()),
+  };
+  if first.incomplete_transient {
+    return CueHistorySyncOutcome::NotReady(
+      "暂时只拉到部分 Cue 会话记录，稍后自动同步".to_string(),
     );
   }
-  let mut list: Vec<CueRemoteMessage> = by_id.into_values().collect();
-  list.sort_by(|a, b| {
-    a.created_at_ms
-      .cmp(&b.created_at_ms)
-      .then_with(|| a.id.cmp(&b.id))
-  });
-  match match_cue_history_turn(&list, &pending_chat, &receipt.user_msg_id) {
-    Ok(segments) => {
-      let text = segments
-        .iter()
-        .map(|s| s.content.trim())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-      let attachments: Vec<(String, Option<String>, Option<String>)> = segments
-        .iter()
-        .flat_map(|s| s.attachments.iter().cloned())
-        .collect();
-      let assistant_remote_ids = segments.iter().map(|s| s.id.clone()).collect();
-      let media = convert_attachments_to_media(proxy_url, cookie_header, &text, attachments).await;
-      CueHistorySyncOutcome::Completed(CueHistoryReply {
-        text,
-        media,
-        assistant_remote_ids,
-        latest_event_id: latest_event.map(|(id, _)| id),
-      })
+  let signature = cue_turn_signature(&first_segments);
+  tokio::time::sleep(Duration::from_millis(2_500)).await;
+  let second = match fetch_cue_sync_snapshot(
+    &client,
+    cookie_header,
+    token.as_deref(),
+    &receipt.session_uid,
+  )
+  .await
+  {
+    Ok(snapshot) => snapshot,
+    Err(outcome) => return outcome,
+  };
+  let segments = match cue_settle_decision(
+    &signature,
+    match_cue_history_turn_outcome(
+      &second.list,
+      &second.pending_chat,
+      &second.failed_chat,
+      &receipt.user_msg_id,
+    ),
+  ) {
+    CueTurnMatch::Segments(segments) => {
+      if second.incomplete_transient {
+        return CueHistorySyncOutcome::NotReady(
+          "暂时只拉到部分 Cue 会话记录，稍后自动同步".to_string(),
+        );
+      }
+      segments
     }
-    Err(reason) => CueHistorySyncOutcome::NotReady(reason),
+    CueTurnMatch::NotReady(reason) => return CueHistorySyncOutcome::NotReady(reason),
+    CueTurnMatch::Failed(reason) => {
+      if second.incomplete_transient {
+        return CueHistorySyncOutcome::NotReady(
+          "暂时只拉到部分 Cue 会话记录，稍后自动同步".to_string(),
+        );
+      }
+      return CueHistorySyncOutcome::Failed(reason);
+    }
+  };
+  let text = segments
+    .iter()
+    .map(|seg| seg.content.trim())
+    .filter(|seg| !seg.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n");
+  let attachments: Vec<(String, Option<String>, Option<String>)> = segments
+    .iter()
+    .flat_map(|seg| seg.attachments.iter().cloned())
+    .collect();
+  let assistant_remote_ids = segments.iter().map(|seg| seg.id.clone()).collect();
+  let media = convert_attachments_to_media(proxy_url, cookie_header, &text, attachments).await;
+  if text.trim().is_empty() && media.is_empty() {
+    return CueHistorySyncOutcome::NotReady("回复还在生成中，稍后自动同步".to_string());
   }
+  CueHistorySyncOutcome::Completed(CueHistoryReply {
+    text,
+    media,
+    assistant_remote_ids,
+    latest_event_id: second.latest_event_id,
+  })
 }
 
 #[allow(dead_code)]
@@ -2598,6 +3029,8 @@ pub async fn run_cue_session_listener(
                 &mut latest_ts,
                 false,
                 &mut Vec::new(),
+                &mut Vec::new(),
+                false,
               );
 
               let mut out_batch: Vec<CueRemoteMessage> = Vec::new();
@@ -2739,6 +3172,27 @@ mod tests {
     assert_eq!(acc.combined_text(), "Hello Cue");
     assert!(acc.push_frame(&val3, "s1"));
     assert!(acc.settled);
+  }
+
+  #[test]
+  fn cue_send_complete_requires_settled_without_error() {
+    assert!(cue_send_is_complete(true, None));
+    assert!(!cue_send_is_complete(false, None));
+    assert!(!cue_send_is_complete(true, Some("boom")));
+    assert!(!cue_send_is_complete(false, Some("boom")));
+  }
+
+  #[test]
+  fn cue_terminal_error_partial_falls_back_only_for_group() {
+    // Group send (checkpoint present): terminal error + partial
+    // payload is Fallback, never Ok.
+    assert!(cue_terminal_error_partial(true, Some("boom"), true));
+    // Direct/side chat keeps the legacy Ok partial return.
+    assert!(!cue_terminal_error_partial(true, Some("boom"), false));
+    // Unsettled error is a partial signal (complete=false), not a
+    // terminal-error Fallback.
+    assert!(!cue_terminal_error_partial(false, Some("boom"), true));
+    assert!(!cue_terminal_error_partial(true, None, true));
   }
 
   #[test]
@@ -3203,5 +3657,180 @@ mod tests {
     // unioned messages (stale pending in one layout) never blocks.
     assert!(match_cue_history_turn(&msgs, &[("a1".to_string(), 0)], "u1").is_ok());
     assert!(match_cue_history_turn(&msgs, &[("a1".to_string(), 450)], "u1").is_ok());
+  }
+
+  #[test]
+  fn cue_sync_http_transient_vs_terminal_matrix() {
+    assert_eq!(classify_cue_sync_http(401), CueSyncHttpClass::Auth);
+    for status in [403, 408, 425, 429, 500, 502, 503, 504] {
+      assert_eq!(
+        classify_cue_sync_http(status),
+        CueSyncHttpClass::Transient,
+        "HTTP {status}"
+      );
+    }
+    for status in [400, 404, 410, 422] {
+      assert_eq!(
+        classify_cue_sync_http(status),
+        CueSyncHttpClass::Terminal,
+        "HTTP {status}"
+      );
+    }
+  }
+
+  #[test]
+  fn cue_sync_no_success_aggregate_keeps_transient_retryable() {
+    // Auth expiry is conclusive even if the other layout jittered.
+    assert!(matches!(
+      cue_sync_no_success_outcome(
+        Some("auth".to_string()),
+        Some("network".to_string()),
+        None
+      ),
+      CueHistorySyncOutcome::Failed(_)
+    ));
+    // Session gone on both layouts: terminal.
+    assert!(matches!(
+      cue_sync_no_success_outcome(None, None, Some("gone".to_string())),
+      CueHistorySyncOutcome::Failed(_)
+    ));
+    // One layout gone, the other transient: not proven, retry.
+    assert!(matches!(
+      cue_sync_no_success_outcome(
+        None,
+        Some("network".to_string()),
+        Some("gone".to_string())
+      ),
+      CueHistorySyncOutcome::NotReady(_)
+    ));
+    // Pure transient (network / 5xx / parse): retry, never Failed.
+    assert!(matches!(
+      cue_sync_no_success_outcome(None, Some("HTTP 503".to_string()), None),
+      CueHistorySyncOutcome::NotReady(_)
+    ));
+  }
+
+  #[test]
+  fn cue_settle_gate_requires_unchanged_signature() {
+    let msg = |id: &str, ts: u64, content: &str| CueRemoteMessage {
+      id: id.to_string(),
+      role: "assistant".to_string(),
+      content: content.to_string(),
+      created_at_ms: ts,
+      attachments: Vec::new(),
+    };
+    let first = vec![msg("a1", 400, "第一段")];
+    let signature = cue_turn_signature(&first);
+    // Identical re-pull: settled.
+    assert!(matches!(
+      cue_settle_decision(&signature, CueTurnMatch::Segments(first.clone())),
+      CueTurnMatch::Segments(_)
+    ));
+    // Last segment still growing: not ready, partial not frozen.
+    assert!(matches!(
+      cue_settle_decision(
+        &signature,
+        CueTurnMatch::Segments(vec![msg("a1", 400, "第一段，还在写")])
+      ),
+      CueTurnMatch::NotReady(_)
+    ));
+    // A further segment appeared between pulls: not ready.
+    assert!(matches!(
+      cue_settle_decision(
+        &signature,
+        CueTurnMatch::Segments(vec![msg("a1", 400, "第一段"), msg("a2", 500, "第二段")])
+      ),
+      CueTurnMatch::NotReady(_)
+    ));
+    // Pending / failed on the re-pull pass through untouched.
+    assert!(matches!(
+      cue_settle_decision(
+        &signature,
+        CueTurnMatch::NotReady("pending".to_string())
+      ),
+      CueTurnMatch::NotReady(_)
+    ));
+    assert!(matches!(
+      cue_settle_decision(&signature, CueTurnMatch::Failed("failed".to_string())),
+      CueTurnMatch::Failed(_)
+    ));
+  }
+
+  #[test]
+  fn cue_terminal_failure_segment_fails_only_inside_turn_window() {
+    let payload = serde_json::json!({
+      "events": [
+        { "id": "u1", "type": "chat", "sender": "user", "timestamp": 100, "content": "问" },
+        { "id": "a1", "type": "chat", "sender": "assistant", "timestamp": 200,
+          "messageStatus": "failed", "content": "写了一半" }
+      ]
+    });
+    // Sync path: failed segment excluded from messages, recorded,
+    // and the turn match is a conclusive Failed (partial content
+    // is not claimed as a completed reply).
+    let (msgs, _latest, _ts, pending, failed) =
+      parse_session_view_full_with_latest_ts_ex(&payload, true);
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(failed.len(), 1);
+    assert!(matches!(
+      match_cue_history_turn_outcome(&msgs, &pending, &failed, "u1"),
+      CueTurnMatch::Failed(_)
+    ));
+    // Legacy paths (direct import / listener) keep the segment as
+    // an ordinary message: no behavior change there.
+    let (legacy_msgs, _latest, _pending) = parse_session_view_full(&payload);
+    assert_eq!(legacy_msgs.len(), 2);
+
+    let msg = |id: &str, role: &str, ts: u64, content: &str| CueRemoteMessage {
+      id: id.to_string(),
+      role: role.to_string(),
+      content: content.to_string(),
+      created_at_ms: ts,
+      attachments: Vec::new(),
+    };
+    let msgs = vec![
+      msg("u1", "user", 300, "问"),
+      msg("a1", "assistant", 400, "答"),
+      msg("u2", "user", 600, "下一问"),
+      msg("a3", "assistant", 700, "下一答"),
+    ];
+    // Stale failed entry with a completed copy in the union (one
+    // layout settled) does not fail the turn.
+    assert!(matches!(
+      match_cue_history_turn_outcome(
+        &msgs,
+        &[],
+        &[("a1".to_string(), 450, "failed".to_string())],
+        "u1"
+      ),
+      CueTurnMatch::Segments(_)
+    ));
+    // Failure in the next turn does not fail this turn.
+    assert!(matches!(
+      match_cue_history_turn_outcome(
+        &msgs,
+        &[],
+        &[("a9".to_string(), 800, "failed".to_string())],
+        "u1"
+      ),
+      CueTurnMatch::Segments(_)
+    ));
+    // Pending sibling still generating wins over a failed segment:
+    // stay NotReady until generation resolves.
+    assert!(matches!(
+      match_cue_history_turn_outcome(
+        &msgs,
+        &[("a2".to_string(), 500)],
+        &[("a2f".to_string(), 480, "failed".to_string())],
+        "u1"
+      ),
+      CueTurnMatch::NotReady(_)
+    ));
+    // Placeholder-only segment is a partial, never a completion.
+    let placeholder = vec![msg("u1", "user", 300, "问"), msg("a1", "assistant", 400, "  ")];
+    assert!(matches!(
+      match_cue_history_turn_outcome(&placeholder, &[], &[], "u1"),
+      CueTurnMatch::NotReady(_)
+    ));
   }
 }
