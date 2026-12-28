@@ -33,6 +33,18 @@ const BATCH_COOKIE_IMPORT_HINT =
 const XIAODOU_COOKIE_IMPORT_HINT =
   "在电脑浏览器登录豆包（doubao.com），安装 Cookie Editor 扩展，在已登录页面导出完整 JSON 并整段粘贴（需含 sessionid / sid_tt）。Cookie 不要发给他人。";
 const CUE_TOKEN_IMPORT_HINT = "仅粘贴自己的 Cue Token / Cookie，不要发给他人。";
+// Cue cookie import in the add/edit modal shows the same three
+// steps on desktop and mobile. The Cue token paste box keeps the
+// short security hint above instead, because it also accepts a
+// token / callback URL, not only exported cookies.
+const CUE_COOKIE_STEP_1 =
+  "1. 安装扩展：在浏览器安装 Cookie Editor 扩展。";
+const CUE_COOKIE_STEP_2 =
+  "2. 导出 Cookie：在已登录的 Cue 页面打开扩展，选择导出（Export）。";
+const CUE_COOKIE_STEP_3 =
+  "3. 复制到这里：复制 JSON 格式的 Cookie，粘贴到这里。仅粘贴自己的 Cue Token / Cookie，不要发给他人。";
+const CUE_COOKIE_PLACEHOLDER =
+  "粘贴 Cookie Editor 导出的 JSON 格式 Cookie（也兼容 Cookie 请求头 / Netscape cookies.txt）";
 const DOT_TOKEN_IMPORT_HINT = "仅粘贴自己的回调链接 / Token，不要发给他人。";
 
 function cookieImportHintHtml(hint: string): string {
@@ -45,6 +57,13 @@ function geminiCookieHintHtml(batch = false): string {
     GEMINI_COOKIE_STEP_2,
     batch ? GEMINI_COOKIE_STEP_3_BATCH : GEMINI_COOKIE_STEP_3,
   ];
+  return `<div class="modal-hint cookie-import-hint">${steps
+    .map((step) => `<div>${tHtml(step)}</div>`)
+    .join("")}</div>`;
+}
+
+function cueCookieHintHtml(): string {
+  const steps = [CUE_COOKIE_STEP_1, CUE_COOKIE_STEP_2, CUE_COOKIE_STEP_3];
   return `<div class="modal-hint cookie-import-hint">${steps
     .map((step) => `<div>${tHtml(step)}</div>`)
     .join("")}</div>`;
@@ -63,6 +82,7 @@ function cookieImportHintHtmlForProvider(
   batch = false
 ): string {
   if (providerId === "gemini") return geminiCookieHintHtml(batch);
+  if (providerId === "cue" && !batch) return cueCookieHintHtml();
   return cookieImportHintHtml(
     batch ? BATCH_COOKIE_IMPORT_HINT : cookieImportHintForProvider(providerId)
   );
@@ -10509,7 +10529,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
           <div class="modal-title">${title}</div>
-          ${creating && targetProviderId === "cue" && isMobilePlatform(state.platform) ? `<div class="cookie-detail-box warn cue-mobile-add-hint" role="note">${tHtml("Cue 请在电脑端添加登录，添加后移动端可同步使用")}</div>` : ""}
           ${creating && hasProExtensions() ? `
             <div class="settings-tabs" role="tablist" style="margin-bottom:10px;">
               <button class="settings-tab-btn${!isBatch ? " active" : ""}" type="button" data-add-mode="single" ${saving ? "disabled" : ""}>${tHtml("单个创建")}</button>
@@ -10591,7 +10610,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="cookie-import-section">
             <label class="modal-desc" for="modal-cookie-import-input">${(creating ? targetProviderId : currentAcc?.providerId) === "gemini" ? t("导入 Gemini Cookie") : creating ? t("导入 Cookie（可选，支持从 Chrome 等浏览器登录后粘贴）") : t("导入 Cookie（支持从 Chrome 等浏览器登录后粘贴）")}</label>
             ${cookieImportHintHtmlForProvider(creating ? targetProviderId : currentAcc?.providerId)}
-            <textarea id="modal-cookie-import-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml((creating ? targetProviderId : currentAcc?.providerId) === "gemini" ? GEMINI_COOKIE_PLACEHOLDER : "粘贴 Cookie 请求头（a=1; b=2）、Netscape cookies.txt 或浏览器导出的 JSON 数组...")}" ${saving ? "disabled" : ""}>${escapeHtml(modal.cookieDraft ?? "")}</textarea>
+            <textarea id="modal-cookie-import-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml((creating ? targetProviderId : currentAcc?.providerId) === "gemini" ? GEMINI_COOKIE_PLACEHOLDER : (creating ? targetProviderId : currentAcc?.providerId) === "cue" ? CUE_COOKIE_PLACEHOLDER : "粘贴 Cookie 请求头（a=1; b=2）、Netscape cookies.txt 或浏览器导出的 JSON 数组...")}" ${saving ? "disabled" : ""}>${escapeHtml(modal.cookieDraft ?? "")}</textarea>
             ${creating ? `
               <div class="modal-hint">${tHtml(targetProviderId === "gemini" ? "留空创建后需导入 Cookie 才能登录；粘贴 Cookie 后点击「创建并打开」将直接导入并打开网页验证。" : "留空则创建后手动登录；粘贴 Cookie 后点击「创建并打开」将直接导入并登录。")}</div>
             ` : `
@@ -12575,11 +12594,7 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
       ${enabledProviders
         .map((p) => {
           const unsupported = isUnsupportedProvider(p);
-          const cueMobileHint =
-            p.id === "cue" && isMobilePlatform(state.platform)
-              ? `<span class="mobile-quick-item-hint">${tHtml("Cue 请在电脑端添加登录，添加后移动端可同步使用")}</span>`
-              : "";
-          return `<button class="mobile-quick-item ${unsupported ? "is-unsupported" : ""}" data-quick-add-provider="${escapeHtml(p.id)}" ${unsupported ? `title="${tHtml("暂未支持")}" disabled aria-disabled="true"` : ""} type="button">${renderProviderLogo(p, "mobile-quick-logo")}<span class="mobile-quick-item-label"><span>${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</span>${cueMobileHint}</span></button>`;
+          return `<button class="mobile-quick-item ${unsupported ? "is-unsupported" : ""}" data-quick-add-provider="${escapeHtml(p.id)}" ${unsupported ? `title="${tHtml("暂未支持")}" disabled aria-disabled="true"` : ""} type="button">${renderProviderLogo(p, "mobile-quick-logo")}<span class="mobile-quick-item-label"><span>${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</span></span></button>`;
         })
         .join("")}
       
