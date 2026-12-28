@@ -1,7 +1,9 @@
 use crate::platform::{new_reqwest_client_builder, ImportedCookieSpec};
 use crate::protocol_client::{
-  build_protocol_http_client, classify_media_kind, extract_markdown_media, ProtocolOutcome,
-  ProtocolReply, CHROME_UA,
+  build_fresh_protocol_http_client, build_fresh_protocol_http_client_http1,
+  build_protocol_http_client, classify_media_kind, evict_protocol_http_client,
+  extract_markdown_media, format_reqwest_error_owned, reqwest_error_hint,
+  sanitize_error_one_line, strip_url_tokens, ProtocolOutcome, ProtocolReply, CHROME_UA,
 };
 use crate::storage::{GroupMediaAttachment, QuotaDetail};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT};
@@ -307,6 +309,7 @@ async fn fetch_launch_bot_id(client: &reqwest::Client, cookie_header: &str) -> S
   let Ok(resp) = client
     .post(url)
     .headers(json_headers(cookie_header, "application/json"))
+    .timeout(Duration::from_secs(XIAODOU_PULL_TIMEOUT_SECS))
     .json(&json!({}))
     .send()
     .await
@@ -342,7 +345,7 @@ pub async fn fetch_account_status(
   }
   let client = match build_protocol_http_client(proxy_url, 15) {
     Ok(c) => c,
-    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+    Err(e) => return ProtocolOutcome::FallbackWebView(strip_url_tokens(&e)),
   };
 
   let info_url = format!("{XIAODOU_WEB_ORIGIN}/passport/account/info/v2/?aid={XIAODOU_AID}");
@@ -353,7 +356,7 @@ pub async fn fetch_account_status(
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("小豆身份校验请求失败: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(format!("小豆身份校验请求失败: {}", format_reqwest_error_owned(e))),
   };
   let status = resp.status().as_u16();
   if xiaodou_http_is_needs_auth(status) {
@@ -367,7 +370,7 @@ pub async fn fetch_account_status(
   }
   let info_val: Value = match resp.json().await {
     Ok(v) => v,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("解析小豆账户信息失败: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(format!("解析小豆账户信息失败: {}", format_reqwest_error_owned(e))),
   };
 
   let msg = info_val
@@ -457,11 +460,141 @@ struct RecentConvSnapshot {
   messages: Vec<Value>,
 }
 
-async fn pull_recent_conv(
+/// Per-request cap for the recent-conversation pull. The send
+/// client carries a 120s streaming timeout; inheriting it here
+/// turned one hung pre-send pull into a two-minute red card.
+const XIAODOU_PULL_TIMEOUT_SECS: u64 = 15;
+/// Bounded attempts for the pre-send pull (initial + 2 retries).
+/// The pull is read-only and runs strictly before the submission
+/// checkpoint, so retrying it can never resend a submitted
+/// message; a transient transport failure self-heals inside the
+/// sending state instead of landing as an error card.
+const XIAODOU_PRE_SEND_PULL_ATTEMPTS: usize = 3;
+
+/// Classified pull failure. Callers frame the copy by context:
+/// the send path adds "消息未发送，可直接重试" (nothing was
+/// submitted yet), the sync path maps `Transient` to `NotReady`
+/// (frontend auto-retry) and `Terminal`/`Auth` to plain `Failed`.
+/// Messages are context-neutral, one line, and never carry a URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum XiaodouPullFailure {
+  Auth(String),
+  Transient {
+    message: String,
+    /// Only transport failures (connect / timeout / request) are
+    /// retried inside the pre-send pull. HTTP statuses (incl.
+    /// 401/403) and business codes are conclusive answers from
+    /// the server and are never retried here.
+    retryable_transport: bool,
+  },
+  Terminal(String),
+}
+
+impl XiaodouPullFailure {
+  fn message(&self) -> &str {
+    match self {
+      XiaodouPullFailure::Auth(msg)
+      | XiaodouPullFailure::Transient { message: msg, .. }
+      | XiaodouPullFailure::Terminal(msg) => msg,
+    }
+  }
+
+  fn is_retryable_transport(&self) -> bool {
+    matches!(
+      self,
+      XiaodouPullFailure::Transient {
+        retryable_transport: true,
+        ..
+      }
+    )
+  }
+}
+
+/// HTTP status matrix for the pull (same P1a shape as Cue/Hark
+/// sync): only 401 proves auth expiry; 403 block, 408/425, 429
+/// and 5xx are transient; 404/410 and other 4xx (and stray 3xx)
+/// are terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XiaodouPullHttpClass {
+  Auth,
+  Transient,
+  Terminal,
+}
+
+fn classify_xiaodou_pull_http(status: u16) -> XiaodouPullHttpClass {
+  if xiaodou_http_is_needs_auth(status) {
+    XiaodouPullHttpClass::Auth
+  } else if matches!(status, 403 | 408 | 425 | 429) || status >= 500 {
+    XiaodouPullHttpClass::Transient
+  } else {
+    XiaodouPullHttpClass::Terminal
+  }
+}
+
+/// Business status code of a pull response, if the payload carries
+/// a numeric one. A missing/non-numeric code is a shape anomaly,
+/// never a success.
+fn xiaodou_pull_status_code(val: &Value) -> Option<i64> {
+  val
+    .get("status_code")
+    .or_else(|| val.get("code"))
+    .and_then(|v| v.as_i64())
+}
+
+fn xiaodou_pull_transport_failure(err: &reqwest::Error) -> XiaodouPullFailure {
+  let retryable_transport = err.is_connect() || err.is_timeout() || err.is_request();
+  let hint = reqwest_error_hint(err).unwrap_or("网络");
+  XiaodouPullFailure::Transient {
+    message: format!("小豆会话拉取暂时失败（{hint}）"),
+    retryable_transport,
+  }
+}
+
+fn xiaodou_pull_retry_jitter(base: Duration) -> Duration {
+  let span = (base.as_millis() / 4).max(1) as u64;
+  let nanos = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.subsec_nanos() as u64)
+    .unwrap_or(0);
+  Duration::from_millis(nanos % span)
+}
+
+/// Bounded retry driver for the read-only pull: retries only
+/// `retryable_transport` failures, with backoff + jitter between
+/// attempts. Auth/terminal/business answers return immediately.
+async fn retry_xiaodou_pull<T, F, Fut>(
+  max_attempts: usize,
+  backoffs: &[Duration],
+  mut attempt: F,
+) -> Result<T, XiaodouPullFailure>
+where
+  F: FnMut(usize) -> Fut,
+  Fut: std::future::Future<Output = Result<T, XiaodouPullFailure>>,
+{
+  let mut idx = 0usize;
+  loop {
+    match attempt(idx).await {
+      Ok(value) => return Ok(value),
+      Err(failure) => {
+        if !failure.is_retryable_transport() || idx + 1 >= max_attempts.max(1) {
+          return Err(failure);
+        }
+        let base = backoffs
+          .get(idx)
+          .copied()
+          .unwrap_or(Duration::from_millis(1_000));
+        tokio::time::sleep(base + xiaodou_pull_retry_jitter(base)).await;
+        idx += 1;
+      }
+    }
+  }
+}
+
+async fn pull_recent_conv_once(
   client: &reqwest::Client,
   cookie_header: &str,
   limit: usize,
-) -> ProtocolOutcome<RecentConvSnapshot> {
+) -> Result<RecentConvSnapshot, XiaodouPullFailure> {
   let url = format!(
     "{XIAODOU_API_ORIGIN}/im/chain/recent_conv?aid={XIAODOU_AID}&device_platform=android&version_code={XIAODOU_VERSION_CODE}"
   );
@@ -479,42 +612,71 @@ async fn pull_recent_conv(
   let resp = match client
     .post(url)
     .headers(im_headers(cookie_header))
+    .timeout(Duration::from_secs(XIAODOU_PULL_TIMEOUT_SECS))
     .json(&body)
     .send()
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("拉取小豆会话失败: {e}")),
+    Err(e) => return Err(xiaodou_pull_transport_failure(&e)),
   };
   let status = resp.status().as_u16();
-  if xiaodou_http_is_needs_auth(status) {
-    return ProtocolOutcome::NeedsAuth(format!("小豆会话已失效 (HTTP {status})"));
-  }
-  if status == 403 {
-    return ProtocolOutcome::FallbackWebView(
-      "小豆会话请求被拦截或无权限（HTTP 403），未判定登录过期".to_string(),
-    );
+  if !(200..300).contains(&status) {
+    return Err(match classify_xiaodou_pull_http(status) {
+      XiaodouPullHttpClass::Auth => {
+        XiaodouPullFailure::Auth(format!("小豆会话已失效 (HTTP {status})"))
+      }
+      XiaodouPullHttpClass::Transient => XiaodouPullFailure::Transient {
+        message: if status == 403 {
+          "小豆会话请求被拦截或无权限（HTTP 403），未判定登录过期".to_string()
+        } else {
+          format!("小豆会话拉取暂时失败（HTTP {status}）")
+        },
+        retryable_transport: false,
+      },
+      XiaodouPullHttpClass::Terminal => {
+        XiaodouPullFailure::Terminal(format!("小豆会话请求异常（HTTP {status}）"))
+      }
+    });
   }
   let val: Value = match resp.json().await {
     Ok(v) => v,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("解析小豆会话响应失败: {e}")),
+    Err(_) => {
+      return Err(XiaodouPullFailure::Transient {
+        message: "小豆会话响应解析暂时失败".to_string(),
+        retryable_transport: false,
+      })
+    }
   };
 
-  let status_code = val
-    .get("status_code")
-    .or_else(|| val.get("code"))
-    .and_then(|v| v.as_i64())
-    .unwrap_or(0);
-  if status_code == 710012001 || status_code == 710012002 {
-    return ProtocolOutcome::NeedsAuth(format!("小豆登录态已失效 ({status_code})"));
-  }
-  if status_code != 0 {
-    let msg = val
-      .get("status_message")
-      .or_else(|| val.get("message"))
-      .and_then(|v| v.as_str())
-      .unwrap_or("拉取会话失败");
-    return ProtocolOutcome::FallbackWebView(format!("小豆会话接口异常 ({status_code}): {msg}"));
+  match xiaodou_pull_status_code(&val) {
+    None => {
+      return Err(XiaodouPullFailure::Transient {
+        message: "小豆会话响应异常（缺少状态码）".to_string(),
+        retryable_transport: false,
+      })
+    }
+    Some(710012001) | Some(710012002) => {
+      let code = xiaodou_pull_status_code(&val).unwrap_or_default();
+      return Err(XiaodouPullFailure::Auth(format!(
+        "小豆登录态已失效 ({code})"
+      )));
+    }
+    Some(0) => {}
+    Some(status_code) => {
+      let msg = val
+        .get("status_message")
+        .or_else(|| val.get("message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("拉取会话失败");
+      return Err(XiaodouPullFailure::Transient {
+        message: format!(
+          "小豆会话接口异常 ({status_code}): {}",
+          sanitize_error_one_line(msg, 120)
+        ),
+        retryable_transport: false,
+      });
+    }
   }
 
   let messages = val
@@ -566,12 +728,96 @@ async fn pull_recent_conv(
     bot_id = fetch_launch_bot_id(client, cookie_header).await;
   }
 
-  ProtocolOutcome::Ok(RecentConvSnapshot {
+  Ok(RecentConvSnapshot {
     conversation_id: conv_id,
     section_id,
     bot_id,
     messages,
   })
+}
+
+/// Read-only recent-conversation pull. `max_attempts` > 1 is used
+/// only by the pre-send pull (before the submission checkpoint):
+/// transport failures retry on a fresh connection — the cached
+/// client is evicted first, the second retry downgrades to
+/// HTTP/1.1 — mirroring the Muse protocol retry. Sync/stream
+/// callers pass 1 and keep their existing outer retry semantics.
+async fn pull_recent_conv(
+  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  limit: usize,
+  max_attempts: usize,
+) -> Result<RecentConvSnapshot, XiaodouPullFailure> {
+  let initial = client.clone();
+  let proxy_owned = proxy_url.cloned();
+  let cookie_owned = cookie_header.to_string();
+  let last_message = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+  retry_xiaodou_pull(
+    max_attempts,
+    &[Duration::from_millis(250), Duration::from_millis(1_000)],
+    move |attempt| {
+      let initial = initial.clone();
+      let proxy_owned = proxy_owned.clone();
+      let cookie_owned = cookie_owned.clone();
+      let last_message = last_message.clone();
+      async move {
+        let attempt_client = match attempt {
+          0 => initial,
+          1 => {
+            evict_protocol_http_client(proxy_owned.as_ref());
+            match build_fresh_protocol_http_client(
+              proxy_owned.as_ref(),
+              XIAODOU_PULL_TIMEOUT_SECS,
+            ) {
+              Ok(c) => c,
+              Err(e) => return Err(xiaodou_pull_client_build_failure(&e, &last_message)),
+            }
+          }
+          _ => {
+            evict_protocol_http_client(proxy_owned.as_ref());
+            match build_fresh_protocol_http_client_http1(
+              proxy_owned.as_ref(),
+              XIAODOU_PULL_TIMEOUT_SECS,
+            ) {
+              Ok(c) => c,
+              Err(e) => return Err(xiaodou_pull_client_build_failure(&e, &last_message)),
+            }
+          }
+        };
+        let result = pull_recent_conv_once(&attempt_client, &cookie_owned, limit).await;
+        if let Err(failure) = &result {
+          if let Ok(mut guard) = last_message.lock() {
+            *guard = Some(failure.message().to_string());
+          }
+        }
+        result
+      }
+    },
+  )
+  .await
+}
+
+/// A retry client that cannot even be built (proxy/config) is not
+/// retried further; the previous transport failure copy stands,
+/// with the sanitized build detail as fallback.
+fn xiaodou_pull_client_build_failure(
+  build_err: &str,
+  last_message: &std::sync::Mutex<Option<String>>,
+) -> XiaodouPullFailure {
+  let previous = last_message
+    .lock()
+    .ok()
+    .and_then(|guard| guard.clone());
+  XiaodouPullFailure::Transient {
+    message: previous.unwrap_or_else(|| {
+      format!(
+        "小豆会话拉取暂时失败（{}）",
+        sanitize_error_one_line(build_err, 80)
+      )
+    }),
+    retryable_transport: false,
+  }
 }
 
 fn extract_text_from_blocks(blocks: &[Value]) -> String {
@@ -1282,15 +1528,35 @@ async fn send_and_stream_reply_inner(
   }
   let client = match build_protocol_http_client(proxy_url, 120) {
     Ok(c) => c,
-    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+    Err(e) => {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "小豆连接初始化失败（{}），消息未发送，可直接重试",
+        sanitize_error_one_line(&e, 80)
+      ))
+    }
   };
 
-  let conv = match pull_recent_conv(&client, cookie_header, 10).await {
-    ProtocolOutcome::Ok(c) => c,
-    ProtocolOutcome::NeedsAuth(msg) => return ProtocolOutcome::NeedsAuth(msg),
-    ProtocolOutcome::FallbackWebView(err) => return ProtocolOutcome::FallbackWebView(err),
-    ProtocolOutcome::NeedsApproval { .. } => {
-      return ProtocolOutcome::FallbackWebView("意外的审批状态".to_string());
+  // Pre-send pull, strictly before the submission checkpoint
+  // below: bounded transport retries happen inside the sending
+  // state, and a terminal failure here means nothing was
+  // submitted (marker stays empty), so a direct retry is safe.
+  // Never route this through sync_not_ready: there is no receipt.
+  let conv = match pull_recent_conv(
+    &client,
+    proxy_url,
+    cookie_header,
+    10,
+    XIAODOU_PRE_SEND_PULL_ATTEMPTS,
+  )
+  .await
+  {
+    Ok(c) => c,
+    Err(XiaodouPullFailure::Auth(msg)) => return ProtocolOutcome::NeedsAuth(msg),
+    Err(failure) => {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "{}，消息未发送，可直接重试",
+        failure.message()
+      ))
     }
   };
 
@@ -1384,7 +1650,7 @@ async fn send_and_stream_reply_inner(
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("发送小豆消息失败: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(format!("发送小豆消息失败: {}", format_reqwest_error_owned(e))),
   };
 
   let status = resp.status().as_u16();
@@ -1409,7 +1675,7 @@ async fn send_and_stream_reply_inner(
     }
     return ProtocolOutcome::FallbackWebView(format!(
       "小豆对话请求异常 (HTTP {status}): {}",
-      err_body.chars().take(180).collect::<String>()
+      sanitize_error_one_line(&err_body, 180)
     ));
   }
 
@@ -1491,7 +1757,7 @@ async fn send_and_stream_reply_inner(
       Ok(None) => break,
       Err(e) => {
         if acc.combined_text().is_empty() {
-          return ProtocolOutcome::FallbackWebView(format!("读取小豆流式响应失败: {e}"));
+          return ProtocolOutcome::FallbackWebView(format!("读取小豆流式响应失败: {}", format_reqwest_error_owned(e)));
         }
         break;
       }
@@ -1528,7 +1794,7 @@ async fn send_and_stream_reply_inner(
   }
   if let Some(ref err_msg) = acc.error_msg {
     if acc.combined_text().is_empty() {
-      return ProtocolOutcome::FallbackWebView(err_msg.clone());
+      return ProtocolOutcome::FallbackWebView(sanitize_error_one_line(err_msg, 300));
     }
   }
 
@@ -1544,7 +1810,7 @@ async fn send_and_stream_reply_inner(
   if final_text.is_empty() {
     for _ in 0..3 {
       tokio::time::sleep(Duration::from_secs(1)).await;
-      if let ProtocolOutcome::Ok(snap) = pull_recent_conv(&client, cookie_header, 6).await {
+      if let Ok(snap) = pull_recent_conv(&client, proxy_url, cookie_header, 6, 1).await {
         // Receipt mode matches strictly by receipt (question id, or
         // the local-id chain); the time-window fallback is only for
         // legacy callers and could otherwise pick another turn.
@@ -2138,24 +2404,29 @@ fn xiaodou_settle_step(
   }
 }
 
-/// One read-only recent-history pull for the sync path, mapping
-/// outcomes exactly like the original single pull: auth expiry is
-/// the conclusive `Failed`; transient pull failures (network, 403
-/// block, parse) stay `NotReady` for the frontend's bounded
-/// auto-retry (`sync_not_ready` semantics unchanged).
+/// One read-only recent-history pull for the sync path (single
+/// attempt; the frontend backoff is the retry loop). P1a matrix:
+/// auth expiry and terminal HTTP answers (404/410/other 4xx) are
+/// conclusive plain `Failed`; transient failures (transport,
+/// 403/408/425/429/5xx, parse/shape anomalies, business codes)
+/// stay `NotReady` for the frontend's bounded auto-retry
+/// (`sync_not_ready` semantics unchanged).
 async fn pull_xiaodou_sync_messages(
   client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> Result<Vec<Value>, XiaodouHistorySyncOutcome> {
-  match pull_recent_conv(client, cookie_header, 30).await {
-    ProtocolOutcome::Ok(snap) => Ok(snap.messages),
-    ProtocolOutcome::NeedsAuth(msg) => Err(XiaodouHistorySyncOutcome::Failed(msg)),
-    ProtocolOutcome::FallbackWebView(err) => Err(XiaodouHistorySyncOutcome::NotReady(
-      format!("暂时无法拉取小豆会话记录（{err}），稍后自动同步"),
-    )),
-    ProtocolOutcome::NeedsApproval { .. } => Err(XiaodouHistorySyncOutcome::Failed(
-      "意外的审批状态".to_string(),
-    )),
+  match pull_recent_conv(client, proxy_url, cookie_header, 30, 1).await {
+    Ok(snap) => Ok(snap.messages),
+    Err(XiaodouPullFailure::Auth(msg)) => Err(XiaodouHistorySyncOutcome::Failed(msg)),
+    Err(XiaodouPullFailure::Transient { message, .. }) => {
+      Err(XiaodouHistorySyncOutcome::NotReady(format!(
+        "暂时无法拉取小豆会话记录（{message}），稍后自动同步"
+      )))
+    }
+    Err(XiaodouPullFailure::Terminal(msg)) => {
+      Err(XiaodouHistorySyncOutcome::Failed(msg))
+    }
   }
 }
 
@@ -2193,9 +2464,17 @@ pub async fn sync_xiaodou_reply_from_history(
   }
   let client = match build_protocol_http_client(proxy_url, 30) {
     Ok(c) => c,
-    Err(e) => return XiaodouHistorySyncOutcome::Failed(e),
+    // Client construction (proxy/config) is transient from the
+    // sync contract's view: keep the auto-retry chain alive with
+    // a sanitized detail instead of a conclusive plain Failed.
+    Err(e) => {
+      return XiaodouHistorySyncOutcome::NotReady(format!(
+        "暂时无法拉取小豆会话记录（{}），稍后自动同步",
+        sanitize_error_one_line(&e, 120)
+      ))
+    }
   };
-  let messages = match pull_xiaodou_sync_messages(&client, cookie_header).await {
+  let messages = match pull_xiaodou_sync_messages(&client, proxy_url, cookie_header).await {
     Ok(messages) => messages,
     Err(outcome) => return outcome,
   };
@@ -2214,7 +2493,7 @@ pub async fn sync_xiaodou_reply_from_history(
   let mut settled_reply: Option<ProtocolReply> = None;
   for _ in 0..2 {
     tokio::time::sleep(Duration::from_millis(2_500)).await;
-    let messages = match pull_xiaodou_sync_messages(&client, cookie_header).await {
+    let messages = match pull_xiaodou_sync_messages(&client, proxy_url, cookie_header).await {
       Ok(messages) => messages,
       Err(outcome) => return outcome,
     };
@@ -2271,14 +2550,15 @@ fn build_qr_http_client(proxy_url: Option<&url::Url>) -> Result<reqwest::Client,
     .timeout(Duration::from_secs(15))
     .redirect(reqwest::redirect::Policy::none());
   if let Some(upstream) = proxy_url {
-    let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)
+      .map_err(|e| strip_url_tokens(&e))?;
     let proxy = reqwest::Proxy::all(effective.as_str())
-      .map_err(|e| format!("构造扫码代理失败: {e}"))?;
+      .map_err(|e| format!("构造扫码代理失败: {}", format_reqwest_error_owned(e)))?;
     builder = builder.proxy(proxy);
   }
   builder
     .build()
-    .map_err(|e| format!("初始化扫码客户端失败: {e}"))
+    .map_err(|e| format!("初始化扫码客户端失败: {}", format_reqwest_error_owned(e)))
 }
 
 fn is_allowed_passport_host(host: &str) -> bool {
@@ -2495,7 +2775,7 @@ pub async fn create_qr_login(proxy_url: Option<&url::Url>) -> Result<XiaodouQrSe
     {
       Ok(r) => r,
       Err(e) => {
-        last_err = format!("请求小豆二维码失败: {e}");
+        last_err = format!("请求小豆二维码失败: {}", format_reqwest_error_owned(e));
         continue;
       }
     };
@@ -2592,7 +2872,7 @@ pub async fn poll_qr_login(proxy_url: Option<&url::Url>, token: &str) -> Xiaodou
   }
   let client = match build_qr_http_client(proxy_url) {
     Ok(c) => c,
-    Err(e) => return XiaodouQrPollOutcome::Error(e),
+    Err(e) => return XiaodouQrPollOutcome::Error(strip_url_tokens(&e)),
   };
 
   let encoded_tok: String = url::form_urlencoded::byte_serialize(clean_tok.as_bytes()).collect();
@@ -2608,7 +2888,7 @@ pub async fn poll_qr_login(proxy_url: Option<&url::Url>, token: &str) -> Xiaodou
     .await
   {
     Ok(r) => r,
-    Err(e) => return XiaodouQrPollOutcome::Error(format!("轮询扫码状态失败: {e}")),
+    Err(e) => return XiaodouQrPollOutcome::Error(format!("轮询扫码状态失败: {}", format_reqwest_error_owned(e))),
   };
 
   let mut cookie_map = BTreeMap::<(String, String), ImportedCookieSpec>::new();
@@ -2616,7 +2896,7 @@ pub async fn poll_qr_login(proxy_url: Option<&url::Url>, token: &str) -> Xiaodou
 
   let val: Value = match resp.json().await {
     Ok(v) => v,
-    Err(e) => return XiaodouQrPollOutcome::Error(format!("解析扫码状态失败: {e}")),
+    Err(e) => return XiaodouQrPollOutcome::Error(format!("解析扫码状态失败: {}", format_reqwest_error_owned(e))),
   };
   let data = val.get("data").unwrap_or(&Value::Null);
   let err_code = data.get("error_code").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -2878,16 +3158,17 @@ pub async fn send_sms_code(
     .body(body)
     .send()
     .await
-    .map_err(|e| format!("发送验证码请求失败: {e}"))?;
+    .map_err(|e| format!("发送验证码请求失败: {}", format_reqwest_error_owned(e)))?;
 
   collect_set_cookies(resp.headers(), ".doubao.com", &mut cookie_map);
 
   let raw_text = resp
     .text()
     .await
-    .map_err(|e| format!("读取验证码响应失败: {e}"))?;
+    .map_err(|e| format!("读取验证码响应失败: {}", format_reqwest_error_owned(e)))?;
   let val: Value =
-    serde_json::from_str(&raw_text).map_err(|e| format!("解析验证码响应失败: {e}"))?;
+    serde_json::from_str(&raw_text)
+    .map_err(|e| format!("解析验证码响应失败: {}", strip_url_tokens(&e.to_string())))?;
   let data = val.get("data").unwrap_or(&Value::Null);
   let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or("");
   let err_code = data.get("error_code").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -2961,16 +3242,17 @@ pub async fn verify_sms_login(
     .body(body)
     .send()
     .await
-    .map_err(|e| format!("验证码登录请求失败: {e}"))?;
+    .map_err(|e| format!("验证码登录请求失败: {}", format_reqwest_error_owned(e)))?;
 
   collect_set_cookies(resp.headers(), ".doubao.com", &mut cookie_map);
 
   let raw_text = resp
     .text()
     .await
-    .map_err(|e| format!("读取短信登录响应失败: {e}"))?;
+    .map_err(|e| format!("读取短信登录响应失败: {}", format_reqwest_error_owned(e)))?;
   let val: Value =
-    serde_json::from_str(&raw_text).map_err(|e| format!("解析短信登录响应失败: {e}"))?;
+    serde_json::from_str(&raw_text)
+    .map_err(|e| format!("解析短信登录响应失败: {}", strip_url_tokens(&e.to_string())))?;
   let data = val.get("data").unwrap_or(&Value::Null);
   let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or("");
   let err_code = data.get("error_code").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -3002,6 +3284,125 @@ mod tests {
     assert!(!xiaodou_http_is_needs_auth(403));
     assert!(!xiaodou_http_is_needs_auth(429));
     assert!(!xiaodou_http_is_needs_auth(500));
+  }
+
+  #[test]
+  fn xiaodou_pull_http_matrix_matches_p1a() {
+    assert_eq!(classify_xiaodou_pull_http(401), XiaodouPullHttpClass::Auth);
+    for status in [403, 408, 425, 429, 500, 502, 503, 504] {
+      assert_eq!(
+        classify_xiaodou_pull_http(status),
+        XiaodouPullHttpClass::Transient,
+        "HTTP {status} must stay transient (sync NotReady)"
+      );
+    }
+    for status in [400, 404, 410, 422, 302] {
+      assert_eq!(
+        classify_xiaodou_pull_http(status),
+        XiaodouPullHttpClass::Terminal,
+        "HTTP {status} must be terminal (sync plain Failed)"
+      );
+    }
+  }
+
+  #[test]
+  fn xiaodou_pull_missing_status_code_is_not_success() {
+    assert_eq!(xiaodou_pull_status_code(&json!({ "status_code": 0 })), Some(0));
+    assert_eq!(xiaodou_pull_status_code(&json!({ "code": 710012001 })), Some(710012001));
+    // Missing or non-numeric codes are shape anomalies: the pull
+    // maps them to a transient failure, never to a snapshot.
+    assert_eq!(xiaodou_pull_status_code(&json!({ "downlink_body": {} })), None);
+    assert_eq!(xiaodou_pull_status_code(&json!({ "status_code": "0" })), None);
+    assert_eq!(xiaodou_pull_status_code(&json!(null)), None);
+  }
+
+  fn transport_failure() -> XiaodouPullFailure {
+    XiaodouPullFailure::Transient {
+      message: "小豆会话拉取暂时失败（网络）".to_string(),
+      retryable_transport: true,
+    }
+  }
+
+  #[tokio::test]
+  async fn pre_send_pull_transport_retry_succeeds_checkpoint_once() {
+    // Mirrors the send flow: the checkpoint (unconfirmed marker)
+    // is persisted only after the pull succeeds, exactly once,
+    // however many transport retries the pull needed.
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts_in = attempts.clone();
+    let result = retry_xiaodou_pull(3, &[Duration::ZERO, Duration::ZERO], move |idx| {
+      let attempts_in = attempts_in.clone();
+      async move {
+        attempts_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if idx < 2 {
+          Err(transport_failure())
+        } else {
+          Ok("snapshot")
+        }
+      }
+    })
+    .await;
+    assert_eq!(result.as_deref(), Ok("snapshot"));
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    let mut checkpoint_calls = 0usize;
+    if result.is_ok() {
+      checkpoint_calls += 1;
+    }
+    assert_eq!(checkpoint_calls, 1);
+  }
+
+  #[tokio::test]
+  async fn pre_send_pull_auth_and_terminal_never_retry() {
+    for failure in [
+      XiaodouPullFailure::Auth("小豆会话已失效 (HTTP 401)".to_string()),
+      XiaodouPullFailure::Terminal("小豆会话请求异常（HTTP 404）".to_string()),
+      // 403 / business-code answers are conclusive: no retry.
+      XiaodouPullFailure::Transient {
+        message: "小豆会话请求被拦截或无权限（HTTP 403），未判定登录过期".to_string(),
+        retryable_transport: false,
+      },
+    ] {
+      let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+      let attempts_in = attempts.clone();
+      let expected = failure.clone();
+      let result: Result<(), XiaodouPullFailure> =
+        retry_xiaodou_pull(3, &[Duration::ZERO, Duration::ZERO], move |_| {
+          let attempts_in = attempts_in.clone();
+          let failure = failure.clone();
+          async move {
+            attempts_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(failure)
+          }
+        })
+        .await;
+      assert_eq!(result.expect_err("conclusive failure"), expected);
+      assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+  }
+
+  #[tokio::test]
+  async fn pre_send_pull_all_transport_failures_leave_marker_empty() {
+    // Every attempt fails on transport: the pull returns the
+    // transient copy and the send flow never reaches the
+    // checkpoint, so the unconfirmed marker stays empty and a
+    // direct retry is safe.
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts_in = attempts.clone();
+    let result: Result<(), XiaodouPullFailure> =
+      retry_xiaodou_pull(3, &[Duration::ZERO, Duration::ZERO], move |_| {
+        let attempts_in = attempts_in.clone();
+        async move {
+          attempts_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+          Err(transport_failure())
+        }
+      })
+      .await;
+    let failure = result.expect_err("all attempts fail");
+    assert!(failure.is_retryable_transport());
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    // The send flow checkpoints only on Ok (see the success test
+    // above); an Err pull returns before it, marker stays empty.
+    assert!(!failure.message().contains("http"), "{}", failure.message());
   }
 
   #[test]

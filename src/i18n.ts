@@ -274,6 +274,8 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "Muse VM 暂未分配，回退 WebView": "Muse VM not ready; fell back to WebView",
   "小豆登录态已失效，请重新登录或导入 Cookie": "Xiaodou session expired. Sign in again or import cookies.",
   "小豆未返回有效文本内容": "Xiaodou returned empty text",
+  "小豆会话响应解析暂时失败": "Could not parse the Xiaodou conversation response yet",
+  "小豆会话响应异常（缺少状态码）": "Unexpected Xiaodou conversation response (missing status code)",
   "小豆流式回复失败": "Xiaodou stream reply failed",
   "缺少 Hark 登录 Cookie": "Missing Hark sign-in cookie",
   "缺少小豆（豆包）登录 Cookie": "Missing Xiaodou (Doubao) sign-in cookie",
@@ -695,6 +697,14 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
   [/^(.+)，请点击「同步回复」或等待自动同步$/, (_, detail) => `${tBackend(detail)}; use Sync reply or wait for automatic sync`],
   // Dynamic Xiaodou NotReady detail with the transient pull error inside.
   [/^暂时无法拉取小豆会话记录（(.+)），稍后自动同步$/, (_, err) => `Could not pull the Xiaodou conversation history yet (${tBackend(err)}); it will sync automatically shortly`],
+  // Pre-send pull failure: nothing was submitted, direct retry is safe.
+  [/^小豆会话拉取暂时失败（(.+)），消息未发送，可直接重试$/, (_, detail) => `Pulling the Xiaodou conversation failed for now (${tBackend(detail)}). Nothing was sent; you can retry directly.`],
+  [/^小豆会话拉取暂时失败（(.+)）$/, (_, detail) => `Pulling the Xiaodou conversation failed for now (${tBackend(detail)})`],
+  [/^小豆会话请求被拦截或无权限（HTTP 403），未判定登录过期，消息未发送，可直接重试$/, () => `The Xiaodou conversation request was blocked or lacks permission (HTTP 403); sign-in expiry was not judged. Nothing was sent; you can retry directly.`],
+  [/^小豆会话请求异常（HTTP (\d+)），消息未发送，可直接重试$/, (_, code) => `The Xiaodou conversation request failed (HTTP ${code}). Nothing was sent; you can retry directly.`],
+  [/^小豆会话请求异常（HTTP (\d+)）$/, (_, code) => `The Xiaodou conversation request failed (HTTP ${code})`],
+  [/^小豆连接初始化失败（(.+)），消息未发送，可直接重试$/, (_, detail) => `Could not initialize the Xiaodou connection (${tBackend(detail)}). Nothing was sent; you can retry directly.`],
+  [/^(.+)，消息未发送，可直接重试$/, (_, detail) => `${tBackend(detail)}. Nothing was sent; you can retry directly.`],
   [/^暂时无法拉取 Muse 会话记录（(.+)），稍后自动同步$/, (_, err) => `Could not pull the Muse conversation history yet (${tBackend(err)}); it will sync automatically shortly`],
   [/^暂时无法拉取 Cue 会话记录（(.+)），稍后自动同步$/, (_, err) => `Could not pull the Cue conversation history yet (${tBackend(err)}); it will sync automatically shortly`],
   [/^暂时无法拉取 Hark 会话历史（(.+)），稍后自动同步$/, (_, err) => `Could not pull the Hark conversation history yet (${tBackend(err)}); it will sync automatically shortly`],

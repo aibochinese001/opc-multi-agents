@@ -3447,10 +3447,14 @@ impl SessionManager {
             let result = if message.status == GroupReplyStatus::Done {
                 Ok(text)
             } else {
-                Err(message
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "成员尚未完成".to_string()))
+                // The failure slot is forwarded into the commander
+                // synthesis prompt: one sanitized line only, never
+                // a raw error carrying a full URL (query tokens) or
+                // a multi-line dump.
+                Err(crate::protocol_client::sanitize_error_one_line(
+                    message.error.as_deref().unwrap_or("成员尚未完成"),
+                    200,
+                ))
             };
             let (slot, label) = task.worker_label.clone().unwrap_or_else(|| {
                 (
@@ -7566,6 +7570,30 @@ mod sync_not_ready_contract_tests {
         let shown = SessionManager::strip_sync_not_ready_prefix(error);
         assert!(!shown.starts_with("sync_not_ready:"), "{shown}");
         assert!(shown.contains("不要重新派单"), "{shown}");
+    }
+
+    #[test]
+    fn commander_failure_slot_is_one_sanitized_line() {
+        // A raw transport error with a full parameterized URL must
+        // not reach the synthesis prompt verbatim.
+        let group = commander_group(&format!(
+            "{},{}",
+            worker_json(
+                "w1",
+                "error",
+                false,
+                "",
+                r#""拉取失败 https://api.example.com/im?aid=1&token=secret123 第二行""#,
+            ),
+            worker_json("w2", "done", false, "结果", "null"),
+        ));
+        let results = SessionManager::commander_worker_results(&group, "u1", 1)
+            .expect("ordinary failure summarizes");
+        let slot = results[0].2.clone().expect_err("failure slot");
+        assert!(!slot.contains("http"), "{slot}");
+        assert!(!slot.contains("secret123"), "{slot}");
+        assert!(!slot.contains('\n'), "{slot}");
+        assert!(slot.contains("拉取失败"), "{slot}");
     }
 
     #[test]

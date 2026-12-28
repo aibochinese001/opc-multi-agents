@@ -14,6 +14,7 @@ import {
   type UnconfirmedTier,
 } from "./chatFilterDot";
 import { CUE_AGENT_COLLAPSED_LIMIT, visibleCueAgents } from "./cueAgentBar";
+import { stripBackendErrorUrls } from "./backendErrorCopy";
 
 // Shared cookie-import guidance, shown above every paste box so the
 // wording cannot drift between entry points.
@@ -9372,8 +9373,11 @@ async function jumpToMemberNativeSession(
 // backend copy change and fresh errors render identically.
 function pendingAwareBackendCopy(
   providerId: string | undefined,
-  error: string
+  rawError: string
 ): string {
+  // Legacy/persisted errors may embed a full request URL (query
+  // tokens included); never render one on a card or toast.
+  const error = stripBackendErrorUrls(rawError);
   if (
     error === "Dot 暂未返回有效回复，建议稍后重试" ||
     error === "Dot 聊天房间暂未返回回复，请稍后重试" ||
@@ -9637,15 +9641,31 @@ async function syncGroupMessageReply(
       // the toast is only a transient echo of the persistent state.
       syncNotReadyDetails.set(
         autoSyncKey(groupId, msgId),
-        raw.slice(notReadyPrefix.length).trim()
+        stripBackendErrorUrls(raw.slice(notReadyPrefix.length).trim())
       );
+    } else {
+      // Plain Failed is conclusive (auth/terminal/no receipt): stop
+      // the automatic backoff instead of burning the remaining
+      // attempts on a deterministic failure, and mark the card
+      // exhausted so its copy stops promising automatic sync. The
+      // manual button stays, and a foreground return resets the
+      // budget for a fresh round.
+      const key = autoSyncKey(groupId, msgId);
+      const timer = autoSyncTimers.get(key);
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        autoSyncTimers.delete(key);
+      }
+      autoSyncAttempts.set(key, AUTO_SYNC_MAX_ATTEMPTS);
+      autoSyncExhausted.add(key);
+      syncNotReadyDetails.delete(key);
     }
     if (manual) {
       const syncProviderId = snapshot?.groupChats
         .find((g) => g.id === groupId)
         ?.messages.find((m) => m.id === msgId)?.sender?.providerId;
       if (raw.startsWith(notReadyPrefix)) {
-        const detail = raw.slice(notReadyPrefix.length).trim();
+        const detail = stripBackendErrorUrls(raw.slice(notReadyPrefix.length).trim());
         const exhausted = autoSyncExhausted.has(autoSyncKey(groupId, msgId));
         showInlineNotice(
           syncProviderId === "gemini"

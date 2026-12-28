@@ -134,15 +134,16 @@ fn build_fresh_protocol_http_client_inner(
   }
 
   if let Some(upstream) = proxy_url {
-    let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)
+      .map_err(|e| strip_url_tokens(&e))?;
     let proxy = reqwest::Proxy::all(effective.as_str())
-      .map_err(|e| format!("构造协议代理失败: {e}"))?;
+      .map_err(|e| format!("构造协议代理失败: {}", format_reqwest_error_owned(e)))?;
     builder = builder.proxy(proxy);
   }
 
   builder
     .build()
-    .map_err(|e| format!("初始化协议 HTTP 客户端失败: {e}"))
+    .map_err(|e| format!("初始化协议 HTTP 客户端失败: {}", format_reqwest_error_owned(e)))
 }
 
 pub fn evict_protocol_http_client(proxy_url: Option<&url::Url>) {
@@ -180,22 +181,112 @@ pub fn classify_transport_hint(chain: &str, is_timeout: bool, is_connect: bool) 
   }
 }
 
-pub fn format_reqwest_error(err: &reqwest::Error) -> String {
+/// Remove every `http(s)://` / `ws(s)://` token (with its query
+/// string) from error text. Request URLs can carry tokens or
+/// credentials in the query, so no user-visible error copy may
+/// embed one verbatim; this is the last-resort scrub for error
+/// strings that arrive already formatted.
+pub fn strip_url_tokens(text: &str) -> String {
+  let mut out = String::with_capacity(text.len());
+  let mut rest = text;
+  loop {
+    let lower = rest.to_ascii_lowercase();
+    let found = ["https://", "http://", "wss://", "ws://"]
+      .iter()
+      .filter_map(|scheme| lower.find(scheme))
+      .min();
+    let Some(idx) = found else {
+      out.push_str(rest);
+      break;
+    };
+    out.push_str(&rest[..idx]);
+    let after = &rest[idx..];
+    let end = after
+      .find(|c: char| {
+        c.is_whitespace()
+          || matches!(
+            c,
+            ')' | ']' | '}' | '"' | '\'' | '<' | '>' | '|' | ',' | ';' | '）' | '】'
+              | '」' | '。' | '，' | '；' | '、'
+          )
+      })
+      .unwrap_or(after.len());
+    rest = &after[end..];
+  }
+  out
+    .replace("for url ()", "")
+    .replace("for url()", "")
+    .replace(" ()", "")
+    .replace("（）", "")
+    .replace(" :", ":")
+    .trim()
+    .to_string()
+}
+
+/// One-line, URL-free rendering of an error string, for slots that
+/// forward a member failure into another prompt (commander
+/// synthesis) or a compact card: newlines collapse, URL tokens are
+/// stripped, and the result is truncated to `max_chars`.
+pub fn sanitize_error_one_line(text: &str, max_chars: usize) -> String {
+  let stripped = strip_url_tokens(text);
+  let one_line = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+  let cleaned = one_line
+    .replace(" :", ":")
+    .replace(" ，", "，")
+    .replace(" 。", "。");
+  if cleaned.chars().count() > max_chars {
+    let clipped: String = cleaned.chars().take(max_chars).collect();
+    format!("{clipped}…")
+  } else {
+    cleaned
+  }
+}
+
+fn reqwest_error_chain(err: &reqwest::Error) -> String {
   use std::error::Error as _;
-  let mut parts = vec![err.to_string()];
+  let mut parts = vec![strip_url_tokens(&err.to_string())];
   let mut cur = err.source();
   while let Some(src) = cur {
-    let s = src.to_string();
-    if !parts.last().is_some_and(|p| p == &s) {
+    let s = strip_url_tokens(&src.to_string());
+    if !s.is_empty() && !parts.last().is_some_and(|p| p == &s) {
       parts.push(s);
     }
     cur = src.source();
   }
-  let chain = parts.join(": ");
+  parts.retain(|p| !p.is_empty());
+  parts.join(": ")
+}
+
+/// Classified transport hint for a reqwest error, without the raw
+/// chain: copy that only needs the human-readable reason (e.g.
+/// "网络连接失败，请检查代理或网络") uses this so no host, path or
+/// query detail leaks into the message.
+pub fn reqwest_error_hint(err: &reqwest::Error) -> Option<&'static str> {
+  classify_transport_hint(&reqwest_error_chain(err), err.is_timeout(), err.is_connect())
+}
+
+fn format_reqwest_error_inner(err: &reqwest::Error) -> String {
+  let chain = reqwest_error_chain(err);
   match classify_transport_hint(&chain, err.is_timeout(), err.is_connect()) {
     Some(hint) => format!("{hint} ({chain})"),
     None => chain,
   }
+}
+
+/// Format a reqwest error for user-visible copy. The request URL
+/// (which may carry tokens/credentials in its query) is stripped
+/// from every part of the chain; the classified transport hint
+/// stays as the anchored prefix other providers parse.
+pub fn format_reqwest_error(err: &reqwest::Error) -> String {
+  format_reqwest_error_inner(err)
+}
+
+/// Owned variant: `without_url()` removes the URL at the source
+/// before formatting (the reference variant above scrubs the
+/// formatted text to the same effect for callers that still need
+/// the error afterwards).
+pub fn format_reqwest_error_owned(err: reqwest::Error) -> String {
+  format_reqwest_error_inner(&err.without_url())
 }
 
 pub fn build_protocol_http_client(
@@ -208,7 +299,8 @@ pub fn build_protocol_http_client(
   if crate::proxy_bridge::is_dynamic_rotating_proxy(upstream) {
     return build_fresh_protocol_http_client(Some(upstream), timeout_secs);
   }
-  let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
+  let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)
+    .map_err(|e| strip_url_tokens(&e))?;
   let cache_key = (effective.as_str().to_string(), timeout_secs);
   let cache = PROTOCOL_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
   if let Ok(guard) = cache.lock() {
@@ -879,6 +971,36 @@ mod tests {
       Some("网络连接失败，请检查代理或网络")
     );
     assert_eq!(classify_transport_hint("unexpected eof", false, false), None);
+  }
+
+  #[test]
+  fn strip_url_tokens_removes_full_url_with_query() {
+    let raw = "error sending request for url (https://api.example.com/im/chain?aid=1&token=secret123): connection reset";
+    let cleaned = strip_url_tokens(raw);
+    assert!(!cleaned.contains("http"), "{cleaned}");
+    assert!(!cleaned.contains("secret123"), "{cleaned}");
+    assert!(!cleaned.contains("api.example.com"), "{cleaned}");
+    assert!(cleaned.contains("error sending request"), "{cleaned}");
+    assert!(cleaned.contains("connection reset"), "{cleaned}");
+    // Chinese punctuation terminates the token, copy survives.
+    let zh = strip_url_tokens("拉取失败：https://example.com/a?b=c，消息未发送");
+    assert_eq!(zh, "拉取失败：，消息未发送");
+    // No URL: unchanged apart from trimming.
+    assert_eq!(strip_url_tokens("连接超时"), "连接超时");
+  }
+
+  #[test]
+  fn sanitize_error_one_line_collapses_and_truncates() {
+    let raw = "第一行失败 https://example.com/x?token=abc\n第二行  细节";
+    let cleaned = sanitize_error_one_line(raw, 200);
+    assert!(!cleaned.contains("http"), "{cleaned}");
+    assert!(!cleaned.contains('\n'), "{cleaned}");
+    assert!(cleaned.contains("第一行失败"), "{cleaned}");
+    assert!(cleaned.contains("第二行 细节"), "{cleaned}");
+    let long = "错".repeat(300);
+    let clipped = sanitize_error_one_line(&long, 10);
+    assert_eq!(clipped.chars().count(), 11);
+    assert!(clipped.ends_with('…'));
   }
 
   #[test]
