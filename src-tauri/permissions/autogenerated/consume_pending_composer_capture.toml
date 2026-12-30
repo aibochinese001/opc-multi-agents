@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-consume-pending-composer-capture"
+description = "Enables the consume_pending_composer_capture command without any pre-configured scope."
+commands.allow = ["consume_pending_composer_capture"]
+
+[[permission]]
+identifier = "deny-consume-pending-composer-capture"
+description = "Denies the consume_pending_composer_capture command without any pre-configured scope."
+commands.deny = ["consume_pending_composer_capture"]

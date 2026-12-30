@@ -195,6 +195,8 @@
     "allow-delete-mcp-server",
     "allow-test-mcp-server",
     "allow-pick-local-attachment-files",
+    "allow-pick-composer-media",
+    "allow-consume-pending-composer-capture",
     "allow-stop-group-relay"
   ]
 }

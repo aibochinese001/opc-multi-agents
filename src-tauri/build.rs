@@ -186,6 +186,8 @@ const APP_COMMANDS: &[&str] = &[
   "delete_mcp_server",
   "test_mcp_server",
   "pick_local_attachment_files",
+  "pick_composer_media",
+  "consume_pending_composer_capture",
   "stop_group_relay",
 ];
 

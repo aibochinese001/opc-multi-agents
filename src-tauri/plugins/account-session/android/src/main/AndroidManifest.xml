@@ -51,6 +51,18 @@
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
+        <provider
+            android:name="com.ldjx.accountmanager.ComposerMediaFileProvider"
+            android:authorities="${applicationId}.mediaprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/maam_media_paths" />
+        </provider>
+        <activity
+            android:name="com.ldjx.accountmanager.ComposerMediaActivity"
+            android:configChanges="orientation|keyboardHidden|screenSize"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <activity
             android:name="com.ldjx.accountmanager.QrScannerActivity"
             android:configChanges="orientation|keyboardHidden|screenSize"
