@@ -166,17 +166,21 @@ impl Writer<'_> {
     let stamp = (position, Sha256::digest(payload.as_bytes()).into());
     if self.force_owners.contains(owner) || self.old.rows.get(&key) != Some(&stamp) {
       self.changed = true;
-      if table == "tasks" {
+      // Name the table/owner/id on failure: a bare FOREIGN KEY
+      // error gives no hint which of messages/tasks (the only FK
+      // tables) or which conversation orphaned.
+      let written = if table == "tasks" {
         self.connection.prepare_cached(
           "INSERT INTO tasks(owner,id,payload) VALUES(?1,?2,?3)
            ON CONFLICT(owner,id) DO UPDATE SET payload=excluded.payload"
-        )?.execute(params![owner, id, payload])?;
+        ).and_then(|mut stmt| stmt.execute(params![owner, id, payload]))
       } else {
         self.connection.prepare_cached(&format!(
           "INSERT INTO {table}(owner,id,position,payload) VALUES(?1,?2,?3,?4)
            ON CONFLICT(owner,id) DO UPDATE SET position=excluded.position,payload=excluded.payload"
-        ))?.execute(params![owner, id, position, payload])?;
-      }
+        )).and_then(|mut stmt| stmt.execute(params![owner, id, position, payload]))
+      };
+      written.map_err(|error| format!("{table} 表写入失败（owner={owner} id={id}）：{error}"))?;
     }
     if self.next.rows.insert(key, stamp).is_some() {
       return Err(format!("{table} 中有重复记录，已取消保存").into());
@@ -250,12 +254,20 @@ impl Writer<'_> {
     if self.next.starts.insert(owner.clone(), start).is_some() {
       return Err("会话标识重复，已取消保存".into());
     }
-    if self.old.starts.get(&owner) != Some(&start) {
+    // reset_history deleted the threads row above, so it must be
+    // re-inserted unconditionally: when the new start equals the
+    // old one (the common small-group case, both 0) the start
+    // comparison alone skips the insert and every surviving
+    // message insert then fails messages.owner -> threads FK,
+    // rolling back the whole save (bundle merge included) and
+    // repeating on every later save.
+    if reset_history || self.old.starts.get(&owner) != Some(&start) {
       self.changed = true;
       self.connection.prepare_cached(
         "INSERT INTO threads(owner,first_live) VALUES(?1,?2)
          ON CONFLICT(owner) DO UPDATE SET first_live=excluded.first_live"
-      )?.execute(params![owner, start])?;
+      )?.execute(params![owner, start])
+        .map_err(|error| format!("threads 表写入失败（owner={owner}）：{error}"))?;
     }
     for (offset, message) in messages.iter().enumerate() {
       let position = base + offset;
@@ -735,6 +747,79 @@ impl Database {
     if matches!(messages, MessageWrites::All) {
       self.filter_history(store)?;
     }
+    match self.save_once(store, messages) {
+      Ok(()) => Ok(()),
+      Err(error) if error.to_string().contains("FOREIGN KEY constraint failed") => {
+        // A pre-existing orphan (message rows whose threads row is
+        // gone, task rows whose message is gone) must not fail the
+        // whole save/merge forever: repair the references and
+        // retry once. The failed attempt rolled back, so the store
+        // and index are exactly as before it.
+        let repair = self.repair_foreign_key_orphans()?;
+        eprintln!("[storage] foreign-key repair before retry: {repair}");
+        self.save_once(store, messages).map_err(|retry| {
+          format!("{retry}（外键自愈后重试仍失败；首次错误：{error}；自愈：{repair}）").into()
+        })
+      }
+      Err(error) => Err(error),
+    }
+  }
+
+  /// Restore FK references without dropping conversation data:
+  /// re-create missing threads rows (index first_live wins, then
+  /// the earliest surviving message position) and delete task
+  /// rows whose message no longer exists (unreachable orphans).
+  /// Returns a summary naming the violating tables.
+  fn repair_foreign_key_orphans(&mut self) -> DbResult<String> {
+    let violations = |connection: &Connection| -> DbResult<Vec<String>> {
+      let mut stmt = connection.prepare("PRAGMA foreign_key_check")?;
+      let rows = stmt.query_map([], |row| {
+        Ok(format!(
+          "{} -> {}",
+          row.get::<_, String>(0)?,
+          row.get::<_, String>(2)?
+        ))
+      })?;
+      let mut tables: Vec<String> = Vec::new();
+      for row in rows {
+        let entry = row?;
+        if !tables.contains(&entry) {
+          tables.push(entry);
+        }
+      }
+      Ok(tables)
+    };
+    let before = violations(&self.connection)?;
+    let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut threads_inserted = 0usize;
+    for (owner, start) in &self.index.starts {
+      threads_inserted += transaction.execute(
+        "INSERT OR IGNORE INTO threads(owner,first_live) VALUES(?1,?2)",
+        params![owner, start],
+      )?;
+    }
+    threads_inserted += transaction.execute(
+      "INSERT OR IGNORE INTO threads(owner,first_live)
+       SELECT owner, MIN(position) FROM messages GROUP BY owner",
+      [],
+    )?;
+    let orphan_tasks_deleted = transaction.execute(
+      "DELETE FROM tasks WHERE NOT EXISTS (
+         SELECT 1 FROM messages
+         WHERE messages.owner = tasks.owner AND messages.id = tasks.id
+       )",
+      [],
+    )?;
+    let after = violations(&transaction)?;
+    transaction.commit()?;
+    Ok(format!(
+      "违规表 [{}]，补齐 threads {threads_inserted} 行，隔离孤儿 tasks {orphan_tasks_deleted} 行，修复后违规 [{}]",
+      before.join(", "),
+      after.join(", ")
+    ))
+  }
+
+  fn save_once(&mut self, store: &mut AccountsStoreFile, messages: MessageWrites<'_>) -> DbResult<()> {
     let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let writer = Writer {
       connection: &transaction, old: &self.index, next: Index::default(), messages,
@@ -1333,6 +1418,111 @@ mod tests {
     assert_eq!(restored.group_chats[0].messages.len(), 1);
     assert_eq!(restored.group_chats[0].messages[0].id, "fresh");
     assert_eq!(restored.group_chats[0].messages_cleared_at_ms, 2_000);
+  }
+
+
+  #[test]
+  fn clear_watermark_small_group_survivors_keep_thread_row() {
+    // Regression: a group inside the live window has start 0 both
+    // before and after a clear. The reset purge deletes the
+    // threads row; without re-inserting it, surviving post-clear
+    // messages fail messages.owner -> threads FK and the whole
+    // save (bundle merge included) rolls back on every retry.
+    let dir = TempDir::new("clear-small");
+    let legacy = dir.0.join("accounts.json");
+    let (mut storage, mut store, _) = AccountStorage::open(&legacy);
+    let msgs: Vec<GroupChatMessage> = (0..5)
+      .map(|i| {
+        let mut m = make_msg(&format!("m{i}"), "assistant", "x", GroupReplyStatus::Done);
+        m.created_at_ms = 1_000 + i as u64;
+        m
+      })
+      .collect();
+    store.group_chats.push(make_group("g1", msgs));
+    storage.save(&mut store, MessageWrites::All).unwrap();
+
+    // Clear watermark arrives (e.g. via bundle merge) with two
+    // post-clear survivors, one carrying a task row.
+    let watermark = 1_002;
+    store.group_chats[0].messages_cleared_at_ms = watermark;
+    store.group_chats[0]
+      .messages
+      .retain(|m| m.created_at_ms > watermark);
+    assert_eq!(store.group_chats[0].messages.len(), 2);
+    store.group_chats[0].messages[1].task =
+      Some(Box::new(GroupReplyTask::new("m3", "prompt", GroupTaskKind::CommanderPlan)));
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    assert_eq!(
+      raw_count(&dir.0, "SELECT COUNT(*) FROM threads WHERE owner=?1", "group:g1"),
+      1
+    );
+    assert_eq!(
+      raw_count(&dir.0, "SELECT COUNT(*) FROM messages WHERE owner=?1", "group:g1"),
+      2
+    );
+    assert_eq!(
+      raw_count(&dir.0, "SELECT COUNT(*) FROM tasks WHERE owner=?1", "group:g1"),
+      1
+    );
+
+    // And the next ordinary save keeps working (no poisoned retry).
+    let mut fresh = make_msg("fresh", "user", "hi", GroupReplyStatus::Done);
+    fresh.created_at_ms = 2_001;
+    store.group_chats[0].messages.push(fresh);
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    drop(storage);
+    let (_reopened, restored, _) = AccountStorage::open(&legacy);
+    assert_eq!(restored.group_chats[0].messages.len(), 3);
+    assert_eq!(restored.group_chats[0].messages_cleared_at_ms, watermark);
+  }
+
+  #[test]
+  fn foreign_key_orphans_repair_and_retry_save() {
+    // Pre-existing orphans (threads row gone under live messages,
+    // a task row with no message) must not fail every save: the
+    // save repairs references and retries once.
+    let dir = TempDir::new("fk-orphan");
+    let legacy = dir.0.join("accounts.json");
+    let (mut storage, mut store, _) = AccountStorage::open(&legacy);
+    store.group_chats.push(make_group(
+      "g1",
+      vec![
+        make_msg("m1", "user", "hello", GroupReplyStatus::Done),
+        make_msg("m2", "assistant", "world", GroupReplyStatus::Done),
+      ],
+    ));
+    storage.save(&mut store, MessageWrites::All).unwrap();
+
+    {
+      let raw = Connection::open(dir.0.join("accounts.db")).unwrap();
+      raw.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+      raw.execute("DELETE FROM threads WHERE owner='group:g1'", []).unwrap();
+      raw.execute(
+        "INSERT INTO tasks(owner,id,payload) VALUES('group:g1','ghost','{}')",
+        [],
+      ).unwrap();
+    }
+
+    let mut fresh = make_msg("m3", "user", "again", GroupReplyStatus::Done);
+    fresh.created_at_ms = 1_700_000_000_001;
+    store.group_chats[0].messages.push(fresh);
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    assert_eq!(
+      raw_count(&dir.0, "SELECT COUNT(*) FROM threads WHERE owner=?1", "group:g1"),
+      1
+    );
+    assert_eq!(
+      raw_count(&dir.0, "SELECT COUNT(*) FROM messages WHERE owner=?1", "group:g1"),
+      3
+    );
+    // Orphan task isolated, no ghost row left.
+    assert_eq!(
+      raw_count(&dir.0, "SELECT COUNT(*) FROM tasks WHERE owner=?1", "group:g1"),
+      0
+    );
+    drop(storage);
+    let (_reopened, restored, _) = AccountStorage::open(&legacy);
+    assert_eq!(restored.group_chats[0].messages.len(), 3);
   }
 
   #[test]
