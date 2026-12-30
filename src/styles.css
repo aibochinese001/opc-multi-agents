@@ -18114,3 +18114,94 @@ body.wx-split-dragging {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* ===== Error notice toast: full reason, readable until closed =====
+   Ordinary notices keep the single-line pill above (ellipsis, timed
+   auto-dismiss). An error notice instead shows its complete text
+   wrapped in a height-capped, internally scrollable body and stays
+   until the user closes it (see scheduleDesktopNoticeDismiss), so
+   the reason is never truncated away or cleared unread. Desktop and
+   mobile share renderDesktopNoticeToast, hence both shells here;
+   the mobile top offset (safe-area + 52px) from the earlier rule
+   still applies. The card stays visibly smaller than the screen. */
+.wx-desktop > .wx-top-toast.is-error,
+.wx-mobile > .wx-top-toast.is-error {
+  height: auto;
+  width: min(560px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  padding: 12px 12px 12px 14px;
+  border-radius: 14px;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.wx-mobile > .wx-top-toast.is-error {
+  width: calc(100vw - 24px);
+  max-width: calc(100vw - 24px);
+}
+.wx-top-toast.is-error .wx-top-toast-dot {
+  margin-top: 6px;
+}
+.wx-top-toast-body {
+  flex: 1;
+  min-width: 0;
+}
+.wx-top-toast-title {
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+.wx-top-toast-text--error {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  text-overflow: clip;
+  overflow-x: hidden;
+  overflow-y: auto;
+  max-height: min(38vh, 260px);
+  max-height: min(38dvh, 260px);
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.wx-top-toast-hint {
+  margin-top: 6px;
+  font-size: 11.5px;
+  opacity: 0.65;
+}
+.wx-top-toast-close--error {
+  width: auto;
+  height: auto;
+  min-height: 32px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: inherit;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.wx-mobile .wx-top-toast-close--error {
+  min-height: 40px;
+  padding: 8px 14px;
+}
+/* Failed-download toast: same treatment as the error notice above —
+   full reason wrapped/scrollable instead of one ellipsized line.
+   Started/completed download toasts keep the single-line pill. */
+.download-toast.error {
+  align-items: flex-start;
+}
+.download-toast.error .download-toast-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  text-overflow: clip;
+  overflow-x: hidden;
+  overflow-y: auto;
+  max-height: min(30vh, 180px);
+  max-height: min(30dvh, 180px);
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  user-select: text;
+  -webkit-user-select: text;
+}
