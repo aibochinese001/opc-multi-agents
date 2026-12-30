@@ -938,6 +938,27 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
 // Chinese fragments with English and only use the result when no CJK
 // remains, so user content / names are never half-translated.
 const BACKEND_FRAGMENT_EN: ReadonlyArray<readonly [string, string]> = [
+  // Storage dedupe/quarantine/FK-repair strings (database.rs) and the
+  // disk-full probe substring (session_manager): the probe is matched
+  // internally and never rendered, but translating it keeps the i18n
+  // backend scan at zero residual without an allowlist exception.
+  ["外键自愈后重试仍失败", "still failed after foreign-key repair and retry"],
+  ["隔离损坏记录", "quarantined corrupt record"],
+  ["原行保留在库中", "original row kept in the database"],
+  ["保存前去重", "dedupe before save"],
+  ["表写入失败", "table write failed"],
+  ["标识不可读", "unreadable identifier"],
+  ["修复后违规", "violations after repair"],
+  ["隔离孤儿", "isolated orphan"],
+  ["空间不足", "insufficient disk space"],
+  ["无消息行", "no message rows"],
+  ["超出范围", "out of range"],
+  ["首次错误", "first error"],
+  ["违规表", "violating tables"],
+  ["已补齐", "rebuilt"],
+  ["补齐", "rebuilt"],
+  ["自愈", "repair"],
+  [" 行", " rows"],
   ["登录态不完整：缺少关键会话 Cookie（不是登录过期），请在已登录设备重新同步登录态，或在本机重新导入 Cookie", "login state is incomplete: the key session cookie is missing (not expired). Re-sync the login state from a signed-in device, or re-import the cookie here"],
   ["（复核未确认登录过期，未判定登出），请稍后重试或切网页确认", "(recheck did not confirm expiry; not judged as signed out). Retry later or confirm on the web page"],
   ["（复核未确认登录过期，未判定登出）；原请求可能已提交，请点击「同步回复」或等待自动同步，不要重发", "(recheck did not confirm sign-out); the original request may already have been submitted. Use Sync reply or wait for automatic sync instead of resending."],
