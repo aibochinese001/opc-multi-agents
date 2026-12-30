@@ -1415,10 +1415,16 @@ function renderComposerAttachMenu(mobile: boolean): string {
   return `<div class="composer-attach-menu" role="menu">${items}</div>`;
 }
 
+function composerAttachMenuOpenFor(kind: "group" | "direct", key: string): boolean {
+  return Boolean(
+    composerAttachMenu &&
+      composerAttachMenu.target.kind === kind &&
+      composerAttachMenu.target.key === key
+  );
+}
+
 function composerAttachMenuHtmlFor(kind: "group" | "direct", key: string): string {
-  return composerAttachMenu &&
-    composerAttachMenu.target.kind === kind &&
-    composerAttachMenu.target.key === key
+  return composerAttachMenuOpenFor(kind, key) && composerAttachMenu
     ? renderComposerAttachMenu(composerAttachMenu.mobile)
     : "";
 }
@@ -14232,7 +14238,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
         <input id="direct-file-input" type="file" multiple hidden />
         <div class="group-input-row">
           ${composerAttachMenuHtmlFor("direct", draftKey)}
-          <button id="direct-attach-btn" aria-haspopup="menu" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
+          <button id="direct-attach-btn" aria-haspopup="menu" aria-expanded="${composerAttachMenuOpenFor("direct", draftKey) ? "true" : "false"}" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
           <div class="composer-input-box">
             ${attachTrayHtml}
             <textarea
@@ -16828,7 +16834,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <input id="group-file-input" type="file" multiple hidden />
           <div class="group-input-row">
             ${composerAttachMenuHtmlFor("group", activeGroup.id)}
-            <button id="group-attach-btn" aria-haspopup="menu" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
+            <button id="group-attach-btn" aria-haspopup="menu" aria-expanded="${composerAttachMenuOpenFor("group", activeGroup.id) ? "true" : "false"}" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
                 <div class="composer-input-box">
               ${
                 activeQuoteMsg
@@ -20322,6 +20328,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const groupAttachOnError = (msg: string) => {
     if (snapshot) snapshot.notice = msg;
   };
+  // Drop stale menu state when the active group changed under it, so
+  // returning to that group later does not reopen the menu uninvited.
+  if (
+    composerAttachMenu?.target.kind === "group" &&
+    composerAttachMenu.target.key !== state.activeGroupId
+  ) {
+    composerAttachMenu = null;
+  }
   document.querySelector("#group-attach-btn")?.addEventListener("click", () => {
     const gid = state.activeGroupId;
     if (!gid) return;
@@ -24295,6 +24309,12 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     const directAttachOnError = (msg: string) => {
       cueStageError = msg;
     };
+    if (
+      composerAttachMenu?.target.kind === "direct" &&
+      composerAttachMenu.target.key !== activeDraftKey
+    ) {
+      composerAttachMenu = null;
+    }
     document.querySelector("#direct-attach-btn")?.addEventListener("click", () => {
       toggleComposerAttachMenu({ kind: "direct", key: activeDraftKey });
     });
