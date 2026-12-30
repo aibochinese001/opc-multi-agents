@@ -760,6 +760,8 @@ export const english = {
   "相册": "Photo album",
   "文件": "File",
   "已恢复上次拍照的附件": "Recovered your last photo attachment",
+  "不支持的媒体来源": "Unsupported media source",
+  "桌面端不支持拍照或相册选择，请使用图片或文件入口": "Taking photos or picking from the album is not supported on desktop; use the image or file option instead",
   "附件": "Attachment",
   "复制": "Copy",
   "思考中…": "Thinking…",
