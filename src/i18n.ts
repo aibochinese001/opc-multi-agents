@@ -668,6 +668,8 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "请前往原会话查看，不要重发": "Check the original conversation instead, and do not resend",
   "原请求可能已执行/计费，请先核对服务商用量，不要直接重发": "The original request may already have executed or been billed. Check the provider's usage first; do not resend directly",
   "进程可能已执行并产生副作用，请先核对输出，不要直接重发": "The process may already have executed and produced side effects. Check its output first; do not resend directly",
+  "账号已打开，但本地记录保存失败，正在重试；若持续出现请检查磁盘空间": "The account is open, but saving the local record failed and is being retried. If this keeps happening, check your disk space.",
+  "本地记录保存失败，正在重试；若持续出现请检查磁盘空间": "Saving the local record failed and is being retried. If this keeps happening, check your disk space.",
 };
 
 // Guidance clause appended to unconfirmed-submission errors
@@ -864,7 +866,7 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
   [/^GitHub Gist 连接成功，已检测到文件\s*(.+)$/, (_, file) => `Connected to GitHub Gist; found file ${file}`],
   [/^GitHub Gist 连接成功（尚未包含\s*(.+?)，上传后将写入）$/, (_, file) => `Connected to GitHub Gist (${file} not found yet; will create on upload)`],
   [/^GitHub Token 验证通过（(.+?)），首次上传将自动创建私有 Gist$/, (_, login) => `GitHub Token verified (${login}); first upload will create a private Gist`],
-  [/^(打开独立会话页面失败|连接云同步服务失败|页面加载失败|OpenAI 授权失败|拉起系统浏览器完成 Google 授权失败|拉起系统浏览器失败|Hark 授权失败|写入 Cookie 失败|读取账号 Cookie 失败|访问 Windows WebView2 失败|提交账号记录写盘失败|下载更新包失败|网络请求失败|拉取交流群配置失败|加密上传失败|上传到 Cloudflare 槽位失败|上传到 GitHub Gist 失败|上传到 HTTP 端点失败|从 GitHub Gist 拉取失败|从 Cloudflare 槽位拉取失败|从 HTTP 端点拉取失败|构造 WS 请求失败|连接实时同步通道失败|创建媒体缓存目录失败|写入下载媒体失败|序列化增量事件失败|编码增量事件失败|编码加密附件失败|Muse lease-vm 失败|无法创建临时下载目录|代理配置未就绪)[:：]?\s*(.*)$/, (_, prefix, rest) => {
+  [/^(打开独立会话页面失败|连接云同步服务失败|页面加载失败|OpenAI 授权失败|拉起系统浏览器完成 Google 授权失败|拉起系统浏览器失败|Hark 授权失败|写入 Cookie 失败|读取账号 Cookie 失败|访问 Windows WebView2 失败|下载更新包失败|网络请求失败|拉取交流群配置失败|加密上传失败|上传到 Cloudflare 槽位失败|上传到 GitHub Gist 失败|上传到 HTTP 端点失败|从 GitHub Gist 拉取失败|从 Cloudflare 槽位拉取失败|从 HTTP 端点拉取失败|构造 WS 请求失败|连接实时同步通道失败|创建媒体缓存目录失败|写入下载媒体失败|序列化增量事件失败|编码增量事件失败|编码加密附件失败|Muse lease-vm 失败|无法创建临时下载目录|代理配置未就绪)[:：]?\s*(.*)$/, (_, prefix, rest) => {
     const labelMap: Record<string, string> = {
       "打开独立会话页面失败": "Failed to open session",
       "连接云同步服务失败": "Cloud sync connection failed",
@@ -875,7 +877,6 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
       "Hark 授权失败": "Hark authorization failed",
       "写入 Cookie 失败": "Failed to write cookies",
       "访问 Windows WebView2 失败": "Failed to access Windows WebView2",
-      "提交账号记录写盘失败": "Failed to save account record",
       "下载更新包失败": "Failed to download update",
       "网络请求失败": "Network request failed",
       "拉取交流群配置失败": "Failed to fetch community info",
@@ -1680,7 +1681,6 @@ const BACKEND_FRAGMENT_EN: ReadonlyArray<readonly [string, string]> = [
   ["账号不存在", "account does not exist"],
   ["已阻止加载", "loading blocked"],
   ["资料目录", "profile directory"],
-  ["提交账号记录写盘失败", "failed to save account record to disk"],
   ["已回退管理页", "returned to manager"],
   ["匹配的账号记录", "matching account record"],
   ["暂不支持", "not supported yet"],
