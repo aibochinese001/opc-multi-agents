@@ -1393,6 +1393,114 @@ function renderComposerAttachTray(files: DirectDraftAttachment[], removeAttr: st
   return `<div class="composer-attach-tray">${cards}</div>`;
 }
 
+type ComposerAttachMenuTarget = { kind: "group" | "direct"; key: string };
+
+let composerAttachMenu: { target: ComposerAttachMenuTarget; mobile: boolean } | null = null;
+let composerAttachMenuGlobalBound = false;
+let pendingRecoveredCapture: PickedLocalAttachment[] = [];
+let recoveredCaptureChecked = false;
+let recoveredCaptureInjecting = false;
+
+function renderComposerAttachMenu(mobile: boolean): string {
+  const items = mobile
+    ? `
+      <button class="composer-attach-menu-item" data-attach-menu-action="camera" type="button" role="menuitem">${ICON_CAMERA}<span>${tHtml("拍照")}</span></button>
+      <button class="composer-attach-menu-item" data-attach-menu-action="album" type="button" role="menuitem">${ICON_ALBUM}<span>${tHtml("相册")}</span></button>
+      <button class="composer-attach-menu-item" data-attach-menu-action="file" type="button" role="menuitem">${ICON_FILE}<span>${tHtml("文件")}</span></button>
+    `
+    : `
+      <button class="composer-attach-menu-item" data-attach-menu-action="images" type="button" role="menuitem">${ICON_ALBUM}<span>${tHtml("图片")}</span></button>
+      <button class="composer-attach-menu-item" data-attach-menu-action="file" type="button" role="menuitem">${ICON_FILE}<span>${tHtml("文件")}</span></button>
+    `;
+  return `<div class="composer-attach-menu" role="menu">${items}</div>`;
+}
+
+function composerAttachMenuHtmlFor(kind: "group" | "direct", key: string): string {
+  return composerAttachMenu &&
+    composerAttachMenu.target.kind === kind &&
+    composerAttachMenu.target.key === key
+    ? renderComposerAttachMenu(composerAttachMenu.mobile)
+    : "";
+}
+
+function pushPickedAttachments(
+  store: Record<string, DirectDraftAttachment[]>,
+  key: string,
+  picked: PickedLocalAttachment[],
+  onError?: (msg: string) => void
+): number {
+  const current = [...(store[key] ?? [])];
+  let pushed = 0;
+  for (const item of picked) {
+    if (current.length >= 6) {
+      onError?.(t("单次最多附加 6 个文件"));
+      break;
+    }
+    current.push({
+      name: item.name,
+      mimeType: item.mimeType,
+      size: item.size,
+      isBinary: item.isBinary,
+      textContent: item.textContent,
+      dataBase64: item.dataBase64,
+      previewDataUrl: item.previewDataUrl,
+      localPath: item.localPath,
+    });
+    pushed += 1;
+  }
+  if (pushed > 0) store[key] = current;
+  return pushed;
+}
+
+// After a camera capture the OS may reclaim the app before the photo is
+// handed back; the native side parks it and we consume it once at startup.
+async function recoverPendingComposerCapture(): Promise<void> {
+  if (recoveredCaptureChecked) return;
+  recoveredCaptureChecked = true;
+  let picked: PickedLocalAttachment[];
+  try {
+    picked = await invoke<PickedLocalAttachment[]>("consume_pending_composer_capture", {});
+  } catch {
+    return;
+  }
+  if (!picked || picked.length === 0) return;
+  const gid = snapshot?.activeGroupId;
+  if (gid) {
+    const pushed = pushPickedAttachments(groupAttachedFiles, gid, picked);
+    pendingRecoveredCapture = picked.slice(pushed);
+    if (pushed > 0) {
+      if (snapshot) snapshot = { ...snapshot, notice: t("已恢复上次拍照的附件") };
+      rerenderPreservingScroll();
+    }
+  } else {
+    pendingRecoveredCapture = picked;
+  }
+}
+
+// Inject a parked recovered capture into the first composer the user opens.
+// Deferred rerender: this runs during bindEvents, and a synchronous rerender
+// would nest bindEvents and double-bind listeners on the fresh DOM.
+function tryInjectPendingRecoveredCapture(
+  store: Record<string, DirectDraftAttachment[]>,
+  key: string
+): void {
+  if (pendingRecoveredCapture.length === 0 || recoveredCaptureInjecting) return;
+  if ((store[key]?.length ?? 0) >= 6) return;
+  recoveredCaptureInjecting = true;
+  try {
+    const picked = pendingRecoveredCapture;
+    pendingRecoveredCapture = [];
+    const pushed = pushPickedAttachments(store, key, picked);
+    pendingRecoveredCapture = picked.slice(pushed);
+    if (pushed > 0) {
+      if (snapshot) snapshot = { ...snapshot, notice: t("已恢复上次拍照的附件") };
+      queueMicrotask(() => rerenderPreservingScroll());
+    }
+  } finally {
+    recoveredCaptureInjecting = false;
+  }
+}
+
 function renderMessageMediaHtml(
   mediaItems: Array<{
     kind: string;
@@ -2023,6 +2131,9 @@ const ICON_PANEL_RIGHT_OPEN = `<svg width="15" height="15" viewBox="0 0 24 24" f
 const ICON_PANEL_RIGHT_CLOSE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="15" y1="3" x2="15" y2="21"/><polyline points="10 9 13 12 10 15"/></svg>`;
 const ICON_CHEVRON_DOWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
 const ICON_CHEVRON_RIGHT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
+const ICON_CAMERA = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>`;
+const ICON_ALBUM = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>`;
+const ICON_FILE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
 
 
 const ICON_WIN_MIN = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>`;
@@ -14120,7 +14231,8 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       <div class="group-composer cue-direct-composer">
         <input id="direct-file-input" type="file" multiple hidden />
         <div class="group-input-row">
-          <button id="direct-attach-btn" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
+          ${composerAttachMenuHtmlFor("direct", draftKey)}
+          <button id="direct-attach-btn" aria-haspopup="menu" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
           <div class="composer-input-box">
             ${attachTrayHtml}
             <textarea
@@ -16715,7 +16827,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <div id="group-mention-menu" class="group-mention-menu" hidden></div>
           <input id="group-file-input" type="file" multiple hidden />
           <div class="group-input-row">
-            <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
+            ${composerAttachMenuHtmlFor("group", activeGroup.id)}
+            <button id="group-attach-btn" aria-haspopup="menu" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
                 <div class="composer-input-box">
               ${
                 activeQuoteMsg
@@ -20082,14 +20195,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     store: Record<string, DirectDraftAttachment[]>,
     key: string,
     fallbackInputSel: string,
-    onError: (msg: string) => void
+    onError: (msg: string) => void,
+    imagesOnly = false
   ) => {
     if (isMobilePlatform(state.platform)) {
       document.querySelector<HTMLInputElement>(fallbackInputSel)?.click();
       return;
     }
-    const current = [...(store[key] ?? [])];
-    const remaining = 6 - current.length;
+    const remaining = 6 - (store[key]?.length ?? 0);
     if (remaining <= 0) {
       onError(t("单次最多附加 6 个文件"));
       rerenderPreservingScroll();
@@ -20098,22 +20211,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     try {
       const picked = await invoke<PickedLocalAttachment[]>("pick_local_attachment_files", {
         maxCount: remaining,
+        imagesOnly,
       });
       if (!picked || picked.length === 0) return;
-      for (const item of picked) {
-        if (current.length >= 6) break;
-        current.push({
-          name: item.name,
-          mimeType: item.mimeType,
-          size: item.size,
-          isBinary: item.isBinary,
-          textContent: item.textContent,
-          dataBase64: item.dataBase64,
-          previewDataUrl: item.previewDataUrl,
-          localPath: item.localPath,
-        });
-      }
-      store[key] = current;
+      pushPickedAttachments(store, key, picked, onError);
       rerenderPreservingScroll();
     } catch (err) {
       onError(String(err));
@@ -20121,13 +20222,124 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   };
 
+  const pickComposerMedia = async (
+    store: Record<string, DirectDraftAttachment[]>,
+    key: string,
+    source: "camera" | "album",
+    onError: (msg: string) => void
+  ) => {
+    const remaining = 6 - (store[key]?.length ?? 0);
+    if (remaining <= 0) {
+      onError(t("单次最多附加 6 个文件"));
+      rerenderPreservingScroll();
+      return;
+    }
+    try {
+      const picked = await invoke<PickedLocalAttachment[]>("pick_composer_media", {
+        source,
+        maxCount: remaining,
+      });
+      if (!picked || picked.length === 0) return;
+      pushPickedAttachments(store, key, picked, onError);
+      rerenderPreservingScroll();
+    } catch (err) {
+      onError(String(err));
+      rerenderPreservingScroll();
+    }
+  };
+
+  const toggleComposerAttachMenu = (target: ComposerAttachMenuTarget) => {
+    if (
+      composerAttachMenu &&
+      composerAttachMenu.target.kind === target.kind &&
+      composerAttachMenu.target.key === target.key
+    ) {
+      composerAttachMenu = null;
+    } else {
+      composerAttachMenu = { target, mobile: isMobilePlatform(state.platform) };
+    }
+    rerenderPreservingScroll();
+  };
+
+  if (!composerAttachMenuGlobalBound) {
+    composerAttachMenuGlobalBound = true;
+    document.addEventListener("click", (ev) => {
+      if (!composerAttachMenu) return;
+      const el = ev.target as HTMLElement | null;
+      if (el?.closest(".composer-attach-menu, #group-attach-btn, #direct-attach-btn")) return;
+      composerAttachMenu = null;
+      rerenderPreservingScroll();
+    });
+    document.addEventListener(
+      "keydown",
+      (ev) => {
+        if (ev.key === "Escape" && composerAttachMenu) {
+          ev.stopPropagation();
+          composerAttachMenu = null;
+          rerenderPreservingScroll();
+        }
+      },
+      true
+    );
+  }
+
+  const bindComposerAttachMenuItems = (
+    target: ComposerAttachMenuTarget,
+    store: Record<string, DirectDraftAttachment[]>,
+    key: string,
+    fallbackInputSel: string,
+    onError: (msg: string) => void
+  ) => {
+    if (
+      !composerAttachMenu ||
+      composerAttachMenu.target.kind !== target.kind ||
+      composerAttachMenu.target.key !== target.key
+    ) {
+      return;
+    }
+    document
+      .querySelectorAll<HTMLButtonElement>("[data-attach-menu-action]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const action = btn.dataset.attachMenuAction;
+          composerAttachMenu = null;
+          rerenderPreservingScroll();
+          if (action === "camera" || action === "album") {
+            void pickComposerMedia(store, key, action, onError);
+          } else if (action === "images") {
+            void pickDesktopComposerFiles(store, key, fallbackInputSel, onError, true);
+          } else if (action === "file") {
+            if (isMobilePlatform(state.platform)) {
+              document.querySelector<HTMLInputElement>(fallbackInputSel)?.click();
+            } else {
+              void pickDesktopComposerFiles(store, key, fallbackInputSel, onError, false);
+            }
+          }
+        });
+      });
+  };
+
+  const groupAttachOnError = (msg: string) => {
+    if (snapshot) snapshot.notice = msg;
+  };
   document.querySelector("#group-attach-btn")?.addEventListener("click", () => {
     const gid = state.activeGroupId;
     if (!gid) return;
-    void pickDesktopComposerFiles(groupAttachedFiles, gid, "#group-file-input", (msg) => {
-      if (snapshot) snapshot.notice = msg;
-    });
+    toggleComposerAttachMenu({ kind: "group", key: gid });
   });
+  const attachMenuGroupId = state.activeGroupId;
+  if (attachMenuGroupId) {
+    bindComposerAttachMenuItems(
+      { kind: "group", key: attachMenuGroupId },
+      groupAttachedFiles,
+      attachMenuGroupId,
+      "#group-file-input",
+      groupAttachOnError
+    );
+    if (document.querySelector("#group-attach-btn")) {
+      tryInjectPendingRecoveredCapture(groupAttachedFiles, attachMenuGroupId);
+    }
+  }
   document.querySelector<HTMLInputElement>("#group-file-input")?.addEventListener("change", (ev) => {
     const input = ev.currentTarget as HTMLInputElement;
     const picked = Array.from(input.files ?? []);
@@ -24080,11 +24292,22 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         cueStageError = msg;
       });
     };
+    const directAttachOnError = (msg: string) => {
+      cueStageError = msg;
+    };
     document.querySelector("#direct-attach-btn")?.addEventListener("click", () => {
-      void pickDesktopComposerFiles(directAttachedFiles, activeDraftKey, "#direct-file-input", (msg) => {
-        cueStageError = msg;
-      });
+      toggleComposerAttachMenu({ kind: "direct", key: activeDraftKey });
     });
+    bindComposerAttachMenuItems(
+      { kind: "direct", key: activeDraftKey },
+      directAttachedFiles,
+      activeDraftKey,
+      "#direct-file-input",
+      directAttachOnError
+    );
+    if (document.querySelector("#direct-attach-btn")) {
+      tryInjectPendingRecoveredCapture(directAttachedFiles, activeDraftKey);
+    }
     document.querySelector<HTMLInputElement>("#direct-file-input")?.addEventListener("change", (ev) => {
       const input = ev.currentTarget as HTMLInputElement;
       const picked = Array.from(input.files ?? []);
@@ -28292,6 +28515,7 @@ async function bootstrap(): Promise<void> {
   }
   render();
   (window as unknown as { __maamAppMounted?: boolean }).__maamAppMounted = true;
+  void recoverPendingComposerCapture();
   window.setTimeout(() => void checkAppUpdate(false), 3500);
   syncDesktopLeftPaneWidthToBackend(true);
   scheduleDesktopLayoutSyncAfterZoom();
