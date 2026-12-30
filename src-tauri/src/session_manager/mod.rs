@@ -400,6 +400,197 @@ fn evaluate_account_quota(acc: &AccountRecord) -> AccountQuotaEval {
   }
 }
 
+/// Human notice for a non-critical `last_committed` write failure: the
+/// account still opens, the in-memory value is kept, and the pending
+/// persist retry rewrites it in the background. The raw storage error
+/// goes to logs/persist-errors.log (sanitized), never to the toast,
+/// where it was truncated and gone in seconds.
+pub(crate) const LAST_COMMITTED_PERSIST_NOTICE: &str =
+  "账号已打开，但本地记录保存失败，正在重试；若持续出现请检查磁盘空间";
+const PERSIST_RETRY_NOTICE: &str = "本地记录保存失败，正在重试；若持续出现请检查磁盘空间";
+
+fn is_persist_failure_notice(notice: &str) -> bool {
+  notice == LAST_COMMITTED_PERSIST_NOTICE || notice == PERSIST_RETRY_NOTICE
+}
+
+/// Coarse category for the persist error log, so failures can be told
+/// apart (disk full vs locked vs constraint) at a glance.
+fn persist_error_category(error: &str) -> &'static str {
+  let lower = error.to_ascii_lowercase();
+  if lower.contains("disk is full") || lower.contains("no space") || error.contains("空间不足") {
+    "disk_full"
+  } else if lower.contains("locked") || lower.contains("busy") {
+    "locked"
+  } else if lower.contains("readonly")
+    || lower.contains("read-only")
+    || lower.contains("permission")
+    || lower.contains("access is denied")
+  {
+    "readonly_or_permission"
+  } else if lower.contains("constraint") {
+    "constraint"
+  } else if lower.contains("malformed")
+    || lower.contains("corrupt")
+    || lower.contains("not a database")
+  {
+    "corrupt"
+  } else if lower.contains("disk i/o") || lower.contains("i/o error") {
+    "io"
+  } else if error.contains("序列化") {
+    "serialization"
+  } else if error.contains("本地存储不可用")
+    || error.contains("数据库状态异常")
+    || error.contains("无法加载本地账号数据")
+  {
+    "storage_unavailable"
+  } else {
+    "other"
+  }
+}
+
+/// Sanitize a storage error for the local persist log: keep the error
+/// wording and table/column names (e.g. `UNIQUE constraint failed:
+/// accounts.uuid`), but never cookie/token/secret values, URLs, or
+/// full filesystem paths (only a known data-file basename survives).
+fn sanitize_persist_error(error: &str) -> String {
+  fn redact_path(token: &str) -> String {
+    let base = token.rsplit(['/', '\\']).next().unwrap_or("");
+    let base = base.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+    if matches!(base, "accounts.db" | "accounts.json" | "accounts.json.bak")
+      || base.ends_with(".db")
+      || base.ends_with(".json")
+    {
+      format!("<path>/{base}")
+    } else {
+      "<path>".to_string()
+    }
+  }
+
+  let cleaned: String = error
+    .chars()
+    .map(|c| if c.is_control() { ' ' } else { c })
+    .collect();
+  let mut out: Vec<String> = Vec::new();
+  // Value following a bare `cookie:` / `authorization:` / `Bearer`
+  // marker is a credential even when it is short.
+  let mut redact_next = false;
+  for token in cleaned.split_whitespace() {
+    if redact_next {
+      redact_next = false;
+      out.push("<redacted>".to_string());
+      continue;
+    }
+    let lower = token.to_ascii_lowercase();
+    let bare_key = lower.trim_end_matches([':', '=']);
+    if matches!(
+      bare_key,
+      "cookie" | "token" | "password" | "secret" | "authorization" | "bearer" | "session" | "auth"
+    ) {
+      redact_next = true;
+      out.push(token.to_string());
+      continue;
+    }
+    if let Some(sep) = token.find(['=', ':']) {
+      let key = lower[..sep].trim_matches(|c| matches!(c, '"' | '\''));
+      // Substring match: cookie names are arbitrary (sessionid,
+      // auth_token, ...), and over-redacting a log word is harmless.
+      if [
+        "cookie",
+        "token",
+        "password",
+        "secret",
+        "authorization",
+        "api_key",
+        "apikey",
+        "session",
+        "auth",
+        "credential",
+      ]
+      .iter()
+      .any(|needle| key.contains(needle))
+      {
+        out.push(format!("{}=<redacted>", &token[..sep]));
+        continue;
+      }
+      let value = &token[sep + 1..];
+      if value.starts_with("//") {
+        out.push(format!("{}=<url>", &token[..sep]));
+        continue;
+      }
+      if value.len() > 4 && (value.contains('/') || value.contains('\\')) {
+        out.push(format!("{}={}", &token[..sep], redact_path(value)));
+        continue;
+      }
+    }
+    if token.contains("://") {
+      out.push("<url>".to_string());
+      continue;
+    }
+    if token.len() > 4 && (token.contains('/') || token.contains('\\')) {
+      out.push(redact_path(token));
+      continue;
+    }
+    let core = token.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']'));
+    if core.len() >= 32
+      && core
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '='))
+      && core.chars().any(|c| c.is_ascii_digit())
+    {
+      out.push("<redacted>".to_string());
+      continue;
+    }
+    out.push(token.to_string());
+  }
+  out.join(" ").chars().take(2000).collect()
+}
+
+/// Append one sanitized persist failure to logs/persist-errors.log
+/// (same rotation shape as auth-events.log). Best-effort: when the
+/// disk itself is full this write fails too and is silently dropped;
+/// the human notice still tells the user what to check.
+fn append_persist_error_log(
+  app_data_dir: &Path,
+  context: &str,
+  key: Option<&AccountKey>,
+  error: &str,
+) {
+  use std::io::Write as _;
+  const PERSIST_LOG_MAX_BYTES: u64 = 1024 * 1024;
+  let log_dir = app_data_dir.join("logs");
+  if std::fs::create_dir_all(&log_dir).is_err() {
+    return;
+  }
+  let log_path = log_dir.join("persist-errors.log");
+  if let Ok(meta) = std::fs::metadata(&log_path) {
+    if meta.len() > PERSIST_LOG_MAX_BYTES {
+      let rotated = log_dir.join("persist-errors.log.1");
+      let _ = std::fs::remove_file(&rotated);
+      let _ = std::fs::rename(&log_path, &rotated);
+    }
+  }
+  if let Ok(mut file) = std::fs::OpenOptions::new()
+    .create(true)
+    .append(true)
+    .open(&log_path)
+  {
+    let (provider, uuid) = match key {
+      Some(key) => (key.provider_id.as_str(), key.uuid.as_str()),
+      None => ("-", "-"),
+    };
+    let _ = writeln!(
+      file,
+      "{} {} {} {} {} {}",
+      now_ms(),
+      context,
+      provider,
+      uuid,
+      persist_error_category(error),
+      sanitize_persist_error(error)
+    );
+  }
+}
+
 impl InnerState {
   #[cfg(desktop)]
   fn should_apply_webview_bounds(&self, label: &str, rect: (i32, i32, u32, u32)) -> bool {
@@ -474,28 +665,53 @@ impl InnerState {
 
   pub(crate) fn persist(&mut self) -> Result<(), String> {
     let result = self.storage.save(&mut self.store, MessageWrites::All);
-    #[cfg(desktop)]
     if result.is_ok() {
-      // A full immediate save also covers any coalesced pending save.
+      // A full immediate save also covers any pending save.
       self.pending_persist = false;
       self.pending_persist_all = false;
       self.last_persist_ms = now_ms();
+      if self.notice.as_deref().is_some_and(is_persist_failure_notice) {
+        self.notice = None;
+      }
     }
     result
   }
 
   pub(crate) fn persist_metadata(&mut self) -> Result<(), String> {
     let result = self.storage.save(&mut self.store, MessageWrites::Unchanged);
-    #[cfg(desktop)]
     if result.is_ok() {
       self.last_persist_ms = now_ms();
     }
     result
   }
 
+  /// Record `last_committed` for an account that is opening. This is a
+  /// non-critical convenience field (which account to restore next
+  /// launch), so a write failure must never block or roll back opening
+  /// the account: keep the in-memory value, mark the save pending for
+  /// the background retry (the same pending/flush mechanism as
+  /// persist_or_notify), log the sanitized error locally, and surface
+  /// a human notice instead of the raw storage error. Callers proceed
+  /// with the open exactly as on success.
+  pub(crate) fn commit_last_committed(&mut self, key: &AccountKey) {
+    self.store.last_committed = Some(key.clone());
+    if let Err(error) = self.persist_metadata() {
+      self.note_last_committed_persist_failure(key, &error);
+    }
+  }
+
+  fn note_last_committed_persist_failure(&mut self, key: &AccountKey, error: &str) {
+    append_persist_error_log(&self.app_data_dir, "last_committed", Some(key), error);
+    // Metadata-only pending: the flush retry saves MessageWrites::
+    // Unchanged, which covers last_committed. A pending full save
+    // already queued (pending_persist_all) is left untouched.
+    self.pending_persist = true;
+    self.last_persist_ms = now_ms();
+    self.notice = Some(LAST_COMMITTED_PERSIST_NOTICE.to_string());
+  }
+
   fn persist_message(&mut self, id: &str) -> Result<(), String> {
     let result = self.storage.save(&mut self.store, MessageWrites::Only(id));
-    #[cfg(desktop)]
     if result.is_ok() {
       self.last_persist_ms = now_ms();
     }
@@ -524,20 +740,19 @@ impl InnerState {
       self.pending_persist_all = false;
     }
     if let Err(error) = self.storage.save(&mut self.store, changes) {
+      append_persist_error_log(&self.app_data_dir, "persist_or_notify", None, &error);
       self.notice = Some(error);
       // Keep the change pending so the background flush retries it
       // instead of silently dropping it (exit would lose it for good).
-      #[cfg(desktop)]
-      {
-        self.pending_persist = true;
-        if matches!(changes, MessageWrites::All | MessageWrites::Only(_)) {
-          self.pending_persist_all = true;
-        }
+      // All platforms: mobile has the same background flush now.
+      self.pending_persist = true;
+      self.last_persist_ms = now_ms();
+      if matches!(changes, MessageWrites::All | MessageWrites::Only(_)) {
+        self.pending_persist_all = true;
       }
     }
   }
 
-  #[cfg(desktop)]
   pub(crate) fn flush_pending_persist(&mut self) {
     if !self.pending_persist {
       return;
@@ -546,12 +761,27 @@ impl InnerState {
     let all = std::mem::take(&mut self.pending_persist_all);
     self.last_persist_ms = now_ms();
     let changes = if all { MessageWrites::All } else { MessageWrites::Unchanged };
-    if let Err(error) = self.storage.save(&mut self.store, changes) {
-      self.notice = Some(error);
-      // Stay pending: the 400ms background flush retries until the save
-      // succeeds (last_persist_ms above paces retries to that cadence).
-      self.pending_persist = true;
-      self.pending_persist_all = all;
+    match self.storage.save(&mut self.store, changes) {
+      Ok(()) => {
+        // Recovered: drop our own failure notice so it does not linger
+        // as if saving were still broken. Other notices stay untouched.
+        if self.notice.as_deref().is_some_and(is_persist_failure_notice) {
+          self.notice = None;
+        }
+      }
+      Err(error) => {
+        append_persist_error_log(&self.app_data_dir, "pending_retry", None, &error);
+        // Keep an existing human persist notice stable instead of
+        // replacing it with the raw error on every retry; the
+        // sanitized error is in logs/persist-errors.log.
+        if !self.notice.as_deref().is_some_and(is_persist_failure_notice) {
+          self.notice = Some(PERSIST_RETRY_NOTICE.to_string());
+        }
+        // Stay pending: the background flush retries until the save
+        // succeeds (last_persist_ms above paces retries).
+        self.pending_persist = true;
+        self.pending_persist_all = all;
+      }
     }
   }
 }
@@ -640,15 +870,15 @@ pub(crate) struct InnerState {
   self_hosted_sync_status: crate::self_hosted_sync::SelfHostedSyncStatus,
   pub(crate) remote_hosts: HashMap<String, crate::storage::RemoteHostPresence>,
   last_direct_stream_push_ms: HashMap<String, u64>,
-  // Desktop persist coalescing: persist_or_notify calls inside a 400ms
-  // window collapse into one deferred save flushed by a background task
-  // (and on exit). Explicit persist()/persist_metadata()/persist_message()
-  // remain immediate, so user-visible operations stay durable.
-  #[cfg(desktop)]
+  // Persist coalescing/retry: desktop persist_or_notify calls inside a
+  // 400ms window collapse into one deferred save; failed saves on any
+  // platform (including a non-critical last_committed write) stay
+  // pending and are retried by the background flush in
+  // run_startup_tasks (and on desktop exit). Explicit
+  // persist()/persist_metadata()/persist_message() remain immediate,
+  // so user-visible operations stay durable.
   last_persist_ms: u64,
-  #[cfg(desktop)]
   pending_persist: bool,
-  #[cfg(desktop)]
   pending_persist_all: bool,
 }
 
@@ -1728,11 +1958,8 @@ impl SessionManager {
         self_hosted_sync_status: Default::default(),
         remote_hosts: HashMap::new(),
         last_direct_stream_push_ms: HashMap::new(),
-        #[cfg(desktop)]
         last_persist_ms: 0,
-        #[cfg(desktop)]
         pending_persist: false,
-        #[cfg(desktop)]
         pending_persist_all: false,
       }),
     }
@@ -2324,7 +2551,6 @@ impl SessionManager {
     self.main_window_focused.store(focused, Ordering::SeqCst);
   }
 
-  #[cfg(desktop)]
   pub fn flush_pending_persist_on_exit(&self) {
     // Blocking flush with a bounded wait: a contended inner lock must not
     // silently drop the pending window (which now also covers saves that
@@ -3362,26 +3588,6 @@ impl SessionManager {
       // Slim build: browser bridge, local MCP server and IM channels are
       // never started on desktop, even if old config has them enabled.
       // Reply-notify watcher intentionally not started (desktop slim).
-      {
-        let mgr_flush = Arc::clone(self);
-        tauri::async_runtime::spawn(async move {
-          // 2s cadence: pending persists are coalesced writes, the
-          // immediate-save path does not go through here, so a slower
-          // background tick only delays coalesced flushes slightly while
-          // avoiding a global-lock grab every 400ms at idle.
-          let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
-          interval.tick().await;
-          loop {
-            interval.tick().await;
-            let mut locked = mgr_flush.inner.lock().await;
-            if locked.pending_persist
-              && now_ms().saturating_sub(locked.last_persist_ms) >= 400
-            {
-              locked.flush_pending_persist();
-            }
-          }
-        });
-      }
     }
 
     #[cfg(mobile)]
@@ -3438,6 +3644,29 @@ impl SessionManager {
           }
         });
       }
+    }
+
+    {
+      // Pending-persist retry on every platform: desktop coalesced
+      // saves and failed saves anywhere (e.g. a non-critical
+      // last_committed write while opening an account, including on
+      // mobile) are retried here until they land. 2s cadence: pending
+      // persists are coalesced/failed writes, the immediate-save path
+      // does not go through here, so a slower background tick only
+      // delays flushes slightly while avoiding a global-lock grab
+      // every 400ms at idle.
+      let mgr_flush = Arc::clone(self);
+      tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
+        interval.tick().await;
+        loop {
+          interval.tick().await;
+          let mut locked = mgr_flush.inner.lock().await;
+          if locked.pending_persist && now_ms().saturating_sub(locked.last_persist_ms) >= 400 {
+            locked.flush_pending_persist();
+          }
+        }
+      });
     }
 
     self.ensure_auto_approve_watcher_started(app.clone());

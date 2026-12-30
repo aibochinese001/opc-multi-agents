@@ -1042,40 +1042,36 @@ impl SessionManager {
               #[cfg(not(target_os = "macos"))]
               unreachable!()
             } else if paint_ready {
-              let prev_last = locked.store.last_committed.clone();
-              locked.store.last_committed = Some(key.clone());
-              if let Err(err) = locked.persist_metadata() {
-                locked.store.last_committed = prev_last;
-                locked.notice = Some(format!("提交账号记录写盘失败: {err}"));
-                DesktopSwitchPlan::Abort(Self::snapshot_from_locked(&locked))
-              } else {
-                locked
-                  .last_active_per_provider
-                  .insert(key.provider_id.clone(), key.clone());
-                locked.active_slot = Some(ActiveSessionSlot {
-                  account_key: key.clone(),
-                  view_instance_id: vid,
-                  switch_seq: next_seq,
-                  committed: true,
-                });
-                self.active_view_id.store(vid, Ordering::SeqCst);
-                let title = format!("{} · {}", spec.info.short_name, acc.alias);
-                if let Some(main_win) = app.get_window("main") {
-                  let _ = main_win.set_title(&title);
+              // last_committed is non-critical: a write failure keeps
+              // the in-memory value, retries in the background, and
+              // still opens the account (see commit_last_committed).
+              locked.commit_last_committed(&key);
+              locked
+                .last_active_per_provider
+                .insert(key.provider_id.clone(), key.clone());
+              locked.active_slot = Some(ActiveSessionSlot {
+                account_key: key.clone(),
+                view_instance_id: vid,
+                switch_seq: next_seq,
+                committed: true,
+              });
+              self.active_view_id.store(vid, Ordering::SeqCst);
+              let title = format!("{} · {}", spec.info.short_name, acc.alias);
+              if let Some(main_win) = app.get_window("main") {
+                let _ = main_win.set_title(&title);
+              }
+              let need_watcher = !watcher_running;
+              if let Some(entry) = locked.warm_pool.get_mut(&key) {
+                entry.last_used_ms = now_ms();
+                if need_watcher {
+                  entry.watcher_running = true;
                 }
-                let need_watcher = !watcher_running;
-                if let Some(entry) = locked.warm_pool.get_mut(&key) {
-                  entry.last_used_ms = now_ms();
-                  if need_watcher {
-                    entry.watcher_running = true;
-                  }
-                }
-                Self::apply_desktop_layout_locked(app, &locked);
-                DesktopSwitchPlan::InstantWarm {
-                  view_instance_id: vid,
-                  need_identity_watcher: need_watcher,
-                  probe_notify,
-                }
+              }
+              Self::apply_desktop_layout_locked(app, &locked);
+              DesktopSwitchPlan::InstantWarm {
+                view_instance_id: vid,
+                need_identity_watcher: need_watcher,
+                probe_notify,
               }
             } else {
               if let Some(entry) = locked.warm_pool.get_mut(&key) {
@@ -2930,35 +2926,28 @@ impl SessionManager {
       }
 
       if is_foreground_waiting {
-        let prev_last = locked.store.last_committed.clone();
-        locked.store.last_committed = Some(key.clone());
-        if let Err(err) = locked.persist_metadata() {
-          locked.store.last_committed = prev_last;
-          locked.active_slot = None;
-          self.active_view_id.store(0, Ordering::SeqCst);
-          locked.notice = Some(format!("提交账号记录写盘失败，已回退管理页: {err}"));
-          Self::apply_desktop_layout_locked(app, &locked);
-          (Some(Self::snapshot_from_locked(&locked)), false, None)
-        } else {
-          if let Some(slot) = &mut locked.active_slot {
-            slot.committed = true;
-          }
-          if let Some(entry) = locked.warm_pool.get_mut(&key) {
-            entry.last_used_ms = now_ms();
-          }
-          locked
-            .last_active_per_provider
-            .insert(key.provider_id.clone(), key.clone());
-          let short_name = resolve_provider(&key.provider_id)
-            .map(|s| s.info.short_name)
-            .unwrap_or_else(|| key.provider_id.as_str().to_string());
-          let title = format!("{short_name} · {}", acc.alias);
-          if let Some(main_win) = app.get_window("main") {
-            let _ = main_win.set_title(&title);
-          }
-          Self::apply_desktop_layout_locked(app, &locked);
-          (Some(Self::snapshot_from_locked(&locked)), need_watcher, Some(probe_notify))
+        // last_committed is non-critical: a write failure keeps the
+        // in-memory value, retries in the background, and still
+        // commits/reveals the account (see commit_last_committed).
+        locked.commit_last_committed(&key);
+        if let Some(slot) = &mut locked.active_slot {
+          slot.committed = true;
         }
+        if let Some(entry) = locked.warm_pool.get_mut(&key) {
+          entry.last_used_ms = now_ms();
+        }
+        locked
+          .last_active_per_provider
+          .insert(key.provider_id.clone(), key.clone());
+        let short_name = resolve_provider(&key.provider_id)
+          .map(|s| s.info.short_name)
+          .unwrap_or_else(|| key.provider_id.as_str().to_string());
+        let title = format!("{short_name} · {}", acc.alias);
+        if let Some(main_win) = app.get_window("main") {
+          let _ = main_win.set_title(&title);
+        }
+        Self::apply_desktop_layout_locked(app, &locked);
+        (Some(Self::snapshot_from_locked(&locked)), need_watcher, Some(probe_notify))
       } else {
         (Some(Self::snapshot_from_locked(&locked)), need_watcher, Some(probe_notify))
       }
@@ -4076,21 +4065,17 @@ impl SessionManager {
         return;
       }
 
-      let prev_last = locked.store.last_committed.clone();
-      locked.store.last_committed = Some(key.clone());
-      if let Err(err) = locked.persist_metadata() {
-        locked.store.last_committed = prev_last;
-        self.hide_foreground_slot(app, expected_seq, &mut locked).await;
-        locked.notice = Some(format!("提交账号记录写盘失败，已回退管理页: {err}"));
-        Some(Self::snapshot_from_locked(&locked))
-      } else {
-        if let Some(slot) = &mut locked.active_slot {
-          slot.committed = true;
-        }
-        let title = format!("{} · {}", spec.info.short_name, acc.alias);
-        let _ = crate::platform::mobile::update_account_title(app, expected_seq, &title).await;
-        Some(Self::snapshot_from_locked(&locked))
+      // last_committed is non-critical: a write failure keeps the
+      // in-memory value, retries in the background, and still
+      // commits/reveals the account instead of hiding it back to the
+      // manager page (see commit_last_committed).
+      locked.commit_last_committed(&key);
+      if let Some(slot) = &mut locked.active_slot {
+        slot.committed = true;
       }
+      let title = format!("{} · {}", spec.info.short_name, acc.alias);
+      let _ = crate::platform::mobile::update_account_title(app, expected_seq, &title).await;
+      Some(Self::snapshot_from_locked(&locked))
     };
 
     if let Some(snap) = snap_opt {

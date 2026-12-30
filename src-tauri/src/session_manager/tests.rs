@@ -5600,3 +5600,102 @@
     assert!(persisted.messages.is_empty() && persisted.task_cards.is_empty());
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
+
+  #[test]
+  fn persist_error_sanitize_keeps_table_and_redacts_secrets_and_paths() {
+    let raw = "保存本地数据失败：UNIQUE constraint failed: accounts.uuid at /home/someone/app/accounts.db cookie=sessionsecretvalue token: abcdefghijklmnopqrstuvwxyz0123456789 Bearer shortsecret https://example.com/callback?code=oauthsecret";
+    let clean = sanitize_persist_error(raw);
+    assert!(clean.contains("accounts.uuid"), "{clean}");
+    assert!(clean.contains("<path>/accounts.db"), "{clean}");
+    assert!(!clean.contains("someone"), "{clean}");
+    assert!(!clean.contains("sessionsecretvalue"), "{clean}");
+    assert!(
+      !clean.contains("abcdefghijklmnopqrstuvwxyz0123456789"),
+      "{clean}"
+    );
+    assert!(!clean.contains("shortsecret"), "{clean}");
+    assert!(!clean.contains("oauthsecret"), "{clean}");
+    assert_eq!(
+      persist_error_category("database or disk is full"),
+      "disk_full"
+    );
+    assert_eq!(persist_error_category("database is locked"), "locked");
+    assert_eq!(
+      persist_error_category("UNIQUE constraint failed: accounts.uuid"),
+      "constraint"
+    );
+    assert_eq!(
+      persist_error_category("attempt to write a readonly database"),
+      "readonly_or_permission"
+    );
+  }
+
+  #[tokio::test]
+  async fn last_committed_failure_keeps_value_pending_notice_and_log_then_recovers() {
+    let temp_dir =
+      std::env::temp_dir().join(format!("maam-last-committed-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000001".to_string(),
+    };
+    {
+      let mut locked = mgr.inner.lock().await;
+      // Drive the failure handler directly: breaking real storage
+      // (disk full / locked DB) is not reproducible in a unit test,
+      // and commit_last_committed only routes persist_metadata's
+      // Err into this handler while keeping the in-memory value.
+      locked.store.last_committed = Some(key.clone());
+      locked.note_last_committed_persist_failure(
+        &key,
+        "保存本地数据失败：database or disk is full at /home/someone/app/accounts.db cookie=topsecret",
+      );
+      assert_eq!(locked.store.last_committed, Some(key.clone()));
+      assert!(locked.pending_persist);
+      assert!(!locked.pending_persist_all);
+      assert_eq!(
+        locked.notice.as_deref(),
+        Some(LAST_COMMITTED_PERSIST_NOTICE)
+      );
+      // Background retry with healthy storage lands the value and
+      // clears pending plus our failure notice.
+      locked.flush_pending_persist();
+      assert!(!locked.pending_persist);
+      assert_eq!(locked.notice, None);
+      assert_eq!(locked.store.last_committed, Some(key.clone()));
+    }
+    let log = std::fs::read_to_string(temp_dir.join("logs/persist-errors.log")).unwrap();
+    assert!(log.contains("last_committed"), "{log}");
+    assert!(log.contains("disk_full"), "{log}");
+    assert!(log.contains("<path>/accounts.db"), "{log}");
+    assert!(!log.contains("someone"), "{log}");
+    assert!(!log.contains("topsecret"), "{log}");
+    // The retried save really persisted: a fresh manager restores it.
+    let snap = SessionManager::new(temp_dir.clone()).get_snapshot().await;
+    assert_eq!(snap.last_committed, Some(key));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn commit_last_committed_success_sets_value_without_pending_or_notice() {
+    let temp_dir =
+      std::env::temp_dir().join(format!("maam-last-committed-ok-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let key = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: "00000000-0000-4000-8000-000000000002".to_string(),
+    };
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.notice = None;
+      locked.commit_last_committed(&key);
+      assert_eq!(locked.store.last_committed, Some(key.clone()));
+      assert!(!locked.pending_persist);
+      assert_eq!(locked.notice, None);
+    }
+    let snap = SessionManager::new(temp_dir.clone()).get_snapshot().await;
+    assert_eq!(snap.last_committed, Some(key));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
