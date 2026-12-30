@@ -984,9 +984,34 @@ async fn pick_local_attachment_files(
   }
 }
 
+/// Decoded byte length of a standard base64 string, or None when the
+/// string is not well-formed base64. Lets validation measure the actual
+/// payload instead of trusting the native side's self-reported size.
+#[cfg(mobile)]
+fn base64_decoded_len(data: &str) -> Option<u64> {
+  let bytes = data.as_bytes();
+  if bytes.is_empty() || bytes.len() % 4 != 0 {
+    return None;
+  }
+  let padding = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+  if padding > 2 {
+    return None;
+  }
+  let body = &bytes[..bytes.len() - padding];
+  if !body
+    .iter()
+    .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+  {
+    return None;
+  }
+  Some((bytes.len() / 4 * 3 - padding) as u64)
+}
+
 /// Validate a native composer-media response against the attachment
-/// contract: at most `cap` items, each at most 50MB, images must carry
-/// inline base64. Errors only surface when nothing usable came back.
+/// contract: at most `cap` items, each at most 50MB measured from the
+/// actual base64 payload (not the self-reported size), images must
+/// carry inline base64, and binary items must carry data or a path.
+/// Errors only surface when nothing usable came back.
 #[cfg(mobile)]
 fn validate_composer_media_response(
   resp: platform::mobile::ComposerMediaResponse,
@@ -1001,13 +1026,22 @@ fn validate_composer_media_response(
     if item.size > INLINE_UPLOAD_LIMIT {
       continue;
     }
-    if item.mime_type.starts_with("image/")
-      && item
-        .data_base64
-        .as_deref()
-        .map(|data| data.is_empty())
-        .unwrap_or(true)
-    {
+    let data_len = match item.data_base64.as_deref() {
+      Some(data) if !data.is_empty() => match base64_decoded_len(data) {
+        Some(len) if len <= INLINE_UPLOAD_LIMIT => Some(len),
+        _ => continue,
+      },
+      _ => None,
+    };
+    if item.mime_type.starts_with("image/") && data_len.is_none() {
+      continue;
+    }
+    let has_local_path = item
+      .local_path
+      .as_deref()
+      .map(|path| !path.is_empty())
+      .unwrap_or(false);
+    if item.is_binary && data_len.is_none() && !has_local_path {
       continue;
     }
     out.push(PickedLocalAttachment {
@@ -1017,7 +1051,8 @@ fn validate_composer_media_response(
         item.name
       },
       mime_type: item.mime_type,
-      size: item.size,
+      // Report the measured payload size when we have one.
+      size: data_len.unwrap_or(item.size),
       is_binary: item.is_binary,
       text_content: item.text_content,
       data_base64: item.data_base64,

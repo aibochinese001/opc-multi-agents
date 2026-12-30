@@ -34,33 +34,63 @@ import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
 /**
+ * Serializes bridge callback state and the pending-capture record so a
+ * consume racing a fresh pick cannot clear the new pick's record.
+ */
+internal val composerMediaStateLock = Any()
+
+/**
  * Bridge between AccountSessionPlugin commands and ComposerMediaActivity,
  * mirroring QrScannerBridge. The callback receives the plugin result
  * object ({items, errors}) or an error message to reject with.
  */
 object ComposerMediaBridge {
-    @Volatile
     private var pendingCallback: ((JSObject?, String?) -> Unit)? = null
+    private var pendingGeneration = 0L
+    private var nextGeneration = 0L
 
     /** True while a pick is in flight in this process. */
     @Volatile
     var isActive: Boolean = false
         private set
 
-    fun setCallback(cb: (JSObject?, String?) -> Unit) {
-        val previous = pendingCallback
-        pendingCallback = cb
-        isActive = true
+    /**
+     * Registers [cb] as the current pick and returns its generation token.
+     * Only a complete() carrying the current generation is delivered, so a
+     * superseded activity finishing late cannot hand its result to the
+     * newer pick's callback.
+     */
+    fun setCallback(cb: (JSObject?, String?) -> Unit): Long {
+        val (generation, previous) = synchronized(composerMediaStateLock) {
+            val gen = ++nextGeneration
+            val prev = pendingCallback
+            pendingCallback = cb
+            pendingGeneration = gen
+            isActive = true
+            gen to prev
+        }
         // A superseded pick resolves as cancelled (empty, no errors).
         previous?.invoke(ComposerMediaProcessor.emptyResult(), null)
+        return generation
     }
 
-    fun hasPendingCallback(): Boolean = pendingCallback != null
+    fun hasPendingCallback(generation: Long): Boolean =
+        synchronized(composerMediaStateLock) {
+            pendingCallback != null && pendingGeneration == generation
+        }
 
-    fun complete(result: JSObject?, error: String?) {
-        val cb = pendingCallback
-        pendingCallback = null
-        isActive = false
+    fun complete(generation: Long, result: JSObject?, error: String?) {
+        val cb = synchronized(composerMediaStateLock) {
+            if (pendingGeneration != generation) {
+                null
+            } else {
+                val current = pendingCallback
+                pendingCallback = null
+                pendingGeneration = 0L
+                isActive = false
+                current
+            }
+        }
         cb?.invoke(result, error)
     }
 }
@@ -79,27 +109,45 @@ internal object ComposerMediaStore {
     fun savePendingCapture(context: Context, file: File) {
         // commit(), not apply(): the process may be killed behind the
         // camera before an async write would flush.
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_PENDING_CAPTURE_PATH, file.absolutePath)
-            .commit()
+        synchronized(composerMediaStateLock) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_PENDING_CAPTURE_PATH, file.absolutePath)
+                .commit()
+        }
     }
 
     fun clearPendingCapture(context: Context) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .remove(KEY_PENDING_CAPTURE_PATH)
-            .commit()
+        synchronized(composerMediaStateLock) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_PENDING_CAPTURE_PATH)
+                .commit()
+        }
+    }
+
+    /**
+     * Clears the record only if it still points at [file], so cleanup for
+     * an older capture can never wipe a newer pick's pending record.
+     */
+    fun clearPendingCaptureIfMatches(context: Context, file: File) {
+        synchronized(composerMediaStateLock) {
+            val prefs = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (prefs.getString(KEY_PENDING_CAPTURE_PATH, null) == file.absolutePath) {
+                prefs.edit().remove(KEY_PENDING_CAPTURE_PATH).commit()
+            }
+        }
     }
 
     fun pendingCaptureFile(context: Context): File? {
-        val path = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_PENDING_CAPTURE_PATH, null)
-            ?.takeIf { it.isNotBlank() }
-            ?: return null
+        val path = synchronized(composerMediaStateLock) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_PENDING_CAPTURE_PATH, null)
+        }?.takeIf { it.isNotBlank() } ?: return null
         return File(path)
     }
 }
@@ -151,6 +199,24 @@ internal object ComposerMediaProcessor {
         val mime = resolver.getType(uri)?.lowercase(Locale.ROOT)
             ?: inferMime(displayName)
         return when {
+            mime == "image/gif" -> {
+                // Pass GIFs through untouched so animation survives;
+                // decoding would keep only the first frame.
+                val name = displayName?.takeIf { it.isNotBlank() } ?: gifName(index)
+                val bytes = resolver.openInputStream(uri)?.let { readCapped(it, MAX_BYTES) }
+                    ?: throw ComposerMediaException(
+                        AccountSessionLanguage.text(
+                            "GIF「$name」超过 50MB，已跳过",
+                            "GIF \"$name\" exceeds 50MB and was skipped",
+                        )
+                    )
+                mediaItem(
+                    name,
+                    "image/gif",
+                    bytes,
+                    includePreview = bytes.size <= PREVIEW_MAX_BYTES,
+                )
+            }
             mime.startsWith("image/") -> {
                 val bytes = resolver.openInputStream(uri)?.let { readCapped(it, MAX_BYTES) }
                 if (bytes != null) {
@@ -379,6 +445,11 @@ internal object ComposerMediaProcessor {
         return if (index <= 0) "IMG_$stamp.jpg" else "IMG_${stamp}_${index + 1}.jpg"
     }
 
+    private fun gifName(index: Int): String {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        return if (index <= 0) "IMG_$stamp.gif" else "IMG_${stamp}_${index + 1}.gif"
+    }
+
     private fun videoName(index: Int, mime: String): String {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val ext = when (mime) {
@@ -420,13 +491,18 @@ class ComposerMediaActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_SOURCE = "source"
         const val EXTRA_MAX_COUNT = "maxCount"
+        const val EXTRA_GENERATION = "generation"
         private const val STATE_LAUNCHED = "launched"
         private const val STATE_CAPTURE_PATH = "capturePath"
+        private const val STATE_CAPTURE_URI = "captureUri"
     }
 
     private var finished = false
+    private var processing = false
     private var launched = false
+    private var generation = 0L
     private var captureFile: File? = null
+    private var captureUri: Uri? = null
 
     private var cameraLauncher: ActivityResultLauncher<Intent>? = null
     private var albumSingleLauncher: ActivityResultLauncher<PickVisualMediaRequest>? = null
@@ -439,7 +515,9 @@ class ComposerMediaActivity : AppCompatActivity() {
         val source = intent?.getStringExtra(EXTRA_SOURCE) ?: "album"
         val maxCount = (intent?.getIntExtra(EXTRA_MAX_COUNT, 6) ?: 6).coerceIn(1, 6)
         launched = savedInstanceState?.getBoolean(STATE_LAUNCHED) ?: false
+        generation = intent?.getLongExtra(EXTRA_GENERATION, 0L) ?: 0L
         savedInstanceState?.getString(STATE_CAPTURE_PATH)?.let { captureFile = File(it) }
+        savedInstanceState?.getString(STATE_CAPTURE_URI)?.let { captureUri = Uri.parse(it) }
 
         // Register only the needed launcher, always in onCreate, so a
         // recreated activity (process reclaimed behind the camera/picker)
@@ -489,23 +567,69 @@ class ComposerMediaActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_LAUNCHED, launched)
         captureFile?.let { outState.putString(STATE_CAPTURE_PATH, it.absolutePath) }
+        captureUri?.let { outState.putString(STATE_CAPTURE_URI, it.toString()) }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        // Once result processing has started the worker thread owns the
+        // capture file; a back press must not delete it or double-complete.
+        if (finished || processing) return
         // Only reachable before the camera/picker takes over; treat as cancel.
-        ComposerMediaStore.clearPendingCapture(this)
-        runCatching { captureFile?.delete() }
+        cleanupCapture(clearPending = true, deleteFile = true)
         finishWithResult(ComposerMediaProcessor.emptyResult())
+    }
+
+    /**
+     * Revokes the camera's URI grants and optionally clears this capture's
+     * pending record (only if it is still ours) and deletes the temp file.
+     * Every exit path goes through here so grants never leak.
+     */
+    private fun cleanupCapture(clearPending: Boolean, deleteFile: Boolean) {
+        captureUri?.let { uri ->
+            runCatching {
+                revokeUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+        }
+        captureFile?.let { file ->
+            if (clearPending) {
+                ComposerMediaStore.clearPendingCaptureIfMatches(this, file)
+            }
+            if (deleteFile) {
+                runCatching { file.delete() }
+            }
+        }
     }
 
     @Suppress("DEPRECATION")
     private fun launchCamera() {
+        try {
+            launchCameraInternal()
+        } catch (t: Throwable) {
+            // getUriForFile / launcher.launch failures must not leave a
+            // pending record, temp file, or URI grants behind.
+            cleanupCapture(clearPending = true, deleteFile = true)
+            finishWithError(
+                t.message ?: AccountSessionLanguage.text(
+                    "无法打开相机",
+                    "Could not open the camera",
+                )
+            )
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchCameraInternal() {
         val dir = File(cacheDir, "composer-media").apply { mkdirs() }
         val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
         captureFile = file
         ComposerMediaStore.savePendingCapture(this, file)
         val uri = FileProvider.getUriForFile(this, "$packageName.mediaprovider", file)
+        captureUri = uri
         val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
             putExtra(MediaStore.EXTRA_OUTPUT, uri)
             addFlags(
@@ -515,8 +639,7 @@ class ComposerMediaActivity : AppCompatActivity() {
             clipData = ClipData.newRawUri("composer-capture", uri)
         }
         if (intent.resolveActivity(packageManager) == null) {
-            ComposerMediaStore.clearPendingCapture(this)
-            runCatching { file.delete() }
+            cleanupCapture(clearPending = true, deleteFile = true)
             finishWithError(
                 AccountSessionLanguage.text("未找到可用的相机应用", "No camera app found")
             )
@@ -536,8 +659,7 @@ class ComposerMediaActivity : AppCompatActivity() {
         }
         val launcher = cameraLauncher
         if (launcher == null) {
-            ComposerMediaStore.clearPendingCapture(this)
-            runCatching { file.delete() }
+            cleanupCapture(clearPending = true, deleteFile = true)
             finishWithError(
                 AccountSessionLanguage.text("无法打开相机", "Could not open the camera")
             )
@@ -547,22 +669,25 @@ class ComposerMediaActivity : AppCompatActivity() {
     }
 
     private fun onCameraResult(resultCode: Int, data: Intent?) {
-        if (finished) return
+        if (finished || processing) return
         val file = captureFile ?: ComposerMediaStore.pendingCaptureFile(this)
+        if (captureFile == null) captureFile = file
         if (resultCode != Activity.RESULT_OK) {
-            ComposerMediaStore.clearPendingCapture(this)
-            runCatching { file?.delete() }
+            cleanupCapture(clearPending = true, deleteFile = true)
             finishWithResult(ComposerMediaProcessor.emptyResult())
             return
         }
-        if (!ComposerMediaBridge.hasPendingCallback()) {
-            // Process was reclaimed behind the camera and recreated here:
-            // keep the pending record and file so the frontend's startup
-            // consumePendingComposerCapture can recover the photo.
+        if (!ComposerMediaBridge.hasPendingCallback(generation)) {
+            // Process was reclaimed behind the camera and recreated here
+            // (or this pick was superseded): keep the pending record and
+            // file so the frontend's startup consumePendingComposerCapture
+            // can recover the photo; only the URI grants are released.
+            cleanupCapture(clearPending = false, deleteFile = false)
             finished = true
             finish()
             return
         }
+        processing = true
         val dataUri = data?.data
         @Suppress("DEPRECATION")
         val thumbnail = runCatching { data?.extras?.get("data") as? Bitmap }.getOrNull()
@@ -601,18 +726,18 @@ class ComposerMediaActivity : AppCompatActivity() {
                     ),
                 )
             }
-            ComposerMediaStore.clearPendingCapture(this)
-            runCatching { file?.delete() }
+            cleanupCapture(clearPending = true, deleteFile = true)
             runOnUiThread { finishWithResult(result) }
         }
     }
 
     private fun onAlbumResult(uris: List<Uri>) {
-        if (finished) return
+        if (finished || processing) return
         if (uris.isEmpty()) {
             finishWithResult(ComposerMediaProcessor.emptyResult())
             return
         }
+        processing = true
         thread {
             val items = mutableListOf<JSObject>()
             val errors = mutableListOf<String>()
@@ -636,14 +761,14 @@ class ComposerMediaActivity : AppCompatActivity() {
     private fun finishWithResult(result: JSObject) {
         if (finished) return
         finished = true
-        ComposerMediaBridge.complete(result, null)
+        ComposerMediaBridge.complete(generation, result, null)
         finish()
     }
 
     private fun finishWithError(message: String) {
         if (finished) return
         finished = true
-        ComposerMediaBridge.complete(null, message)
+        ComposerMediaBridge.complete(generation, null, message)
         finish()
     }
 }

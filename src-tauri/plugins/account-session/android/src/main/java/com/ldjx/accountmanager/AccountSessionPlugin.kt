@@ -1339,8 +1339,9 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         }
         val maxCount = args.maxCount.coerceIn(1, 6)
         activity.runOnUiThread {
+            var generation = 0L
             try {
-                ComposerMediaBridge.setCallback { result, error ->
+                generation = ComposerMediaBridge.setCallback { result, error ->
                     if (error != null) {
                         invoke.reject(error)
                     } else {
@@ -1350,16 +1351,19 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 val intent = Intent(activity, ComposerMediaActivity::class.java).apply {
                     putExtra(ComposerMediaActivity.EXTRA_SOURCE, source)
                     putExtra(ComposerMediaActivity.EXTRA_MAX_COUNT, maxCount)
+                    putExtra(ComposerMediaActivity.EXTRA_GENERATION, generation)
                 }
                 activity.startActivity(intent)
             } catch (t: Throwable) {
-                ComposerMediaBridge.complete(
-                    null,
-                    t.message ?: AccountSessionLanguage.text(
-                        "无法打开相机或相册",
-                        "Could not open the camera or photo picker",
-                    ),
+                val message = t.message ?: AccountSessionLanguage.text(
+                    "无法打开相机或相册",
+                    "Could not open the camera or photo picker",
                 )
+                if (generation != 0L) {
+                    ComposerMediaBridge.complete(generation, null, message)
+                } else {
+                    invoke.reject(message)
+                }
             }
         }
     }
@@ -1379,10 +1383,21 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         val context = activity.applicationContext
         thread {
             try {
+                // Re-check inside the thread: a pick may have started
+                // after the entry check above, and its pending record
+                // must not be consumed or cleared here.
+                if (ComposerMediaBridge.isActive) {
+                    invoke.resolve(ComposerMediaProcessor.emptyResult())
+                    return@thread
+                }
                 val file = ComposerMediaStore.pendingCaptureFile(context)
-                if (file == null || !file.isFile || file.length() <= 0L) {
-                    ComposerMediaStore.clearPendingCapture(context)
-                    runCatching { file?.delete() }
+                if (file == null) {
+                    invoke.resolve(ComposerMediaProcessor.emptyResult())
+                    return@thread
+                }
+                if (!file.isFile || file.length() <= 0L) {
+                    ComposerMediaStore.clearPendingCaptureIfMatches(context, file)
+                    runCatching { file.delete() }
                     invoke.resolve(ComposerMediaProcessor.emptyResult())
                     return@thread
                 }
@@ -1402,7 +1417,9 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         ),
                     )
                 }
-                ComposerMediaStore.clearPendingCapture(context)
+                // Only clear if the record still points at the file we
+                // consumed; a pick started meanwhile owns the new record.
+                ComposerMediaStore.clearPendingCaptureIfMatches(context, file)
                 runCatching { file.delete() }
                 invoke.resolve(result)
             } catch (t: Throwable) {
