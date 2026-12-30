@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 mod database;
-pub use database::{AccountStorage, MessageWrites};
+pub use database::{AccountStorage, DedupReport, MessageWrites, QuarantineReport};
 pub const STORE_VERSION: u32 = 2;
 
 /// 自定义头像 data URL 的解码后大小上限（前端已裁剪到 256x256，这里兜底防滥用）。
