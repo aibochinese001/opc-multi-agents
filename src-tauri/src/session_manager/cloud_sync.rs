@@ -1255,6 +1255,103 @@ impl SessionManager {
     true
   }
 
+  /// First occurrence wins, matching the bundle member reconcile
+  /// and the proxy-pool node union. A repeated key inside an
+  /// inbound record is a malformed/poisoned copy, and the SQLite
+  /// writer hard-fails the whole save on a duplicate (owner, id)
+  /// row, so duplicates must never land in the store: one poisoned
+  /// record would make every later save fail. Returns true when
+  /// anything was dropped.
+  fn dedup_by_key<T, K: Eq + std::hash::Hash>(items: &mut Vec<T>, key: impl Fn(&T) -> K) -> bool {
+    let before = items.len();
+    let mut seen: HashSet<K> = HashSet::with_capacity(items.len());
+    items.retain(|item| seen.insert(key(item)));
+    items.len() != before
+  }
+
+  /// Collapse duplicate-key collections inside one group record.
+  /// Members/roles/skills keep the first copy (bundle reconcile
+  /// keeps the first member; role/skill lookups find the first);
+  /// bindings/templates keep the strictly newer stamp (tie keeps
+  /// first, like the not-applied template merge); task cards keep
+  /// the later copy at greater-or-equal stamp, exactly like the
+  /// per-card merge in `merge_group_record`. No-op on a
+  /// well-formed record.
+  fn dedup_group_record_collections(g: &mut GroupChatRecord) {
+    Self::dedup_by_key(&mut g.members, |m| m.clone());
+    Self::dedup_by_key(&mut g.member_roles, |r| r.member.clone());
+    Self::dedup_by_key(&mut g.shared_skills, |skill| skill.id.clone());
+    let mut bindings: Vec<GroupThreadBinding> = Vec::with_capacity(g.thread_bindings.len());
+    for binding in std::mem::take(&mut g.thread_bindings) {
+      if let Some(cur) = bindings.iter_mut().find(|b| b.member == binding.member) {
+        if binding.updated_at_ms > cur.updated_at_ms {
+          *cur = binding;
+        }
+      } else {
+        bindings.push(binding);
+      }
+    }
+    g.thread_bindings = bindings;
+    let mut cards: Vec<GroupTaskCard> = Vec::with_capacity(g.task_cards.len());
+    for card in std::mem::take(&mut g.task_cards) {
+      if let Some(cur) = cards.iter_mut().find(|c| c.id == card.id) {
+        if card.updated_at_ms >= cur.updated_at_ms {
+          *cur = card;
+        }
+      } else {
+        cards.push(card);
+      }
+    }
+    g.task_cards = cards;
+    let mut templates: Vec<GroupRelayTemplate> = Vec::with_capacity(g.relay_templates.len());
+    for tpl in std::mem::take(&mut g.relay_templates) {
+      if let Some(cur) = templates.iter_mut().find(|t| t.id == tpl.id) {
+        if tpl.updated_at_ms > cur.updated_at_ms {
+          *cur = tpl;
+        }
+      } else {
+        templates.push(tpl);
+      }
+    }
+    g.relay_templates = templates;
+  }
+
+  /// Normalize and collapse duplicates inside one inbound message
+  /// list (new group / new direct chat / new topic), with the same
+  /// pair-merge used when merging into an existing conversation:
+  /// exact id first, then a compatible remote_id, rank/stamp/length
+  /// decides content and metadata absorbs either way. Without this
+  /// a repeated message id lands verbatim and every later save
+  /// hard-fails in the SQLite writer.
+  fn dedup_incoming_messages(messages: &mut Vec<GroupChatMessage>) {
+    let incoming = std::mem::take(messages)
+      .into_iter()
+      .map(|mut message| {
+        let rewritten_error = Self::normalize_incoming_message(&mut message);
+        (message, rewritten_error)
+      })
+      .collect();
+    let mut deduped = Vec::new();
+    Self::merge_chat_messages_incoming(&mut deduped, incoming);
+    *messages = deduped;
+  }
+
+  /// Prepare a brand-new inbound group (bundle or realtime
+  /// GroupUpsert) for the store: clear-watermark prune, duplicate
+  /// keys collapsed, messages normalized and de-duplicated.
+  fn normalize_new_incoming_group(group: &mut GroupChatRecord) {
+    Self::prune_group_below_clear_watermark(group);
+    Self::dedup_group_record_collections(group);
+    Self::dedup_incoming_messages(&mut group.messages);
+  }
+
+  /// Proxy subscription nodes keep the first copy per id, matching
+  /// the bundle union rule (an existing node is never replaced by
+  /// a same-id copy in the union branch).
+  fn dedup_proxy_nodes(nodes: &mut Vec<SubscriptionNode>) -> bool {
+    Self::dedup_by_key(nodes, |node| node.id.clone())
+  }
+
   /// Whole-group metadata LWW shared by bundle + realtime event.
   /// Newer stamp wins whole (name/members/roles/workflow/commander/
   /// shared/skills/cross/automation/thread_bindings); an older or
@@ -1285,6 +1382,14 @@ impl SessionManager {
     incoming.messages_cleared_at_ms = watermark;
     Self::prune_group_below_clear_watermark(existing);
     Self::prune_group_below_clear_watermark(&mut incoming);
+    // Duplicate keys must never land (the SQLite writer hard-fails
+    // every save on a repeated group_members row): the realtime
+    // GroupUpsert path clones members whole without the bundle
+    // reconcile, so collapse both sides here, before the metadata
+    // fingerprint, and heal an already-poisoned local copy even
+    // when the incoming metadata loses the LWW comparison.
+    Self::dedup_group_record_collections(existing);
+    Self::dedup_group_record_collections(&mut incoming);
     let apply = incoming_ts > local_ts
       || (incoming_ts == 0 && local_ts == 0)
       || (incoming_ts == local_ts
@@ -2489,6 +2594,40 @@ impl SessionManager {
     }
   }
 
+  /// Collapse stored duplicates sharing one message id into the
+  /// first copy (pair-merge, so the complete copy wins content
+  /// and metadata absorbs). A repeated id is one SQLite writer
+  /// row: left in place it hard-fails every save. Returns true
+  /// when anything merged.
+  fn collapse_same_id_duplicates(messages: &mut Vec<GroupChatMessage>, id: &str) -> bool {
+    let mut keep: Option<usize> = None;
+    let mut extras: Vec<usize> = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+      if message.id != id {
+        continue;
+      }
+      match keep {
+        None => keep = Some(index),
+        Some(_) => extras.push(index),
+      }
+    }
+    let Some(keep_index) = keep else {
+      return false;
+    };
+    if extras.is_empty() {
+      return false;
+    }
+    let mut removed: Vec<GroupChatMessage> = Vec::new();
+    for &index in extras.iter().rev() {
+      removed.push(messages.remove(index));
+    }
+    removed.reverse();
+    for extra in removed {
+      Self::merge_message_pair(&mut messages[keep_index], extra);
+    }
+    true
+  }
+
   /// Collapse pre-existing duplicates of one remote_id inside a
   /// single conversation (e.g. a UUID placeholder plus its cue-{id}
   /// import) into the first copy. Returns true when anything merged.
@@ -2577,28 +2716,48 @@ impl SessionManager {
     // remote_id=R next to its cue-{R} import) before merging, so a
     // snapshot sync collapses them instead of preserving both.
     let mut deduped: Vec<GroupChatMessage> = Vec::with_capacity(local.len());
+    let mut deduped_ids: HashMap<String, usize> = HashMap::new();
     let mut deduped_remote: HashMap<(String, String), Vec<usize>> = HashMap::new();
     let mut collapsed = false;
     for message in local.drain(..) {
       // Index/match by every persisted segment id, not just the
       // bound remote_id: a combined bubble and a per-segment import
       // of the same reply share a segment id and must collapse.
+      // Exact id matches first, exactly like the incoming phase
+      // below: two stored copies under one id are one writer row
+      // and would hard-fail every save until collapsed.
       let remote_keys: Vec<(String, String)> = message
         .all_remote_ids()
         .map(|remote_id| (message.role.clone(), remote_id.to_string()))
         .collect();
-      let duplicate_index = remote_keys.iter().find_map(|key| {
-        deduped_remote.get(key).and_then(|indices| {
-          indices
-            .iter()
-            .copied()
-            .find(|&index| Self::remote_id_merge_compatible(&deduped[index], &message))
+      let duplicate_index = deduped_ids.get(&message.id).copied().or_else(|| {
+        remote_keys.iter().find_map(|key| {
+          deduped_remote.get(key).and_then(|indices| {
+            indices
+              .iter()
+              .copied()
+              .find(|&index| Self::remote_id_merge_compatible(&deduped[index], &message))
+          })
         })
       });
       if let Some(index) = duplicate_index {
         Self::merge_message_pair(&mut deduped[index], message);
         collapsed = true;
+        // The merge may have adopted a remote binding / segment
+        // set; index every id so a later stored copy of the same
+        // reply matches instead of surviving as a second bubble.
+        let merged_keys: Vec<(String, String)> = deduped[index]
+          .all_remote_ids()
+          .map(|remote_id| (deduped[index].role.clone(), remote_id.to_string()))
+          .collect();
+        for key in merged_keys {
+          let indices = deduped_remote.entry(key).or_default();
+          if !indices.contains(&index) {
+            indices.push(index);
+          }
+        }
       } else {
+        deduped_ids.insert(message.id.clone(), deduped.len());
         for key in remote_keys {
           deduped_remote.entry(key).or_default().push(deduped.len());
         }
@@ -2823,9 +2982,52 @@ impl SessionManager {
       Self::merge_extra_fill_missing(&mut local.extra, &topic.extra);
       Self::merge_chat_messages_incoming(&mut local.messages, incoming_messages);
     } else {
-      topic.messages = incoming_messages.into_iter().map(|(message, _)| message).collect();
+      // A brand-new topic must not land with repeated message ids
+      // (one writer row each, hard save failure): collapse with
+      // the same pair-merge as an existing topic.
+      let mut deduped = Vec::new();
+      Self::merge_chat_messages_incoming(&mut deduped, incoming_messages);
+      topic.messages = deduped;
       chat.archived_topics.push(topic);
     }
+  }
+
+  /// Heal duplicate archived-topic ids already stored on a direct
+  /// chat, including an archived copy of the active topic (both
+  /// map to the same writer owner, so either duplicate hard-fails
+  /// every save). Later copies merge into the first with the same
+  /// rules as `merge_chat_topic` (extra fill-missing, messages
+  /// pair-merge), but local messages are NOT normalized: an
+  /// in-flight local copy must not be rewritten by a heal pass.
+  /// Returns true when anything merged.
+  fn dedup_archived_topics(chat: &mut CueDirectChatRecord) -> bool {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(chat.archived_topics.len());
+    let needs_heal = chat.archived_topics.iter().any(|topic| {
+      !seen.insert(topic.id.as_str()) || chat.active_topic_id.as_ref() == Some(&topic.id)
+    });
+    if !needs_heal {
+      return false;
+    }
+    for mut topic in std::mem::take(&mut chat.archived_topics) {
+      let incoming_messages = std::mem::take(&mut topic.messages)
+        .into_iter()
+        .map(|message| (message, false))
+        .collect();
+      if chat.active_topic_id.as_ref() == Some(&topic.id) {
+        Self::merge_extra_fill_missing(&mut chat.extra, &topic.extra);
+        Self::merge_chat_messages_incoming(&mut chat.messages, incoming_messages);
+      } else if let Some(local) = chat.archived_topics.iter_mut().find(|item| item.id == topic.id)
+      {
+        Self::merge_extra_fill_missing(&mut local.extra, &topic.extra);
+        Self::merge_chat_messages_incoming(&mut local.messages, incoming_messages);
+      } else {
+        let mut deduped = Vec::new();
+        Self::merge_chat_messages_incoming(&mut deduped, incoming_messages);
+        topic.messages = deduped;
+        chat.archived_topics.push(topic);
+      }
+    }
+    true
   }
 
   pub(super) async fn apply_sync_bundle(
@@ -3073,9 +3275,24 @@ impl SessionManager {
           pool
             .subscription_nodes
             .retain(|n| !n.id.trim().is_empty());
+          // Repeated node ids inside one pool are one writer row
+          // (proxy_nodes owner=pool, id=node): landing them would
+          // hard-fail every save. First copy wins, like the union
+          // branch below. An already-poisoned local pool heals on
+          // sight, even when this copy is skipped or loses LWW.
+          Self::dedup_proxy_nodes(&mut pool.subscription_nodes);
+          let healed_existing_nodes = locked
+            .store
+            .proxy_pools
+            .iter_mut()
+            .find(|p| p.id == pool.id)
+            .is_some_and(|existing| Self::dedup_proxy_nodes(&mut existing.subscription_nodes));
 
           let has_active_sub = pool.subscription_nodes.iter().any(|n| n.enabled);
           if pool.proxies.is_empty() && !has_active_sub && pool.subscription_url.is_none() {
+            if healed_existing_nodes {
+              merged_proxy_pools += 1;
+            }
             continue;
           }
 
@@ -3104,9 +3321,11 @@ impl SessionManager {
                   changed = true;
                 }
               }
-              if changed {
+              if changed || healed_existing_nodes {
                 merged_proxy_pools += 1;
               }
+            } else if healed_existing_nodes {
+              merged_proxy_pools += 1;
             }
           } else {
             locked.store.proxy_pools.push(pool);
@@ -3771,10 +3990,10 @@ impl SessionManager {
         if let Some(existing) = locked.store.group_chats.iter_mut().find(|g| g.id == grp.id) {
           Self::merge_group_record(existing, grp);
         } else if !grp.members.is_empty() {
-          Self::prune_group_below_clear_watermark(&mut grp);
-          for message in &mut grp.messages {
-            Self::normalize_incoming_message(message);
-          }
+          // New group lands whole: collapse duplicate members /
+          // roles / cards / templates and repeated message ids
+          // first, or the writer hard-fails every later save.
+          Self::normalize_new_incoming_group(&mut grp);
           locked.store.group_chats.push(grp);
           merged_groups += 1;
         }
@@ -3851,6 +4070,7 @@ impl SessionManager {
               .collect();
             Self::merge_chat_messages_incoming(&mut existing.messages, incoming_messages);
           }
+          Self::dedup_archived_topics(existing);
           for topic in dc.archived_topics {
             Self::merge_chat_topic(existing, topic);
           }
@@ -3858,13 +4078,16 @@ impl SessionManager {
             existing.archived_topics.truncate(30);
           }
         } else {
-          for message in &mut dc.messages {
-            Self::normalize_incoming_message(message);
-          }
-          for topic in &mut dc.archived_topics {
-            for message in &mut topic.messages {
-              Self::normalize_incoming_message(message);
-            }
+          // New direct chat lands whole: repeated message ids,
+          // duplicate topic ids, and an archived copy of the
+          // active topic are all single writer rows/owners and
+          // would hard-fail every save. Route topics through the
+          // same merge an existing chat uses (duplicate topics
+          // pair-merge, active-id topic folds into the active
+          // messages, new topics de-duplicate their messages).
+          Self::dedup_incoming_messages(&mut dc.messages);
+          for topic in std::mem::take(&mut dc.archived_topics) {
+            Self::merge_chat_topic(&mut dc, topic);
           }
           locked.store.cue_direct_chats.push(dc);
         }
@@ -4336,6 +4559,27 @@ impl SessionManager {
 
     let snap = {
       let mut locked = self.inner.lock().await;
+      // Cookie/Dot credentials are already written to the profiles
+      // at this point; the account state below (auth_state, synced
+      // hash, stamps, restored config) is the second half. If its
+      // persist fails, memory must roll back to the on-disk store
+      // instead of diverging: a memory-only synced hash would make
+      // the next bundle skip the cookie rewrite as "unchanged"
+      // while disk still holds the old state, and a restart would
+      // silently lose the green state. Rolling back keeps disk and
+      // memory identical; the credential itself stays in the
+      // profile, and the next sync re-imports it (hash differs)
+      // and re-applies this state. Runtime-only marks below
+      // (recent_synced_cookie_keys grace window, cleared page
+      // errors) intentionally survive the rollback: they protect
+      // the just-written login from a stale logged-out verdict.
+      let rollback_store = if refreshed_keys.is_empty() && !restored_app_config {
+        None
+      } else {
+        Some(locked.store.clone())
+      };
+      let prev_auto_approve = self.auto_approve.load(Ordering::SeqCst);
+      let prev_ui_zoom_percent = self.ui_zoom_percent.load(Ordering::SeqCst);
       let sync_mark_ts = now_ms();
       locked
         .recent_synced_cookie_keys
@@ -4429,7 +4673,19 @@ impl SessionManager {
         #[cfg(desktop)]
         crate::platform::set_prevent_sleep(false); // Slim build
       }
-      locked.persist_metadata()?;
+      if let Err(error) = locked.persist_metadata() {
+        if let Some(store) = rollback_store {
+          locked.store = store;
+        }
+        if restored_app_config {
+          self.auto_approve.store(prev_auto_approve, Ordering::SeqCst);
+          self
+            .ui_zoom_percent
+            .store(prev_ui_zoom_percent, Ordering::SeqCst);
+        }
+        locked.notice = Some(error.clone());
+        return Err(error);
+      }
       let mut notice = format!(
         "同步完成：新增 {} 个账号，更新 {} 个账号，写入 {} 个账号登录态",
         added_accounts, updated_accounts, imported_cookie_accounts
@@ -6289,6 +6545,32 @@ impl SessionManager {
     let mut immediate_tool_rejects: Vec<(String, String, String)> = Vec::new();
     let snap_opt = {
       let mut locked = self.inner.lock().await;
+      // Rollback snapshot: if persisting the applied events fails,
+      // memory returns to the on-disk state (store, active group,
+      // remote-host presence) instead of only rolling back the
+      // cursor. Keeping the mutations while rewinding the cursor
+      // re-applies the same events onto already-mutated state on
+      // the next pull, and a duplicate-key record that made the
+      // save fail would stay in memory and hard-fail every later
+      // save from any path. With the snapshot, a failed batch is
+      // simply retried from the same state it first arrived in.
+      // Own-event echoes / decode failures mutate only cursor,
+      // status and notice, so they skip the clone and roll those
+      // fields back individually below. Side effects already
+      // emitted while applying (remote-dispatch error push,
+      // attachment cache files) cannot be recalled, but they do
+      // not touch the store; pending dispatches/approvals/cancels
+      // are dropped with the error return, as before.
+      let rollback = if decoded.is_empty() {
+        None
+      } else {
+        Some((
+          locked.store.clone(),
+          locked.active_group_id.clone(),
+          locked.remote_hosts.clone(),
+        ))
+      };
+      let prev_last_sync_status = locked.store.settings.webdav.last_sync_status.clone();
       let mut changed = false;
 
       for event in decoded {
@@ -6313,11 +6595,11 @@ impl SessionManager {
               Self::merge_group_record(existing, group);
               changed = true;
             } else {
-              Self::prune_group_below_clear_watermark(&mut group);
-              for message in &mut group.messages {
-                Self::normalize_incoming_message(message);
-              }
-              group.messages.sort_by_key(|m| m.created_at_ms);
+              // New group lands whole: collapse duplicate members
+              // and repeated message ids first (see
+              // normalize_new_incoming_group), or one poisoned
+              // upsert hard-fails every later save.
+              Self::normalize_new_incoming_group(&mut group);
               locked.store.group_chats.push(group);
               changed = true;
             }
@@ -6336,6 +6618,10 @@ impl SessionManager {
               // must not resurrect it. Post-clear messages pass.
               if Self::group_message_blocked_by_clear_watermark(existing_grp, &message) {
                 continue;
+              }
+              if Self::collapse_same_id_duplicates(&mut existing_grp.messages, &message.id) {
+                changed = true;
+                existing_grp.messages.sort_by_key(|m| m.created_at_ms);
               }
               // Same healing + matching as direct upserts: collapse
               // a pre-existing remote_id duplicate pair, match by
@@ -6468,6 +6754,16 @@ impl SessionManager {
             if chat.thread_url.is_none() && thread_url.is_some() {
               chat.thread_url = thread_url;
               changed = true;
+            }
+            // Heal stored duplicate topics / same-id messages on
+            // the touched chat: either one is a repeated writer
+            // row/owner and would hard-fail this very save.
+            if Self::dedup_archived_topics(chat) {
+              changed = true;
+            }
+            if Self::collapse_same_id_duplicates(&mut chat.messages, &message.id) {
+              changed = true;
+              chat.messages.sort_by_key(|m| m.created_at_ms);
             }
             // Heal a pre-existing UUID/cue-{remote} duplicate pair for
             // this remote message before matching, so the upsert
@@ -6705,10 +7001,19 @@ impl SessionManager {
               provider_id: provider_id.clone(),
               uuid: norm_uuid.clone(),
             };
+            // Both ids must be fresh and distinct: the pair is
+            // pushed whole below, and a repeated message id is one
+            // writer row that would hard-fail every later save.
+            if user_msg_id == assistant_msg_id {
+              continue;
+            }
             let already_exists = locked.store.cue_direct_chats.iter().any(|c| {
               c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
                 && c.account_uuid == norm_uuid
-                && c.messages.iter().any(|m| m.id == assistant_msg_id)
+                && c
+                  .messages
+                  .iter()
+                  .any(|m| m.id == assistant_msg_id || m.id == user_msg_id)
             });
             if already_exists {
               continue;
@@ -7080,7 +7385,19 @@ impl SessionManager {
       if changed || cursor_advanced || first_failure.is_some() {
         let saved = if changed { locked.persist() } else { locked.persist_metadata() };
         if let Err(error) = saved {
-          locked.store.settings.webdav.sync_events_cursor = prev_cursor;
+          // Roll the whole batch back, not just the cursor: the
+          // next pull retries these events from the on-disk state,
+          // and nothing from a failed batch stays in memory to
+          // poison later saves.
+          if let Some((store, active_group_id, remote_hosts)) = rollback {
+            locked.store = store;
+            locked.active_group_id = active_group_id;
+            locked.remote_hosts = remote_hosts;
+          } else {
+            locked.store.settings.webdav.sync_events_cursor = prev_cursor;
+            locked.store.settings.webdav.last_sync_status = prev_last_sync_status;
+          }
+          locked.notice = Some(error.clone());
           return Err(error);
         }
       }
@@ -9914,6 +10231,254 @@ mod sync_safety_tests {
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].id, "m1");
     assert_eq!(messages[0].remote_id.as_deref(), Some("R"));
+  }
+
+  fn member(uuid: &str) -> AccountKey {
+    AccountKey {
+      provider_id: ProviderId::cue(),
+      uuid: uuid.to_string(),
+    }
+  }
+
+  #[test]
+  fn group_upsert_duplicate_members_collapse_and_heal_local() {
+    // A stale incoming copy must not roll back metadata, but a
+    // locally poisoned member list (repeated writer rows) heals.
+    let mut local = group_record(100);
+    local.members = vec![member("a"), member("a"), member("b")];
+    let mut stale = group_record(50);
+    stale.members = vec![member("c"), member("c")];
+    assert!(!SessionManager::merge_group_record(&mut local, stale));
+    assert_eq!(local.members, vec![member("a"), member("b")]);
+
+    // Newer metadata clones members whole (realtime GroupUpsert):
+    // duplicates collapse first-wins, matching the bundle member
+    // reconcile; roles/skills first-wins, bindings/templates keep
+    // the newer stamp, cards keep the later greater-or-equal copy.
+    let mut incoming = group_record(200);
+    incoming.members = vec![member("b"), member("b"), member("a")];
+    incoming.member_roles = vec![
+      GroupMemberRole {
+        member: member("b"),
+        role: "first".to_string(),
+        cue_agent_uid: None,
+        work_note: String::new(),
+        work_note_updated_at_ms: 0,
+      },
+      GroupMemberRole {
+        member: member("b"),
+        role: "second".to_string(),
+        cue_agent_uid: None,
+        work_note: String::new(),
+        work_note_updated_at_ms: 0,
+      },
+    ];
+    incoming.thread_bindings = vec![
+      GroupThreadBinding {
+        member: member("b"),
+        thread_url: "old".to_string(),
+        updated_at_ms: 100,
+      },
+      GroupThreadBinding {
+        member: member("b"),
+        thread_url: "new".to_string(),
+        updated_at_ms: 200,
+      },
+    ];
+    incoming.shared_skills = vec![
+      GroupSharedSkill {
+        id: "s1".to_string(),
+        name: "first".to_string(),
+        description: String::new(),
+        content: String::new(),
+        enabled: true,
+      },
+      GroupSharedSkill {
+        id: "s1".to_string(),
+        name: "second".to_string(),
+        description: String::new(),
+        content: String::new(),
+        enabled: true,
+      },
+    ];
+    incoming.relay_templates = vec![
+      GroupRelayTemplate {
+        id: "t1".to_string(),
+        name: "old".to_string(),
+        description: String::new(),
+        steps: Vec::new(),
+        created_at_ms: 100,
+        updated_at_ms: 100,
+      },
+      GroupRelayTemplate {
+        id: "t1".to_string(),
+        name: "new".to_string(),
+        description: String::new(),
+        steps: Vec::new(),
+        created_at_ms: 100,
+        updated_at_ms: 200,
+      },
+    ];
+    incoming.task_cards = vec![card_at("card", 100), card_at("card", 200)];
+    assert!(SessionManager::merge_group_record(&mut local, incoming));
+    assert_eq!(local.members, vec![member("b"), member("a")]);
+    assert_eq!(local.member_roles.len(), 1);
+    assert_eq!(local.member_roles[0].role, "first");
+    assert_eq!(local.thread_bindings.len(), 1);
+    assert_eq!(local.thread_bindings[0].thread_url, "new");
+    assert_eq!(local.shared_skills.len(), 1);
+    assert_eq!(local.shared_skills[0].name, "first");
+    assert_eq!(local.relay_templates.len(), 1);
+    assert_eq!(local.relay_templates[0].name, "new");
+    assert_eq!(local.task_cards.len(), 1);
+    assert_eq!(local.task_cards[0].updated_at_ms, 200);
+  }
+
+  #[test]
+  fn new_incoming_group_dedups_members_and_messages() {
+    let mut group = group_record(100);
+    group.members = vec![member("a"), member("a"), member("b")];
+    group.messages_cleared_at_ms = 500;
+    group.messages = vec![
+      msg_at("cleared", 400),
+      msg("m1", GroupReplyStatus::Streaming, "partial"),
+      msg("m1", GroupReplyStatus::Done, "final answer"),
+      msg_remote("uuid-1", GroupReplyStatus::Done, "same reply", Some("R")),
+      msg_remote("cue-R", GroupReplyStatus::Done, "same reply", Some("R")),
+    ];
+    SessionManager::normalize_new_incoming_group(&mut group);
+    assert_eq!(group.members, vec![member("a"), member("b")]);
+    let ids: Vec<&str> = group.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(!ids.contains(&"cleared"));
+    let m1 = group.messages.iter().find(|m| m.id == "m1").unwrap();
+    assert_eq!(m1.status, GroupReplyStatus::Done);
+    assert_eq!(m1.content, "final answer");
+  }
+
+  fn topic(id: &str, messages: Vec<GroupChatMessage>) -> DirectChatTopic {
+    DirectChatTopic {
+      id: id.to_string(),
+      title: id.to_string(),
+      thread_url: None,
+      last_remote_event_id: None,
+      updated_at_ms: 100,
+      messages,
+      extra: Default::default(),
+    }
+  }
+
+  fn direct_chat(active_topic_id: Option<&str>) -> CueDirectChatRecord {
+    CueDirectChatRecord {
+      provider_id: None,
+      account_uuid: "11111111-1111-4111-8111-111111111111".to_string(),
+      thread_url: None,
+      last_remote_event_id: None,
+      active_topic_id: active_topic_id.map(str::to_string),
+      active_topic_title: None,
+      archived_topics: Vec::new(),
+      messages: Vec::new(),
+      extra: Default::default(),
+    }
+  }
+
+  #[test]
+  fn direct_topics_dedup_new_duplicate_and_active() {
+    // New topic with repeated message ids lands de-duplicated.
+    let mut chat = direct_chat(Some("t-active"));
+    chat.messages = vec![msg_at("m0", 1000)];
+    SessionManager::merge_chat_topic(
+      &mut chat,
+      topic(
+        "t1",
+        vec![
+          msg("m1", GroupReplyStatus::Streaming, "partial"),
+          msg("m1", GroupReplyStatus::Done, "final answer"),
+        ],
+      ),
+    );
+    assert_eq!(chat.archived_topics.len(), 1);
+    assert_eq!(chat.archived_topics[0].messages.len(), 1);
+    assert_eq!(chat.archived_topics[0].messages[0].content, "final answer");
+
+    // Duplicate topic id merges instead of pushing a second row.
+    SessionManager::merge_chat_topic(&mut chat, topic("t1", vec![msg_at("m2", 2000)]));
+    assert_eq!(chat.archived_topics.len(), 1);
+    assert_eq!(chat.archived_topics[0].messages.len(), 2);
+
+    // An archived copy of the active topic folds into the active
+    // messages (same writer owner), never a second topic row.
+    SessionManager::merge_chat_topic(&mut chat, topic("t-active", vec![msg_at("m3", 3000)]));
+    assert_eq!(chat.archived_topics.len(), 1);
+    let active_ids: Vec<&str> = chat.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(active_ids, vec!["m0", "m3"]);
+
+    // Stored duplicate topics heal without normalizing local
+    // in-flight copies.
+    let mut poisoned = direct_chat(Some("t-active"));
+    poisoned.messages = vec![msg_at("m0", 1000)];
+    poisoned.archived_topics = vec![
+      topic("t1", vec![msg("m1", GroupReplyStatus::Streaming, "live")]),
+      topic("t1", vec![msg_at("m2", 2000)]),
+      topic("t-active", vec![msg_at("m3", 3000)]),
+    ];
+    assert!(SessionManager::dedup_archived_topics(&mut poisoned));
+    assert_eq!(poisoned.archived_topics.len(), 1);
+    assert_eq!(poisoned.archived_topics[0].messages.len(), 2);
+    assert_eq!(
+      poisoned.archived_topics[0].messages[0].status,
+      GroupReplyStatus::Streaming
+    );
+    let active_ids: Vec<&str> = poisoned.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(active_ids, vec!["m0", "m3"]);
+    assert!(!SessionManager::dedup_archived_topics(&mut poisoned));
+  }
+
+  #[test]
+  fn proxy_nodes_dedup_first_wins() {
+    let node = |id: &str, name: &str| SubscriptionNode {
+      id: id.to_string(),
+      name: name.to_string(),
+      protocol: "ss".to_string(),
+      server: "example.com".to_string(),
+      port: 443,
+      outbound: serde_json::json!({}),
+      enabled: true,
+    };
+    let mut nodes = vec![node("n1", "first"), node("n2", "two"), node("n1", "second")];
+    assert!(SessionManager::dedup_proxy_nodes(&mut nodes));
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].name, "first");
+    assert_eq!(nodes[1].name, "two");
+    assert!(!SessionManager::dedup_proxy_nodes(&mut nodes));
+  }
+
+  #[test]
+  fn same_id_message_duplicates_heal_on_merge_and_upsert() {
+    // Stored same-id duplicates collapse on the next snapshot
+    // merge, even with nothing incoming; the complete copy wins.
+    let mut local = vec![
+      msg("m1", GroupReplyStatus::Streaming, "partial"),
+      msg("m1", GroupReplyStatus::Done, "final answer"),
+      msg_at("m2", 2000),
+    ];
+    SessionManager::merge_chat_messages(&mut local, Vec::new());
+    assert_eq!(local.len(), 2);
+    assert_eq!(local[0].status, GroupReplyStatus::Done);
+    assert_eq!(local[0].content, "final answer");
+
+    // The single-message upsert path collapses its own id first.
+    let mut messages = vec![
+      msg("m1", GroupReplyStatus::Streaming, "partial"),
+      msg_at("m2", 2000),
+      msg("m1", GroupReplyStatus::Done, "final answer"),
+    ];
+    assert!(SessionManager::collapse_same_id_duplicates(&mut messages, "m1"));
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].id, "m1");
+    assert_eq!(messages[0].content, "final answer");
+    assert!(!SessionManager::collapse_same_id_duplicates(&mut messages, "m1"));
+    assert!(!SessionManager::collapse_same_id_duplicates(&mut messages, "missing"));
   }
 
 }
