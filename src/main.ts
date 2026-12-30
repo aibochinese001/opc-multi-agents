@@ -4786,6 +4786,10 @@ let downloadToastTimer: number | undefined;
 let lastDesktopNoticeText: string | null = null;
 let desktopNoticeTimer: number | undefined;
 let desktopNoticeHovering = false;
+// Scroll offset of the error-toast body, kept across re-renders so a
+// background snapshot update does not yank a long error back to the top
+// while it is being read. Reset whenever the notice text changes.
+let desktopNoticeErrorScrollTop = 0;
 
 let draggingAccountUuid: string | null = null;
 let draggingAccountProviderId: ProviderId | null = null;
@@ -4800,7 +4804,9 @@ function clearDesktopNoticeTimer(): void {
 function dismissDesktopNoticeNow(): void {
   clearDesktopNoticeTimer();
   desktopNoticeHovering = false;
+  desktopNoticeErrorScrollTop = 0;
   lastDesktopNoticeText = null;
+  inlineNotice = null;
   if (snapshot?.notice) {
     snapshot = { ...snapshot, notice: null };
     rerenderPreservingScroll();
@@ -4818,11 +4824,18 @@ function showInlineNotice(text: string, kind: InlineNoticeKind = "info"): void {
   rerenderPreservingScroll();
 }
 
-// Explicit kind wins; notices arriving via the backend snapshot (no
-// kind recorded) fall back to the legacy wording guess.
+// An explicit warn/success/error kind wins. "info" is also the default
+// for callers forwarding a raw failure (showInlineNotice(String(err))),
+// so an info notice whose wording reads as a failure is still an error;
+// notices arriving via the backend snapshot (no kind recorded) use the
+// same wording guess.
 function inlineNoticeKindFor(text: string): InlineNoticeKind {
-  if (inlineNotice && inlineNotice.text === text) return inlineNotice.kind;
-  return /失败|错误|异常|拒绝|无法|失效|超时|failed|error|denied|invalid|expired|timeout|forbidden/i.test(text)
+  if (inlineNotice && inlineNotice.text === text && inlineNotice.kind !== "info") {
+    return inlineNotice.kind;
+  }
+  return /失败|错误|出错|异常|拒绝|无法|未能|失效|超时|断开|无响应|failed|failure|error|exception|denied|invalid|expired|timeout|timed out|forbidden|unauthorized|not found|could not|couldn't|unable|cannot|can't|HTTP\s*[45]\d\d/i.test(
+    text
+  )
     ? "error"
     : "info";
 }
@@ -4830,7 +4843,13 @@ function inlineNoticeKindFor(text: string): InlineNoticeKind {
 function scheduleDesktopNoticeDismiss(text: string): void {
   clearDesktopNoticeTimer();
   const kind = inlineNoticeKindFor(text);
-  const delayMs = kind === "error" ? 5000 : kind === "warn" ? 4000 : 2800;
+  // Errors stay until the user closes them: the old 5s auto-dismiss also
+  // cleared the backend notice (dismiss_notice), so the full reason was
+  // gone before it could be read, with nowhere to look it up. Only the
+  // close button, or a newer notice replacing this one, ends it.
+  // Ordinary notices keep their previous timing.
+  if (kind === "error") return;
+  const delayMs = kind === "warn" ? 4000 : 2800;
   desktopNoticeTimer = window.setTimeout(() => {
     desktopNoticeTimer = undefined;
     if (desktopNoticeHovering) return;
@@ -4845,12 +4864,14 @@ function syncDesktopNoticeAutoDismiss(state: ManagerSnapshot): void {
   if (!cur) {
     clearDesktopNoticeTimer();
     desktopNoticeHovering = false;
+    desktopNoticeErrorScrollTop = 0;
     lastDesktopNoticeText = null;
     return;
   }
   if (cur !== lastDesktopNoticeText) {
     lastDesktopNoticeText = cur;
     desktopNoticeHovering = false;
+    desktopNoticeErrorScrollTop = 0;
     scheduleDesktopNoticeDismiss(cur);
   }
 }
@@ -4860,6 +4881,25 @@ function renderDesktopNoticeToast(state: ManagerSnapshot): string {
   if (!rawText) return "";
   const text = tBackend(rawText);
   const kind = inlineNoticeKindFor(rawText);
+  if (kind === "error") {
+    // Full reason, wrapped and scrollable (styles.css .is-error), never
+    // single-line ellipsized. URLs are scrubbed as on message cards: a
+    // raw transport error can embed a token-bearing request URL, and
+    // this toast now stays on screen until closed.
+    const detail =
+      stripBackendErrorUrls(text) || t("没有更详细的原因，请稍后重试。");
+    return `
+    <div id="wx-top-toast" class="wx-top-toast is-error" role="alert">
+      <span class="wx-top-toast-dot" aria-hidden="true"></span>
+      <div class="wx-top-toast-body">
+        <div class="wx-top-toast-title">${tHtml("出错了")}</div>
+        <div class="wx-top-toast-text wx-top-toast-text--error">${escapeHtml(detail)}</div>
+        <div class="wx-top-toast-hint">${tHtml("看完后点「知道了」关闭，这条提示不会自动消失。")}</div>
+      </div>
+      <button id="dismiss-notice-btn" class="wx-top-toast-close wx-top-toast-close--error" type="button" title="${tHtml("关闭提示")}" aria-label="${tHtml("关闭提示")}">${tHtml("知道了")}</button>
+    </div>
+  `;
+  }
   return `
     <div id="wx-top-toast" class="wx-top-toast is-${kind}" role="status" aria-live="polite">
       <span class="wx-top-toast-dot" aria-hidden="true"></span>
@@ -4878,7 +4918,9 @@ function clearDownloadToastTimer(): void {
 
 function scheduleDownloadToastDismiss(): void {
   clearDownloadToastTimer();
-  if (!downloadToast || downloadToast.status === "started") return;
+  // A failed download stays until closed, like an error notice: its
+  // reason must not vanish unread. Started/completed are unchanged.
+  if (!downloadToast || downloadToast.status !== "completed") return;
   downloadToastTimer = window.setTimeout(() => {
     downloadToast = null;
     rerenderPreservingScroll();
@@ -13658,11 +13700,14 @@ function renderDownloadToast(): string {
   const isStarted = downloadToast.status === "started";
   const isDone = downloadToast.status === "completed";
   const isFail = downloadToast.status === "failed";
+  const failDetail = isFail && downloadToast.error
+    ? stripBackendErrorUrls(downloadToast.error)
+    : "";
   const label = isStarted
     ? t("正在下载：{0}", downloadToast.filename)
     : isDone
       ? t("下载完成：{0}", downloadToast.filename)
-      : t("下载失败：{0}{1}", downloadToast.filename, downloadToast.error ? `（${downloadToast.error}）` : "");
+      : t("下载失败：{0}{1}", downloadToast.filename, failDetail ? `（${failDetail}）` : "");
   return `
     <div id="download-toast" class="download-toast ${isFail ? "error" : isDone ? "success" : ""}" role="status" aria-live="polite">
       <span class="download-toast-text" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
@@ -25037,6 +25082,15 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   });
 
   const topToastEl = document.querySelector("#wx-top-toast");
+  const topToastErrorTextEl = document.querySelector<HTMLElement>(
+    ".wx-top-toast-text--error"
+  );
+  if (topToastErrorTextEl) {
+    topToastErrorTextEl.scrollTop = desktopNoticeErrorScrollTop;
+    topToastErrorTextEl.addEventListener("scroll", () => {
+      desktopNoticeErrorScrollTop = topToastErrorTextEl.scrollTop;
+    });
+  }
   if (topToastEl) {
     topToastEl.addEventListener("mouseenter", () => {
       desktopNoticeHovering = true;
