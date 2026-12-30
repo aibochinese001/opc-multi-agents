@@ -204,6 +204,12 @@ class DownloadApkArgs {
     var userAgent: String = ""
 }
 
+@InvokeArg
+class PickComposerMediaArgs {
+    var source: String = ""
+    var maxCount: Int = 6
+}
+
 @TauriPlugin
 class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     init {
@@ -1304,6 +1310,108 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 activity.startActivity(intent)
             } catch (t: Throwable) {
                 invoke.reject(t.message ?: AccountSessionLanguage.text("无法打开扫码界面", "Could not open the QR scanner"))
+            }
+        }
+    }
+
+    /**
+     * Composer "+" menu media picker. source=camera opens the system
+     * camera (single photo, no runtime camera permission); source=album
+     * opens the system photo picker. Resolves {items, errors}; user
+     * cancellation resolves empty items with no errors.
+     */
+    @Command
+    fun pickComposerMedia(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(PickComposerMediaArgs::class.java)
+        } catch (t: Throwable) {
+            invoke.reject(
+                t.message ?: AccountSessionLanguage.text("参数无效", "Invalid arguments")
+            )
+            return
+        }
+        val source = args.source.trim().lowercase(Locale.ROOT)
+        if (source != "camera" && source != "album") {
+            invoke.reject(
+                AccountSessionLanguage.text("不支持的媒体来源", "Unsupported media source")
+            )
+            return
+        }
+        val maxCount = args.maxCount.coerceIn(1, 6)
+        activity.runOnUiThread {
+            try {
+                ComposerMediaBridge.setCallback { result, error ->
+                    if (error != null) {
+                        invoke.reject(error)
+                    } else {
+                        invoke.resolve(result ?: ComposerMediaProcessor.emptyResult())
+                    }
+                }
+                val intent = Intent(activity, ComposerMediaActivity::class.java).apply {
+                    putExtra(ComposerMediaActivity.EXTRA_SOURCE, source)
+                    putExtra(ComposerMediaActivity.EXTRA_MAX_COUNT, maxCount)
+                }
+                activity.startActivity(intent)
+            } catch (t: Throwable) {
+                ComposerMediaBridge.complete(
+                    null,
+                    t.message ?: AccountSessionLanguage.text(
+                        "无法打开相机或相册",
+                        "Could not open the camera or photo picker",
+                    ),
+                )
+            }
+        }
+    }
+
+    /**
+     * Recover a camera photo whose process was reclaimed behind the
+     * system camera. Resolves {items, errors} with 0 or 1 items; the
+     * pending record is cleared once consumed. While a pick is in
+     * flight in this process this is a no-op empty result.
+     */
+    @Command
+    fun consumePendingComposerCapture(invoke: Invoke) {
+        if (ComposerMediaBridge.isActive) {
+            invoke.resolve(ComposerMediaProcessor.emptyResult())
+            return
+        }
+        val context = activity.applicationContext
+        thread {
+            try {
+                val file = ComposerMediaStore.pendingCaptureFile(context)
+                if (file == null || !file.isFile || file.length() <= 0L) {
+                    ComposerMediaStore.clearPendingCapture(context)
+                    runCatching { file?.delete() }
+                    invoke.resolve(ComposerMediaProcessor.emptyResult())
+                    return@thread
+                }
+                val result = try {
+                    ComposerMediaProcessor.resultOf(
+                        listOf(ComposerMediaProcessor.processFile(file, 0)),
+                        emptyList(),
+                    )
+                } catch (t: Throwable) {
+                    ComposerMediaProcessor.resultOf(
+                        emptyList(),
+                        listOf(
+                            t.message ?: AccountSessionLanguage.text(
+                                "处理照片失败",
+                                "Failed to process the photo",
+                            )
+                        ),
+                    )
+                }
+                ComposerMediaStore.clearPendingCapture(context)
+                runCatching { file.delete() }
+                invoke.resolve(result)
+            } catch (t: Throwable) {
+                invoke.reject(
+                    t.message ?: AccountSessionLanguage.text(
+                        "恢复拍照照片失败",
+                        "Failed to recover the captured photo",
+                    )
+                )
             }
         }
     }

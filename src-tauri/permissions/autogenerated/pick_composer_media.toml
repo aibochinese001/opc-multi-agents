@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pick-composer-media"
+description = "Enables the pick_composer_media command without any pre-configured scope."
+commands.allow = ["pick_composer_media"]
+
+[[permission]]
+identifier = "deny-pick-composer-media"
+description = "Denies the pick_composer_media command without any pre-configured scope."
+commands.deny = ["pick_composer_media"]

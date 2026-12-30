@@ -633,3 +633,68 @@ pub async fn open_battery_optimization_settings(app: &AppHandle) -> Result<(), S
     .map(|_| ())
     .map_err(|e| e.to_string())
 }
+
+#[cfg(mobile)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposerMediaItem {
+  pub name: String,
+  pub mime_type: String,
+  pub size: u64,
+  pub is_binary: bool,
+  #[serde(default)]
+  pub text_content: Option<String>,
+  #[serde(default)]
+  pub data_base64: Option<String>,
+  #[serde(default)]
+  pub preview_data_url: Option<String>,
+  #[serde(default)]
+  pub local_path: Option<String>,
+}
+
+#[cfg(mobile)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposerMediaResponse {
+  #[serde(default)]
+  pub items: Vec<ComposerMediaItem>,
+  #[serde(default)]
+  pub errors: Vec<String>,
+}
+
+/// Composer "+" menu media picker: source is "camera" (system camera,
+/// single photo) or "album" (system photo picker, up to max_count).
+/// Images come back compressed (long edge <= 2048, JPEG 85, EXIF
+/// orientation applied, metadata stripped). User cancellation resolves
+/// with empty items and no errors.
+#[cfg(mobile)]
+pub async fn pick_composer_media(
+  app: &AppHandle,
+  source: &str,
+  max_count: usize,
+) -> Result<ComposerMediaResponse, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async(
+      "pickComposerMedia",
+      serde_json::json!({ "source": source, "maxCount": max_count }),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Recover a camera capture whose process was reclaimed while the
+/// system camera was open. Returns 0 or 1 items; the pending record
+/// is cleared either way once consumed.
+#[cfg(mobile)]
+pub async fn consume_pending_composer_capture(
+  app: &AppHandle,
+) -> Result<ComposerMediaResponse, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async("consumePendingComposerCapture", serde_json::json!({}))
+    .await
+    .map_err(|e| e.to_string())
+}

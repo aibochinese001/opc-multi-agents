@@ -873,6 +873,7 @@ async fn pick_local_attachment_files(
   app: AppHandle,
   webview: tauri::Webview,
   max_count: Option<usize>,
+  images_only: Option<bool>,
 ) -> Result<Vec<PickedLocalAttachment>, String> {
   if webview.label() != "manager" {
     return Err("仅智能组织引擎主界面可以选择附件".to_string());
@@ -884,13 +885,18 @@ async fn pick_local_attachment_files(
 
     let cap = max_count.unwrap_or(6).clamp(1, 6);
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    app
-      .dialog()
-      .file()
-      .set_parent(&webview.window())
-      .pick_files(move |paths| {
-        let _ = sender.send(paths);
-      });
+    let mut builder = app.dialog().file().set_parent(&webview.window());
+    if images_only.unwrap_or(false) {
+      builder = builder.add_filter(
+        "图片",
+        &[
+          "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "avif", "heic", "heif", "ico",
+        ],
+      );
+    }
+    builder.pick_files(move |paths| {
+      let _ = sender.send(paths);
+    });
     let picked = receiver
       .await
       .map_err(|_| "无法打开文件选择器".to_string())?;
@@ -973,8 +979,106 @@ async fn pick_local_attachment_files(
   }
   #[cfg(not(desktop))]
   {
-    let _ = (app, max_count);
+    let _ = (app, max_count, images_only);
     Err("移动端请使用系统文件选择器".to_string())
+  }
+}
+
+/// Validate a native composer-media response against the attachment
+/// contract: at most `cap` items, each at most 50MB, images must carry
+/// inline base64. Errors only surface when nothing usable came back.
+#[cfg(mobile)]
+fn validate_composer_media_response(
+  resp: platform::mobile::ComposerMediaResponse,
+  cap: usize,
+) -> Result<Vec<PickedLocalAttachment>, String> {
+  if resp.items.is_empty() && !resp.errors.is_empty() {
+    return Err(resp.errors.join("；"));
+  }
+  const INLINE_UPLOAD_LIMIT: u64 = 50 * 1024 * 1024;
+  let mut out = Vec::new();
+  for item in resp.items.into_iter().take(cap) {
+    if item.size > INLINE_UPLOAD_LIMIT {
+      continue;
+    }
+    if item.mime_type.starts_with("image/")
+      && item
+        .data_base64
+        .as_deref()
+        .map(|data| data.is_empty())
+        .unwrap_or(true)
+    {
+      continue;
+    }
+    out.push(PickedLocalAttachment {
+      name: if item.name.is_empty() {
+        "media".to_string()
+      } else {
+        item.name
+      },
+      mime_type: item.mime_type,
+      size: item.size,
+      is_binary: item.is_binary,
+      text_content: item.text_content,
+      data_base64: item.data_base64,
+      preview_data_url: item.preview_data_url,
+      local_path: item.local_path,
+    });
+  }
+  Ok(out)
+}
+
+/// Composer "+" menu on mobile: "camera" opens the system camera for a
+/// single photo, "album" opens the system photo picker. Images are
+/// compressed natively (long edge <= 2048, JPEG 85, orientation fixed,
+/// metadata stripped). Cancellation returns an empty vec.
+#[tauri::command]
+async fn pick_composer_media(
+  app: AppHandle,
+  webview: tauri::Webview,
+  source: String,
+  max_count: Option<usize>,
+) -> Result<Vec<PickedLocalAttachment>, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以选择附件".to_string());
+  }
+  if source != "camera" && source != "album" {
+    return Err("不支持的媒体来源".to_string());
+  }
+  let cap = max_count.unwrap_or(6).clamp(1, 6);
+  #[cfg(mobile)]
+  {
+    let resp = platform::mobile::pick_composer_media(&app, &source, cap).await?;
+    validate_composer_media_response(resp, cap)
+  }
+  #[cfg(not(mobile))]
+  {
+    let _ = (app, source, cap);
+    Err("桌面端不支持拍照或相册选择，请使用图片或文件入口".to_string())
+  }
+}
+
+/// Recover a camera photo taken while the app process was reclaimed
+/// behind the system camera. Returns 0 or 1 attachments; desktop has
+/// no pending capture and simply returns empty so the frontend can
+/// call this unconditionally on startup.
+#[tauri::command]
+async fn consume_pending_composer_capture(
+  app: AppHandle,
+  webview: tauri::Webview,
+) -> Result<Vec<PickedLocalAttachment>, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以选择附件".to_string());
+  }
+  #[cfg(mobile)]
+  {
+    let resp = platform::mobile::consume_pending_composer_capture(&app).await?;
+    validate_composer_media_response(resp, 1)
+  }
+  #[cfg(not(mobile))]
+  {
+    let _ = app;
+    Ok(Vec::new())
   }
 }
 
@@ -3907,6 +4011,8 @@ pub fn run() {
       delete_mcp_server,
       test_mcp_server,
       pick_local_attachment_files,
+      pick_composer_media,
+      consume_pending_composer_capture,
       update_group_workflow,
       stop_group_relay,
       reset_group_thread_binding,
