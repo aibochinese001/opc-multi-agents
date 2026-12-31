@@ -327,6 +327,13 @@ impl SessionManager {
       // Authenticated accounts keep opening the web page as before.
       || (acc.provider_id.is_gemini()
         && (acc.lightweight_chat || acc.auth_state == AuthState::LoggedOut))
+      // Claude/ChatGPT are cookie-only with no protocol mode:
+      // logged out lands on the Cookie-import card, never a
+      // WebView (which would bounce to claude.ai/login or
+      // auth.openai.com); Unknown/Authenticated open the
+      // web-isolated chat page.
+      || ((acc.provider_id.is_claude() || acc.provider_id.is_chatgpt())
+        && acc.auth_state == AuthState::LoggedOut)
       || (acc.provider_id.is_xiaodou() && (!cfg!(desktop) || acc.lightweight_chat))
       || (acc.auth_state == AuthState::Authenticated
         && (acc.provider_id.is_hark() || acc.provider_id.is_muse())

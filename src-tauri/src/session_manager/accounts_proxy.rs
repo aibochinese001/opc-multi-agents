@@ -61,6 +61,20 @@ pub(super) fn cookie_import_plan(provider_id: &ProviderId) -> CookieImportPlan {
       open_web_page_after_import: true,
       verify_via_protocol_first: false,
     }
+  } else if provider_id.is_chatgpt() {
+    // Cookie-only like Gemini, minus the protocol state: cold-write
+    // after closing any warm page (a live anonymous page must not
+    // clear the freshly written cookies), force web mode, then
+    // open chatgpt.com and let the generic web probe decide.
+    // No key-cookie-name validation: the pasted export is accepted
+    // as-is within the allowed cookie hosts.
+    CookieImportPlan {
+      cold_write_after_closing_warm: true,
+      clear_protocol_state_before_open: false,
+      force_web_mode: true,
+      open_web_page_after_import: true,
+      verify_via_protocol_first: false,
+    }
   } else {
     CookieImportPlan {
       cold_write_after_closing_warm: false,
@@ -2620,20 +2634,20 @@ impl SessionManager {
       // verifies and identity binding holds (apply_detected /
       // binding backfill schedule the push then).
       let notice = match self.switch_account_internal(app, key.clone(), false).await {
-        Ok(_) => {
-          if provider_id.is_claude() {
-            "已导入 Cookie 并打开 Claude 页面验证登录态".to_string()
-          } else {
-            "已导入 Cookie 并打开 Gemini 页面验证登录态，验证通过并绑定身份后自动同步".to_string()
-          }
+        Ok(_) if provider_id.is_claude() => {
+          "已导入 Cookie 并打开 Claude 页面验证登录态".to_string()
         }
-        Err(err) => {
-          if provider_id.is_claude() {
-            format!("已导入 Cookie，但打开 Claude 页面失败：{err}，请点击账号重试")
-          } else {
-            format!("已导入 Cookie，但打开 Gemini 页面失败：{err}，请点击账号重试")
-          }
+        Ok(_) if provider_id.is_chatgpt() => {
+          "已导入 Cookie 并打开 ChatGPT 页面验证登录态".to_string()
         }
+        Ok(_) => "已导入 Cookie 并打开 Gemini 页面验证登录态，验证通过并绑定身份后自动同步".to_string(),
+        Err(err) if provider_id.is_claude() => {
+          format!("已导入 Cookie，但打开 Claude 页面失败：{err}，请点击账号重试")
+        }
+        Err(err) if provider_id.is_chatgpt() => {
+          format!("已导入 Cookie，但打开 ChatGPT 页面失败：{err}，请点击账号重试")
+        }
+        Err(err) => format!("已导入 Cookie，但打开 Gemini 页面失败：{err}，请点击账号重试"),
       };
       let snap = {
         let mut locked = self.inner.lock().await;

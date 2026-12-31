@@ -8,21 +8,21 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const mainSource = readFileSync(join(repoRoot, "src/main.ts"), "utf8");
 const i18nSource = readFileSync(join(repoRoot, "src/i18n.ts"), "utf8");
 
-test("gemini drawer buttons are bound outside activeDirectTarget (web mode)", () => {
+test("cookie-only drawer buttons are bound outside activeDirectTarget (web mode)", () => {
   // Regression: in web mode activeDirectTarget is null, so handlers
-  // bound only inside that block left the detail-drawer Gemini
-  // import/logout buttons dead.
-  const marker = "// Gemini cookie import / logout must also work in web mode";
+  // bound only inside that block left the detail-drawer cookie-only
+  // (Gemini/Claude/ChatGPT) import/logout buttons dead.
+  const marker = "// Cookie-only import / logout must also work in web mode";
   const markerIdx = mainSource.indexOf(marker);
-  assert.ok(markerIdx > 0, "standalone gemini binding block missing");
+  assert.ok(markerIdx > 0, "standalone cookie-only binding block missing");
   const activeBlockIdx = mainSource.indexOf("if (activeDirectTarget) {");
   assert.ok(activeBlockIdx > 0 && activeBlockIdx < markerIdx);
   const beforeMarker = mainSource.slice(activeBlockIdx, markerIdx);
   for (const id of [
-    "#gemini-toggle-paste-btn",
-    "#gemini-import-cookie-btn",
-    "#gemini-logout-btn",
-    "#gemini-cookie-input",
+    "#cookie-only-toggle-paste-btn",
+    "#cookie-only-import-cookie-btn",
+    "#cookie-only-logout-btn",
+    "#cookie-only-cookie-input",
   ]) {
     assert.ok(
       !beforeMarker.includes(`querySelector("${id}")`),
@@ -34,17 +34,18 @@ test("gemini drawer buttons are bound outside activeDirectTarget (web mode)", ()
     );
   }
   const block = mainSource.slice(markerIdx, markerIdx + 6000);
-  // Bound against the current account, not activeDirectTarget.
-  assert.ok(block.includes("state.activeAccount?.providerId === \"gemini\""));
-  assert.ok(block.includes("uuid: geminiAuthUuid"));
+  // Bound against the current cookie-only account (any of the
+  // three guide-table providers), not activeDirectTarget.
+  assert.ok(block.includes("isCookieOnlyProvider(state.activeAccount.providerId)"));
+  assert.ok(block.includes("uuid: cookieOnlyTarget.uuid"));
   // Web-mode drawer opens the native card modal with the paste box.
-  assert.ok(block.includes("geminiShowCookiePaste = true"));
-  assert.ok(block.includes("kind: \"cue-auth\""));
-  assert.ok(block.includes("providerId: \"gemini\""));
+  assert.ok(block.includes("cookieOnlyShowPaste[cookieOnlyPid] = true"));
+  assert.ok(block.includes('kind: "cue-auth"'));
+  assert.ok(block.includes("providerId: cookieOnlyPid"));
   // Duplicate ids (drawer + stage/modal) all get handlers.
-  assert.ok(block.includes("querySelectorAll<HTMLButtonElement>(\"#gemini-toggle-paste-btn\")"));
-  assert.ok(block.includes("querySelectorAll<HTMLButtonElement>(\"#gemini-import-cookie-btn\")"));
-  assert.ok(block.includes("querySelectorAll<HTMLButtonElement>(\"#gemini-logout-btn\")"));
+  assert.ok(block.includes('querySelectorAll<HTMLButtonElement>("#cookie-only-toggle-paste-btn")'));
+  assert.ok(block.includes('querySelectorAll<HTMLButtonElement>("#cookie-only-import-cookie-btn")'));
+  assert.ok(block.includes('querySelectorAll<HTMLButtonElement>("#cookie-only-logout-btn")'));
 });
 
 test("gemini identity backend strings have exact English entries", () => {
@@ -61,7 +62,7 @@ test("gemini identity backend strings have exact English entries", () => {
   }
 });
 
-test("gemini is cookie-only in the frontend", () => {
+test("gemini/claude/chatgpt are cookie-only in the frontend", () => {
   // No in-app web sign-in affordance or copy remains.
   for (const gone of [
     "在应用内网页登录",
@@ -71,16 +72,28 @@ test("gemini is cookie-only in the frontend", () => {
   ]) {
     assert.ok(!mainSource.includes(gone), `still present: ${gone}`);
   }
-  // Logged-out Gemini routes to the native Cookie card.
+  // One guide table, three entries.
+  for (const entry of ["  gemini: {", "  claude: {", "  chatgpt: {"]) {
+    assert.ok(mainSource.includes(entry), `guide entry missing: ${entry}`);
+  }
+  // Logged-out cookie-only accounts route to the native Cookie
+  // card (Gemini protocol mode too; Claude/ChatGPT logged-out only).
   assert.ok(
     mainSource.includes(
       'return Boolean(acc.lightweightChat) || acc.authState === "logged_out";'
+    )
+  );
+  assert.ok(
+    mainSource.includes(
+      'acc.providerId === "claude" || acc.providerId === "chatgpt"'
     )
   );
   // Three-step instructions, batch step 3, unified placeholder/label.
   for (const step of [
     "1. 使用 Cookie Editor：在电脑浏览器登录 Gemini（gemini.google.com），并安装 Cookie Editor 扩展。",
     "2. 导出 JSON：须在 gemini.google.com 页面导出完整 JSON（含 OSID），不要只复制一部分；关键 Cookie 在 .google.com 域。",
+    "导入 Claude Cookie",
+    "导入 ChatGPT Cookie",
     "3. 复制到这里：将导出的 JSON 整段粘贴到下方。Cookie 等同登录凭据，不要发给他人。",
     "每份账号重复第 1、2 步",
     "将第 2 步导出的完整 JSON 整段粘贴到这里",
@@ -89,12 +102,13 @@ test("gemini is cookie-only in the frontend", () => {
   ]) {
     assert.ok(mainSource.includes(step), `missing copy: ${step}`);
   }
-  // Blocked-navigation signal opens the Cookie card/modal.
-  assert.ok(mainSource.includes('"gemini-cookie-only-blocked"'));
-  assert.ok(mainSource.includes('kind: "cue-auth", providerId: "gemini", uuid'));
+  // Blocked-navigation signal (unified name) opens the Cookie
+  // card/modal for whichever cookie-only provider was blocked.
+  assert.ok(mainSource.includes('"cookie-only-blocked"'));
+  assert.ok(mainSource.includes('kind: "cue-auth", providerId, uuid'));
   // Protocol needs-auth error offers Cookie import; waiting
   // approval still offers switching to the web page.
-  assert.ok(mainSource.includes('data-gemini-open-paste="1"'));
+  assert.ok(mainSource.includes('data-cookie-only-open-paste="1"'));
   assert.ok(mainSource.includes("切回网页端处理"));
 });
 

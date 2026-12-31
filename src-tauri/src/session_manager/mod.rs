@@ -3,7 +3,8 @@ use crate::group_transport::ResolvedMemberTransport;
 use crate::note_agent;
 use crate::platform::{self, current_platform_name, ProxyTestResult};
 use crate::providers::{
-  all_provider_infos, classify_top_level_url, google_login_is_internal, is_login_related_url,
+  all_provider_infos, classify_top_level_url, google_login_is_internal,
+  is_cookie_only_blocked_url, is_login_related_url,
   resolve_provider,
   NavigationDecision, ProviderId, ProviderInfo, ProviderSpec,
 };
@@ -827,7 +828,7 @@ pub(crate) struct InnerState {
   /// was already blocked once (one-shot latch per WebView instance
   /// so nav + page-load + popup callbacks cannot re-fire the
   /// logged-out marking / Cookie-card signal repeatedly).
-  gemini_cookie_only_blocked_vids: HashSet<u64>,
+  cookie_only_blocked_vids: HashSet<u64>,
   cue_browser_waiting_uuid: Option<String>,
   hark_browser_waiting_uuid: Option<String>,
   dot_browser_waiting_uuid: Option<String>,
@@ -1924,7 +1925,7 @@ impl SessionManager {
         cookie_identity_hints: HashMap::new(),
         recent_synced_cookie_keys: HashMap::new(),
         gemini_logged_out_streak: HashMap::new(),
-        gemini_cookie_only_blocked_vids: HashSet::new(),
+        cookie_only_blocked_vids: HashSet::new(),
         cue_browser_waiting_uuid: None,
         hark_browser_waiting_uuid: None,
         dot_browser_waiting_uuid: None,

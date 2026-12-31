@@ -163,9 +163,10 @@
   #[test]
   fn navigation_matrix_all_providers() {
     // Hard rule: agent pages stay in-app. Google login is internal
-    // for providers listing accounts.google.com, except Gemini,
-    // which is cookie-only: the exact sign-in host is blocked (no
-    // external jump) while support hosts stay allowed. Only the
+    // for providers listing accounts.google.com, except the
+    // cookie-only providers (Gemini/ChatGPT): the exact sign-in
+    // host is blocked (no external jump) while support hosts stay
+    // allowed. Only the
     // remaining providers route Google OAuth to their dedicated
     // browser flow, and plain external links are denied everywhere.
     let internal_google = ["gemini", "grok", "manus", "qoder", "duet"];
@@ -194,7 +195,7 @@
       assert_eq!(
         classify_top_level_url(&spec, &google, false),
         if info.id.is_cookie_only() {
-          NavigationDecision::BlockGeminiCookieOnly
+          NavigationDecision::BlockCookieOnly
         } else if expect_internal {
           NavigationDecision::AllowHttps
         } else {
@@ -286,7 +287,7 @@
         &Url::parse("https://accounts.google.com/v3/signin/identifier").unwrap(),
         false
       ),
-      NavigationDecision::BlockGeminiCookieOnly
+      NavigationDecision::BlockCookieOnly
     );
     assert_eq!(
       classify_top_level_url(
@@ -306,6 +307,73 @@
     assert!(gemini_web_probe_may_clear_shadow(true, 7));
     assert!(!gemini_web_probe_may_clear_shadow(false, 7));
     assert!(!gemini_web_probe_may_clear_shadow(false, 0));
+  }
+
+  #[test]
+  fn chatgpt_cookie_only_provider() {
+    // ChatGPT mirrors Gemini's cookie-only sign-in (no in-app web
+    // login, no protocol mode) on the generic-web template: spec
+    // hosts stay restrained, sign-in hosts/paths are blocked, Dot
+    // on the shared chatgpt.com host is untouched, and only the
+    // logged-out state uses the native Cookie card.
+    let pid = ProviderId::chatgpt();
+    assert!(pid.is_builtin());
+    assert!(pid.is_generic_web());
+    assert!(pid.is_cookie_only());
+    let spec = resolve_provider(&pid).unwrap();
+    assert_eq!(spec.info.entry_url, "https://chatgpt.com/");
+    assert_eq!(spec.info.verified_methods, vec!["cookie".to_string()]);
+    assert_eq!(
+      spec.allowed_hosts,
+      vec!["chatgpt.com".to_string(), "auth.openai.com".to_string()]
+    );
+    for (url, expected) in [
+      ("https://chatgpt.com/", NavigationDecision::AllowHttps),
+      ("https://chatgpt.com/c/abc", NavigationDecision::AllowHttps),
+      (
+        "https://auth.openai.com/authorize",
+        NavigationDecision::BlockCookieOnly,
+      ),
+      (
+        "https://chatgpt.com/auth/login",
+        NavigationDecision::BlockCookieOnly,
+      ),
+      (
+        "https://accounts.google.com/v3/signin/identifier",
+        NavigationDecision::BlockCookieOnly,
+      ),
+    ] {
+      assert_eq!(
+        classify_top_level_url(&spec, &Url::parse(url).unwrap(), false),
+        expected,
+        "{url}"
+      );
+    }
+    let dot = resolve_provider(&ProviderId::dot()).unwrap();
+    assert_ne!(
+      classify_top_level_url(
+        &dot,
+        &Url::parse("https://auth.openai.com/authorize").unwrap(),
+        false
+      ),
+      NavigationDecision::BlockCookieOnly,
+      "Dot must not inherit the ChatGPT cookie-only block"
+    );
+    let mut acc = make_test_account(
+      pid,
+      "00000000-0000-4000-8000-0000000000ac",
+      "chatgpt",
+    );
+    assert_eq!(acc.auth_state, AuthState::Unknown);
+    assert!(!SessionManager::uses_native_direct_stage(&acc));
+    acc.auth_state = AuthState::Authenticated;
+    assert!(!SessionManager::uses_native_direct_stage(&acc));
+    // No protocol mode: the lightweight flag never pulls an
+    // authenticated ChatGPT account onto the native stage.
+    acc.lightweight_chat = true;
+    assert!(!SessionManager::uses_native_direct_stage(&acc));
+    acc.auth_state = AuthState::LoggedOut;
+    assert!(SessionManager::uses_native_direct_stage(&acc));
   }
 
   #[test]
@@ -343,6 +411,7 @@
       "qoder",
       "duet",
       "claude",
+      "chatgpt",
       "custom-foo",
     ] {
       let pid = ProviderId::parse(raw).unwrap();
@@ -3413,6 +3482,14 @@
     assert!(claude.force_web_mode);
     assert!(claude.open_web_page_after_import);
     assert!(!claude.verify_via_protocol_first);
+    // ChatGPT: same cold-write/web-first plan, but no protocol
+    // state to clear and no key-cookie-name validation.
+    let chatgpt = super::accounts_proxy::cookie_import_plan(&ProviderId::chatgpt());
+    assert!(chatgpt.cold_write_after_closing_warm);
+    assert!(!chatgpt.clear_protocol_state_before_open);
+    assert!(chatgpt.force_web_mode);
+    assert!(chatgpt.open_web_page_after_import);
+    assert!(!chatgpt.verify_via_protocol_first);
 
     for provider in [
       ProviderId::muse(),
@@ -3444,11 +3521,11 @@
       ("https://claude.ai/chat/abc", NavigationDecision::AllowHttps),
       (
         "https://claude.ai/login?returnTo=%2F",
-        NavigationDecision::BlockGeminiCookieOnly,
+        NavigationDecision::BlockCookieOnly,
       ),
       (
         "https://accounts.google.com/v3/signin/identifier",
-        NavigationDecision::BlockGeminiCookieOnly,
+        NavigationDecision::BlockCookieOnly,
       ),
       ("https://example.com/article", NavigationDecision::Deny),
     ] {
@@ -3937,7 +4014,7 @@
     // sender not Authenticated, no green is invented.
     for raw in [
       "instinct", "lightvela", "lingguang", "today", "yuanbao", "qianwen", "manus",
-      "grok", "workbuddy", "qoder", "duet", "claude",
+      "grok", "workbuddy", "qoder", "duet", "claude", "chatgpt",
     ] {
       let pid = ProviderId::parse(raw).unwrap();
       assert!(pid.is_generic_web(), "{raw} must be generic web");

@@ -425,9 +425,9 @@ final class AccountSessionCoordinator {
     sendEvent(switchSeq: spec.switchSeq, viewInstanceId: spec.viewInstanceId, payload)
   }
 
-  func emitGeminiCookieOnlyBlocked(spec: MobileAccountSessionSpec) {
+  func emitCookieOnlyBlocked(spec: MobileAccountSessionSpec) {
     sendEvent(switchSeq: spec.switchSeq, viewInstanceId: spec.viewInstanceId, [
-      "kind": "geminiCookieOnlyBlocked",
+      "kind": "cookieOnlyBlocked",
       "providerId": spec.providerId,
       "uuid": spec.uuid,
       "switchSeq": spec.switchSeq,
@@ -476,7 +476,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   private var initialLoadWork: DispatchWorkItem?
   private var initialLoadStarted = false
   private var disallowedUserAgentReported = false
-  private var geminiCookieOnlyBlockedVid: UInt64 = 0
+  private var cookieOnlyBlockedVid: UInt64 = 0
   private var staleResetDone = false
   private var hasConfirmedAuth = false
 
@@ -850,10 +850,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       && url?.host?.lowercased() == "accounts.google.com"
   }
 
-  private func blockGeminiCookieOnly() {
-    if geminiCookieOnlyBlockedVid == currentSpec.viewInstanceId { return }
-    geminiCookieOnlyBlockedVid = currentSpec.viewInstanceId
-    AccountSessionCoordinator.shared.emitGeminiCookieOnlyBlocked(spec: currentSpec)
+  private func blockCookieOnly() {
+    if cookieOnlyBlockedVid == currentSpec.viewInstanceId { return }
+    cookieOnlyBlockedVid = currentSpec.viewInstanceId
+    AccountSessionCoordinator.shared.emitCookieOnlyBlocked(spec: currentSpec)
     // Close popup + main WebView back to the manager, where Rust
     // has marked the account logged out and signals the
     // Cookie-import card. No external jump, no entry bounce.
@@ -940,7 +940,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     // Never reveal the Google sign-in page for Gemini (the 18s
     // fallback dead end): route to Cookie import instead.
     if isGeminiAccountsHost(mainWebView?.url) {
-      blockGeminiCookieOnly()
+      blockCookieOnly()
       return
     }
     spinner.stopAnimating()
@@ -1218,7 +1218,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       return
     }
     if isGeminiAccountsHost(url) {
-      blockGeminiCookieOnly()
+      blockCookieOnly()
       decisionHandler(.cancel)
       return
     }
@@ -1267,7 +1267,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     // Server redirects (302 to sign-in) surface here even when the
     // navigation-action policy never saw the accounts host.
     if navigationResponse.isForMainFrame, isGeminiAccountsHost(response.url) {
-      blockGeminiCookieOnly()
+      blockCookieOnly()
       decisionHandler(.cancel)
       return
     }
@@ -1310,7 +1310,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
 
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
     if isGeminiAccountsHost(webView.url) {
-      blockGeminiCookieOnly()
+      blockCookieOnly()
       return
     }
     if webView === popupWebView {
@@ -1333,7 +1333,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
     if isGeminiAccountsHost(webView.url) {
       // Zero injection on the sign-in page; block instead.
-      blockGeminiCookieOnly()
+      blockCookieOnly()
       return
     }
     if webView === mainWebView {
@@ -1434,7 +1434,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     windowFeatures: WKWindowFeatures
   ) -> WKWebView? {
     if isGeminiAccountsHost(navigationAction.request.url) {
-      blockGeminiCookieOnly()
+      blockCookieOnly()
       return nil
     }
     if let target = navigationAction.request.url,

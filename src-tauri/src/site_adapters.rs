@@ -257,6 +257,44 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       prefer_enter_submit: true,
       async_agent: true,
     },
+    // ChatGPT web chat: selectors cloned from the Dot adapter
+    // (same chatgpt.com composer), but new-chat goes to the root
+    // chat page and thread patterns drop /dots/ so group execution
+    // never lands in Dot. Provider-aware resolution picks this
+    // adapter for chatgpt accounts and Dot's for dot accounts on
+    // the shared host. Calibrate on a real logged-in page.
+    SiteAdapterConfig {
+      id: "chatgpt".to_string(),
+      name: "ChatGPT".to_string(),
+      host_patterns: svec(&["chatgpt.com", "*.chatgpt.com"]),
+      composer_selectors: svec(&[
+        "#prompt-textarea",
+        "textarea[data-id]",
+        "div[contenteditable=\"true\"][id=\"prompt-textarea\"]",
+        "textarea",
+      ]),
+      send_button_selectors: svec(&[
+        "button[data-testid=\"send-button\"]",
+        "button[aria-label*=\"Send\" i]",
+        "button[type=\"submit\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[data-testid=\"stop-button\"]",
+        "button[aria-label*=\"Stop\" i]",
+      ]),
+      message_list_selectors: svec(&["main", "[role=\"main\"]"]),
+      assistant_message_selectors: svec(&[
+        "[data-message-author-role=\"assistant\"]",
+        "[data-testid*=\"conversation-turn\" i]",
+      ]),
+      new_chat_selectors: svec(&["a[href=\"/\"]", "button[aria-label*=\"New\" i]"]),
+      new_chat_url: Some("https://chatgpt.com/".to_string()),
+      thread_url_patterns: svec(&["/c/"]),
+      transient_status_words: svec(&["Thinking", "Working", "Searching", "正在思考"]),
+      chat_api_patterns: svec(&["/backend-api/", "/api/auth/session"]),
+      prefer_enter_submit: true,
+      async_agent: true,
+    },
     // LightVela console chat (Hermes runtime). Selectors follow the
     // generic chat-page structure; calibrate on a real logged-in page.
     SiteAdapterConfig {
@@ -1694,6 +1732,23 @@ mod tests {
     assert_eq!(
       resolve_adapter_for_provider_host(&dir, "grok", "twitter.com").id,
       "grok"
+    );
+    // chatgpt.com is shared by Dot and ChatGPT: provider-aware
+    // resolution disambiguates, and ChatGPT new-chat targets the
+    // root chat page, never /dots.
+    assert_eq!(
+      resolve_adapter_for_provider_host(&dir, "chatgpt", "chatgpt.com").id,
+      "chatgpt"
+    );
+    assert_eq!(
+      resolve_adapter_for_provider_host(&dir, "dot", "chatgpt.com").id,
+      "dot"
+    );
+    assert_eq!(
+      resolve_adapter_for_provider_host(&dir, "chatgpt", "chatgpt.com")
+        .new_chat_url
+        .as_deref(),
+      Some("https://chatgpt.com/")
     );
     // Provider adapter that does not match the host falls back to the
     // host match instead of forcing the provider's selectors.

@@ -317,13 +317,13 @@ object AccountSessionCoordinator {
         ch.send(obj)
     }
 
-    fun emitGeminiCookieOnlyBlocked(spec: AndroidAccountSessionSpec) {
+    fun emitCookieOnlyBlocked(spec: AndroidAccountSessionSpec) {
         val ch = synchronized(lock) {
             if (!isCurrent(spec.switchSeq, spec.viewInstanceId)) return
             eventChannel
         } ?: return
         val obj = JSObject().apply {
-            put("kind", "geminiCookieOnlyBlocked")
+            put("kind", "cookieOnlyBlocked")
             put("providerId", spec.providerId)
             put("uuid", spec.uuid)
             put("switchSeq", spec.switchSeq)
