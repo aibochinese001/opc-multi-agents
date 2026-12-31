@@ -18,17 +18,57 @@ import { stripBackendErrorUrls } from "./backendErrorCopy";
 
 // Shared cookie-import guidance, shown above every paste box so the
 // wording cannot drift between entry points.
-// Gemini is cookie-only; every Gemini paste box shows the same
-// numbered three steps (batch reuses steps 1-2 with a batch step 3).
-const GEMINI_COOKIE_STEP_1 =
-  "1. 使用 Cookie Editor：在电脑浏览器登录 Gemini（gemini.google.com），并安装 Cookie Editor 扩展。";
-const GEMINI_COOKIE_STEP_2 =
-  "2. 导出 JSON：须在 gemini.google.com 页面导出完整 JSON（含 OSID），不要只复制一部分；关键 Cookie 在 .google.com 域。";
-const GEMINI_COOKIE_STEP_3 =
+// Cookie-only providers (Gemini/ChatGPT): no in-app web sign-in;
+// every paste box shows the same numbered three steps per provider
+// (batch reuses steps 1-2 with a batch step 3). One config table so
+// the add modal, stage card and drawer cannot drift apart.
+type CookieOnlyProviderConfig = {
+  steps: [string, string, string];
+  batchStep3: string;
+  importLabel: string;
+  accountLabel: string;
+  onlyCookieDesc: string;
+  emptyPasteError: string;
+};
+const COOKIE_ONLY_STEP_3 =
   "3. 复制到这里：将导出的 JSON 整段粘贴到下方。Cookie 等同登录凭据，不要发给他人。";
-const GEMINI_COOKIE_STEP_3_BATCH =
+const COOKIE_ONLY_STEP_3_BATCH =
   "3. 复制到这里：每份账号重复第 1、2 步，将多份 JSON 整段粘贴到下方，多份之间用单独一行 --- 分隔（也可选择多个 Cookie 文件）。Cookie 等同登录凭据，不要发给他人。";
-const GEMINI_COOKIE_PLACEHOLDER = "将第 2 步导出的完整 JSON 整段粘贴到这里";
+const COOKIE_ONLY_PLACEHOLDER = "将第 2 步导出的完整 JSON 整段粘贴到这里";
+const COOKIE_ONLY_PROVIDERS: Record<string, CookieOnlyProviderConfig> = {
+  gemini: {
+    steps: [
+      "1. 使用 Cookie Editor：在电脑浏览器登录 Gemini（gemini.google.com），并安装 Cookie Editor 扩展。",
+      "2. 导出 JSON：须在 gemini.google.com 页面导出完整 JSON（含 OSID），不要只复制一部分；关键 Cookie 在 .google.com 域。",
+      COOKIE_ONLY_STEP_3,
+    ],
+    batchStep3: COOKIE_ONLY_STEP_3_BATCH,
+    importLabel: "导入 Gemini Cookie",
+    accountLabel: "Gemini 账号",
+    onlyCookieDesc: "Gemini 仅支持导入 Cookie 登录，请按下方三步操作。",
+    emptyPasteError: "请先粘贴包含 __Secure-1PSID 的 Gemini Cookie",
+  },
+  chatgpt: {
+    steps: [
+      "1. 安装扩展：在浏览器安装 Cookie Editor 扩展。",
+      "2. 导出 Cookie：在电脑浏览器登录 ChatGPT（chatgpt.com），在已登录的 chatgpt.com 页面打开扩展，选择导出（Export）完整 JSON，不要只复制一部分。",
+      COOKIE_ONLY_STEP_3,
+    ],
+    batchStep3: COOKIE_ONLY_STEP_3_BATCH,
+    importLabel: "导入 ChatGPT Cookie",
+    accountLabel: "ChatGPT 账号",
+    onlyCookieDesc: "ChatGPT 仅支持导入 Cookie 登录，请按下方三步操作。",
+    emptyPasteError: "请先粘贴从 chatgpt.com 导出的完整 Cookie JSON",
+  },
+};
+function cookieOnlyConfig(
+  providerId: string | null | undefined
+): CookieOnlyProviderConfig | null {
+  return providerId ? (COOKIE_ONLY_PROVIDERS[providerId] ?? null) : null;
+}
+function isCookieOnlyProvider(providerId: string | null | undefined): boolean {
+  return cookieOnlyConfig(providerId) !== null;
+}
 const GENERIC_COOKIE_IMPORT_HINT =
   "操作：在电脑浏览器登录该账号并安装 Cookie Editor 扩展，打开目标站点后导出 JSON，完整复制粘贴到下方。Cookie 等同登录凭据，不要发给他人。";
 const BATCH_COOKIE_IMPORT_HINT =
@@ -54,11 +94,12 @@ function cookieImportHintHtml(hint: string): string {
   return `<div class="modal-hint cookie-import-hint">${tHtml(hint)}</div>`;
 }
 
-function geminiCookieHintHtml(batch = false): string {
+function cookieOnlyHintHtml(providerId: string, batch = false): string {
+  const cfg = COOKIE_ONLY_PROVIDERS[providerId];
   const steps = [
-    GEMINI_COOKIE_STEP_1,
-    GEMINI_COOKIE_STEP_2,
-    batch ? GEMINI_COOKIE_STEP_3_BATCH : GEMINI_COOKIE_STEP_3,
+    cfg.steps[0],
+    cfg.steps[1],
+    batch ? cfg.batchStep3 : cfg.steps[2],
   ];
   return `<div class="modal-hint cookie-import-hint">${steps
     .map((step) => `<div>${tHtml(step)}</div>`)
@@ -73,7 +114,8 @@ function cueCookieHintHtml(): string {
 }
 
 function cookieImportHintForProvider(providerId: string | null | undefined): string {
-  if (providerId === "gemini") return GEMINI_COOKIE_STEP_1;
+  const cookieOnly = cookieOnlyConfig(providerId);
+  if (cookieOnly) return cookieOnly.steps[0];
   if (providerId === "xiaodou") return XIAODOU_COOKIE_IMPORT_HINT;
   if (providerId === "cue") return CUE_TOKEN_IMPORT_HINT;
   if (providerId === "dot") return DOT_TOKEN_IMPORT_HINT;
@@ -84,17 +126,17 @@ function cookieImportHintHtmlForProvider(
   providerId: string | null | undefined,
   batch = false
 ): string {
-  if (providerId === "gemini") return geminiCookieHintHtml(batch);
+  if (isCookieOnlyProvider(providerId)) return cookieOnlyHintHtml(providerId!, batch);
   if (providerId === "cue" && !batch) return cueCookieHintHtml();
   return cookieImportHintHtml(
     batch ? BATCH_COOKIE_IMPORT_HINT : cookieImportHintForProvider(providerId)
   );
 }
 
-function isGeminiLoggedOut(
+function isCookieOnlyLoggedOut(
   acc: Pick<AccountRecord, "providerId" | "authState"> | null | undefined
 ): boolean {
-  return acc?.providerId === "gemini" && acc.authState === "logged_out";
+  return isCookieOnlyProvider(acc?.providerId) && acc?.authState === "logged_out";
 }
 
 // Gemini verification / syncability status, shown explicitly so a
@@ -115,12 +157,13 @@ function geminiSyncStatus(acc: AccountRecord): { label: string; ok: boolean } {
     : { label: t("验证未通过，请重试或重新导入 Cookie"), ok: false };
 }
 
-// Opening a Gemini account: paste box only when not authenticated.
-function syncGeminiPasteVisibilityForOpen(
+// Opening a cookie-only account: paste box only when not
+// authenticated.
+function syncCookieOnlyPasteVisibilityForOpen(
   acc: Pick<AccountRecord, "providerId" | "authState"> | null | undefined
 ): void {
-  if (acc?.providerId === "gemini") {
-    geminiShowCookiePaste = acc.authState !== "authenticated";
+  if (acc && isCookieOnlyProvider(acc.providerId)) {
+    cookieOnlyShowPaste[acc.providerId] = acc.authState !== "authenticated";
   }
 }
 
@@ -1753,13 +1796,13 @@ let cueShowTokenPaste = false;
 let cueDirectSending = false;
 let dotCallbackDraft = "";
 let dotShowManualPaste = false;
-let geminiCookieDraft = "";
-// Default closed: a synced, already-authenticated Gemini account
-// must open straight into chat (desktop drawer / mobile direct
-// modal), never with the Cookie paste box expanded. Only opening a
-// not-authenticated Gemini account, an explicit import/update
+const cookieOnlyDrafts: Record<string, string> = {};
+// Default closed: a synced, already-authenticated cookie-only
+// account must open straight into chat (desktop drawer / mobile
+// direct modal), never with the Cookie paste box expanded. Only
+// opening a not-authenticated account, an explicit import/update
 // action, logout, or the cookie-only block expands it.
-let geminiShowCookiePaste = false;
+const cookieOnlyShowPaste: Record<string, boolean> = {};
 type XiaodouQrState = {
   uuid: string;
   token: string;
@@ -1930,6 +1973,8 @@ const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   xiaodou: { src: "/logos/xiaodou.png", fullBleed: true },
   dot: { src: "/logos/dot.png", fullBleed: false },
   gemini: { src: "/logos/gemini.svg", fullBleed: true },
+  // Official ChatGPT apple-touch-icon from chatgpt.com (180x180).
+  chatgpt: { src: "/logos/chatgpt.png", fullBleed: true },
   lightvela: { src: "/logos/lightvela.png", fullBleed: true },
   instinct: { src: "/logos/instinct.svg", fullBleed: true },
   lingguang: { src: "/logos/lingguang.png", fullBleed: true },
@@ -2155,7 +2200,6 @@ const ICON_COMPASS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none
 
 
 const CUSTOM_SITE_PRESETS: Array<{ name: string; shortName: string; entryUrl: string; allowedHosts: string }> = [
-  { name: "ChatGPT", shortName: "GPT", entryUrl: "https://chatgpt.com/", allowedHosts: "auth.openai.com, openai.com" },
   { name: "Claude", shortName: "Claude", entryUrl: "https://claude.ai/", allowedHosts: "accounts.google.com" },
   { name: "DeepSeek", shortName: "DS", entryUrl: "https://chat.deepseek.com/", allowedHosts: "" },
   { name: "Kimi", shortName: "Kimi", entryUrl: "https://kimi.moonshot.cn/", allowedHosts: "kimi.com" },
@@ -3568,7 +3612,7 @@ function restoreMobileUiState(state: ManagerSnapshot): void {
         const refreshed = snapshot?.accounts.find(
           (a) => a.providerId === target.providerId && a.uuid === target.uuid
         );
-        syncGeminiPasteVisibilityForOpen(refreshed);
+        syncCookieOnlyPasteVisibilityForOpen(refreshed);
         const ext = snapshot ? findDirectExternalAgentById(snapshot, target.uuid) : null;
         if (
           snapshot &&
@@ -7039,8 +7083,8 @@ function renderDesktopDetailDrawer(
               ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-copy-cookie-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("复制 Cookie")}</button>`
               : ""
           }
-          ${isGeminiLoggedOut(acc) ? "" : `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("刷新账号页面")}</button>`}
-          <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml(acc.providerId === "gemini" ? "清理会话" : "清理会话并重登")}</button>
+          ${isCookieOnlyLoggedOut(acc) ? "" : `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("刷新账号页面")}</button>`}
+          <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml(isCookieOnlyProvider(acc.providerId) ? "清理会话" : "清理会话并重登")}</button>
           ${
             acc.providerId === "cue"
               ? `<button id="cue-browser-login-btn" class="wx-drawer-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重新授权登录")}</button>
@@ -7061,9 +7105,9 @@ function renderDesktopDetailDrawer(
               : ""
           }
           ${
-            acc.providerId === "gemini"
-              ? `<button id="gemini-toggle-paste-btn" class="wx-drawer-btn" type="button">${tHtml("导入 / 更新 Cookie")}</button>
-                 <button id="gemini-logout-btn" class="wx-drawer-btn danger" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出当前账号")}</button>`
+            isCookieOnlyProvider(acc.providerId)
+              ? `<button id="cookie-only-toggle-paste-btn" class="wx-drawer-btn" type="button">${tHtml("导入 / 更新 Cookie")}</button>
+                 <button id="cookie-only-logout-btn" class="wx-drawer-btn danger" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出当前账号")}</button>`
               : ""
           }
           <button class="wx-drawer-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("移除该账号")}</button>
@@ -7169,7 +7213,7 @@ function renderDesktopStageArea(
                 ? `<button class="wx-hdr-btn icon-only danger" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-remove-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("移除该账号")}">${ICON_TRASH}</button>`
                 : ""
             }
-            ${isGeminiLoggedOut(activeAcc) ? "" : `<button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-reload-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("刷新网页")}">${ICON_REFRESH}</button>`}
+            ${isCookieOnlyLoggedOut(activeAcc) ? "" : `<button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-reload-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("刷新网页")}">${ICON_REFRESH}</button>`}
             <button id="desktop-drawer-toggle-btn" class="wx-hdr-btn icon-only ${drawerOpen ? "active" : ""}" type="button" title="${drawerOpen ? t("收起详情面板") : t("展开详情面板")}">${ICON_MORE_DOTS}</button>
             ${renderDesktopLeftStageSplitBtn()}
             ${winControls}
@@ -9550,7 +9594,7 @@ async function jumpToMemberNativeSession(
   rawUuid: string
 ): Promise<void> {
   const uuid = providerId === "cue" ? parseCueRoleUuid(rawUuid).baseUuid : rawUuid;
-  syncGeminiPasteVisibilityForOpen(
+  syncCookieOnlyPasteVisibilityForOpen(
     state.accounts.find((a) => a.providerId === providerId && a.uuid === uuid)
   );
   viewMode = "provider";
@@ -10950,7 +10994,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <span>${tHtml("保活优先（钉住后不被空闲回收/冻结，适合重要账号）")}</span>
             </label>
             ${renderAccountHealthHtml(currentAcc)}
-            ${currentAcc.authState !== "authenticated" && ["instinct", "lightvela", "lingguang", "today", "yuanbao", "qianwen", "manus", "grok", "workbuddy", "qoder"].includes(currentAcc.providerId) ? `
+            ${currentAcc.authState !== "authenticated" && ["instinct", "lightvela", "lingguang", "today", "yuanbao", "qianwen", "manus", "grok", "workbuddy", "qoder", "chatgpt"].includes(currentAcc.providerId) ? `
               <div class="account-manual-confirm" style="margin-top:8px;">
                 <button id="modal-manual-confirm-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("我已登录，手动确认")}</button>
                 <div class="modal-hint">${tHtml("已在账号页完成登录但状态仍未更新时使用；需停留在主域名非登录页，之后探针明确判定退出时会推翻。")}</div>
@@ -10961,7 +11005,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${isBatch ? `
             <div class="cookie-import-section">
               <div class="setting-field-head" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-                <label class="modal-desc" for="modal-batch-cookie-input" style="margin:0;">${tHtml(targetProviderId === "gemini" ? "导入 Gemini Cookie" : "批量粘贴或导入多份 Cookie（每行 1 个账号，或用 --- 分隔 Netscape / JSON）")}</label>
+                <label class="modal-desc" for="modal-batch-cookie-input" style="margin:0;">${tHtml(cookieOnlyConfig(targetProviderId)?.importLabel ?? "批量粘贴或导入多份 Cookie（每行 1 个账号，或用 --- 分隔 Netscape / JSON）")}</label>
                 <div style="display:flex;gap:6px;flex-shrink:0;">
                   <input id="modal-batch-cookie-files" type="file" multiple accept=".json,.txt" style="display:none" />
                   <button id="modal-batch-file-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("选择多个文件")}</button>
@@ -10969,7 +11013,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 </div>
               </div>
               ${cookieImportHintHtmlForProvider(targetProviderId, true)}
-              <textarea id="modal-batch-cookie-input" class="modal-textarea compact-cookie-textarea" rows="5" placeholder="${tHtml(targetProviderId === "gemini" ? GEMINI_COOKIE_PLACEHOLDER : "每行一条：a=1; b=2 或 备注----a=1; b=2\n多份 Netscape / JSON 可用独立行 --- 分隔，或直接点右上角批量选择多个 Cookie 文件")}" ${saving ? "disabled" : ""}>${escapeHtml(accountModal.batchTextDraft ?? "")}</textarea>
+              <textarea id="modal-batch-cookie-input" class="modal-textarea compact-cookie-textarea" rows="5" placeholder="${tHtml(isCookieOnlyProvider(targetProviderId) ? COOKIE_ONLY_PLACEHOLDER : "每行一条：a=1; b=2 或 备注----a=1; b=2\n多份 Netscape / JSON 可用独立行 --- 分隔，或直接点右上角批量选择多个 Cookie 文件")}" ${saving ? "disabled" : ""}>${escapeHtml(accountModal.batchTextDraft ?? "")}</textarea>
               <div class="modal-hint" id="modal-batch-count-hint">${tHtml("已识别 {0} 个待导入账号（将统一应用上方时区设置，备注留空自动提取登录邮箱）", String(batchItems.length))}</div>
               ${accountModal.batchResult ? `
                 <div class="cookie-detail-box ${accountModal.batchResult.failed > 0 ? "warn" : "ok"}" style="margin-top:8px;flex-direction:column;align-items:flex-start;gap:4px;">
@@ -10984,11 +11028,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             </div>
           ` : `
           <div class="cookie-import-section">
-            <label class="modal-desc" for="modal-cookie-import-input">${(creating ? targetProviderId : currentAcc?.providerId) === "gemini" ? t("导入 Gemini Cookie") : creating ? t("导入 Cookie（可选，支持从 Chrome 等浏览器登录后粘贴）") : t("导入 Cookie（支持从 Chrome 等浏览器登录后粘贴）")}</label>
+            <label class="modal-desc" for="modal-cookie-import-input">${cookieOnlyConfig(creating ? targetProviderId : currentAcc?.providerId) ? t(cookieOnlyConfig(creating ? targetProviderId : currentAcc?.providerId)!.importLabel) : creating ? t("导入 Cookie（可选，支持从 Chrome 等浏览器登录后粘贴）") : t("导入 Cookie（支持从 Chrome 等浏览器登录后粘贴）")}</label>
             ${cookieImportHintHtmlForProvider(creating ? targetProviderId : currentAcc?.providerId)}
-            <textarea id="modal-cookie-import-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml((creating ? targetProviderId : currentAcc?.providerId) === "gemini" ? GEMINI_COOKIE_PLACEHOLDER : (creating ? targetProviderId : currentAcc?.providerId) === "cue" ? CUE_COOKIE_PLACEHOLDER : "粘贴 Cookie 请求头（a=1; b=2）、Netscape cookies.txt 或浏览器导出的 JSON 数组...")}" ${saving ? "disabled" : ""}>${escapeHtml(modal.cookieDraft ?? "")}</textarea>
+            <textarea id="modal-cookie-import-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml(isCookieOnlyProvider(creating ? targetProviderId : currentAcc?.providerId) ? COOKIE_ONLY_PLACEHOLDER : (creating ? targetProviderId : currentAcc?.providerId) === "cue" ? CUE_COOKIE_PLACEHOLDER : "粘贴 Cookie 请求头（a=1; b=2）、Netscape cookies.txt 或浏览器导出的 JSON 数组...")}" ${saving ? "disabled" : ""}>${escapeHtml(modal.cookieDraft ?? "")}</textarea>
             ${creating ? `
-              <div class="modal-hint">${tHtml(targetProviderId === "gemini" ? "留空创建后需导入 Cookie 才能登录；粘贴 Cookie 后点击「创建并打开」将直接导入并打开网页验证。" : "留空则创建后手动登录；粘贴 Cookie 后点击「创建并打开」将直接导入并登录。")}</div>
+              <div class="modal-hint">${tHtml(isCookieOnlyProvider(targetProviderId) ? "留空创建后需导入 Cookie 才能登录；粘贴 Cookie 后点击「创建并打开」将直接导入并打开网页验证。" : "留空则创建后手动登录；粘贴 Cookie 后点击「创建并打开」将直接导入并登录。")}</div>
             ` : `
               <div class="cookie-import-actions">
                 <span class="modal-hint">${tHtml("导入后自动刷新当前账号。")}</span>
@@ -11815,10 +11859,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
           <div class="skill-editor-box">
             <div class="sync-inline-row">
-              <input id="custom-site-name" class="modal-input" maxlength="32" placeholder="${tHtml("站点名称（如 ChatGPT）")}" value="${escapeHtml(cpModal.nameDraft)}" ${saving ? "disabled" : ""} />
+              <input id="custom-site-name" class="modal-input" maxlength="32" placeholder="${tHtml("站点名称（如 DeepSeek）")}" value="${escapeHtml(cpModal.nameDraft)}" ${saving ? "disabled" : ""} />
               <input id="custom-site-short" class="modal-input" maxlength="12" placeholder="${tHtml("简称（如 GPT）")}" value="${escapeHtml(cpModal.shortNameDraft)}" ${saving ? "disabled" : ""} />
             </div>
-            <input id="custom-site-url" class="modal-input" maxlength="256" placeholder="${tHtml("入口网址（如 https://chatgpt.com/）")}" value="${escapeHtml(cpModal.entryUrlDraft)}" ${saving ? "disabled" : ""} />
+            <input id="custom-site-url" class="modal-input" maxlength="256" placeholder="${tHtml("入口网址（如 https://chat.deepseek.com/）")}" value="${escapeHtml(cpModal.entryUrlDraft)}" ${saving ? "disabled" : ""} />
             <input id="custom-site-hosts" class="modal-input" maxlength="256" placeholder="${tHtml("附加 OAuth 登录域名（逗号分隔，如 accounts.google.com，可选）")}" value="${escapeHtml(cpModal.allowedHostsDraft)}" ${saving ? "disabled" : ""} />
             <div class="skill-editor-actions">
               <button id="custom-site-save-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("添加中...") : t("+ 添加自定义站点")}</button>
@@ -12808,7 +12852,7 @@ function renderAccountRowHtml(
     compactSubHtml = `<div class="account-sub loading-text"><span class="quota-label-text">${tHtml("正在加载…")}</span></div>`;
   } else if (isLoggedOut) {
     const loginHint =
-      acc.providerId === "gemini"
+      isCookieOnlyProvider(acc.providerId)
         ? active
           ? t("登录已失效，请导入 Cookie 重新登录")
           : t("未登录，点击导入 Cookie 登录")
@@ -12821,7 +12865,7 @@ function renderAccountRowHtml(
             : t("登录已失效，点击重新登录");
     compactSubHtml = `<div class="account-sub auth-logged-out"><span class="auth-dot-inline"></span><span class="quota-label-text">${loginHint}</span></div>`;
   } else if (hasPageError) {
-    compactSubHtml = `<div class="account-sub auth-page-error"><span class="auth-dot-inline error"></span><span class="quota-label-text">${escapeHtml(tBackend(pageError!))}</span><button class="inline-relogin-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml(acc.providerId === "gemini" ? "清理会话" : "清理重登")}</button></div>`;
+    compactSubHtml = `<div class="account-sub auth-page-error"><span class="auth-dot-inline error"></span><span class="quota-label-text">${escapeHtml(tBackend(pageError!))}</span><button class="inline-relogin-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml(isCookieOnlyProvider(acc.providerId) ? "清理会话" : "清理重登")}</button></div>`;
   } else if (!hasDetail) {
     if (isCustomAcc && !acc.quotaText) {
       compactSubHtml = `<div class="account-sub"><span class="quota-label-text">${tHtml("已就绪")}</span></div>`;
@@ -12918,7 +12962,7 @@ function renderAccountRowHtml(
               <button class="reorder-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${idx === totalCount - 1 ? "disabled" : ""}>▼</button>
             </div>
           ` : ""}
-      ${!isMobile && !isGeminiLoggedOut(acc) ? `
+      ${!isMobile && !isCookieOnlyLoggedOut(acc) ? `
             <button class="action-icon-btn ${switching ? "spinning" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("强制刷新页面")}" type="button" ${switching ? "disabled" : ""}>${ICON_REFRESH}</button>
           ` : ""}
           ${((acc.providerId === "hark" || acc.providerId === "muse") && (acc.authState === "authenticated" || acc.lightweightChat)) || (acc.providerId === "gemini" && acc.authState !== "logged_out") ? `
@@ -13604,7 +13648,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_PLUS}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("自定义隔离网页站点")}</span>
-              <span class="me-cell-sub">${tHtml("添加 ChatGPT / Claude / Gemini 或任意 AI 网站")}</span>
+              <span class="me-cell-sub">${tHtml("添加 DeepSeek / Kimi / Grok 或任意 AI 网站")}</span>
             </span>
             <span class="me-cell-val">${(state.customProviders ?? []).length}</span>
             <span class="me-cell-arrow">›</span>
@@ -13724,11 +13768,14 @@ function renderDownloadToast(): string {
 function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
   if (!acc) return false;
   if (acc.providerId === "cue" || acc.providerId === "dot") return true;
-  // Gemini cookie-only: logged-out always lands on the Cookie card,
-  // never a WebView, whatever the persisted mode flag says. Unknown
+  // Cookie-only: logged-out always lands on the Cookie card, never
+  // a WebView, whatever the persisted mode flag says. Unknown
   // (just imported/synced) and Authenticated open the web page.
+  // Gemini protocol mode also uses the native stage; ChatGPT has
+  // no protocol mode, so only its logged-out card is native.
   if (acc.providerId === "gemini")
     return Boolean(acc.lightweightChat) || acc.authState === "logged_out";
+  if (acc.providerId === "chatgpt") return acc.authState === "logged_out";
   if (acc.providerId === "xiaodou") {
     return Boolean(acc.lightweightChat) || isMobilePlatform(snapshot?.platform);
   }
@@ -14123,7 +14170,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                 ? `<div class="group-auth-card">
                       <span>${tHtml("原请求可能已提交，提交状态待确认。请先前往该账号核对，确认未执行前不要重发，以免重复提问。")}${msg.content.trim() ? ` ${tHtml("已拉取部分，完整回复待确认…")}` : ""}</span>
                       <div class="direct-error-inline-actions">
-                        ${cfg.providerId === "gemini" && msg.status === "needs_auth" ? `<button id="gemini-toggle-paste-btn" data-gemini-open-paste="1" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("导入 Cookie")}</button>` : cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("切回网页端处理")}</button>` : ""}
+                        ${cfg.providerId === "gemini" && msg.status === "needs_auth" ? `<button id="cookie-only-toggle-paste-btn" data-cookie-only-open-paste="1" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("导入 Cookie")}</button>` : cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("切回网页端处理")}</button>` : ""}
                       </div>
                     </div>`
                 : msg.status === "error" || msg.status === "needs_auth"
@@ -14131,7 +14178,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                       ${msg.error ? `<span>${escapeHtml(pendingAwareBackendCopy(cfg.providerId, msg.error))}</span>` : cfg.providerId === "gemini" && msg.status === "needs_auth" ? `<span>${tHtml("Gemini 登录已失效，请导入 Cookie 后重试")}</span>` : ""}
                       <div class="direct-error-inline-actions">
                         <button class="btn mini-test-btn" data-direct-retry-msg-id="${escapeHtml(msg.id)}" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重试")}</button>
-                        ${cfg.providerId === "gemini" && msg.status === "needs_auth" ? `<button id="gemini-toggle-paste-btn" data-gemini-open-paste="1" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("导入 Cookie")}</button>` : cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("切回网页端处理")}</button>` : ""}
+                        ${cfg.providerId === "gemini" && msg.status === "needs_auth" ? `<button id="cookie-only-toggle-paste-btn" data-cookie-only-open-paste="1" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("导入 Cookie")}</button>` : cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("切回网页端处理")}</button>` : ""}
                       </div>
                     </div>`
                   : "";
@@ -14383,6 +14430,8 @@ function renderNativeDirectStageCard(
   const isXiaodou = acc.providerId === "xiaodou";
   const isDot = acc.providerId === "dot";
   const isGemini = acc.providerId === "gemini";
+  const cookieOnly = cookieOnlyConfig(acc.providerId);
+  const isCookieOnly = cookieOnly !== null;
   const isPureNative = isCue || isXiaodou || isDot || isGemini;
   const canSwitchWebView = !isPureNative || isGemini || (isXiaodou && !isMobilePlatform(state.platform));
   const supportsNativeSheet =
@@ -14402,7 +14451,9 @@ function renderNativeDirectStageCard(
     ? `<span class="cue-proto-pill warn">${t("身份不一致")}</span>`
     : isGemini
       ? `<span class="cue-proto-pill ${geminiSyncStatus(acc).ok ? "ok" : "warn"}">${escapeHtml(geminiSyncStatus(acc).label)}</span>`
-      : isAuthed
+      : isCookieOnly
+        ? `<span class="cue-proto-pill ${isAuthed ? "ok" : "warn"}">${t(isAuthed ? "已登录" : acc.authState === "unknown" ? "待验证" : "未登录")}</span>`
+        : isAuthed
         ? `<span class="cue-proto-pill ok">${isPureNative ? t("协议通道已连接") : t("轻量协议模式")}</span>`
         : `<span class="cue-proto-pill warn">${isXiaodou ? (xiaodouLoginTab === "qr" ? t("待扫码登录") : xiaodouLoginTab === "cookie" ? t("待导入 Cookie") : t("待验证登录")) : t("待授权登录")}</span>`;
 
@@ -14428,18 +14479,18 @@ function renderNativeDirectStageCard(
       `
       : "";
 
-  const geminiPasteSection =
-    isGemini && geminiShowCookiePaste
+  const cookieOnlyPasteSection =
+    isCookieOnly && cookieOnlyShowPaste[acc.providerId]
       ? `
         <div class="cue-token-box">
           <div class="cue-token-head">
-            <span>${tHtml("导入 Gemini Cookie")}</span>
-            <button id="gemini-toggle-paste-btn" class="mini-link-btn" type="button">${tHtml("收起")}</button>
+            <span>${tHtml(cookieOnly!.importLabel)}</span>
+            <button id="cookie-only-toggle-paste-btn" class="mini-link-btn" type="button">${tHtml("收起")}</button>
           </div>
-          ${geminiCookieHintHtml()}
-          <textarea id="gemini-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml(GEMINI_COOKIE_PLACEHOLDER)}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(geminiCookieDraft)}</textarea>
+          ${cookieOnlyHintHtml(acc.providerId)}
+          <textarea id="cookie-only-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml(COOKIE_ONLY_PLACEHOLDER)}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(cookieOnlyDrafts[acc.providerId] ?? "")}</textarea>
           <div class="cue-token-actions">
-            <button id="gemini-import-cookie-btn" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并更新")}</button>
+            <button id="cookie-only-import-cookie-btn" class="btn mini-test-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("验证并更新")}</button>
           </div>
         </div>
       `
@@ -14620,8 +14671,8 @@ function renderNativeDirectStageCard(
           ? `<div class="cue-direct-drawer">${pasteSection}</div>`
           : isDot && dotShowManualPaste
             ? `<div class="cue-direct-drawer">${dotPasteSection}</div>`
-            : isGemini && geminiShowCookiePaste
-              ? `<div class="cue-direct-drawer">${geminiPasteSection}</div>`
+            : isCookieOnly && cookieOnlyShowPaste[acc.providerId]
+              ? `<div class="cue-direct-drawer">${cookieOnlyPasteSection}</div>`
               : "",
       emptyTitle: isPureNative
         ? t("{0} 原生单聊已就绪", localizeProviderShortName(provider))
@@ -14645,33 +14696,33 @@ function renderNativeDirectStageCard(
             ? `<button id="xiaodou-logout-btn" class="btn danger-outline" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出")}</button>`
             : isDot
               ? `<button id="dot-logout-btn" class="btn danger-outline" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出")}</button>`
-              : isGemini
-                ? `<button id="gemini-logout-btn" class="btn danger-outline" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出")}</button>`
+              : isCookieOnly
+                ? `<button id="cookie-only-logout-btn" class="btn danger-outline" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("退出")}</button>`
                 : "",
     });
   }
 
-  if (isGemini) {
+  if (isCookieOnly) {
     const isMobile = isMobilePlatform(state.platform);
-    const geminiManualBoxHtml =
-      geminiShowCookiePaste || isMobile
+    const cookieOnlyManualBoxHtml =
+      cookieOnlyShowPaste[acc.providerId] || isMobile
         ? `
           <div class="cue-token-box">
             <div class="cue-token-head">
-              <span>${tHtml("导入 Gemini Cookie")}</span>
-              ${!isMobile ? `<button id="gemini-toggle-paste-btn" class="mini-link-btn" type="button">${tHtml("收起")}</button>` : ""}
+              <span>${tHtml(cookieOnly!.importLabel)}</span>
+              ${!isMobile ? `<button id="cookie-only-toggle-paste-btn" class="mini-link-btn" type="button">${tHtml("收起")}</button>` : ""}
             </div>
-            ${geminiCookieHintHtml()}
-            <textarea id="gemini-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml(GEMINI_COOKIE_PLACEHOLDER)}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(geminiCookieDraft)}</textarea>
+            ${cookieOnlyHintHtml(acc.providerId)}
+            <textarea id="cookie-only-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml(COOKIE_ONLY_PLACEHOLDER)}" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(cookieOnlyDrafts[acc.providerId] ?? "")}</textarea>
             <div class="cue-stage-actions">
-              <button id="gemini-import-cookie-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("导入 Cookie 并验证")}</button>
+              <button id="cookie-only-import-cookie-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("导入 Cookie 并验证")}</button>
             </div>
           </div>
         `
         : "";
     return `
-      <div class="${isModal ? "modal-card cue-stage-modal" : "stage-card cue-stage-card"}" data-gemini-uuid="${escapeHtml(acc.uuid)}">
-        ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml("Gemini 账号")}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
+      <div class="${isModal ? "modal-card cue-stage-modal" : "stage-card cue-stage-card"}" data-cookie-only-uuid="${escapeHtml(acc.uuid)}">
+        ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${tHtml(cookieOnly!.accountLabel)}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
         ${avatarHtml}
         <div class="cue-stage-heading">
           <div class="placeholder-title">${escapeHtml(accountDisplayName(state, acc))}</div>
@@ -14681,18 +14732,18 @@ function renderNativeDirectStageCard(
           ${
             acc.identityMismatch
               ? t("身份不一致：当前登录的是其他 Google 账号，与该账号绑定的目标账号不同。原登录态已保留，未标记登出；请重新导入目标账号 Cookie。")
-              : acc.authState === "unknown"
-                ? `${geminiSyncStatus(acc).label}。${t("Gemini 仅支持导入 Cookie 登录，请按下方三步操作。")}`
-                : t("Gemini 仅支持导入 Cookie 登录，请按下方三步操作。")
+              : acc.authState === "unknown" && isGemini
+                ? `${geminiSyncStatus(acc).label}。${t(cookieOnly!.onlyCookieDesc)}`
+                : t(cookieOnly!.onlyCookieDesc)
           }
         </div>
-        ${acc.authState === "unknown" ? `<div class="cue-stage-actions"><button id="gemini-verify-retry-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("重试验证")}</button></div>` : ""}
+        ${acc.authState === "unknown" ? `<div class="cue-stage-actions"><button id="cookie-only-verify-retry-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? t("验证中...") : t("重试验证")}</button></div>` : ""}
         <div class="cue-meta-rows">
           ${effectiveProxy ? `<div class="modal-hint">${tHtml("协议代理：")}<code>${escapeHtml(effectiveProxy)}</code></div>` : ""}
         </div>
         ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
-        ${!isMobile && !geminiShowCookiePaste ? `<div class="cue-stage-actions"><button id="gemini-toggle-paste-btn" class="btn primary" type="button">${tHtml("导入 Gemini Cookie")}</button></div>` : ""}
-        ${geminiManualBoxHtml}
+        ${!isMobile && !cookieOnlyShowPaste[acc.providerId] ? `<div class="cue-stage-actions"><button id="cookie-only-toggle-paste-btn" class="btn primary" type="button">${tHtml(cookieOnly!.importLabel)}</button></div>` : ""}
+        ${cookieOnlyManualBoxHtml}
         <div class="cue-stage-danger-row"><button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("移除该账号")}</button></div>
       </div>
     `;
@@ -15009,17 +15060,19 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
     }
   }
 
-  if (provider.id === "gemini" && state.activeAccount?.providerId === "gemini") {
-    const activeGemini = state.accounts.find(
-      (a) => a.providerId === "gemini" && a.uuid === state.activeAccount?.uuid
+  // Cookie-only: Gemini protocol mode / logged-out card, ChatGPT
+  // logged-out card only (authenticated ChatGPT opens the web page).
+  if (isCookieOnlyProvider(provider.id) && state.activeAccount?.providerId === provider.id) {
+    const activeCookieOnly = state.accounts.find(
+      (a) => a.providerId === provider.id && a.uuid === state.activeAccount?.uuid
     );
-    if (activeGemini && usesNativeDirectStage(activeGemini)) {
-      if (activeGemini.authState === "authenticated") {
-        return renderNativeDirectStageCard(state, provider, activeGemini, false);
+    if (activeCookieOnly && usesNativeDirectStage(activeCookieOnly)) {
+      if (activeCookieOnly.authState === "authenticated") {
+        return renderNativeDirectStageCard(state, provider, activeCookieOnly, false);
       }
       return `
         <main class="right-placeholder">
-          ${renderNativeDirectStageCard(state, provider, activeGemini, false)}
+          ${renderNativeDirectStageCard(state, provider, activeCookieOnly, false)}
         </main>
       `;
     }
@@ -16937,7 +16990,7 @@ function render(): void {
     "cue-direct-input",
     "direct-search-input",
     "cue-token-input",
-    "gemini-cookie-input",
+    "cookie-only-cookie-input",
     "mobile-messages-search",
     "mobile-contact-search",
     "desktop-search-input",
@@ -18119,7 +18172,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const targetAccount = state.accounts.find(
       (a) => a.providerId === targetPid && a.uuid === uuid
     );
-    syncGeminiPasteVisibilityForOpen(targetAccount);
+    syncCookieOnlyPasteVisibilityForOpen(targetAccount);
     const alreadyWarm = state.warmAccounts.some(
       (k) => k.providerId === targetPid && k.uuid === uuid
     );
@@ -24925,19 +24978,20 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     });
   }
 
-  // Gemini cookie import / logout must also work in web mode: the
+  // Cookie-only import / logout must also work in web mode: the
   // detail drawer renders these buttons while activeDirectTarget is
   // null (web stage), so bind them outside that block against the
-  // current Gemini account. querySelectorAll covers the drawer copy
-  // plus the native-stage/modal copy of the same ids.
-  const geminiAuthUuid =
-    cueAuthModal && (cueAuthModal.providerId ?? "cue") === "gemini"
-      ? cueAuthModal.uuid
-      : state.activeAccount?.providerId === "gemini"
-        ? state.activeAccount.uuid
+  // current cookie-only account. querySelectorAll covers the drawer
+  // copy plus the native-stage/modal copy of the same ids.
+  const cookieOnlyTarget =
+    cueAuthModal && isCookieOnlyProvider(cueAuthModal.providerId ?? "cue")
+      ? { providerId: cueAuthModal.providerId!, uuid: cueAuthModal.uuid }
+      : state.activeAccount && isCookieOnlyProvider(state.activeAccount.providerId)
+        ? { providerId: state.activeAccount.providerId, uuid: state.activeAccount.uuid }
         : null;
-  if (geminiAuthUuid) {
-    const runGeminiStageAction = async (fn: () => Promise<void>) => {
+  if (cookieOnlyTarget) {
+    const cookieOnlyPid = cookieOnlyTarget.providerId;
+    const runCookieOnlyStageAction = async (fn: () => Promise<void>) => {
       if (cueStageBusy) return;
       cueStageBusy = true;
       cueStageError = "";
@@ -24951,58 +25005,58 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         rerenderPreservingScroll();
       }
     };
-    const geminiInlinePaste =
-      Boolean(cueAuthModal && (cueAuthModal.providerId ?? "cue") === "gemini") ||
-      activeDirectTarget?.providerId === "gemini";
+    const cookieOnlyInlinePaste =
+      Boolean(cueAuthModal && isCookieOnlyProvider(cueAuthModal.providerId ?? "cue")) ||
+      isCookieOnlyProvider(activeDirectTarget?.providerId);
     document
-      .querySelectorAll<HTMLButtonElement>("#gemini-toggle-paste-btn")
+      .querySelectorAll<HTMLButtonElement>("#cookie-only-toggle-paste-btn")
       .forEach((btn) => {
         btn.addEventListener("click", () => {
           cueStageError = "";
-          if (geminiInlinePaste) {
-            geminiShowCookiePaste =
-              btn.dataset.geminiOpenPaste === "1"
+          if (cookieOnlyInlinePaste) {
+            cookieOnlyShowPaste[cookieOnlyPid] =
+              btn.dataset.cookieOnlyOpenPaste === "1"
                 ? true
-                : !geminiShowCookiePaste;
+                : !cookieOnlyShowPaste[cookieOnlyPid];
             rerenderPreservingScroll();
             return;
           }
           // Web-mode drawer: the paste box lives in the native stage
           // card, so open that card as a modal with the box shown.
-          geminiShowCookiePaste = true;
+          cookieOnlyShowPaste[cookieOnlyPid] = true;
           void setModal({
             kind: "cue-auth",
-            providerId: "gemini",
-            uuid: geminiAuthUuid,
+            providerId: cookieOnlyPid,
+            uuid: cookieOnlyTarget.uuid,
           });
         });
       });
     document
-      .querySelectorAll<HTMLTextAreaElement>("#gemini-cookie-input")
+      .querySelectorAll<HTMLTextAreaElement>("#cookie-only-cookie-input")
       .forEach((input) => {
         input.addEventListener("input", () => {
-          geminiCookieDraft = input.value;
+          cookieOnlyDrafts[cookieOnlyPid] = input.value;
           cueStageError = "";
         });
       });
     document
-      .querySelectorAll<HTMLButtonElement>("#gemini-import-cookie-btn")
+      .querySelectorAll<HTMLButtonElement>("#cookie-only-import-cookie-btn")
       .forEach((btn) => {
         btn.addEventListener("click", () => {
-          const raw = geminiCookieDraft.trim();
+          const raw = (cookieOnlyDrafts[cookieOnlyPid] ?? "").trim();
           if (!raw) {
-            cueStageError = t("请先粘贴包含 __Secure-1PSID 的 Gemini Cookie");
+            cueStageError = t(cookieOnlyConfig(cookieOnlyPid)!.emptyPasteError);
             rerenderPreservingScroll();
             return;
           }
-          void runGeminiStageAction(async () => {
+          void runCookieOnlyStageAction(async () => {
             snapshot = await invoke<ManagerSnapshot>("import_account_cookies", {
-              providerId: "gemini",
-              uuid: geminiAuthUuid,
+              providerId: cookieOnlyPid,
+              uuid: cookieOnlyTarget.uuid,
               rawCookies: raw,
             });
-            geminiCookieDraft = "";
-            geminiShowCookiePaste = false;
+            cookieOnlyDrafts[cookieOnlyPid] = "";
+            cookieOnlyShowPaste[cookieOnlyPid] = false;
             if (modal.kind === "cue-auth") {
               await setModal({ kind: "none" });
             }
@@ -25010,27 +25064,27 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         });
       });
     document
-      .querySelectorAll<HTMLButtonElement>("#gemini-verify-retry-btn")
+      .querySelectorAll<HTMLButtonElement>("#cookie-only-verify-retry-btn")
       .forEach((btn) => {
         btn.addEventListener("click", () => {
-          void runGeminiStageAction(async () => {
+          void runCookieOnlyStageAction(async () => {
             snapshot = await invoke<ManagerSnapshot>("reload_account", {
-              providerId: "gemini",
-              uuid: geminiAuthUuid,
+              providerId: cookieOnlyPid,
+              uuid: cookieOnlyTarget.uuid,
             });
           });
         });
       });
     document
-      .querySelectorAll<HTMLButtonElement>("#gemini-logout-btn")
+      .querySelectorAll<HTMLButtonElement>("#cookie-only-logout-btn")
       .forEach((btn) => {
         btn.addEventListener("click", () => {
-          void runGeminiStageAction(async () => {
-            geminiCookieDraft = "";
-            geminiShowCookiePaste = true;
+          void runCookieOnlyStageAction(async () => {
+            cookieOnlyDrafts[cookieOnlyPid] = "";
+            cookieOnlyShowPaste[cookieOnlyPid] = true;
             snapshot = await invoke<ManagerSnapshot>("clear_account_data", {
-              providerId: "gemini",
-              uuid: geminiAuthUuid,
+              providerId: cookieOnlyPid,
+              uuid: cookieOnlyTarget.uuid,
             });
           });
         });
@@ -25256,12 +25310,12 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       if (
         targetPid === "gemini" &&
         !enabled &&
-        isGeminiLoggedOut(
+        isCookieOnlyLoggedOut(
           state.accounts.find((a) => a.providerId === "gemini" && a.uuid === uuid)
         )
       ) {
         // Cookie-only: web mode stays closed until Cookie import.
-        geminiShowCookiePaste = true;
+        cookieOnlyShowPaste.gemini = true;
         await setModal({ kind: "cue-auth", providerId: "gemini", uuid });
         return;
       }
@@ -27916,44 +27970,52 @@ async function bootstrap(): Promise<void> {
       nextSnapshot = event.payload as ManagerSnapshot;
     }
     // Any open path (search hit, notification, keyboard, smart
-    // switch) that changes the active account resets the Gemini
+    // switch) that changes the active account resets the cookie-only
     // paste box from the target account's auth state.
     if (
       prevSnapshot &&
       (prevSnapshot.activeAccount?.providerId !==
         nextSnapshot.activeAccount?.providerId ||
         prevSnapshot.activeAccount?.uuid !== nextSnapshot.activeAccount?.uuid) &&
-      nextSnapshot.activeAccount?.providerId === "gemini"
+      isCookieOnlyProvider(nextSnapshot.activeAccount?.providerId)
     ) {
-      syncGeminiPasteVisibilityForOpen(
+      syncCookieOnlyPasteVisibilityForOpen(
         nextSnapshot.accounts.find(
           (a) =>
-            a.providerId === "gemini" &&
+            a.providerId === nextSnapshot.activeAccount?.providerId &&
             a.uuid === nextSnapshot.activeAccount?.uuid
         )
       );
     }
-    // Sync turned the open Gemini account green: close any stale
-    // Cookie paste box so the stage/drawer shows chat, not import.
-    if (prevSnapshot && geminiShowCookiePaste) {
-      const openGeminiUuid =
-        modal.kind === "cue-auth" && (modal.providerId ?? "cue") === "gemini"
-          ? modal.uuid
-          : nextSnapshot.activeAccount?.providerId === "gemini"
-            ? nextSnapshot.activeAccount.uuid
+    // Sync turned the open cookie-only account green: close any
+    // stale Cookie paste box so the stage/drawer shows chat.
+    if (prevSnapshot) {
+      const openCookieOnly =
+        modal.kind === "cue-auth" && isCookieOnlyProvider(modal.providerId ?? "cue")
+          ? { providerId: modal.providerId!, uuid: modal.uuid }
+          : nextSnapshot.activeAccount &&
+              isCookieOnlyProvider(nextSnapshot.activeAccount.providerId)
+            ? {
+                providerId: nextSnapshot.activeAccount.providerId,
+                uuid: nextSnapshot.activeAccount.uuid,
+              }
             : null;
-      if (openGeminiUuid) {
+      if (openCookieOnly && cookieOnlyShowPaste[openCookieOnly.providerId]) {
         const prevAcc = prevSnapshot.accounts.find(
-          (a) => a.providerId === "gemini" && a.uuid === openGeminiUuid
+          (a) =>
+            a.providerId === openCookieOnly.providerId &&
+            a.uuid === openCookieOnly.uuid
         );
         const nextAcc = nextSnapshot.accounts.find(
-          (a) => a.providerId === "gemini" && a.uuid === openGeminiUuid
+          (a) =>
+            a.providerId === openCookieOnly.providerId &&
+            a.uuid === openCookieOnly.uuid
         );
         if (
           prevAcc?.authState !== "authenticated" &&
           nextAcc?.authState === "authenticated"
         ) {
-          geminiShowCookiePaste = false;
+          cookieOnlyShowPaste[openCookieOnly.providerId] = false;
         }
       }
     }
@@ -28073,20 +28135,21 @@ async function bootstrap(): Promise<void> {
   });
 
   await listen<{ providerId: string; uuid: string; isActive?: boolean }>(
-    "gemini-cookie-only-blocked",
+    "cookie-only-blocked",
     (event) => {
-      // Backend blocked a Gemini accounts.google.com navigation,
-      // closed the WebView and marked the account logged out:
-      // open the Cookie-import card for the active account.
-      geminiShowCookiePaste = true;
-      const { uuid, isActive } = event.payload;
+      // Backend blocked a cookie-only sign-in navigation (Gemini
+      // accounts.google.com / ChatGPT auth.openai.com), closed the
+      // WebView and marked the account logged out: open the
+      // Cookie-import card for the active account.
+      const { providerId, uuid, isActive } = event.payload;
+      cookieOnlyShowPaste[providerId] = true;
       if (
         isActive &&
-        snapshot?.activeAccount?.providerId === "gemini" &&
+        snapshot?.activeAccount?.providerId === providerId &&
         snapshot.activeAccount.uuid === uuid &&
         modal.kind === "none"
       ) {
-        void setModal({ kind: "cue-auth", providerId: "gemini", uuid });
+        void setModal({ kind: "cue-auth", providerId, uuid });
       } else {
         rerenderPreservingScroll();
       }

@@ -1777,8 +1777,8 @@ impl SessionManager {
           });
           false
         }
-        NavigationDecision::BlockGeminiCookieOnly => {
-          // Gemini cookie-only: refuse the sign-in navigation, close
+        NavigationDecision::BlockCookieOnly => {
+          // Cookie-only: refuse the sign-in navigation, close
           // the WebView and route to the Cookie card. No external
           // jump, no bounce back to the entry page (loop).
           let mgr_blk = Arc::clone(&mgr_for_nav);
@@ -1786,7 +1786,7 @@ impl SessionManager {
           let key_blk = key_for_nav.clone();
           tauri::async_runtime::spawn(async move {
             mgr_blk
-              .handle_gemini_cookie_only_block(&app_blk, key_blk, view_instance_id)
+              .handle_cookie_only_block(&app_blk, key_blk, view_instance_id)
               .await;
           });
           false
@@ -1827,7 +1827,7 @@ impl SessionManager {
       if let Some(unwrapped) = Self::unwrap_link_shim_url(&url) {
         if matches!(
           classify_top_level_url(&spec_for_popup, &unwrapped, false),
-          NavigationDecision::Deny | NavigationDecision::BlockGeminiCookieOnly
+          NavigationDecision::Deny | NavigationDecision::BlockCookieOnly
         ) && !Self::has_explicit_download_hint(&unwrapped)
           && !is_login_related_url(&unwrapped)
         {
@@ -1849,15 +1849,15 @@ impl SessionManager {
           });
           return tauri::webview::NewWindowResponse::Deny;
         }
-        NavigationDecision::BlockGeminiCookieOnly => {
-          // Popup target is the Google sign-in host for Gemini:
+        NavigationDecision::BlockCookieOnly => {
+          // Popup target is a cookie-only sign-in host:
           // deny the popup and route the account to Cookie import.
           let mgr_blk = Arc::clone(&mgr_for_popup);
           let app_blk = app_for_popup.clone();
           let key_blk = key_for_popup.clone();
           tauri::async_runtime::spawn(async move {
             mgr_blk
-              .handle_gemini_cookie_only_block(&app_blk, key_blk, view_instance_id)
+              .handle_cookie_only_block(&app_blk, key_blk, view_instance_id)
               .await;
           });
           return tauri::webview::NewWindowResponse::Deny;
@@ -1976,12 +1976,7 @@ impl SessionManager {
         if let tauri::webview::PageLoadEvent::Started = payload.event() {
           // Initial popup load / server redirect may not pass the
           // navigation callback: check the host here too.
-          if key_popup_load.provider_id.is_gemini()
-            && payload
-              .url()
-              .host_str()
-              .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"))
-          {
+          if is_cookie_only_blocked_url(&key_popup_load.provider_id, payload.url()) {
             if let Some(pw) = app_popup_load.get_webview_window(&popup_label_for_load) {
               let _ = pw.close();
             }
@@ -1990,7 +1985,7 @@ impl SessionManager {
             let key_blk = key_popup_load.clone();
             tauri::async_runtime::spawn(async move {
               mgr_blk
-                .handle_gemini_cookie_only_block(&app_blk, key_blk, view_instance_id)
+                .handle_cookie_only_block(&app_blk, key_blk, view_instance_id)
                 .await;
             });
           }
@@ -2065,7 +2060,7 @@ impl SessionManager {
             });
             false
           }
-          NavigationDecision::BlockGeminiCookieOnly => {
+          NavigationDecision::BlockCookieOnly => {
             if let Some(pw) = app_popup_nav.get_webview_window(&popup_label_for_close) {
               let _ = pw.close();
             }
@@ -2074,7 +2069,7 @@ impl SessionManager {
             let key_blk = key_popup_nav.clone();
             tauri::async_runtime::spawn(async move {
               mgr_blk
-                .handle_gemini_cookie_only_block(&app_blk, key_blk, view_instance_id)
+                .handle_cookie_only_block(&app_blk, key_blk, view_instance_id)
                 .await;
             });
             false
@@ -2127,39 +2122,29 @@ impl SessionManager {
         tauri::webview::PageLoadEvent::Started => {
           load_gen_for_load.fetch_add(1, Ordering::SeqCst);
           // Initial loadUrl / 302 redirects do not guarantee a
-          // navigation callback: enforce the Gemini cookie-only
+          // navigation callback: enforce the cookie-only sign-in
           // host block here as well (one-shot latch dedupes).
-          if key_for_load.provider_id.is_gemini()
-            && payload
-              .url()
-              .host_str()
-              .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"))
-          {
+          if is_cookie_only_blocked_url(&key_for_load.provider_id, payload.url()) {
             let mgr_blk = Arc::clone(&mgr_for_load);
             let app_blk = app_for_load.clone();
             let key_blk = key_for_load.clone();
             tauri::async_runtime::spawn(async move {
               mgr_blk
-                .handle_gemini_cookie_only_block(&app_blk, key_blk, view_instance_id)
+                .handle_cookie_only_block(&app_blk, key_blk, view_instance_id)
                 .await;
             });
           }
         }
         tauri::webview::PageLoadEvent::Finished => {
-          if key_for_load.provider_id.is_gemini()
-            && payload
-              .url()
-              .host_str()
-              .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"))
-          {
-            // Never paint/finalize the Google sign-in page for
-            // Gemini, and never inject into it.
+          if is_cookie_only_blocked_url(&key_for_load.provider_id, payload.url()) {
+            // Never paint/finalize a cookie-only sign-in page, and
+            // never inject into it.
             let mgr_blk = Arc::clone(&mgr_for_load);
             let app_blk = app_for_load.clone();
             let key_blk = key_for_load.clone();
             tauri::async_runtime::spawn(async move {
               mgr_blk
-                .handle_gemini_cookie_only_block(&app_blk, key_blk, view_instance_id)
+                .handle_cookie_only_block(&app_blk, key_blk, view_instance_id)
                 .await;
             });
             return;
@@ -3819,7 +3804,7 @@ impl SessionManager {
           )
           .await;
       }
-      MobileSessionEvent::GeminiCookieOnlyBlocked {
+      MobileSessionEvent::CookieOnlyBlocked {
         provider_id,
         uuid,
         switch_seq: _,
@@ -3828,14 +3813,14 @@ impl SessionManager {
         let Some(pid) = ProviderId::parse(&provider_id) else {
           return;
         };
-        if !pid.is_gemini() {
+        if !pid.is_cookie_only() {
           return;
         }
         let Some(norm_uuid) = normalize_uuid(&uuid) else {
           return;
         };
         self
-          .handle_gemini_cookie_only_block(
+          .handle_cookie_only_block(
             app,
             AccountKey {
               provider_id: pid,
@@ -4018,8 +4003,8 @@ impl SessionManager {
         return;
       };
       let commit_decision = classify_top_level_url(&spec, &committed_url, false);
-      if commit_decision == NavigationDecision::BlockGeminiCookieOnly {
-        // Gemini cookie-only: never commit/reveal the sign-in page
+      if commit_decision == NavigationDecision::BlockCookieOnly {
+        // Cookie-only: never commit/reveal the sign-in page
         // (is_login_related_url would otherwise let it through).
         drop(locked);
         let mgr_blk = Arc::clone(self);
@@ -4027,7 +4012,7 @@ impl SessionManager {
         let key_blk = key.clone();
         tauri::async_runtime::spawn(async move {
           mgr_blk
-            .handle_gemini_cookie_only_block(&app_blk, key_blk, view_instance_id)
+            .handle_cookie_only_block(&app_blk, key_blk, view_instance_id)
             .await;
         });
         return;
@@ -5136,36 +5121,36 @@ impl SessionManager {
     }
   }
 
-  /// Gemini cookie-only navigation block: a Gemini WebView tried to
-  /// reach the exact accounts.google.com sign-in host. Never render
-  /// it, never escape to the system browser, never bounce back to
-  /// the entry page (that would loop). Mark the account logged out,
+  /// Cookie-only navigation block (Gemini/ChatGPT): the WebView
+  /// tried to reach the provider's sign-in host. Never render it,
+  /// never escape to the system browser, never bounce back to the
+  /// entry page (that would loop). Mark the account logged out,
   /// close/hide the WebView, and signal the frontend to open the
-  /// Cookie-import card (cue-auth modal, geminiShowCookiePaste).
-  /// One-shot per view_instance_id: navigation, popup and page-load
-  /// callbacks for the same instance cannot re-fire this.
-  pub(super) async fn handle_gemini_cookie_only_block(
+  /// Cookie-import card (cue-auth modal). One-shot per
+  /// view_instance_id: navigation, popup and page-load callbacks
+  /// for the same instance cannot re-fire this.
+  pub(super) async fn handle_cookie_only_block(
     self: &Arc<Self>,
     app: &AppHandle,
     key: AccountKey,
     view_instance_id: u64,
   ) {
-    if !key.provider_id.is_gemini() {
+    if !key.provider_id.is_cookie_only() {
       return;
     }
     let (is_active, switch_seq) = {
       let mut locked = self.inner.lock().await;
       if view_instance_id != 0
         && !locked
-          .gemini_cookie_only_blocked_vids
+          .cookie_only_blocked_vids
           .insert(view_instance_id)
       {
         return;
       }
-      if locked.gemini_cookie_only_blocked_vids.len() > 512 {
+      if locked.cookie_only_blocked_vids.len() > 512 {
         let floor = view_instance_id.saturating_sub(256);
         locked
-          .gemini_cookie_only_blocked_vids
+          .cookie_only_blocked_vids
           .retain(|vid| *vid >= floor);
       }
       let slot = locked
@@ -5214,7 +5199,11 @@ impl SessionManager {
           }
         }
         locked.notice = Some(
-          "Gemini 登录已失效，请按说明导入 Cookie 登录".to_string(),
+          if key.provider_id.is_chatgpt() {
+            "ChatGPT 登录已失效，请按说明导入 Cookie 登录".to_string()
+          } else {
+            "Gemini 登录已失效，请按说明导入 Cookie 登录".to_string()
+          },
         );
       }
       #[cfg(desktop)]
@@ -5229,9 +5218,9 @@ impl SessionManager {
     let _ = switch_seq;
     self.emit_snapshot(app, &snap);
     let _ = app.emit(
-      "gemini-cookie-only-blocked",
+      "cookie-only-blocked",
       serde_json::json!({
-        "providerId": "gemini",
+        "providerId": key.provider_id.as_str(),
         "uuid": key.uuid,
         "viewInstanceId": view_instance_id,
         "isActive": is_active,

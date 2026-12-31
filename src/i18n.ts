@@ -648,6 +648,8 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "Gemini 未登录，请先导入 Cookie 登录": "Gemini is signed out. Import a cookie to sign in first.",
   "Gemini 登录已失效，请重新导入 Cookie 登录": "Gemini session expired. Re-import the cookie to sign in.",
   "Gemini 登录已失效，请按说明导入 Cookie 登录": "Gemini session expired. Import a cookie as instructed to sign in.",
+  "ChatGPT 登录已失效，请按说明导入 Cookie 登录": "ChatGPT session expired. Import a cookie as instructed to sign in.",
+  "已导入 Cookie 并打开 ChatGPT 页面验证登录态": "Cookie imported. Opening ChatGPT to verify the session",
   "Gemini 未登录时仅支持导入 Cookie 登录，请先导入 Cookie": "While Gemini is signed out, sign-in is by cookie import only. Import a cookie first.",
   "仅 Hark、Muse、Gemini 与小豆账号支持切换模式": "Only Hark, Muse, Gemini, and Xiaodou accounts support mode switching",
   "当前平台请点击「打开系统浏览器登录」，登录后粘贴 Token 或 Cookie": "On this platform, press “Open system browser to sign in”, then paste the token or cookie after signing in.",

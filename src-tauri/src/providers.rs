@@ -31,6 +31,10 @@ impl ProviderId {
     Self("gemini".to_string())
   }
 
+  pub fn chatgpt() -> Self {
+    Self("chatgpt".to_string())
+  }
+
   pub fn lightvela() -> Self {
     Self("lightvela".to_string())
   }
@@ -103,6 +107,19 @@ impl ProviderId {
     self.0 == "gemini"
   }
 
+  pub fn is_chatgpt(&self) -> bool {
+    self.0 == "chatgpt"
+  }
+
+  /// Cookie-only providers: no in-app web sign-in at all. Login is
+  /// by importing cookies exported from a desktop browser (Gemini
+  /// additionally has a protocol mode; ChatGPT is web-isolated
+  /// single chat only). Navigation to their sign-in hosts is
+  /// blocked and routed to the Cookie-import card instead.
+  pub fn is_cookie_only(&self) -> bool {
+    self.is_gemini() || self.is_chatgpt()
+  }
+
   /// Generic web providers: no dedicated protocol/session API, login
   /// state is judged by the generic web probe (or manual confirm).
   /// Single source of truth for that set -- keepalive manual-confirm
@@ -112,7 +129,7 @@ impl ProviderId {
     matches!(
       self.as_str(),
       "instinct" | "lightvela" | "lingguang" | "today" | "yuanbao" | "qianwen" | "manus"
-        | "grok" | "workbuddy" | "qoder" | "duet"
+        | "grok" | "workbuddy" | "qoder" | "duet" | "chatgpt"
     )
   }
 
@@ -137,7 +154,8 @@ impl ProviderId {
   pub fn is_builtin(&self) -> bool {
     matches!(
       self.as_str(),
-      "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "instinct" | "grok" | "lightvela"
+      "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "chatgpt" | "instinct" | "grok"
+      | "lightvela"
       | "lingguang" | "today" | "yuanbao" | "qianwen" | "manus" | "workbuddy" | "qoder" | "duet"
     )
   }
@@ -449,6 +467,37 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "googleusercontent.com".to_string(),
         "lh3.googleusercontent.com".to_string(),
         "content-push.googleapis.com".to_string(),
+      ],
+    },
+    // ChatGPT (OpenAI): cookie-only like Gemini, but with no
+    // lightweight protocol -- web-isolated single chat only, login
+    // state kept by the imported cookie (green/grey dot via the
+    // generic web probe). Distinct from Dot (chatgpt.com/dots,
+    // OAuth protocol) which shares the chatgpt.com host.
+    // allowed_hosts stays restrained: chatgpt.com for the chat page
+    // and auth.openai.com only so cookie-import validation accepts
+    // auth cookies from the export (navigation to it is blocked by
+    // classify_top_level_url, like Gemini's accounts.google.com).
+    // openai.com / auth0.openai.com / oaistatic.com /
+    // oaiusercontent.com are deliberately excluded so cookie
+    // clearing and top-level navigation stay narrow; add only if
+    // real-device checks show a needed top-level page is denied.
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::chatgpt(),
+        name: "ChatGPT · OpenAI".to_string(),
+        short_name: "ChatGPT".to_string(),
+        enabled: true,
+        status_text: "网页隔离".to_string(),
+        entry_url: "https://chatgpt.com/".to_string(),
+        homepage_url: "https://chatgpt.com/".to_string(),
+        callback_origins: vec!["https://chatgpt.com".to_string()],
+        verified_methods: vec!["cookie".to_string()],
+        is_custom: false,
+      },
+      allowed_hosts: vec![
+        "chatgpt.com".to_string(),
+        "auth.openai.com".to_string(),
       ],
     },
     // LightVela (Tencent Lighthouse personal cloud agent): no public chat
@@ -832,11 +881,11 @@ pub enum NavigationDecision {
   AllowBlank,
   AllowHttps,
   ExternalGoogleOAuth,
-  /// Gemini is cookie-only: the exact accounts.google.com sign-in
-  /// host must never render in-app (and never escape externally).
+  /// Cookie-only providers (Gemini/ChatGPT): their sign-in hosts
+  /// must never render in-app (and never escape externally).
   /// Callers close/hide the WebView, mark the account logged out
   /// and route the user to the Cookie import card instead.
-  BlockGeminiCookieOnly,
+  BlockCookieOnly,
   Deny,
 }
 
@@ -948,6 +997,29 @@ pub fn google_login_is_internal(spec: &ProviderSpec) -> bool {
       .any(|h| h == "*" || host_matches("accounts.google.com", h))
 }
 
+/// True when a cookie-only provider's WebView must never render
+/// this URL: Gemini's exact accounts.google.com sign-in host, and
+/// ChatGPT's auth.openai.com / accounts.google.com sign-in hosts
+/// plus the chatgpt.com login paths. Shared by the navigation
+/// classifier and the page-load callbacks (redirects may skip the
+/// navigation callback). Provider id is the first condition, so
+/// Dot and the internal-Google-login providers are untouched.
+pub fn is_cookie_only_blocked_url(provider_id: &ProviderId, url: &Url) -> bool {
+  let Some(host) = url.host_str() else {
+    return false;
+  };
+  if provider_id.is_gemini() {
+    return host.eq_ignore_ascii_case("accounts.google.com");
+  }
+  if provider_id.is_chatgpt() {
+    return host.eq_ignore_ascii_case("auth.openai.com")
+      || host.eq_ignore_ascii_case("accounts.google.com")
+      || (host.eq_ignore_ascii_case("chatgpt.com")
+        && (url.path() == "/auth/login" || url.path().starts_with("/auth/login/")));
+  }
+  false
+}
+
 pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool) -> NavigationDecision {
   let raw = url.as_str();
   if raw == "about:srcdoc"
@@ -965,14 +1037,18 @@ pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool)
   let Some(host) = url.host_str() else {
     return NavigationDecision::Deny;
   };
-  // Gemini cookie-only gate, first condition is the provider: the
-  // exact sign-in host is blocked in-app and must not fall through
-  // to ExternalGoogleOAuth either. allowed_hosts keeps
-  // accounts.google.com (cookie-import validation and the support
-  // hosts below depend on it); this explicit check overrides it.
-  // Grok/Manus/Qoder/Duet/custom keep their internal Google login.
-  if spec.info.id.is_gemini() && host.eq_ignore_ascii_case("accounts.google.com") {
-    return NavigationDecision::BlockGeminiCookieOnly;
+  // Cookie-only gate, first condition is the provider: the exact
+  // sign-in hosts are blocked in-app and must not fall through to
+  // ExternalGoogleOAuth either. Gemini blocks accounts.google.com
+  // (allowed_hosts keeps it for cookie-import validation and the
+  // support hosts below; this explicit check overrides it).
+  // ChatGPT blocks auth.openai.com (kept in allowed_hosts for the
+  // same cookie-import reason), accounts.google.com (social
+  // sign-in entry) and the chatgpt.com login paths. Grok/Manus/
+  // Qoder/Duet/custom keep their internal Google login, and Dot
+  // keeps its own auth.openai.com handling untouched.
+  if is_cookie_only_blocked_url(&spec.info.id, url) {
+    return NavigationDecision::BlockCookieOnly;
   }
   if host_matches(host, "accounts.google.com") && !google_login_is_internal(spec) {
     return NavigationDecision::ExternalGoogleOAuth;

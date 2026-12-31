@@ -106,7 +106,7 @@ class AccountWebActivity : AppCompatActivity() {
     private var identityProbeRunnable: Runnable? = null
     private var verifyTimeoutRunnable: Runnable? = null
     private var disallowedUserAgentReported: Boolean = false
-    private var geminiCookieOnlyBlockedVid: Long = -1L
+    private var cookieOnlyBlockedVid: Long = -1L
     private var probeAwaitingConfirm: Boolean = false
     private val downloadExecutor = Executors.newSingleThreadExecutor()
     private val probeExecutor = Executors.newCachedThreadPool()
@@ -192,7 +192,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if (window.__maamNetHooked) return;
                 window.__maamNetHooked = true;
                 const initHost = (location.hostname || '').toLowerCase();
-                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn') || initHost === 'x.com' || initHost.endsWith('.x.com') || initHost === 'twitter.com' || initHost.endsWith('.twitter.com') || initHost === 'grok.com' || initHost.endsWith('.grok.com') || initHost === 'yuanbao.tencent.com' || initHost === 'qianwen.com' || initHost.endsWith('.qianwen.com') || initHost === 'workbuddy.cn' || initHost.endsWith('.workbuddy.cn') || initHost === 'workbuddy.ai' || initHost.endsWith('.workbuddy.ai') || initHost === 'qoder.com' || initHost.endsWith('.qoder.com') || initHost === 'qoder.cn' || initHost.endsWith('.qoder.cn') || initHost === 'claude.ai' || initHost.endsWith('.claude.ai');
+                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'cue.cn' || initHost.endsWith('.cue.cn') || initHost === 'manus.cn' || initHost.endsWith('.manus.cn') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'lightvela.com' || initHost.endsWith('.lightvela.com') || initHost === 'lightvela.ai' || initHost.endsWith('.lightvela.ai') || initHost === 'instinct.com' || initHost.endsWith('.instinct.com') || initHost === 'lingguang.com' || initHost.endsWith('.lingguang.com') || initHost === 'today.ai' || initHost.endsWith('.today.ai') || initHost === 'todayai.cn' || initHost.endsWith('.todayai.cn') || initHost === 'x.com' || initHost.endsWith('.x.com') || initHost === 'twitter.com' || initHost.endsWith('.twitter.com') || initHost === 'grok.com' || initHost.endsWith('.grok.com') || initHost === 'yuanbao.tencent.com' || initHost === 'qianwen.com' || initHost.endsWith('.qianwen.com') || initHost === 'workbuddy.cn' || initHost.endsWith('.workbuddy.cn') || initHost === 'workbuddy.ai' || initHost.endsWith('.workbuddy.ai') || initHost === 'qoder.com' || initHost.endsWith('.qoder.com') || initHost === 'qoder.cn' || initHost.endsWith('.qoder.cn') || initHost === 'claude.ai' || initHost.endsWith('.claude.ai') || initHost === 'chatgpt.com' || initHost.endsWith('.chatgpt.com');
                 const setQuota = (text, pct) => {
                   if (!text) return;
                   const cleanPct = typeof pct === 'number' && Number.isFinite(pct)
@@ -745,7 +745,7 @@ class AccountWebActivity : AppCompatActivity() {
                 const customBase = isCustom ? baseDomain(customHost) : '';
                 const isPrimary = isCustom
                   ? (matchesDomain(host, customHost) || matchesDomain(host, customBase))
-                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'cue.cn' || host.endsWith('.cue.cn') || host === 'manus.cn' || host.endsWith('.manus.cn') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'lightvela.com' || host.endsWith('.lightvela.com') || host === 'lightvela.ai' || host.endsWith('.lightvela.ai') || host === 'instinct.com' || host.endsWith('.instinct.com') || host === 'lingguang.com' || host.endsWith('.lingguang.com') || host === 'today.ai' || host.endsWith('.today.ai') || host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com') || host === 'grok.com' || host.endsWith('.grok.com') || host === 'yuanbao.tencent.com' || host === 'qianwen.com' || host.endsWith('.qianwen.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn')) || host === 'claude.ai' || host.endsWith('.claude.ai');
+                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'cue.cn' || host.endsWith('.cue.cn') || host === 'manus.cn' || host.endsWith('.manus.cn') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'lightvela.com' || host.endsWith('.lightvela.com') || host === 'lightvela.ai' || host.endsWith('.lightvela.ai') || host === 'instinct.com' || host.endsWith('.instinct.com') || host === 'lingguang.com' || host.endsWith('.lingguang.com') || host === 'today.ai' || host.endsWith('.today.ai') || host === 'todayai.cn' || host.endsWith('.todayai.cn') || host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com') || host === 'grok.com' || host.endsWith('.grok.com') || host === 'yuanbao.tencent.com' || host === 'qianwen.com' || host.endsWith('.qianwen.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn')) || host === 'claude.ai' || host.endsWith('.claude.ai') || host === 'chatgpt.com' || host.endsWith('.chatgpt.com');
                 const isExternalLoginHost =
                   host === 'meta.com' || host.endsWith('.meta.com') ||
                   host === 'facebook.com' || host.endsWith('.facebook.com') ||
@@ -1198,7 +1198,7 @@ class AccountWebActivity : AppCompatActivity() {
                   host === 'qianwen.com' || host.endsWith('.qianwen.com') ||
                   host === 'manus.im' || host.endsWith('.manus.im') ||
                   host === 'x.com' || host.endsWith('.x.com') ||
-                  host === 'grok.com' || host.endsWith('.grok.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn') || host === 'claude.ai' || host.endsWith('.claude.ai');
+                  host === 'grok.com' || host.endsWith('.grok.com') || host === 'workbuddy.cn' || host.endsWith('.workbuddy.cn') || host === 'workbuddy.ai' || host.endsWith('.workbuddy.ai') || host === 'qoder.com' || host.endsWith('.qoder.com') || host === 'qoder.cn' || host.endsWith('.qoder.cn') || host === 'claude.ai' || host.endsWith('.claude.ai') || host === 'chatgpt.com' || host.endsWith('.chatgpt.com');
                 const genericLoginPath = !isAuthSuccessPath && /^\/(login|signin|sign-in|signup|auth|sso|verify-phone)(?:\/|$)/.test(path);
                 if (isGenericWebHost && !genericLoginPath) {
                   const hasAccountFeature =
@@ -1704,8 +1704,8 @@ class AccountWebActivity : AppCompatActivity() {
                 override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                     if (view !== mainWebView || currentSpec !== spec) return
                     // Initial load / 302 may skip shouldOverrideUrlLoading.
-                    if (isGeminiAccountsHost(spec, url?.let(Uri::parse))) {
-                        blockGeminiCookieOnly(spec)
+                    if (isCookieOnlyBlockedHost(spec, url?.let(Uri::parse))) {
+                        blockCookieOnly(spec)
                         return
                     }
                     mainLoadFailed = false
@@ -1754,8 +1754,8 @@ class AccountWebActivity : AppCompatActivity() {
 
                 override fun onPageCommitVisible(view: WebView, url: String) {
                     if (!ownsMainView(view, spec)) return
-                    if (isGeminiAccountsHost(spec, Uri.parse(url))) {
-                        blockGeminiCookieOnly(spec)
+                    if (isCookieOnlyBlockedHost(spec, Uri.parse(url))) {
+                        blockCookieOnly(spec)
                         return
                     }
                     val boundName = try {
@@ -2088,8 +2088,8 @@ class AccountWebActivity : AppCompatActivity() {
                 if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
                     return
                 }
-                if (isGeminiAccountsHost(spec, url?.let(Uri::parse))) {
-                    blockGeminiCookieOnly(spec)
+                if (isCookieOnlyBlockedHost(spec, url?.let(Uri::parse))) {
+                    blockCookieOnly(spec)
                     return
                 }
                 if (!isGoogleLoginHost(url?.let(Uri::parse))) {
@@ -2110,8 +2110,8 @@ class AccountWebActivity : AppCompatActivity() {
                 if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
                     return
                 }
-                if (isGeminiAccountsHost(spec, Uri.parse(url))) {
-                    blockGeminiCookieOnly(spec)
+                if (isCookieOnlyBlockedHost(spec, Uri.parse(url))) {
+                    blockCookieOnly(spec)
                     return
                 }
                 if (url == "about:blank") {
@@ -2559,19 +2559,29 @@ class AccountWebActivity : AppCompatActivity() {
         spec.providerId == "gemini" ||
             spec.allowedHosts.any { it == "*" || it.equals("accounts.google.com", ignoreCase = true) }
 
-    // Gemini is cookie-only: the exact accounts.google.com sign-in
-    // host must never render in-app (and never escape externally).
-    // Other providers sharing the internal-Google-login logic
-    // (Grok/Manus/Qoder/Duet/custom) are untouched: providerId is
-    // the first condition. Support hosts (consent etc.) stay allowed.
-    private fun isGeminiAccountsHost(spec: AndroidAccountSessionSpec, uri: Uri?): Boolean =
-        spec.providerId == "gemini" &&
-            uri?.host?.lowercase() == "accounts.google.com"
+    // Cookie-only providers (Gemini/ChatGPT): their sign-in hosts
+    // must never render in-app (and never escape externally).
+    // Gemini blocks accounts.google.com; ChatGPT blocks
+    // auth.openai.com, accounts.google.com and the chatgpt.com
+    // login paths. Other providers (incl. Dot on the shared
+    // chatgpt.com host) are untouched: providerId is the first
+    // condition. Support hosts (consent etc.) stay allowed.
+    private fun isCookieOnlyBlockedHost(spec: AndroidAccountSessionSpec, uri: Uri?): Boolean {
+        val host = uri?.host?.lowercase() ?: return false
+        return when (spec.providerId) {
+            "gemini" -> host == "accounts.google.com"
+            "chatgpt" -> host == "auth.openai.com" ||
+                host == "accounts.google.com" ||
+                (host == "chatgpt.com" &&
+                    (uri.path == "/auth/login" || uri.path?.startsWith("/auth/login/") == true))
+            else -> false
+        }
+    }
 
-    private fun blockGeminiCookieOnly(spec: AndroidAccountSessionSpec) {
-        if (geminiCookieOnlyBlockedVid == spec.viewInstanceId) return
-        geminiCookieOnlyBlockedVid = spec.viewInstanceId
-        AccountSessionCoordinator.emitGeminiCookieOnlyBlocked(spec)
+    private fun blockCookieOnly(spec: AndroidAccountSessionSpec) {
+        if (cookieOnlyBlockedVid == spec.viewInstanceId) return
+        cookieOnlyBlockedVid = spec.viewInstanceId
+        AccountSessionCoordinator.emitCookieOnlyBlocked(spec)
         // Close popup + main WebView and finish back to the manager,
         // where Rust has marked the account logged out and signals
         // the Cookie-import card. No external jump, no entry bounce.
@@ -2624,10 +2634,10 @@ class AccountWebActivity : AppCompatActivity() {
     // "Verifying session…" with input disabled.
     private fun revealVerifyFallback(spec: AndroidAccountSessionSpec) {
         if (currentSpec !== spec) return
-        // Never reveal the Google sign-in page for Gemini (the 18s
-        // fallback dead end): route to Cookie import instead.
-        if (isGeminiAccountsHost(spec, mainWebView?.url?.let(Uri::parse))) {
-            blockGeminiCookieOnly(spec)
+        // Never reveal a cookie-only sign-in page (the 18s fallback
+        // dead end): route to Cookie import instead.
+        if (isCookieOnlyBlockedHost(spec, mainWebView?.url?.let(Uri::parse))) {
+            blockCookieOnly(spec)
             return
         }
         val wv = mainWebView ?: return
@@ -2725,8 +2735,8 @@ class AccountWebActivity : AppCompatActivity() {
             }
             return true
         }
-        if (isGeminiAccountsHost(spec, uri)) {
-            blockGeminiCookieOnly(spec)
+        if (isCookieOnlyBlockedHost(spec, uri)) {
+            blockCookieOnly(spec)
             return true
         }
         if (AccountSessionCoordinator.isGoogleOAuthHost(uri) && !googleLoginIsInternal(spec)) {
