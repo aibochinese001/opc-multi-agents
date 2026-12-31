@@ -5136,12 +5136,13 @@ impl SessionManager {
     }
   }
 
-  /// Gemini cookie-only navigation block: a Gemini WebView tried to
-  /// reach the exact accounts.google.com sign-in host. Never render
-  /// it, never escape to the system browser, never bounce back to
-  /// the entry page (that would loop). Mark the account logged out,
-  /// close/hide the WebView, and signal the frontend to open the
-  /// Cookie-import card (cue-auth modal, geminiShowCookiePaste).
+  /// Cookie-only navigation block: a Gemini/Claude WebView tried to
+  /// reach its sign-in page. Never render it, never escape to the
+  /// system browser, never bounce back to the entry page (that
+  /// would loop). Mark the account logged out, close/hide the
+  /// WebView, and signal the frontend to open the Cookie-import
+  /// card (Gemini: cue-auth modal; Claude: account settings modal,
+  /// which carries the same paste box and three steps).
   /// One-shot per view_instance_id: navigation, popup and page-load
   /// callbacks for the same instance cannot re-fire this.
   pub(super) async fn handle_gemini_cookie_only_block(
@@ -5150,7 +5151,7 @@ impl SessionManager {
     key: AccountKey,
     view_instance_id: u64,
   ) {
-    if !key.provider_id.is_gemini() {
+    if !key.provider_id.is_cookie_only() {
       return;
     }
     let (is_active, switch_seq) = {
@@ -5213,9 +5214,11 @@ impl SessionManager {
             slot.committed = true;
           }
         }
-        locked.notice = Some(
-          "Gemini 登录已失效，请按说明导入 Cookie 登录".to_string(),
-        );
+        locked.notice = Some(if key.provider_id.is_claude() {
+          "Claude 登录已失效，请按说明导入 Cookie 登录".to_string()
+        } else {
+          "Gemini 登录已失效，请按说明导入 Cookie 登录".to_string()
+        });
       }
       #[cfg(desktop)]
       Self::apply_desktop_layout_locked(app, &locked);
@@ -5231,7 +5234,7 @@ impl SessionManager {
     let _ = app.emit(
       "gemini-cookie-only-blocked",
       serde_json::json!({
-        "providerId": "gemini",
+        "providerId": key.provider_id.as_str(),
         "uuid": key.uuid,
         "viewInstanceId": view_instance_id,
         "isActive": is_active,

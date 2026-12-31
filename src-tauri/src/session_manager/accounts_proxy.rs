@@ -39,7 +39,21 @@ pub(super) fn created_account_auth_updated_at_ms(
 }
 
 pub(super) fn cookie_import_plan(provider_id: &ProviderId) -> CookieImportPlan {
-  if provider_id.is_gemini() {
+  if provider_id.is_claude() {
+    // Claude is cookie-only web isolation (no protocol): same
+    // web-first shape as Gemini -- close any warm WebView, cold-write,
+    // force web mode, cold-open claude.ai and let the generic web
+    // probe decide login state -- but there is no protocol state to
+    // clear, so clear_protocol_state_before_open stays off (that flag
+    // drives Gemini protocol cache clearing only).
+    CookieImportPlan {
+      cold_write_after_closing_warm: true,
+      clear_protocol_state_before_open: false,
+      force_web_mode: true,
+      open_web_page_after_import: true,
+      verify_via_protocol_first: false,
+    }
+  } else if provider_id.is_gemini() {
     CookieImportPlan {
       cold_write_after_closing_warm: true,
       clear_protocol_state_before_open: true,
@@ -55,6 +69,32 @@ pub(super) fn cookie_import_plan(provider_id: &ProviderId) -> CookieImportPlan {
       open_web_page_after_import: false,
       verify_via_protocol_first: false,
     }
+  }
+}
+
+
+/// Claude cookie-import validation, shared by account creation and
+/// re-import into an existing account. No key-cookie name is asserted
+/// (none is verified on a real device yet, and a wrong name would
+/// reject valid exports): the paste must carry at least one non-empty
+/// cookie on the claude.ai domain -- parse_imported_cookies already
+/// filtered to allowed hosts, so this catches exports taken from the
+/// wrong site or with only empty/deletion values. Whether the session
+/// is actually signed in is decided by the web probe after opening.
+pub(super) fn validate_claude_cookie_specs(
+  specs: &[platform::ImportedCookieSpec],
+) -> Result<(), String> {
+  let has_session_cookie = specs.iter().any(|c| {
+    !c.value.trim().is_empty()
+      && crate::providers::host_matches(c.domain.trim_start_matches('.'), "claude.ai")
+  });
+  if has_session_cookie {
+    Ok(())
+  } else {
+    Err(
+      "未找到 claude.ai 域的有效 Cookie：请在已登录的 claude.ai 页面用 Cookie Editor 导出完整 JSON 后整段粘贴"
+        .to_string(),
+    )
   }
 }
 
@@ -245,6 +285,9 @@ impl SessionManager {
         // record -> cold-write -> open page.
         if provider_id.is_gemini() {
           crate::protocol_gemini::validate_gemini_cookie_specs(&specs)?;
+        }
+        if provider_id.is_claude() {
+          validate_claude_cookie_specs(&specs)?;
         }
         let hint = platform::extract_identity_hint_from_cookies(&specs);
         (Some(specs), hint, Some(url), hosts)
@@ -2366,6 +2409,9 @@ impl SessionManager {
       specs = crate::protocol_gemini::normalize_gemini_cookie_specs(specs);
       crate::protocol_gemini::validate_gemini_cookie_specs(&specs)?;
     }
+    if provider_id.is_claude() {
+      validate_claude_cookie_specs(&specs)?;
+    }
     let cookie_hint = platform::extract_identity_hint_from_cookies(&specs);
     let import_plan = cookie_import_plan(&provider_id);
 
@@ -2574,8 +2620,20 @@ impl SessionManager {
       // verifies and identity binding holds (apply_detected /
       // binding backfill schedule the push then).
       let notice = match self.switch_account_internal(app, key.clone(), false).await {
-        Ok(_) => "已导入 Cookie 并打开 Gemini 页面验证登录态，验证通过并绑定身份后自动同步".to_string(),
-        Err(err) => format!("已导入 Cookie，但打开 Gemini 页面失败：{err}，请点击账号重试"),
+        Ok(_) => {
+          if provider_id.is_claude() {
+            "已导入 Cookie 并打开 Claude 页面验证登录态".to_string()
+          } else {
+            "已导入 Cookie 并打开 Gemini 页面验证登录态，验证通过并绑定身份后自动同步".to_string()
+          }
+        }
+        Err(err) => {
+          if provider_id.is_claude() {
+            format!("已导入 Cookie，但打开 Claude 页面失败：{err}，请点击账号重试")
+          } else {
+            format!("已导入 Cookie，但打开 Gemini 页面失败：{err}，请点击账号重试")
+          }
+        }
       };
       let snap = {
         let mut locked = self.inner.lock().await;

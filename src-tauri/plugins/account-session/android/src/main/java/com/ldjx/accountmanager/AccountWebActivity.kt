@@ -605,7 +605,7 @@ class AccountWebActivity : AppCompatActivity() {
         // Add/remove provider ids here to change the list. Android-only:
         // desktop builds already present a desktop UA, and the Custom Tab
         // browser re-auth flow cannot set a UA at all.
-        private val DESKTOP_USER_AGENT_PROVIDER_IDS = setOf("cue", "duet", "gemini")
+        private val DESKTOP_USER_AGENT_PROVIDER_IDS = setOf("cue", "duet", "gemini", "claude")
 
         // Chrome version kept in step with protocol_client::CHROME_UA.
         private const val DESKTOP_USER_AGENT =
@@ -1704,8 +1704,8 @@ class AccountWebActivity : AppCompatActivity() {
                 override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                     if (view !== mainWebView || currentSpec !== spec) return
                     // Initial load / 302 may skip shouldOverrideUrlLoading.
-                    if (isGeminiAccountsHost(spec, url?.let(Uri::parse))) {
-                        blockGeminiCookieOnly(spec)
+                    if (isCookieOnlyLoginUrl(spec, url?.let(Uri::parse))) {
+                        blockCookieOnlyLogin(spec)
                         return
                     }
                     mainLoadFailed = false
@@ -1754,8 +1754,8 @@ class AccountWebActivity : AppCompatActivity() {
 
                 override fun onPageCommitVisible(view: WebView, url: String) {
                     if (!ownsMainView(view, spec)) return
-                    if (isGeminiAccountsHost(spec, Uri.parse(url))) {
-                        blockGeminiCookieOnly(spec)
+                    if (isCookieOnlyLoginUrl(spec, Uri.parse(url))) {
+                        blockCookieOnlyLogin(spec)
                         return
                     }
                     val boundName = try {
@@ -2088,8 +2088,8 @@ class AccountWebActivity : AppCompatActivity() {
                 if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
                     return
                 }
-                if (isGeminiAccountsHost(spec, url?.let(Uri::parse))) {
-                    blockGeminiCookieOnly(spec)
+                if (isCookieOnlyLoginUrl(spec, url?.let(Uri::parse))) {
+                    blockCookieOnlyLogin(spec)
                     return
                 }
                 if (!isGoogleLoginHost(url?.let(Uri::parse))) {
@@ -2110,8 +2110,8 @@ class AccountWebActivity : AppCompatActivity() {
                 if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
                     return
                 }
-                if (isGeminiAccountsHost(spec, Uri.parse(url))) {
-                    blockGeminiCookieOnly(spec)
+                if (isCookieOnlyLoginUrl(spec, Uri.parse(url))) {
+                    blockCookieOnlyLogin(spec)
                     return
                 }
                 if (url == "about:blank") {
@@ -2559,16 +2559,25 @@ class AccountWebActivity : AppCompatActivity() {
         spec.providerId == "gemini" ||
             spec.allowedHosts.any { it == "*" || it.equals("accounts.google.com", ignoreCase = true) }
 
-    // Gemini is cookie-only: the exact accounts.google.com sign-in
-    // host must never render in-app (and never escape externally).
-    // Other providers sharing the internal-Google-login logic
-    // (Grok/Manus/Qoder/Duet/custom) are untouched: providerId is
-    // the first condition. Support hosts (consent etc.) stay allowed.
-    private fun isGeminiAccountsHost(spec: AndroidAccountSessionSpec, uri: Uri?): Boolean =
-        spec.providerId == "gemini" &&
-            uri?.host?.lowercase() == "accounts.google.com"
+    // Cookie-only providers (Gemini, Claude): the sign-in page must
+    // never render in-app (and never escape externally). Gemini's is
+    // the exact accounts.google.com host; Claude's are its own
+    // /login page plus that Google host. Other providers sharing
+    // the internal-Google-login logic (Grok/Manus/Qoder/Duet/custom,
+    // incl. Duet on the same claude.ai host) are untouched:
+    // providerId is the first condition. Support hosts (consent
+    // etc.) stay allowed.
+    private fun isCookieOnlyLoginUrl(spec: AndroidAccountSessionSpec, uri: Uri?): Boolean {
+        if (spec.providerId != "gemini" && spec.providerId != "claude") return false
+        val host = uri?.host?.lowercase() ?: return false
+        if (host == "accounts.google.com") return true
+        if (spec.providerId != "claude") return false
+        val path = uri.path ?: return false
+        return (host == "claude.ai" || host.endsWith(".claude.ai")) &&
+            (path == "/login" || path.startsWith("/login/"))
+    }
 
-    private fun blockGeminiCookieOnly(spec: AndroidAccountSessionSpec) {
+    private fun blockCookieOnlyLogin(spec: AndroidAccountSessionSpec) {
         if (geminiCookieOnlyBlockedVid == spec.viewInstanceId) return
         geminiCookieOnlyBlockedVid = spec.viewInstanceId
         AccountSessionCoordinator.emitGeminiCookieOnlyBlocked(spec)
@@ -2626,8 +2635,8 @@ class AccountWebActivity : AppCompatActivity() {
         if (currentSpec !== spec) return
         // Never reveal the Google sign-in page for Gemini (the 18s
         // fallback dead end): route to Cookie import instead.
-        if (isGeminiAccountsHost(spec, mainWebView?.url?.let(Uri::parse))) {
-            blockGeminiCookieOnly(spec)
+        if (isCookieOnlyLoginUrl(spec, mainWebView?.url?.let(Uri::parse))) {
+            blockCookieOnlyLogin(spec)
             return
         }
         val wv = mainWebView ?: return
@@ -2725,8 +2734,8 @@ class AccountWebActivity : AppCompatActivity() {
             }
             return true
         }
-        if (isGeminiAccountsHost(spec, uri)) {
-            blockGeminiCookieOnly(spec)
+        if (isCookieOnlyLoginUrl(spec, uri)) {
+            blockCookieOnlyLogin(spec)
             return true
         }
         if (AccountSessionCoordinator.isGoogleOAuthHost(uri) && !googleLoginIsInternal(spec)) {

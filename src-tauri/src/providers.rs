@@ -31,6 +31,10 @@ impl ProviderId {
     Self("gemini".to_string())
   }
 
+  pub fn claude() -> Self {
+    Self("claude".to_string())
+  }
+
   pub fn lightvela() -> Self {
     Self("lightvela".to_string())
   }
@@ -103,6 +107,17 @@ impl ProviderId {
     self.0 == "gemini"
   }
 
+  pub fn is_claude(&self) -> bool {
+    self.0 == "claude"
+  }
+
+  /// Cookie-only sign-in providers: no in-app web login page ever
+  /// renders; the only way in is importing cookies exported from a
+  /// signed-in desktop browser (Gemini pattern, Claude likewise).
+  pub fn is_cookie_only(&self) -> bool {
+    self.is_gemini() || self.is_claude()
+  }
+
   /// Generic web providers: no dedicated protocol/session API, login
   /// state is judged by the generic web probe (or manual confirm).
   /// Single source of truth for that set -- keepalive manual-confirm
@@ -112,7 +127,7 @@ impl ProviderId {
     matches!(
       self.as_str(),
       "instinct" | "lightvela" | "lingguang" | "today" | "yuanbao" | "qianwen" | "manus"
-        | "grok" | "workbuddy" | "qoder" | "duet"
+        | "grok" | "workbuddy" | "qoder" | "duet" | "claude"
     )
   }
 
@@ -137,7 +152,7 @@ impl ProviderId {
   pub fn is_builtin(&self) -> bool {
     matches!(
       self.as_str(),
-      "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "instinct" | "grok" | "lightvela"
+      "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "claude" | "instinct" | "grok" | "lightvela"
       | "lingguang" | "today" | "yuanbao" | "qianwen" | "manus" | "workbuddy" | "qoder" | "duet"
     )
   }
@@ -450,6 +465,34 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "lh3.googleusercontent.com".to_string(),
         "content-push.googleapis.com".to_string(),
       ],
+    },
+    // Claude (Anthropic): cookie-only like Gemini, but web-isolated
+    // single chat only -- no lightweight protocol. Sign-in happens in
+    // the user's desktop browser; cookies exported from the signed-in
+    // claude.ai page are pasted in, and the isolated WebView keeps the
+    // session (green/grey dot via the generic web probe / manual
+    // confirm, green travels with the encrypted sync cookie bundle
+    // through is_generic_web). Domains stay minimal: claude.ai only;
+    // no auth domain is listed because no in-app login ever renders
+    // (classify_top_level_url blocks the login page and Google sign-in
+    // for this provider), and imported cookies are filtered to
+    // claude.ai. No key-cookie name is asserted: the generic import
+    // only requires cookies on the allowed domain, and the page probe
+    // decides whether the session is actually signed in.
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::claude(),
+        name: "Claude · Anthropic".to_string(),
+        short_name: "Claude".to_string(),
+        enabled: true,
+        status_text: "网页隔离".to_string(),
+        entry_url: "https://claude.ai/".to_string(),
+        homepage_url: "https://claude.ai/".to_string(),
+        callback_origins: vec!["https://claude.ai".to_string()],
+        verified_methods: vec!["cookie".to_string()],
+        is_custom: false,
+      },
+      allowed_hosts: vec!["claude.ai".to_string()],
     },
     // LightVela (Tencent Lighthouse personal cloud agent): no public chat
     // API, so it runs as a WebView-isolated account like custom sites.
@@ -832,10 +875,11 @@ pub enum NavigationDecision {
   AllowBlank,
   AllowHttps,
   ExternalGoogleOAuth,
-  /// Gemini is cookie-only: the exact accounts.google.com sign-in
-  /// host must never render in-app (and never escape externally).
-  /// Callers close/hide the WebView, mark the account logged out
-  /// and route the user to the Cookie import card instead.
+  /// Cookie-only providers (Gemini, Claude): the sign-in page must
+  /// never render in-app (and never escape externally). Callers
+  /// close/hide the WebView, mark the account logged out and route
+  /// the user to the Cookie import card instead. (Variant name kept
+  /// from the original Gemini gate to avoid churn at every caller.)
   BlockGeminiCookieOnly,
   Deny,
 }
@@ -948,6 +992,23 @@ pub fn google_login_is_internal(spec: &ProviderSpec) -> bool {
       .any(|h| h == "*" || host_matches("accounts.google.com", h))
 }
 
+/// Sign-in page predicate for cookie-only providers: Gemini's is the
+/// exact accounts.google.com host; Claude's are its own /login page
+/// plus the Google sign-in host its login page would bounce to.
+/// Other providers (incl. Duet on the same claude.ai host) never
+/// match, so their in-app login stays untouched.
+pub fn is_cookie_only_login_url(spec: &ProviderSpec, url: &Url, host: &str) -> bool {
+  if !spec.info.id.is_cookie_only() {
+    return false;
+  }
+  if host.eq_ignore_ascii_case("accounts.google.com") {
+    return true;
+  }
+  spec.info.id.is_claude()
+    && host_matches(host, "claude.ai")
+    && (url.path() == "/login" || url.path().starts_with("/login/"))
+}
+
 pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool) -> NavigationDecision {
   let raw = url.as_str();
   if raw == "about:srcdoc"
@@ -965,13 +1026,17 @@ pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool)
   let Some(host) = url.host_str() else {
     return NavigationDecision::Deny;
   };
-  // Gemini cookie-only gate, first condition is the provider: the
-  // exact sign-in host is blocked in-app and must not fall through
-  // to ExternalGoogleOAuth either. allowed_hosts keeps
+  // Cookie-only gate, first condition is the provider: the sign-in
+  // page is blocked in-app and must not fall through to
+  // ExternalGoogleOAuth either. For Gemini, allowed_hosts keeps
   // accounts.google.com (cookie-import validation and the support
   // hosts below depend on it); this explicit check overrides it.
-  // Grok/Manus/Qoder/Duet/custom keep their internal Google login.
-  if spec.info.id.is_gemini() && host.eq_ignore_ascii_case("accounts.google.com") {
+  // Claude lists no auth domain at all: its own /login page and the
+  // Google sign-in host are both blocked, so no in-app web login can
+  // render. Grok/Manus/Qoder/Duet/custom keep their internal Google
+  // login (Duet shares claude.ai but is a different provider id, so
+  // its login page is unaffected).
+  if is_cookie_only_login_url(spec, url, host) {
     return NavigationDecision::BlockGeminiCookieOnly;
   }
   if host_matches(host, "accounts.google.com") && !google_login_is_internal(spec) {
