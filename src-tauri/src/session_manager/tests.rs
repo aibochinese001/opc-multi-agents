@@ -193,7 +193,7 @@
       );
       assert_eq!(
         classify_top_level_url(&spec, &google, false),
-        if info.id.is_gemini() {
+        if info.id.is_cookie_only() {
           NavigationDecision::BlockGeminiCookieOnly
         } else if expect_internal {
           NavigationDecision::AllowHttps
@@ -342,6 +342,7 @@
       "workbuddy",
       "qoder",
       "duet",
+      "claude",
       "custom-foo",
     ] {
       let pid = ProviderId::parse(raw).unwrap();
@@ -3404,6 +3405,15 @@
     assert!(gemini.open_web_page_after_import);
     assert!(!gemini.verify_via_protocol_first);
 
+    // Claude: cookie-only web isolation, web-first like Gemini but
+    // no protocol state to clear and no protocol verification.
+    let claude = super::accounts_proxy::cookie_import_plan(&ProviderId::claude());
+    assert!(claude.cold_write_after_closing_warm);
+    assert!(!claude.clear_protocol_state_before_open);
+    assert!(claude.force_web_mode);
+    assert!(claude.open_web_page_after_import);
+    assert!(!claude.verify_via_protocol_first);
+
     for provider in [
       ProviderId::muse(),
       ProviderId::hark(),
@@ -3418,6 +3428,77 @@
       assert!(!plan.open_web_page_after_import, "{provider:?}");
       assert!(!plan.verify_via_protocol_first, "{provider:?}");
     }
+  }
+
+  #[test]
+  fn claude_cookie_only_navigation_and_cookie_validation() {
+    let claude = resolve_provider(&ProviderId::claude()).unwrap();
+    assert!(claude.info.id.is_generic_web());
+    assert!(claude.info.id.is_cookie_only());
+    assert_eq!(claude.info.verified_methods, vec!["cookie".to_string()]);
+    assert_eq!(claude.allowed_hosts, vec!["claude.ai".to_string()]);
+    // Entry stays internal; login page and Google sign-in blocked;
+    // external links denied (no in-app web login, no escape).
+    for (url, expect) in [
+      ("https://claude.ai/", NavigationDecision::AllowHttps),
+      ("https://claude.ai/chat/abc", NavigationDecision::AllowHttps),
+      (
+        "https://claude.ai/login?returnTo=%2F",
+        NavigationDecision::BlockGeminiCookieOnly,
+      ),
+      (
+        "https://accounts.google.com/v3/signin/identifier",
+        NavigationDecision::BlockGeminiCookieOnly,
+      ),
+      ("https://example.com/article", NavigationDecision::Deny),
+    ] {
+      assert_eq!(
+        classify_top_level_url(&claude, &Url::parse(url).unwrap(), false),
+        expect,
+        "{url}"
+      );
+    }
+    // Duet shares the host but keeps its in-app login.
+    let duet = resolve_provider(&ProviderId::duet()).unwrap();
+    assert_eq!(
+      classify_top_level_url(
+        &duet,
+        &Url::parse("https://claude.ai/login").unwrap(),
+        false
+      ),
+      NavigationDecision::AllowHttps
+    );
+    // Cookie validation: a non-empty claude.ai cookie passes; empty
+    // values and other domains do not (no key name asserted).
+    let spec = |name: &str, value: &str, domain: &str| crate::platform::ImportedCookieSpec {
+      name: name.to_string(),
+      value: value.to_string(),
+      domain: domain.to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: None,
+    };
+    assert!(super::accounts_proxy::validate_claude_cookie_specs(&[spec(
+      "session",
+      "v",
+      ".claude.ai"
+    )])
+    .is_ok());
+    assert!(super::accounts_proxy::validate_claude_cookie_specs(&[spec(
+      "session",
+      "",
+      ".claude.ai"
+    )])
+    .is_err());
+    assert!(super::accounts_proxy::validate_claude_cookie_specs(&[spec(
+      "session",
+      "v",
+      ".example.com"
+    )])
+    .is_err());
+    assert!(super::accounts_proxy::validate_claude_cookie_specs(&[]).is_err());
   }
 
   #[test]
@@ -3856,7 +3937,7 @@
     // sender not Authenticated, no green is invented.
     for raw in [
       "instinct", "lightvela", "lingguang", "today", "yuanbao", "qianwen", "manus",
-      "grok", "workbuddy", "qoder", "duet",
+      "grok", "workbuddy", "qoder", "duet", "claude",
     ] {
       let pid = ProviderId::parse(raw).unwrap();
       assert!(pid.is_generic_web(), "{raw} must be generic web");

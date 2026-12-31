@@ -866,6 +866,68 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       prefer_enter_submit: false,
       async_agent: true,
     },
+    // Claude: generic chat-page selectors cloned from Duet (same
+    // claude.ai host). Listed after Duet so host-only resolution is
+    // unchanged, while provider-aware resolution picks this adapter
+    // for Claude accounts -- otherwise group send would resolve the
+    // Duet adapter and navigate to its entry. No protocol logic:
+    // group eligibility and send stay the generic web framework
+    // default. Calibrate composer/send/thread structure on a real
+    // logged-in claude.ai page.
+    SiteAdapterConfig {
+      id: "claude".to_string(),
+      name: "Claude".to_string(),
+      host_patterns: svec(&["claude.ai", "*.claude.ai"]),
+      composer_selectors: svec(&[
+        "textarea[placeholder*=\"消息\"]",
+        "textarea[placeholder*=\"输入\"]",
+        "textarea[placeholder*=\"message\" i]",
+        "textarea",
+        "[contenteditable=\"true\"]",
+        "[role=\"textbox\"]",
+      ]),
+      send_button_selectors: svec(&[
+        "button[aria-label*=\"发送\"]",
+        "button[title*=\"发送\"]",
+        "button[data-testid*=\"send\" i]",
+        "button[aria-label*=\"Send\" i]",
+        "button[type=\"submit\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"停止\"]",
+        "button[aria-label*=\"Stop\" i]",
+        "button[data-testid*=\"stop\" i]",
+      ]),
+      message_list_selectors: svec(&[
+        "[data-testid=\"message-list\"]",
+        "[data-testid*=\"chat-messages\" i]",
+        "main",
+        "[role=\"main\"]",
+      ]),
+      assistant_message_selectors: svec(&[
+        "[data-message-author-role=\"assistant\"]",
+        "[data-role=\"assistant\"]",
+        "[data-testid*=\"assistant\" i]",
+      ]),
+      new_chat_selectors: svec(&[
+        "button[aria-label*=\"新对话\"]",
+        "button[aria-label*=\"新建\"]",
+        "button[aria-label*=\"New chat\" i]",
+      ]),
+      new_chat_url: Some("https://claude.ai/".to_string()),
+      thread_url_patterns: svec(&["/chat/", "/c/"]),
+      transient_status_words: svec(&[
+        "正在思考",
+        "思考中",
+        "正在生成",
+        "生成中",
+        "Thinking",
+        "Working",
+      ]),
+      chat_api_patterns: svec(&["/api/", "/chat", "/conversation", "/stream"]),
+      prefer_enter_submit: false,
+      async_agent: true,
+    },
     SiteAdapterConfig {
       id: "generic".to_string(),
       name: "通用适配兜底".to_string(),
@@ -1638,6 +1700,24 @@ mod tests {
     assert_eq!(
       resolve_adapter_for_provider_host(&dir, "manus", "cue.im").id,
       "cue"
+    );
+    // claude.ai is shared by Claude and Duet: host-only keeps Duet
+    // (listed first), provider-aware disambiguates so Claude group
+    // send never navigates to the Duet entry.
+    assert_eq!(resolve_adapter_for_host(&dir, "claude.ai").id, "duet");
+    assert_eq!(
+      resolve_adapter_for_provider_host(&dir, "claude", "claude.ai").id,
+      "claude"
+    );
+    assert_eq!(
+      resolve_adapter_for_provider_host(&dir, "duet", "claude.ai").id,
+      "duet"
+    );
+    assert_eq!(
+      resolve_adapter_for_provider_host(&dir, "claude", "claude.ai")
+        .new_chat_url
+        .as_deref(),
+      Some("https://claude.ai/")
     );
     let _ = fs::remove_dir_all(&dir);
   }
