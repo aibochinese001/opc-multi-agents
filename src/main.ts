@@ -15,6 +15,13 @@ import {
 } from "./chatFilterDot";
 import { CUE_AGENT_COLLAPSED_LIMIT, visibleCueAgents } from "./cueAgentBar";
 import { stripBackendErrorUrls } from "./backendErrorCopy";
+import {
+  decideMobileRestore,
+  mobileRestoreTargetForAccount,
+  mobileRestoreTargetForGroup,
+  MOBILE_RESTORE_STABLE_MS,
+  type MobileRestoreAttempt,
+} from "./mobileRestoreGuard";
 
 // Shared cookie-import guidance, shown above every paste box so the
 // wording cannot drift between entry points.
@@ -3522,6 +3529,67 @@ let mobileUiRestorePending = true;
 let mobileUiRestoringAccount: AccountKey | null = null;
 let mobileUiRestoringGroupId: string | null = null;
 let lastPersistedMobileUiState = "";
+// Restore loop guard (see mobileRestoreGuard.ts): the attempt is
+// persisted before auto-reopening and cleared after a stable
+// window or when the user navigates away. An uncleared record at
+// startup means the previous auto-restore died while opening.
+const MOBILE_RESTORE_ATTEMPT_KEY = "maam.mobile.restoreAttempt.v1";
+let mobileRestoreAttempt: MobileRestoreAttempt | null = null;
+let mobileRestoreStableTimer: number | null = null;
+
+function clearMobileRestoreAttempt(): void {
+  mobileRestoreAttempt = null;
+  if (mobileRestoreStableTimer !== null) {
+    window.clearTimeout(mobileRestoreStableTimer);
+    mobileRestoreStableTimer = null;
+  }
+  try {
+    localStorage.removeItem(MOBILE_RESTORE_ATTEMPT_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+/// Returns false when this launch must not auto-restore `target`
+/// (previous restore never stabilized); the caller then stays on
+/// the manager page, drops the saved target, and tells the user.
+function beginMobileRestoreGuard(target: string): boolean {
+  let prev: MobileRestoreAttempt | null = null;
+  try {
+    const raw = localStorage.getItem(MOBILE_RESTORE_ATTEMPT_KEY);
+    if (raw) prev = JSON.parse(raw) as MobileRestoreAttempt;
+  } catch {
+    prev = null;
+  }
+  const decision = decideMobileRestore(prev, target, Date.now());
+  if (decision.action === "block" || !decision.attempt) {
+    clearMobileRestoreAttempt();
+    window.setTimeout(() => {
+      showInlineNotice(
+        t("上次自动打开后应用很快退出，已停在管理页，请手动打开"),
+        "warn"
+      );
+    }, 600);
+    return false;
+  }
+  mobileRestoreAttempt = decision.attempt;
+  try {
+    localStorage.setItem(
+      MOBILE_RESTORE_ATTEMPT_KEY,
+      JSON.stringify(decision.attempt)
+    );
+  } catch {
+    // Storage blocked: restore proceeds without loop protection.
+  }
+  if (mobileRestoreStableTimer !== null) {
+    window.clearTimeout(mobileRestoreStableTimer);
+  }
+  mobileRestoreStableTimer = window.setTimeout(() => {
+    mobileRestoreStableTimer = null;
+    clearMobileRestoreAttempt();
+  }, MOBILE_RESTORE_STABLE_MS);
+  return true;
+}
 
 function persistMobileUiState(): void {
   if (mobileUiRestorePending || !snapshot || !isMobilePlatform(snapshot.platform)) {
@@ -3561,6 +3629,19 @@ function persistMobileUiState(): void {
     groupId,
     updatedAt: Date.now(),
   };
+  if (mobileRestoreAttempt) {
+    const currentTarget = state.groupId
+      ? mobileRestoreTargetForGroup(state.groupId)
+      : state.account
+        ? mobileRestoreTargetForAccount(state.account.providerId, state.account.uuid)
+        : null;
+    if (
+      currentTarget !== mobileRestoreAttempt.target ||
+      Date.now() - mobileRestoreAttempt.startedAt >= MOBILE_RESTORE_STABLE_MS
+    ) {
+      clearMobileRestoreAttempt();
+    }
+  }
   const signature = JSON.stringify({ ...state, updatedAt: 0 });
   if (signature === lastPersistedMobileUiState) return;
   lastPersistedMobileUiState = signature;
@@ -3595,13 +3676,30 @@ function restoreMobileUiState(state: ManagerSnapshot): void {
   }
   // Group chat stage was open: reopen it if the group still exists.
   if (saved.groupId && state.groupChats.some((g) => g.id === saved!.groupId)) {
+    if (!beginMobileRestoreGuard(mobileRestoreTargetForGroup(saved.groupId))) {
+      viewMode = "groups";
+      mobileTab = "messages";
+      mobileGroupListOpen = true;
+      try {
+        localStorage.setItem(
+          MOBILE_UI_STATE_KEY,
+          JSON.stringify({ ...saved, groupId: null, groupListOpen: true })
+        );
+      } catch {
+        // ignore
+      }
+      return;
+    }
     viewMode = "groups";
     mobileTab = "messages";
     mobileGroupListOpen = false;
     if (state.activeGroupId !== saved.groupId) {
       mobileUiRestoringGroupId = saved.groupId;
       void callCommand("select_group_chat", { groupId: saved.groupId }).then((ok) => {
-        if (!ok) mobileUiRestoringGroupId = null;
+        if (!ok) {
+          mobileUiRestoringGroupId = null;
+          clearMobileRestoreAttempt();
+        }
       });
     }
     return;
@@ -3614,6 +3712,24 @@ function restoreMobileUiState(state: ManagerSnapshot): void {
         (a) => a.providerId === target.providerId && a.uuid === target.uuid
       ) || Boolean(findDirectExternalAgentById(state, target.uuid));
     if (exists) {
+      if (
+        !beginMobileRestoreGuard(
+          mobileRestoreTargetForAccount(target.providerId, target.uuid)
+        )
+      ) {
+        viewMode = "provider";
+        mobileTab = "messages";
+        mobileGroupListOpen = true;
+        try {
+          localStorage.setItem(
+            MOBILE_UI_STATE_KEY,
+            JSON.stringify({ ...saved, account: null, groupListOpen: true })
+          );
+        } catch {
+          // ignore
+        }
+        return;
+      }
       viewMode = "provider";
       mobileTab = "messages";
       mobileGroupListOpen = true;
@@ -3627,6 +3743,7 @@ function restoreMobileUiState(state: ManagerSnapshot): void {
           );
           if (!ok) {
             mobileUiRestoringAccount = null;
+            clearMobileRestoreAttempt();
             persistMobileUiState();
             return;
           }

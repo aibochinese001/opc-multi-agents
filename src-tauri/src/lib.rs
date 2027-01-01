@@ -3718,6 +3718,9 @@ pub fn run() {
   builder
     .setup(|app| {
       let app_data_dir = app.path().app_data_dir()?;
+      // Crash forensics first, so even a panic while loading the
+      // store lands in logs/crash.log.
+      platform::install_crash_log_hook(app_data_dir.clone());
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
       app.manage(Arc::clone(&session_mgr));
 

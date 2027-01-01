@@ -1573,6 +1573,11 @@ pub struct SessionManager {
   last_pushed_mutation_version: AtomicU64,
   auth_sync_push_seq: AtomicU64,
   incomplete_retry_attempt: AtomicU64,
+  /// Desktop reload_account rebuilds currently in flight, so a sync
+  /// refresh landing during a rebuild coalesces instead of tearing
+  /// the just-opened page down again.
+  #[cfg(desktop)]
+  reload_inflight: std::sync::Mutex<HashSet<AccountKey>>,
   last_resume_pull_ms: AtomicU64,
   /// Auto-push failure backoff: without it the 3s self-hosted
   /// dirty loop re-downloads/decrypts/rebuilds/re-encrypts a
@@ -1861,6 +1866,8 @@ impl SessionManager {
       last_pushed_mutation_version: AtomicU64::new(0),
       auth_sync_push_seq: AtomicU64::new(0),
       incomplete_retry_attempt: AtomicU64::new(0),
+      #[cfg(desktop)]
+      reload_inflight: std::sync::Mutex::new(HashSet::new()),
       last_resume_pull_ms: AtomicU64::new(0),
       auto_push_backoff_until_ms: AtomicU64::new(0),
       auto_push_backoff_changed_allow_ms: AtomicU64::new(0),
@@ -2627,6 +2634,114 @@ impl SessionManager {
 
   pub(crate) fn mark_store_dirty(&self) {
     self.store_mutation_version.fetch_add(1, Ordering::SeqCst);
+  }
+
+  /// While an account page is opening (active slot not yet
+  /// committed) the WebView load is the memory peak; an automatic
+  /// push retry must not pile its own peak on top. Bounded so a
+  /// slot stuck uncommitted cannot starve sync forever.
+  pub(super) fn should_pause_auto_push_for_opening(
+    opening_first_seen_ms: Option<u64>,
+    now: u64,
+  ) -> bool {
+    match opening_first_seen_ms {
+      Some(first_seen) => now.saturating_sub(first_seen) < 120_000,
+      None => false,
+    }
+  }
+
+  /// Startup restore guard (desktop last_committed auto-open): the
+  /// attempt is recorded before reopening and cleared after 60s of
+  /// stable running. Finding the same account's record at the next
+  /// launch means the previous auto-open never stabilized (crash /
+  /// OS kill while opening), so this launch stays on the manager
+  /// page instead of looping. Stale records (>7 days, matching the
+  /// mobile UI-state horizon) and other accounts never block.
+  pub(super) fn restore_guard_blocks(
+    prev: Option<(&AccountKey, u64)>,
+    key: &AccountKey,
+    now: u64,
+  ) -> bool {
+    match prev {
+      Some((prev_key, started_at_ms)) => {
+        prev_key == key && now.saturating_sub(started_at_ms) <= 7 * 24 * 60 * 60 * 1000
+      }
+      None => false,
+    }
+  }
+
+  fn restore_guard_path(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("restore-guard.json")
+  }
+
+  fn read_restore_guard(app_data_dir: &Path) -> Option<(AccountKey, u64)> {
+    let raw = std::fs::read_to_string(Self::restore_guard_path(app_data_dir)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let provider_id = ProviderId::parse(value.get("providerId")?.as_str()?)?;
+    let uuid = normalize_uuid(value.get("uuid")?.as_str()?)?;
+    let started_at_ms = value.get("startedAtMs")?.as_u64()?;
+    Some((
+      AccountKey {
+        provider_id,
+        uuid,
+      },
+      started_at_ms,
+    ))
+  }
+
+  fn write_restore_guard(app_data_dir: &Path, key: &AccountKey, started_at_ms: u64) {
+    let value = serde_json::json!({
+      "providerId": key.provider_id.as_str(),
+      "uuid": key.uuid,
+      "startedAtMs": started_at_ms,
+    });
+    let _ = std::fs::write(
+      Self::restore_guard_path(app_data_dir),
+      value.to_string(),
+    );
+  }
+
+  fn clear_restore_guard_if_matches(
+    app_data_dir: &Path,
+    key: &AccountKey,
+    started_at_ms: u64,
+  ) {
+    if let Some((prev_key, prev_started)) = Self::read_restore_guard(app_data_dir) {
+      if &prev_key == key && prev_started == started_at_ms {
+        let _ = std::fs::remove_file(Self::restore_guard_path(app_data_dir));
+      }
+    }
+  }
+
+  /// Opening-peak stagger for the two background auto-push loops:
+  /// while an account page is opening, skip this tick (the dirty
+  /// marker stays, so the push happens once the page commits).
+  /// Failure backoff itself lives inside run_cloud_auto_push.
+  async fn auto_push_paused_for_opening(
+    &self,
+    opening_first_seen: &mut Option<(AccountKey, u64)>,
+  ) -> bool {
+    let opening_key = {
+      let locked = self.inner.lock().await;
+      locked
+        .active_slot
+        .as_ref()
+        .filter(|slot| !slot.committed)
+        .map(|slot| slot.account_key.clone())
+    };
+    let Some(key) = opening_key else {
+      *opening_first_seen = None;
+      return false;
+    };
+    let now = now_ms();
+    let first_seen = match opening_first_seen {
+      Some((seen_key, seen_ms)) if seen_key == &key => *seen_ms,
+      _ => {
+        *opening_first_seen = Some((key, now));
+        now
+      }
+    };
+    Self::should_pause_auto_push_for_opening(Some(first_seen), now)
   }
 
   fn send_system_notification(app: &AppHandle, notif_id: i32, title: &str, body: &str) {
@@ -3717,6 +3832,7 @@ impl SessionManager {
     tauri::async_runtime::spawn(async move {
       let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(3));
       interval.tick().await;
+      let mut opening_first_seen: Option<(AccountKey, u64)> = None;
       loop {
         interval.tick().await;
         let cur_ver = mgr_sh_dirty.store_mutation_version.load(Ordering::SeqCst);
@@ -3741,7 +3857,14 @@ impl SessionManager {
           continue;
         }
         tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-        mgr_sh_dirty.run_cloud_auto_push(&app_sh_dirty, true).await;
+        // Failure backoff is inside run_cloud_auto_push; here we
+        // only stagger the push away from the WebView opening peak.
+        if !mgr_sh_dirty
+          .auto_push_paused_for_opening(&mut opening_first_seen)
+          .await
+        {
+          mgr_sh_dirty.run_cloud_auto_push(&app_sh_dirty, true).await;
+        }
       }
     });
 
@@ -3781,6 +3904,7 @@ impl SessionManager {
 
       let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
       interval.tick().await;
+      let mut opening_first_seen: Option<(AccountKey, u64)> = None;
       loop {
         interval.tick().await;
         let interval_mins = {
@@ -3790,9 +3914,14 @@ impl SessionManager {
         if interval_mins > 0 {
           mgr_periodic.trigger_silent_sync(&app_periodic, false).await;
         }
-        mgr_periodic
-          .run_cloud_auto_push(&app_periodic, false)
-          .await;
+        if !mgr_periodic
+          .auto_push_paused_for_opening(&mut opening_first_seen)
+          .await
+        {
+          mgr_periodic
+            .run_cloud_auto_push(&app_periodic, false)
+            .await;
+        }
       }
     });
 
@@ -3843,10 +3972,10 @@ impl SessionManager {
       });
     }
 
-    let candidate = {
+    let (candidate, restore_guard_attempt) = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() || locked.notice.is_some() {
-        None
+        (None, None)
       } else if let Some(key) = locked.store.last_committed.clone() {
         let in_cleanup = locked.store.pending_cleanup.contains(&key);
         let exists = locked
@@ -3860,27 +3989,79 @@ impl SessionManager {
           locked.store.last_committed = None;
           locked.persist_or_notify(MessageWrites::Unchanged);
           locked.notice = Some("上次记录的账号键不存在或已清理，已回到管理页".to_string());
-          None
+          (None, None)
         } else if !enabled {
-          None
+          (None, None)
+        } else if cfg!(desktop)
+          && Self::restore_guard_blocks(
+            Self::read_restore_guard(&locked.app_data_dir)
+              .as_ref()
+              .map(|(prev_key, started)| (prev_key, *started)),
+            &key,
+            now_ms(),
+          )
+        {
+          // Previous auto-open of this account never stabilized:
+          // stay on the manager page and drop the auto-open target
+          // so the next launch does not loop either. A manual open
+          // re-commits last_committed as usual.
+          let app_data_dir = locked.app_data_dir.clone();
+          let _ = std::fs::remove_file(Self::restore_guard_path(&app_data_dir));
+          crate::platform::append_crash_log(
+            &app_data_dir,
+            "restore_guard_block",
+            &format!(
+              "provider={} uuid={}",
+              key.provider_id.as_str(),
+              key.uuid
+            ),
+          );
+          locked.store.last_committed = None;
+          locked.persist_or_notify(MessageWrites::Unchanged);
+          locked.notice = Some(
+            "上次自动打开账号后应用很快退出，已停在管理页，请手动打开账号".to_string(),
+          );
+          (None, None)
         } else {
           locked.selected_provider_id = key.provider_id.clone();
-          Some(key)
+          let attempt = if cfg!(desktop) {
+            let started_at_ms = now_ms();
+            Self::write_restore_guard(&locked.app_data_dir, &key, started_at_ms);
+            Some((locked.app_data_dir.clone(), key.clone(), started_at_ms))
+          } else {
+            None
+          };
+          (Some(key), attempt)
         }
       } else {
-        None
+        (None, None)
       }
     };
 
     #[cfg(mobile)]
-    let candidate: Option<AccountKey> = {
-      let _ = candidate;
-      None
+    let (candidate, restore_guard_attempt): (
+      Option<AccountKey>,
+      Option<(PathBuf, AccountKey, u64)>,
+    ) = {
+      let _ = (candidate, restore_guard_attempt);
+      (None, None)
     };
 
     let had_startup_candidate = candidate.is_some();
     if let Some(key) = candidate {
-      let _ = self.switch_account_internal(app, key, true).await;
+      let switch_result = self.switch_account_internal(app, key, true).await;
+      if let Some((app_data_dir, guard_key, started_at_ms)) = restore_guard_attempt {
+        if switch_result.is_err() {
+          Self::clear_restore_guard_if_matches(&app_data_dir, &guard_key, started_at_ms);
+        } else {
+          // Stable-running clear: surviving the opening peak for a
+          // minute means this restore is not a crash loop.
+          tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(tokio::time::Duration::from_secs(60)).await;
+            Self::clear_restore_guard_if_matches(&app_data_dir, &guard_key, started_at_ms);
+          });
+        }
+      }
     } else {
       let snap = self.get_snapshot().await;
       self.emit_snapshot(app, &snap);

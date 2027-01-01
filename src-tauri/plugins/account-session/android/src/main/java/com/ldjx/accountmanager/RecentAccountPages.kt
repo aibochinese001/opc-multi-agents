@@ -50,18 +50,31 @@ internal object RecentAccountPages : ComponentCallbacks2 {
         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) = discardView(view)
 
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            val key = pages.entries.firstOrNull { it.value.view === view }?.key
+            CrashLog.renderProcessGone(view.context, "parked", key?.first, key?.second, detail)
             discardView(view)
             return true
         }
     }
 
-    private fun canRetain(context: Context): Boolean {
+    private fun memoryInfo(context: Context): ActivityManager.MemoryInfo? {
         val app = context.applicationContext
-        val manager = memoryManager ?: app.getSystemService(ActivityManager::class.java).also {
+        val manager = memoryManager ?: app.getSystemService(ActivityManager::class.java)?.also {
             memoryManager = it
             app.registerComponentCallbacks(this)
-        }
-        return !manager.isLowRamDevice && !ActivityManager.MemoryInfo().also(manager::getMemoryInfo).lowMemory
+        } ?: return null
+        if (manager.isLowRamDevice) return null
+        return ActivityManager.MemoryInfo().also(manager::getMemoryInfo)
+    }
+
+    private fun canRetain(context: Context): Boolean {
+        val info = memoryInfo(context) ?: return false
+        // lowMemory alone fires too late: by then opening a new
+        // account page (renderer + page load) is already the peak
+        // that gets the process killed. Treat available memory near
+        // the low-memory threshold as tight and drop parked pages.
+        val tightBytes = maxOf(info.threshold * 3 / 2, 256L * 1024 * 1024)
+        return !info.lowMemory && info.availMem > tightBytes
     }
 
     private fun isReusable(view: WebView, spec: AndroidAccountSessionSpec): Boolean {
@@ -89,10 +102,16 @@ internal object RecentAccountPages : ComponentCallbacks2 {
         trim(MAX_ACCOUNT_PAGES)
         val view = pages.remove(spec.providerId to spec.uuid)?.view
         trim(MAX_ACCOUNT_PAGES - 1)
-        if (view == null) return null
-        if (spec.isColdStart || !isReusable(view, spec)) {
-            flushWebViewProfileCookies(view)
-            view.destroy()
+        if (view == null || spec.isColdStart || !isReusable(view, spec)) {
+            if (view != null) {
+                flushWebViewProfileCookies(view)
+                view.destroy()
+            }
+            // Fresh page about to load: if memory is merely
+            // moderate, parked pages are the first thing to give
+            // back so the opening peak has headroom.
+            val avail = memoryInfo(context)?.availMem ?: 0L
+            if (avail < 512L * 1024 * 1024) trim(0)
             return null
         }
         return view

@@ -5857,3 +5857,50 @@
     assert_eq!(snap.last_committed, Some(key));
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
+
+  #[test]
+  fn auto_push_pauses_while_account_opening_but_not_forever() {
+    assert!(!SessionManager::should_pause_auto_push_for_opening(None, 1000));
+    assert!(SessionManager::should_pause_auto_push_for_opening(
+      Some(1000),
+      1000
+    ));
+    assert!(SessionManager::should_pause_auto_push_for_opening(
+      Some(1000),
+      1000 + 119_999
+    ));
+    assert!(!SessionManager::should_pause_auto_push_for_opening(
+      Some(1000),
+      1000 + 120_000
+    ));
+  }
+
+  #[test]
+  fn restore_guard_blocks_same_account_short_lived_restore_only() {
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000003".to_string(),
+    };
+    let other = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: key.uuid.clone(),
+    };
+    let now = 10_000_000_000u64;
+    assert!(!SessionManager::restore_guard_blocks(None, &key, now));
+    assert!(SessionManager::restore_guard_blocks(
+      Some((&key, now - 30_000)),
+      &key,
+      now
+    ));
+    assert!(!SessionManager::restore_guard_blocks(
+      Some((&other, now - 30_000)),
+      &key,
+      now
+    ));
+    // Stale record from a week ago never blocks a fresh restore.
+    assert!(!SessionManager::restore_guard_blocks(
+      Some((&key, now - 8 * 24 * 60 * 60 * 1000)),
+      &key,
+      now
+    ));
+  }

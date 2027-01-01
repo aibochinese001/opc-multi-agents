@@ -218,6 +218,7 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "上次已提交账号的系统 Profile 已丢失，已停留在管理页": "Saved account system profile is missing; stayed on manager.",
   "上次已提交账号的 Windows WebView2 资料目录缺失，已停留在管理页": "Saved Windows WebView2 profile folder is missing; stayed on manager.",
   "上次记录的账号键不存在或已清理，已回到管理页": "Last active account no longer exists; returned to manager.",
+  "上次自动打开账号后应用很快退出，已停在管理页，请手动打开账号": "The app exited soon after automatically reopening the account, so it stayed on the manager page. Please open the account manually.",
   "HTTP 端点认证失败（401/403），请检查认证头与令牌": "HTTP endpoint auth failed (401/403). Check auth header and token.",
   "HTTP 端点认证失败（401/403）": "HTTP endpoint auth failed (401/403)",
   "远端尚无备份文件（404）": "No remote backup file found (404)",

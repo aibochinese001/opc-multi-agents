@@ -535,7 +535,12 @@ impl SessionManager {
   /// the same snapshot seconds later: oversize envelope, server
   /// 413 / size caps, undecryptable remote, auth/config errors.
   pub(super) fn auto_push_failure_is_deterministic(err: &str) -> bool {
-    err.contains("超过 32 MB")
+    // Jackson StreamReadConstraints (server / Android parseArgs):
+    // a single string over the limit fails identically on every
+    // retry of the same snapshot, e.g. "String length (20000001)
+    // exceeds the maximum length (20000000)".
+    (err.contains("String length") && err.contains("exceeds the maximum length"))
+      || err.contains("超过 32 MB")
       || err.contains("413")
       || err.contains("体积超出")
       || err.contains("大小上限")
@@ -10880,6 +10885,14 @@ mod sync_safety_tests {
     ));
     assert!(SessionManager::auto_push_failure_is_deterministic(
       "云端备份解密失败"
+    ));
+    // Jackson single-string limit: deterministic oversize, must
+    // not fall into the transient 60s retry ladder.
+    assert!(SessionManager::auto_push_failure_is_deterministic(
+      "String length (20000001) exceeds the maximum length (20000000)"
+    ));
+    assert!(SessionManager::auto_push_failure_is_deterministic(
+      "上传快照失败: com.fasterxml.jackson.core.exc.StreamConstraintsException:        String length (33554433) exceeds the maximum length (20000000)"
     ));
     assert!(!SessionManager::auto_push_failure_is_deterministic(
       "连接云同步服务失败: timed out"

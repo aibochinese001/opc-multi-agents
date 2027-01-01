@@ -1261,6 +1261,19 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        CrashLog.installUncaughtHandler(this)
+        if (savedInstanceState != null) {
+            // Recreated with saved state: process death while the
+            // account page was open, or a config change the manifest
+            // does not absorb. This is the restart users report;
+            // record which account it was.
+            CrashLog.append(
+                this,
+                "activity_recreate",
+                "provider=${savedInstanceState.getString("maam_provider_id") ?: "-"} " +
+                    "uuid=${savedInstanceState.getString("maam_uuid") ?: "-"}",
+            )
+        }
         AccountSessionLanguage.init(this)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -1337,6 +1350,13 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (isChangingConfigurations) {
+            CrashLog.append(
+                this,
+                "activity_destroy_config_change",
+                "provider=${currentSpec?.providerId ?: "-"} uuid=${currentSpec?.uuid ?: "-"}",
+            )
+        }
         val spec = currentSpec
         flushWebViewProfileCookies(mainWebView)
         flushWebViewProfileCookies(popupWebView)
@@ -1802,6 +1822,9 @@ class AccountWebActivity : AppCompatActivity() {
                 }
 
                 override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    CrashLog.renderProcessGone(
+                        this@AccountWebActivity, "main", spec.providerId, spec.uuid, detail,
+                    )
                     if (view === mainWebView && currentSpec === spec) {
                         AccountSessionCoordinator.emitSessionFailed(
                             spec.switchSeq,
@@ -2139,6 +2162,9 @@ class AccountWebActivity : AppCompatActivity() {
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                CrashLog.renderProcessGone(
+                    this@AccountWebActivity, "popup", spec.providerId, spec.uuid, detail,
+                )
                 if (view === popupWebView) destroyPopupWebView()
                 return true
             }

@@ -235,6 +235,10 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     private val localNetPermSeq = AtomicInteger(0)
 
     override fun load(webView: WebView) {
+        // Crash forensics at app startup: previous-process exit
+        // reason (API 30+) plus the uncaught-exception handler.
+        CrashLog.installUncaughtHandler(activity)
+        CrashLog.logHistoricalExitReasons(activity)
         if (backCallbackInstalled) return
         val compActivity = activity as? ComponentActivity ?: return
         backCallbackInstalled = true
