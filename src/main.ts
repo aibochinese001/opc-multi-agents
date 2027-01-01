@@ -22,6 +22,15 @@ import {
   MOBILE_RESTORE_STABLE_MS,
   type MobileRestoreAttempt,
 } from "./mobileRestoreGuard";
+import {
+  bindAppLockSettingsEvents,
+  initAppLock,
+  interceptNotificationTarget,
+  isAppLockBlocking,
+  refreshAppLockStatus,
+  renderAppLockGateInto,
+  renderAppLockSettingsHtml,
+} from "./appLock";
 
 // Shared cookie-import guidance, shown above every paste box so the
 // wording cannot drift between entry points.
@@ -534,7 +543,7 @@ function resolveAccountPoolSummary(
 
 
 
-type SettingsTab = "appearance" | "notifications" | "automation" | "language";
+type SettingsTab = "appearance" | "notifications" | "automation" | "language" | "security";
 
 type ModalMode =
   | { kind: "none" }
@@ -2191,6 +2200,7 @@ const ICON_SETTINGS = `<svg width="15" height="15" viewBox="0 0 24 24" fill="non
 const ICON_APPEARANCE = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22a10 10 0 1 1 10-10c0 1.7-1.3 3-3 3h-2.2a2.3 2.3 0 0 0-1.7 3.9c.3.4.2 1.1-.3 1.6-.8.9-1.7 1.5-2.8 1.5z"/><circle cx="7.5" cy="10.5" r="1" fill="currentColor" stroke="none"/><circle cx="12" cy="7.5" r="1" fill="currentColor" stroke="none"/><circle cx="16.5" cy="10.5" r="1" fill="currentColor" stroke="none"/></svg>`;
 const ICON_BELL = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>`;
 const ICON_BELL_OFF = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8.7 3A6 6 0 0 1 18 8c0 2.4.5 4.2 1.1 5.5"/><path d="M17 17H3s3-2 3-9a6 6 0 0 1 1.2-3.6"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
+const ICON_LOCK = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/><circle cx="12" cy="16" r="1.4" fill="currentColor" stroke="none"/></svg>`;
 const ICON_BOLT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`;
 const ICON_SORT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M6 12h12"/><path d="M10 18h4"/></svg>`;
 const ICON_GROUP = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="7.5" r="3"/><path d="M6.8 20v-1.6A4.6 4.6 0 0 1 11.4 13.8h1.2a4.6 4.6 0 0 1 4.6 4.6V20"/><circle cx="5.2" cy="10" r="2.2"/><path d="M2 19.5v-.9a3.2 3.2 0 0 1 2.7-3.15"/><circle cx="18.8" cy="10" r="2.2"/><path d="M22 19.5v-.9a3.2 3.2 0 0 0-2.7-3.15"/></svg>`;
@@ -4314,7 +4324,7 @@ let desktopQuickMenuOpen = false;
 // PC rail inline settings: appearance / notifications live as icon buttons
 // next to the brain + custom-category buttons; clicking one opens a small
 // panel beside the rail instead of the old settings modal.
-type DesktopRailSettingsPanel = "appearance" | "notifications";
+type DesktopRailSettingsPanel = "appearance" | "notifications" | "security";
 let desktopRailSettingsPanel: DesktopRailSettingsPanel | null = null;
 // Draft + serialized save chain for rail inline app settings, so rapid
 // toggling cannot lose a change to callCommand's busy guard or stale state.
@@ -4748,6 +4758,7 @@ function buildDesktopExtensionContext(state: ManagerSnapshot): DesktopExtensionC
 
 function syncDesktopOverlayActive(): void {
   if (!snapshot || isMobilePlatform(snapshot.platform)) return;
+  if (isAppLockBlocking()) return;
   const shouldHide =
     modal.kind !== "none" ||
     hasActiveExtensionModal() ||
@@ -5816,6 +5827,9 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         <button id="rail-notifications-btn" class="wx-rail-util-btn ${desktopRailSettingsPanel === "notifications" ? "active" : ""}" title="${tHtml("消息提醒与笔记本")}" aria-label="${tHtml("消息提醒与笔记本")}" aria-expanded="${desktopRailSettingsPanel === "notifications" ? "true" : "false"}" type="button">
           ${(railAppSettingsDraft?.replyNotificationEnabled ?? state.settings.replyNotificationEnabled ?? true) ? ICON_BELL : ICON_BELL_OFF}
         </button>
+        <button id="rail-security-btn" class="wx-rail-util-btn ${desktopRailSettingsPanel === "security" ? "active" : ""}" title="${tHtml("安全与隐私")}" aria-label="${tHtml("安全与隐私")}" aria-expanded="${desktopRailSettingsPanel === "security" ? "true" : "false"}" type="button">
+          ${ICON_LOCK}
+        </button>
       </div>
     </aside>
   `;
@@ -6016,7 +6030,9 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
   if (!desktopRailSettingsPanel || modal.kind !== "none") return "";
   const panel = desktopRailSettingsPanel;
   const bodyHtml =
-    panel === "appearance"
+    panel === "security"
+      ? renderAppLockSettingsHtml()
+      : panel === "appearance"
       ? `
         <div class="appearance-section">
           <div class="appearance-row-head">
@@ -6111,8 +6127,8 @@ function renderDesktopRailSettingsPanel(state: ManagerSnapshot): string {
       `;
   return `
     <div id="rail-settings-backdrop" class="rail-settings-backdrop"></div>
-    <div class="rail-settings-panel" role="dialog" aria-label="${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒与笔记本")}">
-      <div class="rail-settings-panel-title">${panel === "appearance" ? tHtml("外观") : tHtml("消息提醒与笔记本")}</div>
+    <div class="rail-settings-panel" role="dialog" aria-label="${panel === "security" ? tHtml("安全与隐私") : panel === "appearance" ? tHtml("外观") : tHtml("消息提醒与笔记本")}">
+      <div class="rail-settings-panel-title">${panel === "security" ? tHtml("安全与隐私") : panel === "appearance" ? tHtml("外观") : tHtml("消息提醒与笔记本")}</div>
       ${bodyHtml}
       ${renderAboutEntryHtml("rail-about-entry-btn", "rail-feedback-entry-btn", "rail-check-update-btn")}
       <div class="about-entry-row"><span class="about-entry-btn" aria-hidden="true">${tHtml("云署")}</span><button class="about-entry-btn" data-yunzhi-url="https://it.yunzhi.dev/ide" type="button">${tHtml("IDE 集成开发")}</button><button class="about-entry-btn" data-yunzhi-url="https://it.yunzhi.dev/merchant" type="button">${tHtml("商家工作坊")}</button></div>
@@ -9092,6 +9108,7 @@ async function setModal(
   next: ModalMode,
   opts?: { preserveReturnStack?: boolean }
 ): Promise<void> {
+  if (next.kind !== "none" && isAppLockBlocking()) return;
   if (modal.kind === "sync" && next.kind !== "sync" && modal.lanShareInfo) {
     void invoke("stop_lan_sync_share").catch(() => {});
   }
@@ -10853,9 +10870,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       { id: "notifications", label: t("消息提醒") },
       { id: "automation", label: t("自动化") },
       { id: "language", label: t("语言") },
+      { id: "security", label: t("安全与隐私") },
     ];
     const activeTab: SettingsTab =
-      modal.tab === "notifications" || modal.tab === "automation" || modal.tab === "language"
+      modal.tab === "notifications" ||
+      modal.tab === "automation" ||
+      modal.tab === "language" ||
+      modal.tab === "security"
         ? modal.tab
         : "appearance";
     
@@ -10954,8 +10975,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="modal-hint">${tHtml("切换后界面即时生效并保存在本地；选择「跟随系统」将清除手动设置。")}</div>
     `;
 
+    const securityTabHtml = renderAppLockSettingsHtml();
+
     const tabBodyHtml =
-      activeTab === "notifications"
+      activeTab === "security"
+        ? securityTabHtml
+        : activeTab === "notifications"
         ? notificationsTabHtml
         : activeTab === "automation"
           ? automationTabHtml
@@ -17102,6 +17127,14 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  // PIN lock gate: while locked (or still checking), render only
+  // the lock screen — no account list, unread badges or chat
+  // content in the DOM.
+  if (renderAppLockGateInto(root)) {
+    hideQuotaHoverPopover();
+    lastRenderedModalKind = modal.kind;
+    return;
+  }
   scheduleUnconfirmedAutoSync();
   persistMobileUiState();
   document.documentElement.dataset.platform = snapshot.platform;
@@ -17879,6 +17912,7 @@ function bindGroupMessageRegionEvents(
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
+  bindAppLockSettingsEvents();
   type AccountModal = Extract<ModalMode, { kind: "account" }>;
 
   const loadPayConfig = async (cur: AccountModal): Promise<void> => {
@@ -21169,6 +21203,11 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     ev.stopPropagation();
     toggleRailSettingsPanel("notifications");
   });
+  document.querySelector("#rail-security-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    toggleRailSettingsPanel("security");
+    refreshAppLockStatus();
+  });
   document.querySelector("#rail-about-entry-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     desktopRailSettingsPanel = null;
@@ -21373,6 +21412,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
       const nextTab = btn.dataset.settingsTab as SettingsTab | undefined;
       if (!nextTab || modal.tab === nextTab) return;
       modal.tab = nextTab;
+      if (nextTab === "security") refreshAppLockStatus();
       modalInnerScrollTops[".settings-tab-body"] = 0;
       render();
       const bodyEl = document.querySelector<HTMLElement>(".settings-tab-body");
@@ -27963,7 +28003,100 @@ function shouldDeferStateChangedWhileModalOpen(
   return false;
 }
 
+
+// PIN lock: while locked, drop account/chat content from JS memory
+// (the backend snapshot is desensitized, but delta merges could keep
+// the pre-lock full snapshot alive). Idempotent; never invokes
+// set_modal_active, which the backend rejects while locked. The
+// cloud account identity fields stay so the forgot-PIN flow can
+// prefill verification; secrets in settings are dropped.
+function purgeSensitiveStateForAppLock(): void {
+  if (snapshot) {
+    const acct = snapshot.cloudAccount;
+    snapshot = {
+      platform: snapshot.platform,
+      providers: snapshot.providers,
+      accounts: [],
+      selectedProviderId: snapshot.selectedProviderId,
+      activeAccount: null,
+      switchingAccount: null,
+      warmAccounts: [],
+      lastCommitted: null,
+      pendingCleanup: [],
+      conflicts: [],
+      notice: null,
+      modalActive: false,
+      settings: {
+        minimizeToTray: snapshot.settings.minimizeToTray,
+        globalShortcut: "",
+        autoApprove: false,
+        isolateSameProxyKeepAlive: false,
+        silentSyncIntervalMins: snapshot.settings.silentSyncIntervalMins,
+        uiZoomPercent: snapshot.settings.uiZoomPercent,
+      },
+      globalShortcutActive: false,
+      globalShortcutError: null,
+      groupChats: [],
+      activeGroupId: null,
+      externalAgents: [],
+      cueDirectChats: [],
+      proxyPools: [],
+      accountErrors: [],
+      customProviders: [],
+      promptTemplates: [],
+      notes: [],
+      remoteHosts: [],
+      cloudAccount: acct
+        ? {
+            loggedIn: acct.loggedIn,
+            serverUrl: acct.serverUrl,
+            userId: "",
+            username: acct.username,
+            deviceId: "",
+            plan: "",
+            planExpiresAtMs: 0,
+            maxDevices: 0,
+            loggedInAtMs: 0,
+            isOfficial: acct.isOfficial,
+            email: acct.email,
+            nickname: acct.nickname,
+          }
+        : undefined,
+    };
+  }
+  modal = { kind: "none" };
+  modalReturnStack = [];
+  desktopRailSettingsPanel = null;
+  desktopQuickMenuOpen = false;
+  downloadToast = null;
+  markdownHtmlCache.clear();
+  pdfPreviewPagesCache.clear();
+  for (const url of mediaObjectUrlCache.values()) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+    }
+  }
+  mediaObjectUrlCache.clear();
+  mediaLoadingPromises.clear();
+}
+
+// After unlock, re-pull the full manager state before the shell
+// renders again (the locked snapshot was desensitized/purged).
+async function reloadFullStateAfterAppLock(): Promise<void> {
+  const fresh = await invoke<ManagerSnapshot>("get_manager_state");
+  snapshot = fresh;
+  syncViewModeFromSnapshot(snapshot);
+}
+
 async function bootstrap(): Promise<void> {
+  initAppLock({
+    rerender: () => render(),
+    getCloudAccount: () => snapshot?.cloudAccount ?? null,
+    getPlatform: () => snapshot?.platform,
+    purgeSensitiveState: purgeSensitiveStateForAppLock,
+    reloadFullState: reloadFullStateAfterAppLock,
+  });
   document.addEventListener(
     "compositionstart",
     () => {
@@ -28349,6 +28482,9 @@ async function bootstrap(): Promise<void> {
   };
 
   await listen<NotificationClickTarget>("notification-open-target", (event) => {
+    if (interceptNotificationTarget(event.payload, navigateNotificationTarget)) {
+      return;
+    }
     void navigateNotificationTarget(event.payload);
   });
 

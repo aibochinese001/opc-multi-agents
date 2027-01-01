@@ -18205,3 +18205,149 @@ body.wx-split-dragging {
   user-select: text;
   -webkit-user-select: text;
 }
+
+/* ---- App PIN lock: lock screen, blur shield, settings section ---- */
+.app-lock-screen {
+  width: 100%;
+  height: 100%;
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  box-sizing: border-box;
+  overflow-y: auto;
+  background: var(--stage-bg);
+  color: var(--text-main);
+}
+
+.app-lock-card {
+  width: 100%;
+  max-width: 380px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 28px 24px 22px;
+  border-radius: 18px;
+  border: 1px solid var(--border);
+  background: var(--list-bg);
+  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.14);
+}
+
+.app-lock-icon {
+  width: 52px;
+  height: 52px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 16px;
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.app-lock-card-title {
+  font-size: 17px;
+  font-weight: 700;
+  text-align: center;
+  color: var(--text-main);
+}
+
+.app-lock-card-sub {
+  font-size: 12.5px;
+  text-align: center;
+  color: var(--text-sub);
+  line-height: 1.5;
+}
+
+.app-lock-pin-input {
+  height: 46px;
+  font-size: 17px;
+  text-align: center;
+  letter-spacing: 0.18em;
+}
+
+.app-lock-main-btn {
+  width: 100%;
+  height: 40px;
+  font-size: 13.5px;
+}
+
+.app-lock-link-btn {
+  align-self: center;
+}
+
+.app-lock-retry {
+  min-height: 15px;
+  margin-top: 0;
+  text-align: center;
+  color: #b45309;
+}
+
+.app-lock-gate-hint {
+  margin-top: 0;
+  text-align: center;
+}
+
+.app-lock-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text-main);
+}
+
+.app-lock-code-row {
+  display: flex;
+  gap: 8px;
+}
+
+.app-lock-code-row .modal-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.app-lock-warn-box {
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.app-lock-confirm-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-main);
+  cursor: pointer;
+}
+
+.app-lock-auto-seg {
+  flex-wrap: wrap;
+}
+
+.app-lock-shield {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--stage-bg);
+  color: var(--text-sub);
+}
+
+.app-lock-shield-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
