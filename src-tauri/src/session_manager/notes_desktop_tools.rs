@@ -1231,6 +1231,7 @@ impl SessionManager {
       text_preview,
       size_bytes: Some(bytes.len() as u64),
       sync_blob_sha256: None,
+      content_sha256: None,
     })
   }
 
@@ -1772,6 +1773,7 @@ impl SessionManager {
                   text_preview: None,
                   size_bytes: remote_out.outbound_file_size_bytes,
                   sync_blob_sha256: Some(sha),
+                  content_sha256: None,
                 });
               }
             }

@@ -3031,6 +3031,7 @@ pub fn parse_stream_generate_frames(raw: &str) -> GeminiParsedFrame {
                   text_preview: None,
                   size_bytes: None,
                   sync_blob_sha256: None,
+                  content_sha256: None,
                 });
               }
             }
@@ -3056,6 +3057,7 @@ pub fn parse_stream_generate_frames(raw: &str) -> GeminiParsedFrame {
                   text_preview: None,
                   size_bytes: None,
                   sync_blob_sha256: None,
+                  content_sha256: None,
                 });
               }
             }
@@ -4775,6 +4777,7 @@ mod tests {
           text_preview: None,
           size_bytes: None,
           sync_blob_sha256: None,
+          content_sha256: None,
         }],
         ..Default::default()
       },

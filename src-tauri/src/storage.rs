@@ -150,6 +150,13 @@ pub struct WebDavConfig {
   pub last_remote_exported_at_ms: u64,
   #[serde(default)]
   pub last_sync_status: String,
+  /// Media-blob sync (uploading image/file bytes as encrypted
+  /// blobs) is OFF by default: sync carries text + account
+  /// login state only, media stays on the originating device
+  /// as placeholder metadata. No UI flips this yet; the field
+  /// exists so a future manual opt-in needs no migration.
+  #[serde(default)]
+  pub sync_media_blobs_enabled: bool,
 }
 
 impl WebDavConfig {
@@ -200,6 +207,7 @@ impl Default for WebDavConfig {
       last_sync_at_ms: 0,
       last_remote_exported_at_ms: 0,
       last_sync_status: String::new(),
+      sync_media_blobs_enabled: false,
     }
   }
 }
@@ -1482,6 +1490,13 @@ pub struct GroupMediaAttachment {
   pub size_bytes: Option<u64>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub sync_blob_sha256: Option<String>,
+  /// SHA-256 of the original file bytes, kept as placeholder
+  /// metadata when sync strips the embedded media (text-only
+  /// sync). Distinct from `sync_blob_sha256` (the encrypted
+  /// blob-envelope address): this never triggers a blob
+  /// download, it only identifies the local-only original.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub content_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5345,6 +5360,7 @@ mod tests {
         text_preview: None,
         size_bytes: Some(5529730),
         sync_blob_sha256: None,
+        content_sha256: None,
       },
       GroupMediaAttachment {
         kind: "document".to_string(),
@@ -5355,6 +5371,7 @@ mod tests {
         text_preview: None,
         size_bytes: Some(134867),
         sync_blob_sha256: None,
+        content_sha256: None,
       },
     ];
     let val = json!({

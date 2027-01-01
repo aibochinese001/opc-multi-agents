@@ -773,6 +773,7 @@ export const english = {
   "待授权确认": "Waiting for approval",
   "需重新授权": "Sign in again",
   "生成图片": "Generated image",
+  "保存在原设备，未同步": "Kept on the original device, not synced",
   "查看附件": "View attachment",
   "已建立连接，正在思考…": "Connected. Thinking…",
   "正在输入回复内容…": "Writing a reply…",

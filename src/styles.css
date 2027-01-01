@@ -771,6 +771,15 @@ body,
   height: 36px;
 }
 
+.group-media-hydrate-hidden {
+  display: none !important;
+}
+
+.group-media-placeholder-note {
+  font-size: 12px;
+  color: var(--text-muted, var(--muted, #888));
+}
+
 .group-media-doc-card {
   width: min(360px, 100%);
   padding: 8px 10px;

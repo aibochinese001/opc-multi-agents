@@ -1596,6 +1596,13 @@ pub struct SessionManager {
   auto_push_backoff_changed_allow_ms: AtomicU64,
   auto_push_backoff_ver: AtomicU64,
   auto_push_fail_attempt: AtomicU64,
+  /// Dual-bundle large half: core landed but the message
+  /// bundle still owes a retry. Separate from the dirty
+  /// marker (core success clears dirty) and from the auto-push
+  /// backoff (a large failure must not block account sync).
+  large_push_pending: AtomicBool,
+  large_push_backoff_until_ms: AtomicU64,
+  large_push_fail_attempt: AtomicU64,
   webdav_sync_lock: tokio::sync::Mutex<()>,
   #[cfg(desktop)]
   download_counter: AtomicU64,
@@ -1961,6 +1968,9 @@ impl SessionManager {
       auto_push_backoff_changed_allow_ms: AtomicU64::new(0),
       auto_push_backoff_ver: AtomicU64::new(0),
       auto_push_fail_attempt: AtomicU64::new(0),
+      large_push_pending: AtomicBool::new(false),
+      large_push_backoff_until_ms: AtomicU64::new(0),
+      large_push_fail_attempt: AtomicU64::new(0),
       webdav_sync_lock: tokio::sync::Mutex::new(()),
       #[cfg(desktop)]
       download_counter: AtomicU64::new(1),
@@ -4022,7 +4032,12 @@ impl SessionManager {
         let pushed_ver = mgr_sh_dirty
           .last_pushed_mutation_version
           .load(Ordering::SeqCst);
-        if cur_ver == 0 || cur_ver == pushed_ver {
+        let large_due = mgr_sh_dirty.large_push_pending.load(Ordering::SeqCst)
+          && mgr_sh_dirty
+            .large_push_backoff_until_ms
+            .load(Ordering::SeqCst)
+            <= crate::storage::now_ms();
+        if (cur_ver == 0 || cur_ver == pushed_ver) && !large_due {
           continue;
         }
         let sh_ready = {

@@ -920,6 +920,9 @@ type ModalMode =
 const groupApprovalInputDrafts: Record<string, string> = {};
 const mediaObjectUrlCache = new Map<string, string>();
 const mediaLoadingPromises = new Map<string, Promise<CachedMediaPayload>>();
+// Cache files confirmed absent on this device (media synced as
+// placeholder metadata only): do not retry hydration for them.
+const mediaCacheMissing = new Set<string>();
 const mediaImageDimensions = new Map<string, { width: number; height: number }>();
 const pdfPreviewPagesCache = new Map<string, { pageCount: number; pages: string[] }>();
 const pdfPreviewLoadingPromises = new Map<string, Promise<{ pageCount: number; pages: string[] }>>();
@@ -1245,9 +1248,16 @@ function hydrateCachedMediaElements(): void {
         .then((blobUrl) => {
           if (el.isConnected) {
             el.src = blobUrl;
+            el.classList.remove("group-media-hydrate-hidden");
+            el.parentElement
+              ?.querySelector("[data-media-placeholder]")
+              ?.remove();
           }
         })
         .catch((err) => {
+          // Placeholder-only media (synced without bytes): keep
+          // the placeholder card, stop retrying this session.
+          mediaCacheMissing.add(cacheFile);
           console.warn("[media-cache] hydrate failed:", cacheFile, err);
         })
         .finally(() => {
@@ -1606,6 +1616,24 @@ function renderMessageMediaHtml(
       const sizeStr = formatFileBytes(m.sizeBytes);
       const readyBlob = m.localPath ? mediaObjectUrlCache.get(m.localPath) ?? "" : "";
       const imgSrc = readyBlob || m.url;
+      // Text-only sync placeholder: no bytes on this device.
+      // Render a metadata card (never a broken image); when a
+      // local cache file may exist, a hidden hydrate element
+      // swaps in if the file is actually present.
+      const isPlaceholder = !m.url && !readyBlob;
+      const canHydrate =
+        isPlaceholder && !!m.localPath && !mediaCacheMissing.has(m.localPath);
+      const placeholderCard = `
+        <div class="group-media-doc-card" data-media-placeholder="1">
+          <div class="group-media-doc-head">
+            <span class="group-media-ext-badge">${escapeHtml(mediaFileExtBadge(m))}</span>
+            <div class="group-media-doc-meta">
+              <span class="group-media-doc-name" title="${safeName}">${safeName}</span>
+              ${sizeStr ? `<span class="group-media-doc-size">${escapeHtml(sizeStr)}</span>` : ""}
+            </div>
+          </div>
+          <div class="group-media-placeholder-note">${tHtml("保存在原设备，未同步")}</div>
+        </div>`;
       const dimKey = m.localPath || m.url;
       const cachedDim = dimKey ? mediaImageDimensions.get(dimKey) : undefined;
       const dimAttrs = cachedDim
@@ -1613,6 +1641,14 @@ function renderMessageMediaHtml(
         : "";
 
       if (m.kind === "image") {
+        if (isPlaceholder) {
+          return `
+          <div class="group-media-thumb-wrap">
+            ${placeholderCard}
+            ${canHydrate ? `<img class="group-media-img group-media-hydrate-hidden" data-cache-file="${safeCache}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />` : ""}
+          </div>
+        `;
+        }
         const imgTag = m.localPath
           ? `<img class="group-media-img" ${imgSrc ? `src="${escapeHtml(imgSrc)}"` : ""} data-cache-file="${safeCache}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />`
           : `<img class="group-media-img" src="${safeUrl}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />`;
@@ -1639,6 +1675,14 @@ function renderMessageMediaHtml(
       }
 
       if (m.kind === "video") {
+        if (isPlaceholder) {
+          return `
+          <div class="group-media-video-wrap">
+            ${placeholderCard}
+            ${canHydrate ? `<video class="group-media-video group-media-hydrate-hidden" data-cache-file="${safeCache}" controls preload="metadata"></video>` : ""}
+          </div>
+        `;
+        }
         const srcAttr = m.localPath
           ? `${readyBlob ? `src="${escapeHtml(readyBlob)}" ` : ""}data-cache-file="${safeCache}"`
           : `src="${safeUrl}"`;
@@ -1654,6 +1698,14 @@ function renderMessageMediaHtml(
       }
 
       if (m.kind === "audio") {
+        if (isPlaceholder) {
+          return `
+          <div class="group-media-audio-wrap">
+            ${placeholderCard}
+            ${canHydrate ? `<audio class="group-media-audio group-media-hydrate-hidden" data-cache-file="${safeCache}" controls preload="metadata"></audio>` : ""}
+          </div>
+        `;
+        }
         const srcAttr = m.localPath
           ? `${readyBlob ? `src="${escapeHtml(readyBlob)}" ` : ""}data-cache-file="${safeCache}"`
           : `src="${safeUrl}"`;
@@ -1666,7 +1718,9 @@ function renderMessageMediaHtml(
       }
 
       const extBadge = mediaFileExtBadge(m);
-      const canPreview = isMediaPreviewableDoc(m);
+      const canPreview =
+        isMediaPreviewableDoc(m) &&
+        Boolean(m.textPreview || m.url || (m.localPath && !mediaCacheMissing.has(m.localPath)));
       const snippet = m.textPreview
         ? m.textPreview.trim().slice(0, 140)
         : "";
@@ -1681,6 +1735,7 @@ function renderMessageMediaHtml(
             </div>
           </div>
           ${snippet ? `<div class="group-media-doc-snippet">${escapeHtml(snippet)}</div>` : ""}
+          ${isPlaceholder && !snippet ? `<div class="group-media-placeholder-note">${tHtml("保存在原设备，未同步")}</div>` : ""}
           <div class="group-media-doc-ops">
             ${
               canPreview

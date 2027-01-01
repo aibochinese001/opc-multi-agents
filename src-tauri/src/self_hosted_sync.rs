@@ -21,7 +21,7 @@ use tokio_tungstenite::tungstenite::http::{header, HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
-const EVENT_SCOPE_DEFAULT: &str = "diehao-self-hosted-v1";
+pub(crate) const EVENT_SCOPE_DEFAULT: &str = "diehao-self-hosted-v1";
 const RAW_OFFICIAL_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
   Some(v) => v,
   None => "",
@@ -3200,6 +3200,262 @@ pub async fn download_encrypted_blob(
   crate::sync_bundle::decrypt_sync_blob_envelope(&resp_body, passphrase, EVENT_SCOPE_DEFAULT)
 }
 
+// ---------------------------------------------------------------------------
+// Dual-bundle (core + large) server feature: probe + manifest + chunks.
+// Contract with the sync server:
+//   GET  /health                         -> features.snapshotLargeV1
+//   PUT  /v1/snapshot/large              -> { manifest, expectedRevision }
+//                                           commit (publish point, 409 on race)
+//   GET  /v1/snapshot/large              -> { exists, revision, manifest }
+//   HEAD/PUT/GET /v1/blobs/:sha256       -> encrypted chunk envelopes (existing)
+// Parsing is tolerant about the exact feature spelling so the
+// client and server can land independently.
+// ---------------------------------------------------------------------------
+
+pub fn parse_dual_bundle_feature(body: &str) -> bool {
+  let Ok(val) = serde_json::from_str::<Value>(body) else {
+    return false;
+  };
+  fn name_matches(name: &str) -> bool {
+    let normalized: String = name
+      .trim()
+      .to_ascii_lowercase()
+      .chars()
+      .filter(|c| c.is_ascii_alphanumeric())
+      .collect();
+    matches!(
+      normalized.as_str(),
+      "dualbundle" | "dualbundlev1" | "largesnapshot" | "largesnapshotv1" | "snapshotlargev1" | "splitbundle"
+    )
+  }
+  fn value_matches(v: &Value) -> bool {
+    match v {
+      Value::Bool(b) => *b,
+      Value::String(s) => name_matches(s),
+      Value::Array(items) => items.iter().any(value_matches),
+      Value::Object(map) => map
+        .iter()
+        .any(|(k, v)| name_matches(k) && value_matches(v)),
+      _ => false,
+    }
+  }
+  for key in ["features", "capabilities", "dualBundle", "dual_bundle"] {
+    if let Some(v) = val.get(key) {
+      if value_matches(v) {
+        return true;
+      }
+      // {"dualBundle": true} handled above; a features object
+      // like {"dualBundleV1": true} too.
+      if let Value::Object(map) = v {
+        if map.iter().any(|(k, v)| name_matches(k) && v.as_bool() == Some(true)) {
+          return true;
+        }
+      }
+    }
+  }
+  false
+}
+
+/// Probe GET /health for the dual-bundle feature. Any failure
+/// (old server, network) reads as "not supported" so push
+/// falls back to the legacy single bundle / core-only path
+/// instead of failing the account sync.
+pub async fn dual_bundle_supported(app: &AppHandle, base_url: &str) -> bool {
+  let Ok(clean_base) = normalize_self_hosted_url(base_url) else {
+    return false;
+  };
+  let url = format!("{clean_base}/health");
+  match cloud_http_request(app, "GET", &url, HashMap::new(), None, false).await {
+    Ok((status, body)) if (200..300).contains(&status) => {
+      parse_dual_bundle_feature(&body)
+    }
+    _ => false,
+  }
+}
+
+pub async fn push_large_manifest(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  manifest: &crate::sync_bundle::LargeSnapshotManifest,
+  expected_revision: u64,
+) -> Result<(), String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let headers = bearer_headers(token, true)?;
+  let url = format!("{clean_base}/v1/snapshot/large");
+  let body = json!({
+    "manifest": {
+      "chunkSha256s": manifest.chunk_sha256s,
+      "totalBytes": manifest.total_bytes,
+      "sha256": manifest.sha256,
+      "exportedAtMs": manifest.exported_at_ms,
+    },
+    "expectedRevision": expected_revision,
+  })
+  .to_string();
+  let (status, resp_body) =
+    cloud_http_request(app, "PUT", &url, headers, Some(body), false).await?;
+  if status == 401 {
+    return Err("自建同步登录已失效，请重新登录".to_string());
+  }
+  if status == 403 {
+    return Err(parse_error_message(
+      &resp_body,
+      "提交消息同步清单未获授权（HTTP 403）".to_string(),
+    ));
+  }
+  if status == 409 {
+    return Err(
+      "云端消息包已被其他设备更新（revision_conflict），消息待重试".to_string(),
+    );
+  }
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &resp_body,
+      format!("提交消息同步清单失败（HTTP {status}）"),
+    ));
+  }
+  Ok(())
+}
+
+pub fn parse_large_manifest_response(
+  body: &str,
+) -> Result<Option<crate::sync_bundle::LargeSnapshotManifest>, String> {
+  let val: Value =
+    serde_json::from_str(body).map_err(|_| "解析消息同步清单失败".to_string())?;
+  if val.get("exists").and_then(|v| v.as_bool()) == Some(false) {
+    return Ok(None);
+  }
+  let manifest_val = match val.get("manifest") {
+    Some(Value::Null) => return Ok(None),
+    Some(m) => m.clone(),
+    None => val.clone(),
+  };
+  let mut manifest: crate::sync_bundle::LargeSnapshotManifest =
+    serde_json::from_value(manifest_val).map_err(|_| "解析消息同步清单失败".to_string())?;
+  manifest.revision = val.get("revision").and_then(|v| v.as_u64());
+  manifest.validate()?;
+  Ok(Some(manifest))
+}
+
+/// Ok(None) = server has no large manifest yet (first dual
+/// push has not committed, or legacy-only history).
+pub async fn pull_large_manifest(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+) -> Result<Option<crate::sync_bundle::LargeSnapshotManifest>, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let headers = bearer_headers(token, false)?;
+  let url = format!("{clean_base}/v1/snapshot/large");
+  let (status, body) = cloud_http_request(app, "GET", &url, headers, None, false).await?;
+  if status == 404 {
+    return Ok(None);
+  }
+  if status == 401 {
+    return Err("自建同步登录已失效，请重新登录".to_string());
+  }
+  if status == 403 {
+    return Err(parse_error_message(
+      &body,
+      "拉取消息同步清单未获授权（HTTP 403）".to_string(),
+    ));
+  }
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &body,
+      format!("拉取消息同步清单失败（HTTP {status}）"),
+    ));
+  }
+  parse_large_manifest_response(&body)
+}
+
+/// Upload one already-encrypted blob envelope with HEAD dedup.
+/// Returns true when bytes were actually PUT.
+pub async fn upload_blob_envelope(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  sha256: &str,
+  envelope_json: String,
+) -> Result<bool, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let clean_hash = validate_blob_sha256_hex(sha256)?;
+  let url = format!("{clean_base}/v1/blobs/{clean_hash}");
+  let head_headers = bearer_headers(token, false)?;
+  if let Ok((head_status, _)) =
+    cloud_http_request(app, "HEAD", &url, head_headers, None, false).await
+  {
+    if head_status == 200 {
+      return Ok(false);
+    }
+  }
+  let mut put_headers = bearer_headers(token, false)?;
+  put_headers.insert(
+    "Content-Type".to_string(),
+    "application/octet-stream".to_string(),
+  );
+  // Server GC only collects snapshot-chunk blobs; media blobs
+  // (no header) are retained forever.
+  put_headers.insert("X-Blob-Kind".to_string(), "snapshot-chunk".to_string());
+  let (status, resp_body) =
+    cloud_http_request(app, "PUT", &url, put_headers, Some(envelope_json), false).await?;
+  if status == 401 {
+    return Err("自建同步登录已失效，请重新登录".to_string());
+  }
+  if status == 403 {
+    return Err(parse_error_message(
+      &resp_body,
+      "上传加密分片未获授权（HTTP 403）".to_string(),
+    ));
+  }
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &resp_body,
+      format!("上传加密分片失败（HTTP {status}）"),
+    ));
+  }
+  Ok(true)
+}
+
+/// Download one encrypted blob envelope and verify its hash.
+pub async fn download_blob_envelope(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  sha256: &str,
+) -> Result<String, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let clean_hash = validate_blob_sha256_hex(sha256)?;
+  let headers = bearer_headers(token, false)?;
+  let url = format!("{clean_base}/v1/blobs/{clean_hash}");
+  let (status, resp_body) =
+    cloud_http_request(app, "GET", &url, headers, None, false).await?;
+  if status == 401 {
+    return Err("自建同步登录已失效，请重新登录".to_string());
+  }
+  if status == 403 {
+    return Err(parse_error_message(
+      &resp_body,
+      "下载加密分片未获授权（HTTP 403）".to_string(),
+    ));
+  }
+  if status == 404 {
+    return Err("云端缺少消息同步分片（请在原设备重新同步）".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(
+      &resp_body,
+      format!("下载加密分片失败（HTTP {status}）"),
+    ));
+  }
+  let actual = crate::sync_bundle::sha256_hex_bytes(resp_body.as_bytes());
+  if actual != clean_hash {
+    return Err("消息同步分片哈希校验失败".to_string());
+  }
+  Ok(resp_body)
+}
+
 pub struct SelfHostedRealtimeRuntime {
   stop_tx: watch::Sender<u64>,
   generation: AtomicU64,
@@ -3436,6 +3692,7 @@ impl SelfHostedRealtimeRuntime {
                       "welcome" => {
                         let srv_seq = val.get("latestSeq").and_then(|v| v.as_u64()).unwrap_or(0);
                         let snap_rev = val.get("snapshotRevision").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let large_rev = val.get("snapshotLargeRevision").and_then(|v| v.as_u64()).unwrap_or(0);
                         rt.update_status(next_gen, |st| {
                           st.latest_seq = st.latest_seq.max(srv_seq);
                         });
@@ -3443,7 +3700,7 @@ impl SelfHostedRealtimeRuntime {
                         if srv_seq > cur_cursor {
                           let _ = mgr.self_hosted_sync_pull_events_internal(&app).await;
                         }
-                        if snap_rev > 0 {
+                        if snap_rev > 0 || large_rev > 0 {
                           let mgr_pull = Arc::clone(&mgr);
                           let app_pull = app.clone();
                           tauri::async_runtime::spawn(async move {
@@ -3526,6 +3783,53 @@ mod tests {
     assert!(body_requires_totp(r#"{"code":"totp_required"}"#));
     assert!(!body_requires_totp(r#"{"accessToken":"x"}"#));
     assert!(!body_requires_totp("not json"));
+  }
+
+  #[test]
+  fn dual_bundle_feature_probe_is_tolerant() {
+    assert!(parse_dual_bundle_feature(
+      r#"{"ok":true,"features":["dual-bundle-v1"]}"#
+    ));
+    assert!(parse_dual_bundle_feature(
+      r#"{"features":{"dualBundle":true}}"#
+    ));
+    assert!(parse_dual_bundle_feature(r#"{"dualBundle":true}"#));
+    assert!(parse_dual_bundle_feature(
+      r#"{"capabilities":["large-snapshot"]}"#
+    ));
+    assert!(parse_dual_bundle_feature(
+      r#"{"ok":true,"features":{"snapshotLargeV1":true},"snapshotLarge":{"maxChunks":256}}"#
+    ));
+    assert!(!parse_dual_bundle_feature(r#"{"ok":true}"#));
+    assert!(!parse_dual_bundle_feature(
+      r#"{"features":{"dualBundle":false}}"#
+    ));
+    assert!(!parse_dual_bundle_feature("not json"));
+  }
+
+  #[test]
+  fn large_manifest_response_parsing() {
+    let manifest = crate::sync_bundle::LargeSnapshotManifest {
+      chunk_sha256s: vec!["b".repeat(64)],
+      total_bytes: 20,
+      sha256: "a".repeat(64),
+      exported_at_ms: 42,
+      revision: None,
+    };
+    let body =
+      json!({ "exists": true, "revision": 7, "manifest": manifest }).to_string();
+    let parsed = parse_large_manifest_response(&body)
+      .expect("parse ok")
+      .expect("manifest present");
+    assert_eq!(parsed.exported_at_ms, 42);
+    assert_eq!(parsed.chunk_sha256s.len(), 1);
+    assert_eq!(parsed.revision, Some(7));
+    assert!(parse_large_manifest_response(r#"{"exists":false}"#)
+      .expect("absent ok")
+      .is_none());
+    assert!(parse_large_manifest_response(r#"{"manifest":null}"#)
+      .expect("null ok")
+      .is_none());
   }
 
   #[test]

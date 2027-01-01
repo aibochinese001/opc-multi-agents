@@ -769,6 +769,7 @@ fn push_dot_media_candidate(
     text_preview: None,
     size_bytes: None,
     sync_blob_sha256: None,
+    content_sha256: None,
   });
 }
 

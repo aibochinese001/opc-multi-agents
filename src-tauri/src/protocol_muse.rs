@@ -4701,6 +4701,7 @@ async fn resolve_muse_media_candidates(
             text_preview: None,
             size_bytes: None,
             sync_blob_sha256: None,
+            content_sha256: None,
           });
         }
       }
@@ -4745,6 +4746,7 @@ async fn resolve_muse_media_candidates(
               text_preview: None,
               size_bytes: Some(bytes.len() as u64),
               sync_blob_sha256: None,
+              content_sha256: None,
             });
           }
         } else if let Some(ref fallback_url) = cand.fallback_http_url {
@@ -4771,6 +4773,7 @@ async fn resolve_muse_media_candidates(
               text_preview: None,
               size_bytes: None,
               sync_blob_sha256: None,
+              content_sha256: None,
             });
           }
         }
@@ -4794,6 +4797,7 @@ async fn resolve_muse_media_candidates(
             text_preview: None,
             size_bytes: None,
             sync_blob_sha256: None,
+            content_sha256: None,
           });
         }
       }

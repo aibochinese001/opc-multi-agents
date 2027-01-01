@@ -2089,6 +2089,7 @@ async fn resolve_hark_media_items(
       text_preview: None,
       size_bytes: None,
       sync_blob_sha256: None,
+      content_sha256: None,
     });
   }
   media

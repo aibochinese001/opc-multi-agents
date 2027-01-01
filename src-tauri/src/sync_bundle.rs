@@ -1,7 +1,8 @@
 use crate::platform::ImportedCookieSpec;
 use crate::storage::{
   now_ms, AccountKey, AccountRecord, BrowserBridgeConfig, CloudSyncProvider, ComputerUseSettings,
-  CueDirectChatRecord, CustomProviderRecord, ExternalAgentRecord, GroupChatRecord,
+  CueDirectChatRecord, CustomProviderRecord, ExternalAgentRecord, GroupChatMessage,
+  GroupChatRecord, GroupMediaAttachment,
   ImChannelConfig, LocalGatewayConfig, LocalMcpServerConfig, McpServerConfig, NoteRecord,
   PromptTemplate, ProxyPool, RelayProxyConfig, WebDavConfig,
 };
@@ -44,6 +45,20 @@ pub const LEGACY_SYNC_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Zip-bomb guard for gzip-decompressed plaintext.
 pub const MAX_SYNC_PLAINTEXT_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_RELAY_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Dual-bundle split (self-hosted servers advertising the
+/// feature): the account/login-state "core" bundle travels the
+/// snapshot channel and must land first; the message-history
+/// "large" bundle travels as encrypted 4 MiB chunks over the
+/// blob channel plus a manifest commit. `None` bundleKind is
+/// the legacy single full bundle (old snapshots, export files,
+/// LAN/relay, non-self-hosted transports that still fit).
+pub const BUNDLE_KIND_CORE: &str = "core";
+pub const BUNDLE_KIND_LARGE: &str = "large";
+/// Plaintext (gzipped) bytes per large-bundle chunk before the
+/// per-chunk encrypted blob envelope wraps it.
+pub const LARGE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Hard cap for the whole large bundle, gzipped and plaintext.
+pub const MAX_LARGE_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 pub const OFFICIAL_RELAY_URL: &str = match option_env!("MAAM_RELAY_URL") {
   Some(v) => v,
   None => "",
@@ -173,6 +188,12 @@ pub struct SyncBundlePayload {
   pub provider_order: Vec<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub app_config: Option<SyncAppConfigBundle>,
+  /// "core" | "large" for the dual-bundle split; absent in
+  /// legacy full bundles. Apply enforces the split: a large
+  /// bundle never carries accounts/cookies, a core bundle
+  /// never carries messages, whatever a sender put in it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub bundle_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -488,6 +509,475 @@ pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBu
 
   serde_json::from_slice::<SyncBundlePayload>(&plaintext)
     .map_err(|_| "同步备份内容解析失败".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Dual-bundle split + text-only media stripping + large chunk files
+// ---------------------------------------------------------------------------
+
+/// Strip one media attachment's embedded bytes for sync: the
+/// `data:` URL goes, placeholder metadata (name / mime / size /
+/// content sha, plus any pre-existing sync-blob sha and local
+/// path) stays so receivers render a placeholder card instead
+/// of a broken image. Remote http(s) URLs are text and stay.
+/// Returns stripped byte count (0 = untouched).
+pub fn strip_media_attachment_for_sync(m: &mut GroupMediaAttachment) -> usize {
+  if !m.url.starts_with("data:") {
+    return 0;
+  }
+  let stripped = m.url.len();
+  if let Some(rest) = m.url.strip_prefix("data:") {
+    if let Some((meta, b64)) = rest.split_once(',') {
+      let mime = meta.split(';').next().unwrap_or("").trim();
+      if m.mime_type.as_deref().is_none_or(|v| v.trim().is_empty())
+        && !mime.is_empty()
+      {
+        m.mime_type = Some(mime.to_string());
+      }
+      if meta.to_ascii_lowercase().contains(";base64") {
+        if let Ok(bytes) = B64.decode(b64.trim()) {
+          if m.size_bytes.is_none() {
+            m.size_bytes = Some(bytes.len() as u64);
+          }
+          if m.content_sha256.is_none() {
+            m.content_sha256 = Some(sha256_hex_bytes(&bytes));
+          }
+        } else if m.size_bytes.is_none() {
+          // Undecodable payload: estimate from the b64 length.
+          m.size_bytes = Some((b64.trim().len() as u64 * 3) / 4);
+        }
+      } else if m.size_bytes.is_none() {
+        m.size_bytes = Some(b64.len() as u64);
+      }
+    }
+  }
+  if m.name.as_deref().is_none_or(|v| v.trim().is_empty()) {
+    let ext = m
+      .mime_type
+      .as_deref()
+      .and_then(|mime| mime.rsplit('/').next())
+      .map(|sub| {
+        sub.split('+')
+          .next()
+          .unwrap_or(sub)
+          .chars()
+          .filter(|c| c.is_ascii_alphanumeric())
+          .collect::<String>()
+      })
+      .filter(|e| !e.is_empty() && e.len() <= 8);
+    m.name = Some(match ext {
+      Some(ext) => format!("attachment.{ext}"),
+      None => "attachment".to_string(),
+    });
+  }
+  m.url.clear();
+  stripped
+}
+
+/// Replace embedded base64 `data:` URLs inside a text field
+/// with a placeholder note. Only the sync copy is rewritten;
+/// the local original is untouched. Returns (count, bytes).
+pub fn strip_data_urls_in_text(text: &mut String) -> (usize, usize) {
+  if !text.contains("data:") {
+    return (0, 0);
+  }
+  let mut out = String::with_capacity(text.len());
+  let mut rest = text.as_str();
+  let (mut count, mut bytes) = (0usize, 0usize);
+  while let Some(idx) = rest.find("data:") {
+    let tail = &rest[idx..];
+    // A data URL runs until whitespace or a markup delimiter.
+    let end = tail
+      .find(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '<' | '>' | '`')
+      })
+      .unwrap_or(tail.len());
+    let candidate = &tail[..end];
+    let is_embedded = candidate
+      .split_once(',')
+      .is_some_and(|(meta, _)| meta.to_ascii_lowercase().contains(";base64"));
+    if is_embedded {
+      out.push_str(&rest[..idx]);
+      out.push_str("[附件保存在原设备，未同步]");
+      count += 1;
+      bytes += candidate.len();
+      rest = &tail[end..];
+    } else {
+      out.push_str(&rest[..idx + 5]);
+      rest = &rest[idx + 5..];
+    }
+  }
+  if count == 0 {
+    return (0, 0);
+  }
+  out.push_str(rest);
+  *text = out;
+  (count, bytes)
+}
+
+fn strip_data_urls_in_value(value: &mut serde_json::Value) -> (usize, usize) {
+  match value {
+    serde_json::Value::String(s) => strip_data_urls_in_text(s),
+    serde_json::Value::Array(items) => items
+      .iter_mut()
+      .map(strip_data_urls_in_value)
+      .fold((0, 0), |(c, b), (ic, ib)| (c + ic, b + ib)),
+    serde_json::Value::Object(map) => map
+      .values_mut()
+      .map(strip_data_urls_in_value)
+      .fold((0, 0), |(c, b), (ic, ib)| (c + ic, b + ib)),
+    _ => (0, 0),
+  }
+}
+
+pub fn strip_message_media_for_sync(msg: &mut GroupChatMessage) -> (usize, usize) {
+  let (mut count, mut bytes) = (0usize, 0usize);
+  for m in &mut msg.media {
+    let n = strip_media_attachment_for_sync(m);
+    if n > 0 {
+      count += 1;
+      bytes += n;
+    }
+  }
+  let (c, b) = strip_data_urls_in_text(&mut msg.content);
+  count += c;
+  bytes += b;
+  if let Some(task) = msg.task.as_mut() {
+    let (c, b) = strip_data_urls_in_text(&mut task.prompt);
+    count += c;
+    bytes += b;
+    // Attachment binary (base64 content of a non-text file)
+    // stays local; filename/mime placeholder metadata syncs.
+    if let Some(att) = task.attachment.as_mut() {
+      let mime = att.mime_type.to_ascii_lowercase();
+      let is_text = mime.starts_with("text/")
+        || mime.contains("json")
+        || mime.contains("markdown")
+        || mime.contains("csv")
+        || mime.contains("xml");
+      if !is_text && !att.content.is_empty() {
+        count += 1;
+        bytes += att.content.len();
+        att.content.clear();
+      }
+    }
+  }
+  for value in msg.extra.values_mut() {
+    let (c, b) = strip_data_urls_in_value(value);
+    count += c;
+    bytes += b;
+  }
+  (count, bytes)
+}
+
+/// Text-only sync (Lb, 2027-01-01): strip every embedded media
+/// data URL and attachment binary from a payload about to be
+/// uploaded, in BOTH the core and large halves. Message text,
+/// account records and login-state cookies sync; images/files
+/// stay on the originating device as placeholder metadata.
+/// Returns (stripped count, stripped bytes) for logging.
+pub fn strip_sync_media(payload: &mut SyncBundlePayload) -> (usize, usize) {
+  let (mut count, mut bytes) = (0usize, 0usize);
+  for acc in &mut payload.accounts {
+    for slot in [&mut acc.custom_avatar_url, &mut acc.avatar_url] {
+      if let Some(url) = slot.as_ref() {
+        if url.starts_with("data:") {
+          count += 1;
+          bytes += url.len();
+          *slot = None;
+        }
+      }
+    }
+  }
+  for grp in &mut payload.group_chats {
+    let (c, b) = strip_data_urls_in_text(&mut grp.shared_context);
+    count += c;
+    bytes += b;
+    for msg in &mut grp.messages {
+      let (c, b) = strip_message_media_for_sync(msg);
+      count += c;
+      bytes += b;
+    }
+  }
+  for dc in &mut payload.cue_direct_chats {
+    for msg in &mut dc.messages {
+      let (c, b) = strip_message_media_for_sync(msg);
+      count += c;
+      bytes += b;
+    }
+    for topic in &mut dc.archived_topics {
+      for msg in &mut topic.messages {
+        let (c, b) = strip_message_media_for_sync(msg);
+        count += c;
+        bytes += b;
+      }
+    }
+  }
+  for note in &mut payload.notes {
+    let (c, b) = strip_data_urls_in_text(&mut note.content);
+    count += c;
+    bytes += b;
+  }
+  for tpl in &mut payload.prompt_templates {
+    let (c, b) = strip_data_urls_in_text(&mut tpl.content);
+    count += c;
+    bytes += b;
+  }
+  (count, bytes)
+}
+
+/// Split a full payload into the account-first core bundle and
+/// the message-history large bundle. Media is stripped from
+/// both halves first. Small shared fields the large half needs
+/// to merge standalone (group tombstones, filtered members)
+/// are copied into it; core-owned small fields are NOT copied
+/// into large, so a stale large can never regress a newer core.
+pub fn split_sync_bundle_payload(
+  mut payload: SyncBundlePayload,
+) -> (SyncBundlePayload, SyncBundlePayload) {
+  strip_sync_media(&mut payload);
+  let large = SyncBundlePayload {
+    schema_version: payload.schema_version,
+    exported_at_ms: payload.exported_at_ms,
+    source_platform: payload.source_platform.clone(),
+    accounts: Vec::new(),
+    account_cookies: BTreeMap::new(),
+    dot_oauth_credentials: BTreeMap::new(),
+    group_chats: std::mem::take(&mut payload.group_chats),
+    deleted_group_chats: payload.deleted_group_chats.clone(),
+    deleted_accounts: Vec::new(),
+    external_agents: Vec::new(),
+    cue_direct_chats: std::mem::take(&mut payload.cue_direct_chats),
+    custom_providers: Vec::new(),
+    prompt_templates: std::mem::take(&mut payload.prompt_templates),
+    prompt_templates_updated_at_ms: payload.prompt_templates_updated_at_ms,
+    filtered_group_members: std::mem::take(&mut payload.filtered_group_members),
+    notes: std::mem::take(&mut payload.notes),
+    proxy_pools: Vec::new(),
+    provider_order: Vec::new(),
+    app_config: payload.app_config.take(),
+    bundle_kind: Some(BUNDLE_KIND_LARGE.to_string()),
+  };
+  payload.prompt_templates_updated_at_ms = 0;
+  payload.bundle_kind = Some(BUNDLE_KIND_CORE.to_string());
+  (payload, large)
+}
+
+/// Enforce the split on the receiving side, whatever the
+/// sender put in the bundle: large never applies accounts or
+/// cookies, core never applies messages. `None` is a legacy
+/// full bundle and applies everything (old snapshots that
+/// still embed media stay readable). Unknown kinds are
+/// rejected rather than half-applied.
+pub fn enforce_bundle_kind(payload: &mut SyncBundlePayload) -> Result<(), String> {
+  match payload.bundle_kind.as_deref() {
+    None => Ok(()),
+    Some(BUNDLE_KIND_CORE) => {
+      payload.group_chats.clear();
+      payload.cue_direct_chats.clear();
+      payload.notes.clear();
+      payload.prompt_templates.clear();
+      payload.prompt_templates_updated_at_ms = 0;
+      payload.filtered_group_members.clear();
+      payload.app_config = None;
+      Ok(())
+    }
+    Some(BUNDLE_KIND_LARGE) => {
+      payload.accounts.clear();
+      payload.account_cookies.clear();
+      payload.dot_oauth_credentials.clear();
+      payload.deleted_accounts.clear();
+      payload.custom_providers.clear();
+      payload.proxy_pools.clear();
+      payload.provider_order.clear();
+      payload.external_agents.clear();
+      Ok(())
+    }
+    Some(other) => Err(format!("不支持的同步包类型（{other}），请升级应用后重试")),
+  }
+}
+
+/// Manifest committed after every large chunk is uploaded; the
+/// commit is the atomic publish point — a failed large push
+/// never overwrites the previous manifest. Wire shape is the
+/// server contract (snapshotLargeV1): ordered chunk blob
+/// hashes, `totalBytes` = sum of chunk envelope sizes,
+/// `sha256` = hash of the whole gzipped stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LargeSnapshotManifest {
+  pub chunk_sha256s: Vec<String>,
+  pub total_bytes: u64,
+  pub sha256: String,
+  pub exported_at_ms: u64,
+  /// Server manifest revision from GET; not sent back inside
+  /// the manifest (it travels as `expectedRevision`).
+  #[serde(default, skip_serializing)]
+  pub revision: Option<u64>,
+}
+
+/// Server cap on chunk count (256 x 4 MiB = 1 GiB).
+pub const MAX_LARGE_CHUNKS: usize = 256;
+
+impl LargeSnapshotManifest {
+  pub fn validate(&self) -> Result<(), String> {
+    if self.chunk_sha256s.len() > MAX_LARGE_CHUNKS {
+      return Err("消息同步分片数量超过上限（最多 256 片）".to_string());
+    }
+    if self.total_bytes > MAX_LARGE_TOTAL_BYTES {
+      return Err("消息同步包超过 1 GB 上限，已停止拉取".to_string());
+    }
+    if self.sha256.len() != 64
+      || !self
+        .sha256
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+      return Err("消息同步清单损坏（整体哈希无效）".to_string());
+    }
+    for sha in &self.chunk_sha256s {
+      if sha.len() != 64
+        || !sha
+          .bytes()
+          .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+      {
+        return Err("消息同步清单损坏（分片标识无效）".to_string());
+      }
+    }
+    Ok(())
+  }
+}
+
+/// Temp file removed on drop; large-bundle build/assemble
+/// stream through these instead of holding whole-package
+/// plaintext + gzip + envelope copies in memory at once.
+pub struct LargeTempFile {
+  pub path: std::path::PathBuf,
+}
+
+impl LargeTempFile {
+  pub fn new(tag: &str) -> Result<Self, String> {
+    let mut rand = [0u8; 8];
+    OsRng.fill_bytes(&mut rand);
+    let suffix: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+    let path = std::env::temp_dir().join(format!("maam-large-{tag}-{suffix}.tmp"));
+    Ok(Self { path })
+  }
+}
+
+impl Drop for LargeTempFile {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_file(&self.path);
+  }
+}
+
+struct CountingWriter<W: std::io::Write> {
+  inner: W,
+  written: u64,
+  cap: u64,
+}
+
+impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
+  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    if self.written + buf.len() as u64 > self.cap {
+      return Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "large snapshot exceeds cap",
+      ));
+    }
+    let n = self.inner.write(buf)?;
+    self.written += n as u64;
+    Ok(n)
+  }
+  fn flush(&mut self) -> std::io::Result<()> {
+    self.inner.flush()
+  }
+}
+
+/// Serialize + gzip the large payload straight into a temp
+/// file (streaming; the payload struct is the only whole copy
+/// in memory). Returns the file plus (gzip total, gzip sha).
+pub fn build_large_gzip_file(
+  payload: &SyncBundlePayload,
+) -> Result<(LargeTempFile, u64, String), String> {
+  use std::io::Write;
+  let tmp = LargeTempFile::new("gzip")?;
+  let file = std::fs::File::create(&tmp.path)
+    .map_err(|e| format!("创建消息同步临时文件失败: {e}"))?;
+  let counting = CountingWriter {
+    inner: std::io::BufWriter::new(file),
+    written: 0,
+    cap: MAX_LARGE_TOTAL_BYTES,
+  };
+  let gz = flate2::write::GzEncoder::new(counting, flate2::Compression::default());
+  // Plaintext cap rides the same counter via a wrapping writer
+  // on the JSON side: serialize into a capped sink feeding gzip.
+  let mut capped = CountingWriter {
+    inner: gz,
+    written: 0,
+    cap: MAX_LARGE_TOTAL_BYTES,
+  };
+  serde_json::to_writer(&mut capped, payload).map_err(|e| {
+    if capped.written >= MAX_LARGE_TOTAL_BYTES {
+      "消息同步包超过 1 GB 上限，已停止上传".to_string()
+    } else {
+      format!("序列化消息同步包失败: {e}")
+    }
+  })?;
+  let gz = capped.inner;
+  let mut counting = gz
+    .finish()
+    .map_err(|_| "压缩消息同步包失败（可能超过 1 GB 上限）".to_string())?;
+  counting
+    .flush()
+    .map_err(|e| format!("写入消息同步临时文件失败: {e}"))?;
+  let total = counting.written;
+  drop(counting);
+  // Hash the finished stream from disk (chunked reads).
+  let sha = {
+    use std::io::Read;
+    let mut f = std::fs::File::open(&tmp.path)
+      .map_err(|e| format!("读取消息同步临时文件失败: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+      let n = f
+        .read(&mut buf)
+        .map_err(|e| format!("读取消息同步临时文件失败: {e}"))?;
+      if n == 0 {
+        break;
+      }
+      hasher.update(&buf[..n]);
+    }
+    format!("{:x}", hasher.finalize())
+  };
+  Ok((tmp, total, sha))
+}
+
+/// Read back an assembled gzip temp file into a payload,
+/// streaming through the gunzip decoder with the 1 GiB cap.
+pub fn read_large_gzip_file(
+  path: &std::path::Path,
+  manifest: &LargeSnapshotManifest,
+) -> Result<SyncBundlePayload, String> {
+  use std::io::Read;
+  manifest.validate()?;
+  let file = std::fs::File::open(path).map_err(|e| format!("读取消息同步包失败: {e}"))?;
+  let meta_len = file
+    .metadata()
+    .map_err(|e| format!("读取消息同步包失败: {e}"))?
+    .len();
+  if meta_len > MAX_LARGE_TOTAL_BYTES {
+    return Err("消息同步包超过 1 GB 上限，已停止拉取".to_string());
+  }
+  let dec = flate2::read::GzDecoder::new(std::io::BufReader::new(file));
+  let limited = dec.take(MAX_LARGE_TOTAL_BYTES + 1);
+  let payload: SyncBundlePayload = serde_json::from_reader(limited)
+    .map_err(|_| "消息同步包解析失败（可能已损坏或超过 1 GB 上限）".to_string())?;
+  if payload.bundle_kind.as_deref() != Some(BUNDLE_KIND_LARGE) {
+    return Err("消息同步包类型无效".to_string());
+  }
+  Ok(payload)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2754,6 +3244,7 @@ mod tests {
         }),
         ..SyncAppConfigBundle::default()
       }),
+      bundle_kind: None,
     };
 
     let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");
@@ -3048,4 +3539,157 @@ mod tests {
       raw
     );
   }
+  #[test]
+  fn dual_split_strips_media_and_enforces_kinds() {
+    // Legacy JSON without bundleKind parses as None (full bundle).
+    let mut payload = payload_with_note("hello".to_string());
+    assert!(payload.bundle_kind.is_none());
+    payload.group_chats = serde_json::from_value(serde_json::json!([{
+      "id": "g1", "name": "grp", "members": [], "createdAtMs": 1,
+      "messages": [{
+        "id": "m1", "role": "user", "senderName": "me",
+        "content": "看图 data:image/png;base64,iVBORw0KGgo= 完",
+        "createdAtMs": 2, "status": "done",
+        "media": [{
+          "kind": "image",
+          "url": "data:image/png;base64,aGVsbG8td29ybGQ=",
+          "mimeType": "image/png", "name": "shot.png",
+          "localPath": "shot.png", "sizeBytes": 11
+        }, {
+          "kind": "image", "url": "https://example.com/a.png",
+          "name": "remote.png"
+        }]
+      }],
+      "sharedContext": ""
+    }]))
+    .expect("group json");
+    let (mut core, mut large) = split_sync_bundle_payload(payload);
+    assert_eq!(core.bundle_kind.as_deref(), Some(BUNDLE_KIND_CORE));
+    assert_eq!(large.bundle_kind.as_deref(), Some(BUNDLE_KIND_LARGE));
+    assert!(core.group_chats.is_empty() && core.notes.is_empty());
+    assert!(large.accounts.is_empty() && large.account_cookies.is_empty());
+    let media = &large.group_chats[0].messages[0].media;
+    // Embedded bytes stripped, placeholder metadata kept.
+    assert!(media[0].url.is_empty());
+    assert_eq!(media[0].name.as_deref(), Some("shot.png"));
+    assert_eq!(media[0].mime_type.as_deref(), Some("image/png"));
+    assert_eq!(media[0].size_bytes, Some(11));
+    assert_eq!(
+      media[0].content_sha256.as_deref(),
+      Some(sha256_hex_bytes(b"hello-world").as_str())
+    );
+    assert_eq!(media[0].local_path.as_deref(), Some("shot.png"));
+    // Remote URL is text and stays.
+    assert_eq!(media[1].url, "https://example.com/a.png");
+    // Embedded data URL inside message text becomes a note.
+    let content = &large.group_chats[0].messages[0].content;
+    assert!(!content.contains("data:image"), "{content}");
+    assert!(content.contains("未同步"), "{content}");
+
+    // Apply-side enforcement: a poisoned large carrying
+    // accounts/cookies and a poisoned core carrying messages
+    // are both stripped before merge.
+    large.accounts = core.accounts.clone();
+    enforce_bundle_kind(&mut large).expect("large enforce");
+    assert!(large.accounts.is_empty());
+    core.group_chats = large.group_chats.clone();
+    enforce_bundle_kind(&mut core).expect("core enforce");
+    assert!(core.group_chats.is_empty());
+    let mut unknown = payload_with_note("x".to_string());
+    unknown.bundle_kind = Some("huge".to_string());
+    assert!(enforce_bundle_kind(&mut unknown).is_err());
+    // Legacy None is untouched (old snapshots with media read).
+    let mut legacy = payload_with_note("x".to_string());
+    enforce_bundle_kind(&mut legacy).expect("legacy enforce");
+    assert_eq!(legacy.notes.len(), 1);
+  }
+
+  #[test]
+  fn dual_large_over_32mb_chunk_roundtrip() {
+    // >32 MiB of near-incompressible note text: the legacy
+    // single envelope could never carry this, the chunked
+    // large bundle must round-trip it.
+    let mut state = 0x9e3779b97f4a7c15u64;
+    let mut content = String::with_capacity(44 * 1024 * 1024);
+    const ALPHABET: &[u8] =
+      b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
+    while content.len() < 44 * 1024 * 1024 {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      content.push(ALPHABET[(state >> 32) as usize % 64] as char);
+    }
+    let payload = payload_with_note(content.clone());
+    let (core, large) = split_sync_bundle_payload(payload);
+    // Core stays tiny and encrypts inside the snapshot cap.
+    let core_enc = encrypt_sync_bundle(&core, "pass1234").expect("core encrypt");
+    validate_sync_snapshot_size(core_enc.len()).expect("core fits snapshot cap");
+    let core_dec = decrypt_sync_bundle(&core_enc, "pass1234").expect("core decrypt");
+    assert_eq!(core_dec.bundle_kind.as_deref(), Some(BUNDLE_KIND_CORE));
+    assert!(core_dec.notes.is_empty());
+
+    // Large: stream gzip to temp file, chunk at 4 MiB, wrap
+    // each chunk in a deterministic encrypted blob envelope
+    // (the blob-channel wire form), then reassemble.
+    let (gzip_file, total_bytes, gzip_sha256) =
+      build_large_gzip_file(&large).expect("build large gzip");
+    assert!(
+      total_bytes > 32 * 1024 * 1024,
+      "gzip total {total_bytes} must exceed the old 32 MiB cap"
+    );
+    let raw = std::fs::read(&gzip_file.path).expect("read gzip file");
+    assert_eq!(raw.len() as u64, total_bytes);
+    let mut chunk_sha256s = Vec::new();
+    let mut envelope_total: u64 = 0;
+    let mut reassembled: Vec<u8> = Vec::new();
+    for slice in raw.chunks(LARGE_CHUNK_BYTES) {
+      let (sha, envelope) =
+        encrypt_sync_blob_envelope(slice, "pass1234", "scope-t").expect("chunk encrypt");
+      // HEAD dedup address is the envelope hash, deterministic.
+      let (sha2, _) =
+        encrypt_sync_blob_envelope(slice, "pass1234", "scope-t").expect("chunk encrypt 2");
+      assert_eq!(sha, sha2);
+      assert_eq!(sha, sha256_hex_bytes(envelope.as_bytes()));
+      let plain =
+        decrypt_sync_blob_envelope(&envelope, "pass1234", "scope-t").expect("chunk decrypt");
+      assert_eq!(plain, slice);
+      reassembled.extend_from_slice(&plain);
+      envelope_total += envelope.len() as u64;
+      chunk_sha256s.push(sha);
+    }
+    assert!(
+      chunk_sha256s.len() >= 9,
+      "expected >=9 chunks, got {}",
+      chunk_sha256s.len()
+    );
+    assert_eq!(reassembled, raw);
+    // Server wire shape: totalBytes = chunk envelope size sum,
+    // sha256 = whole gzip stream hash.
+    let manifest = LargeSnapshotManifest {
+      chunk_sha256s,
+      total_bytes: envelope_total,
+      sha256: gzip_sha256,
+      exported_at_ms: large.exported_at_ms,
+      revision: None,
+    };
+    manifest.validate().expect("manifest valid");
+    let manifest_json = serde_json::to_string(&manifest).expect("manifest json");
+    assert!(manifest_json.contains("\"chunkSha256s\""), "{manifest_json:.120}");
+    assert!(manifest_json.contains("\"totalBytes\""));
+    let manifest_back: LargeSnapshotManifest =
+      serde_json::from_str(&manifest_json).expect("manifest parse");
+    assert_eq!(manifest_back.chunk_sha256s.len(), manifest.chunk_sha256s.len());
+    let back = read_large_gzip_file(&gzip_file.path, &manifest).expect("read large");
+    assert_eq!(back.bundle_kind.as_deref(), Some(BUNDLE_KIND_LARGE));
+    assert_eq!(back.notes[0].content, content);
+    // Oversize manifest is rejected by the 1 GiB cap.
+    let mut oversize = manifest.clone();
+    oversize.total_bytes = MAX_LARGE_TOTAL_BYTES + 1;
+    assert!(oversize.validate().is_err());
+    // Chunk-count cap.
+    let mut too_many = manifest.clone();
+    too_many.chunk_sha256s = vec!["b".repeat(64); MAX_LARGE_CHUNKS + 1];
+    assert!(too_many.validate().is_err());
+  }
+
 }

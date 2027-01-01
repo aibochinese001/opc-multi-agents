@@ -614,6 +614,7 @@ export interface GroupMediaAttachment {
   textPreview?: string | null;
   sizeBytes?: number | null;
   syncBlobSha256?: string | null;
+  contentSha256?: string | null;
 }
 
 export interface CachedMediaPayload {

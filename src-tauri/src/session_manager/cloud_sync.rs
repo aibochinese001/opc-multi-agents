@@ -1,5 +1,29 @@
 use super::*;
 
+/// Result of one dual-bundle-aware cloud push. Core success is
+/// `Ok` even when the large half failed (`large_error` set):
+/// accounts/login state synced, messages retry separately.
+pub(super) struct CloudPushOutcome {
+  pub remote_url: String,
+  pub resolved_gist_id: Option<String>,
+  pub size_bytes: usize,
+  pub warning: Option<String>,
+  pub large_error: Option<String>,
+  pub core_only: bool,
+}
+
+/// Result of one dual-bundle-aware cloud download. Apply
+/// `core` first, then `large`; a `large_error` never rolls
+/// back the core apply.
+pub(super) struct CloudPullOutcome {
+  pub core: Option<crate::sync_bundle::SyncBundlePayload>,
+  pub large: Option<crate::sync_bundle::SyncBundlePayload>,
+  pub large_error: Option<String>,
+  pub remote_revision: Option<u64>,
+  pub core_exported_at_ms: u64,
+  pub manifest_exported_at_ms: u64,
+}
+
 impl SessionManager {
   /// Whether an incoming synced cookie set may replace the local one.
   /// A locally authenticated session is only replaced by a strictly
@@ -183,7 +207,10 @@ impl SessionManager {
       }
     }
     match incoming.custom_avatar_url.as_deref() {
-      None => existing.custom_avatar_url = None,
+      // Text-only sync strips custom-avatar bytes, so an
+      // incoming None means "not carried", not "deleted":
+      // never clear the local original.
+      None => {}
       Some(raw) => {
         if let Ok(custom) = validate_custom_avatar_url(raw) {
           existing.custom_avatar_url = Some(custom);
@@ -815,11 +842,6 @@ impl SessionManager {
     account_keys: Option<&[String]>,
     include_history: bool,
     include_full_config: bool,
-    // Self-hosted snapshot only: drop inline data: URLs for media
-    // already uploaded as encrypted blobs (receiver re-downloads
-    // by sha via local_path). Non-self-hosted transports have no
-    // blob store, so they must keep the inline copy.
-    strip_blobbed_media: bool,
   ) -> Result<
     (
       crate::sync_bundle::SyncBundlePayload,
@@ -1238,34 +1260,7 @@ impl SessionManager {
           )
       });
     }
-    let (stripped_media_count, stripped_media_bytes) = if strip_blobbed_media {
-      let mut count = 0usize;
-      let mut bytes = 0usize;
-      let mut strip_msgs = |msgs: &mut [GroupChatMessage]| {
-        for msg in msgs {
-          for m in &mut msg.media {
-            let n = Self::strip_blobbed_media_data_url(m);
-            if n > 0 {
-              count += 1;
-              bytes += n;
-            }
-          }
-        }
-      };
-      for grp in &mut group_chats {
-        strip_msgs(&mut grp.messages);
-      }
-      for dc in &mut cue_direct_chats {
-        strip_msgs(&mut dc.messages);
-        for topic in &mut dc.archived_topics {
-          strip_msgs(&mut topic.messages);
-        }
-      }
-      (count, bytes)
-    } else {
-      (0, 0)
-    };
-    let payload = crate::sync_bundle::SyncBundlePayload {
+    let mut payload = crate::sync_bundle::SyncBundlePayload {
       schema_version: 1,
       exported_at_ms: now_ms(),
       source_platform: platform::current_platform_name().to_string(),
@@ -1285,7 +1280,14 @@ impl SessionManager {
       proxy_pools,
       provider_order,
       app_config,
+      bundle_kind: None,
     };
+    // Text-only sync, unconditional at the single build point:
+    // every payload leaving this device (cloud, export, LAN,
+    // relay) strips embedded media bytes and keeps placeholder
+    // metadata. Old bundles with media still read on apply.
+    let (stripped_media_count, stripped_media_bytes) =
+      crate::sync_bundle::strip_sync_media(&mut payload);
     Self::log_sync_payload_segments(&payload, stripped_media_count, stripped_media_bytes);
     Ok((
       payload,
@@ -1295,30 +1297,14 @@ impl SessionManager {
     ))
   }
 
-  /// Drop the inline `data:` URL of a media attachment that is
-  /// already stored as an encrypted sync blob. Keeps sha +
-  /// local_path so the receiver can re-download into its media
-  /// cache. Media without a blob, or without a local_path the
-  /// receiver could resolve the blob through, keeps its inline
-  /// copy. Returns stripped byte count (0 = untouched).
+  /// Drop the inline `data:` URL of a media attachment for
+  /// text-only sync, keeping placeholder metadata (name / mime
+  /// / size / content sha / local_path). Returns stripped byte
+  /// count (0 = untouched, e.g. a remote http URL).
   pub(super) fn strip_blobbed_media_data_url(
     m: &mut crate::storage::GroupMediaAttachment,
   ) -> usize {
-    let has_blob = m
-      .sync_blob_sha256
-      .as_deref()
-      .is_some_and(|sha| !sha.trim().is_empty());
-    let has_local_path = m
-      .local_path
-      .as_deref()
-      .is_some_and(|lp| !lp.trim().is_empty());
-    if has_blob && has_local_path && m.url.starts_with("data:") {
-      let n = m.url.len();
-      m.url.clear();
-      n
-    } else {
-      0
-    }
+    crate::sync_bundle::strip_media_attachment_for_sync(m)
   }
 
   /// Cheap serialized-size estimate from segment lengths (no
@@ -2745,15 +2731,16 @@ impl SessionManager {
     };
     Self::merge_message_media_sync_blobs(winner, &loser_media);
     for media in &loser.media {
-      let already_present = winner.media.iter().any(|m| {
-        (m.sync_blob_sha256.is_some() && m.sync_blob_sha256 == media.sync_blob_sha256)
-          || (m.url == media.url
-            && m.name == media.name
-            && m.kind == media.kind
-            && m.local_path == media.local_path)
+      // Same attachment, possibly one side stripped to a sync
+      // placeholder (empty url): fill the placeholder from the
+      // side that still has the bytes/local file instead of
+      // duplicating the entry or losing the original.
+      let matched = winner.media.iter_mut().find(|m| {
+        Self::media_attachments_match(m, media)
       });
-      if !already_present {
-        winner.media.push(media.clone());
+      match matched {
+        Some(target) => Self::fill_media_placeholder(target, media),
+        None => winner.media.push(media.clone()),
       }
     }
   }
@@ -3278,11 +3265,14 @@ impl SessionManager {
   pub(super) async fn apply_sync_bundle(
     self: &Arc<Self>,
     app: &AppHandle,
-    payload: crate::sync_bundle::SyncBundlePayload,
+    mut payload: crate::sync_bundle::SyncBundlePayload,
     include_proxy: bool,
     include_full_config: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
     let include_proxy = include_proxy || include_full_config;
+    // Dual-bundle enforcement: large never applies accounts /
+    // cookies, core never applies messages, None is legacy.
+    crate::sync_bundle::enforce_bundle_kind(&mut payload)?;
     let mut added_accounts = 0usize;
     let mut updated_accounts = 0usize;
     let mut merged_groups = 0usize;
@@ -5110,7 +5100,6 @@ impl SessionManager {
         account_keys.as_deref(),
         true,
         include_full_config,
-        false,
       )
       .await?;
     if Self::manual_sync_aborts_on_incomplete(
@@ -5210,7 +5199,6 @@ impl SessionManager {
         account_keys.as_deref(),
         false,
         include_full_config,
-        false,
       )
       .await?;
     if Self::manual_sync_aborts_on_incomplete(
@@ -5269,7 +5257,6 @@ impl SessionManager {
         account_keys.as_deref(),
         false,
         include_full_config,
-        false,
       )
       .await?;
     if Self::manual_sync_aborts_on_incomplete(
@@ -5446,6 +5433,375 @@ impl SessionManager {
     Ok(res)
   }
 
+  // -----------------------------------------------------------------
+  // Dual-bundle cloud push/pull (core accounts first, large messages
+  // chunked). Status copy distinguishes 账号已同步 from 消息待重试.
+  // -----------------------------------------------------------------
+
+  pub(super) fn note_large_push_failure(&self, err: &str) {
+    let deterministic = Self::auto_push_failure_is_deterministic(err)
+      || err.contains("1 GB");
+    let attempt = self.large_push_fail_attempt.fetch_add(1, Ordering::SeqCst);
+    let delay_secs = Self::auto_push_backoff_delay_secs(attempt, deterministic);
+    self.large_push_pending.store(true, Ordering::SeqCst);
+    self
+      .large_push_backoff_until_ms
+      .store(now_ms() + delay_secs * 1000, Ordering::SeqCst);
+    eprintln!(
+      "[sync-dual] large push failed (deterministic={deterministic} attempt={attempt}); core already synced, message retry in {delay_secs}s"
+    );
+  }
+
+  pub(super) fn clear_large_push_pending(&self) {
+    self.large_push_pending.store(false, Ordering::SeqCst);
+    self.large_push_backoff_until_ms.store(0, Ordering::SeqCst);
+    self.large_push_fail_attempt.store(0, Ordering::SeqCst);
+  }
+
+  pub(super) fn large_push_backoff_active(&self) -> bool {
+    self.large_push_pending.load(Ordering::SeqCst)
+      && self.large_push_backoff_until_ms.load(Ordering::SeqCst) > now_ms()
+  }
+
+  /// Upload the large half: stream-serialize+gzip to a temp
+  /// file, then 4 MiB chunks as encrypted blob envelopes with
+  /// HEAD dedup, then the manifest commit (publish point).
+  /// Any failure leaves the previous manifest untouched.
+  pub(super) async fn push_large_bundle(
+    &self,
+    app: &AppHandle,
+    cfg: &crate::sync_bundle::CloudSyncRequestConfig,
+    passphrase: &str,
+    large: crate::sync_bundle::SyncBundlePayload,
+  ) -> Result<u64, String> {
+    use std::io::Read;
+    let exported_at_ms = large.exported_at_ms;
+    let (gzip_file, total_bytes, gzip_sha256) =
+      crate::sync_bundle::build_large_gzip_file(&large)?;
+    drop(large);
+    let mut file = std::fs::File::open(&gzip_file.path)
+      .map_err(|e| format!("读取消息同步临时文件失败: {e}"))?;
+    let mut chunk_sha256s: Vec<String> = Vec::new();
+    let mut envelope_total: u64 = 0;
+    let mut buf = vec![0u8; crate::sync_bundle::LARGE_CHUNK_BYTES];
+    loop {
+      let mut filled = 0usize;
+      while filled < buf.len() {
+        let n = file
+          .read(&mut buf[filled..])
+          .map_err(|e| format!("读取消息同步临时文件失败: {e}"))?;
+        if n == 0 {
+          break;
+        }
+        filled += n;
+      }
+      if filled == 0 {
+        break;
+      }
+      if chunk_sha256s.len() >= crate::sync_bundle::MAX_LARGE_CHUNKS {
+        return Err("消息同步分片数量超过上限（最多 256 片）".to_string());
+      }
+      let (sha256, envelope_json) = crate::sync_bundle::encrypt_sync_blob_envelope(
+        &buf[..filled],
+        passphrase,
+        crate::self_hosted_sync::EVENT_SCOPE_DEFAULT,
+      )?;
+      envelope_total += envelope_json.len() as u64;
+      crate::self_hosted_sync::upload_blob_envelope(
+        app,
+        &cfg.url,
+        &cfg.auth_token,
+        &sha256,
+        envelope_json,
+      )
+      .await?;
+      chunk_sha256s.push(sha256);
+    }
+    if envelope_total > crate::sync_bundle::MAX_LARGE_TOTAL_BYTES {
+      return Err("消息同步包超过 1 GB 上限，已停止上传".to_string());
+    }
+    // Expected revision from the current manifest: a commit
+    // racing another device gets 409 revision_conflict and
+    // the retry pre-merges instead of overwriting. A newer
+    // exportedAtMs likewise aborts before commit.
+    let existing =
+      crate::self_hosted_sync::pull_large_manifest(app, &cfg.url, &cfg.auth_token).await?;
+    if let Some(existing) = &existing {
+      if existing.exported_at_ms > exported_at_ms {
+        return Err("云端消息包已被其他设备更新，消息待重试".to_string());
+      }
+    }
+    let expected_revision = existing
+      .as_ref()
+      .and_then(|m| m.revision)
+      .unwrap_or(0);
+    let manifest = crate::sync_bundle::LargeSnapshotManifest {
+      chunk_sha256s,
+      // Server contract: totalBytes = sum of chunk blob sizes.
+      total_bytes: envelope_total,
+      sha256: gzip_sha256,
+      exported_at_ms,
+      revision: None,
+    };
+    manifest.validate()?;
+    crate::self_hosted_sync::push_large_manifest(
+      app,
+      &cfg.url,
+      &cfg.auth_token,
+      &manifest,
+      expected_revision,
+    )
+    .await?;
+    eprintln!(
+      "[sync-dual] large push committed chunks={} gzip_bytes={}",
+      manifest.chunk_sha256s.len(),
+      total_bytes
+    );
+    Ok(total_bytes)
+  }
+
+  /// Download + assemble the large half from a manifest into a
+  /// temp gzip file (chunk-at-a-time), then stream-parse it.
+  pub(super) async fn pull_large_bundle(
+    &self,
+    app: &AppHandle,
+    cfg: &crate::sync_bundle::CloudSyncRequestConfig,
+    passphrase: &str,
+    manifest: &crate::sync_bundle::LargeSnapshotManifest,
+  ) -> Result<crate::sync_bundle::SyncBundlePayload, String> {
+    use sha2::Digest;
+    use std::io::Write;
+    manifest.validate()?;
+    let tmp = crate::sync_bundle::LargeTempFile::new("pull")?;
+    let mut out = std::io::BufWriter::new(
+      std::fs::File::create(&tmp.path)
+        .map_err(|e| format!("创建消息同步临时文件失败: {e}"))?,
+    );
+    let mut hasher = sha2::Sha256::new();
+    let mut plain_total: u64 = 0;
+    for chunk_sha in &manifest.chunk_sha256s {
+      let envelope = crate::self_hosted_sync::download_blob_envelope(
+        app,
+        &cfg.url,
+        &cfg.auth_token,
+        chunk_sha,
+      )
+      .await?;
+      let plain = crate::sync_bundle::decrypt_sync_blob_envelope(
+        &envelope,
+        passphrase,
+        crate::self_hosted_sync::EVENT_SCOPE_DEFAULT,
+      )?;
+      if plain.len() > crate::sync_bundle::LARGE_CHUNK_BYTES {
+        return Err("消息同步分片大小无效".to_string());
+      }
+      plain_total += plain.len() as u64;
+      if plain_total > crate::sync_bundle::MAX_LARGE_TOTAL_BYTES {
+        return Err("消息同步包超过 1 GB 上限，已停止拉取".to_string());
+      }
+      hasher.update(&plain);
+      out.write_all(&plain)
+        .map_err(|e| format!("写入消息同步临时文件失败: {e}"))?;
+    }
+    out.flush()
+      .map_err(|e| format!("写入消息同步临时文件失败: {e}"))?;
+    drop(out);
+    let actual_sha = format!("{:x}", hasher.finalize());
+    if actual_sha != manifest.sha256 {
+      return Err("消息同步包哈希校验失败".to_string());
+    }
+    crate::sync_bundle::read_large_gzip_file(&tmp.path, manifest)
+  }
+
+  /// Push one built payload with the dual-bundle policy:
+  /// - self-hosted + server feature: core first (must land),
+  ///   then large chunked; large failure is reported in the
+  ///   outcome, never as a push error, and backs off separately.
+  /// - otherwise: legacy full bundle while it fits; oversize
+  ///   falls back to core-only with a warning (accounts/login
+  ///   state still sync, messages stay local).
+  pub(super) async fn push_cloud_payload(
+    &self,
+    app: &AppHandle,
+    cfg: &crate::sync_bundle::CloudSyncRequestConfig,
+    passphrase: &str,
+    payload: crate::sync_bundle::SyncBundlePayload,
+    expected_revision: Option<u64>,
+    allow_large: bool,
+  ) -> Result<CloudPushOutcome, String> {
+    let dual = cfg.provider == CloudSyncProvider::SelfHosted
+      && crate::self_hosted_sync::dual_bundle_supported(app, &cfg.url).await;
+    if dual {
+      let (core, large) = crate::sync_bundle::split_sync_bundle_payload(payload);
+      let core_encrypted = crate::sync_bundle::encrypt_sync_bundle(&core, passphrase)?;
+      drop(core);
+      if core_encrypted.len() > crate::sync_bundle::MAX_SYNC_BODY_BYTES {
+        return Err(format!(
+          "账号同步包约 {:.1} MB，超过 32 MB 上限，已停止上传以免覆盖云端快照",
+          core_encrypted.len() as f64 / (1024.0 * 1024.0)
+        ));
+      }
+      let core_size = core_encrypted.len();
+      let (remote_url, resolved_gist_id) = crate::sync_bundle::upload_cloud_sync_bundle(
+        app,
+        cfg,
+        core_encrypted,
+        expected_revision,
+      )
+      .await?;
+      // Core landed: dirty is the caller's to clear now. Large
+      // runs after and can only degrade to 消息待重试.
+      let mut outcome = CloudPushOutcome {
+        remote_url,
+        resolved_gist_id,
+        size_bytes: core_size,
+        warning: crate::sync_bundle::sync_snapshot_size_warning(core_size),
+        large_error: None,
+        core_only: false,
+      };
+      if !allow_large {
+        let err = "云端消息包拉取失败，为防覆盖本次未上传消息包".to_string();
+        self.note_large_push_failure(&err);
+        outcome.large_error = Some(err);
+        return Ok(outcome);
+      }
+      if self.large_push_backoff_active() {
+        outcome.large_error =
+          Some("消息同步退避重试中（账号已同步）".to_string());
+        return Ok(outcome);
+      }
+      match self.push_large_bundle(app, cfg, passphrase, large).await {
+        Ok(large_bytes) => {
+          self.clear_large_push_pending();
+          outcome.size_bytes += large_bytes as usize;
+        }
+        Err(err) => {
+          self.note_large_push_failure(&err);
+          outcome.large_error = Some(err);
+        }
+      }
+      return Ok(outcome);
+    }
+
+    // Legacy single bundle while it fits (old devices keep
+    // reading); media already stripped by the builder.
+    let estimated = Self::estimate_sync_payload_bytes(&payload);
+    if estimated <= crate::sync_bundle::MAX_SYNC_PLAINTEXT_BYTES {
+      let encrypted = crate::sync_bundle::encrypt_sync_bundle(&payload, passphrase)?;
+      if encrypted.len() <= crate::sync_bundle::MAX_SYNC_BODY_BYTES {
+        let size_bytes = encrypted.len();
+        let (remote_url, resolved_gist_id) =
+          crate::sync_bundle::upload_cloud_sync_bundle(
+            app,
+            cfg,
+            encrypted,
+            expected_revision,
+          )
+          .await?;
+        return Ok(CloudPushOutcome {
+          remote_url,
+          resolved_gist_id,
+          size_bytes,
+          warning: crate::sync_bundle::sync_snapshot_size_warning(size_bytes),
+          large_error: None,
+          core_only: false,
+        });
+      }
+    }
+    // Oversize without the dual-bundle channel: core-only
+    // fallback so account login state still syncs.
+    let (core, _large) = crate::sync_bundle::split_sync_bundle_payload(payload);
+    let core_encrypted = crate::sync_bundle::encrypt_sync_bundle(&core, passphrase)?;
+    drop(core);
+    if core_encrypted.len() > crate::sync_bundle::MAX_SYNC_BODY_BYTES {
+      return Err(format!(
+        "账号同步包约 {:.1} MB，超过 32 MB 上限，已停止上传以免覆盖云端快照",
+        core_encrypted.len() as f64 / (1024.0 * 1024.0)
+      ));
+    }
+    let size_bytes = core_encrypted.len();
+    let (remote_url, resolved_gist_id) =
+      crate::sync_bundle::upload_cloud_sync_bundle(app, cfg, core_encrypted, expected_revision)
+        .await?;
+    Ok(CloudPushOutcome {
+      remote_url,
+      resolved_gist_id,
+      size_bytes,
+      warning: Some(
+        "同步包超过 32 MB 上限，本次仅同步账号与登录态，消息历史未上传（请升级自建同步服务以启用分片同步）"
+          .to_string(),
+      ),
+      large_error: None,
+      core_only: true,
+    })
+  }
+
+  /// Download core (or legacy full) plus, when present and not
+  /// stale, the large half. Large failures are captured in the
+  /// outcome so callers apply core first and never roll back.
+  pub(super) async fn download_cloud_payloads(
+    &self,
+    app: &AppHandle,
+    cfg: &crate::sync_bundle::CloudSyncRequestConfig,
+    passphrase: &str,
+  ) -> Result<CloudPullOutcome, String> {
+    let (encrypted, remote_revision) =
+      crate::sync_bundle::download_cloud_sync_bundle(app, cfg).await?;
+    let core = crate::sync_bundle::decrypt_sync_bundle(&encrypted, passphrase)?;
+    drop(encrypted);
+    let core_exported_at_ms = core.exported_at_ms;
+    let mut outcome = CloudPullOutcome {
+      core: Some(core),
+      large: None,
+      large_error: None,
+      remote_revision,
+      core_exported_at_ms,
+      manifest_exported_at_ms: 0,
+    };
+    if cfg.provider != CloudSyncProvider::SelfHosted {
+      return Ok(outcome);
+    }
+    let core_kind = outcome
+      .core
+      .as_ref()
+      .and_then(|p| p.bundle_kind.clone());
+    match crate::self_hosted_sync::pull_large_manifest(app, &cfg.url, &cfg.auth_token).await {
+      Ok(Some(manifest)) => {
+        outcome.manifest_exported_at_ms = manifest.exported_at_ms;
+        // Pairing rule: a manifest older than the core bundle
+        // is not this split's large half (sender's large push
+        // failed / core-only fallback). Applying it could
+        // regress app config, so skip it and report messages
+        // as pending retry on the sender. Same-or-newer
+        // manifest pairs with the core (large retry commits
+        // carry a newer stamp than the core they follow).
+        if manifest.exported_at_ms >= core_exported_at_ms {
+          match self.pull_large_bundle(app, cfg, passphrase, &manifest).await {
+            Ok(large) => outcome.large = Some(large),
+            Err(err) => outcome.large_error = Some(err),
+          }
+        } else if core_kind.as_deref() == Some(crate::sync_bundle::BUNDLE_KIND_CORE) {
+          outcome.large_error =
+            Some("云端消息包尚未更新（原设备消息待重试）".to_string());
+        }
+      }
+      Ok(None) => {
+        if core_kind.as_deref() == Some(crate::sync_bundle::BUNDLE_KIND_CORE) {
+          outcome.large_error =
+            Some("云端尚无消息包（原设备消息待重试）".to_string());
+        }
+      }
+      Err(err) => {
+        // Only a core bundle depends on the manifest; a legacy
+        // full bundle is complete without it.
+        if core_kind.as_deref() == Some(crate::sync_bundle::BUNDLE_KIND_CORE) {
+          outcome.large_error = Some(err);
+        }
+      }
+    }
+    Ok(outcome)
+  }
+
   pub async fn push_cloud_sync(
     &self,
     app: &AppHandle,
@@ -5459,8 +5815,13 @@ impl SessionManager {
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
     // Explicit user push overrides auto-push failure backoff.
     self.reset_auto_push_backoff();
+    // ...and the large-half backoff: a manual push retries
+    // messages immediately.
+    self.large_push_backoff_until_ms.store(0, Ordering::SeqCst);
     let _guard = self.webdav_sync_lock.lock().await;
     if cfg.provider == CloudSyncProvider::SelfHosted {
+      // No-op unless media-blob sync was explicitly opted in
+      // (default off, text-only sync).
       self
         .ensure_self_hosted_media_blobs_uploaded(app, &cfg.url, &cfg.auth_token, &passphrase)
         .await;
@@ -5474,7 +5835,6 @@ impl SessionManager {
         account_keys.as_deref(),
         false,
         include_full_config,
-        cfg.provider == CloudSyncProvider::SelfHosted,
       )
       .await?;
     if Self::manual_sync_aborts_on_incomplete(
@@ -5489,31 +5849,42 @@ impl SessionManager {
     }
     let exported_at = payload.exported_at_ms;
     let account_count = payload.accounts.len();
-    let encrypted = crate::sync_bundle::encrypt_sync_bundle(&payload, &passphrase)?;
-    drop(payload);
-    let size_bytes = encrypted.len();
-    let (remote_url, resolved_gist_id) =
-      crate::sync_bundle::upload_cloud_sync_bundle(app, &cfg, encrypted, None).await?;
+    let outcome = self
+      .push_cloud_payload(app, &cfg, &passphrase, payload, None, true)
+      .await?;
+    // Core (or legacy full) landed: clear dirty even when the
+    // large half still owes a retry.
     self
       .last_pushed_mutation_version
       .store(ver, Ordering::SeqCst);
+    let status = if let Some(err) = &outcome.large_error {
+      format!("账号已同步，消息待重试：{err}")
+    } else if outcome.core_only {
+      "账号已同步，消息未上传（同步包超限）".to_string()
+    } else {
+      "已手动加密上传至云端".to_string()
+    };
     let _ = self
       .persist_cloud_sync_config(
         app,
         &cfg,
-        resolved_gist_id.as_deref(),
+        outcome.resolved_gist_id.as_deref(),
         Some(&passphrase),
         Some(exported_at),
-        Some("已手动加密上传至云端"),
+        Some(&status),
       )
       .await;
+    let warning = match (&outcome.large_error, &outcome.warning) {
+      (Some(err), _) => Some(format!("账号已同步，消息待重试：{err}")),
+      (None, w) => w.clone(),
+    };
     Ok(crate::sync_bundle::CloudSyncPushResult {
-      remote_url,
-      resolved_gist_id,
+      remote_url: outcome.remote_url,
+      resolved_gist_id: outcome.resolved_gist_id,
       account_count,
       cookie_account_count,
-      size_bytes,
-      warning: crate::sync_bundle::sync_snapshot_size_warning(size_bytes),
+      size_bytes: outcome.size_bytes,
+      warning,
     })
   }
 
@@ -5528,10 +5899,44 @@ impl SessionManager {
     crate::sync_bundle::validate_cloud_sync_request_config(&cfg, true)?;
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
     let _guard = self.webdav_sync_lock.lock().await;
-    let (encrypted, _remote_revision) =
-      crate::sync_bundle::download_cloud_sync_bundle(app, &cfg).await?;
-    let payload = crate::sync_bundle::decrypt_sync_bundle(&encrypted, &passphrase)?;
-    let exported_at = payload.exported_at_ms;
+    let outcome = self.download_cloud_payloads(app, &cfg, &passphrase).await?;
+    // Watermark only advances past the large half when it
+    // actually applied, so auto-pull retries a failed large.
+    let mut exported_at = if outcome.large_error.is_some() {
+      outcome.core_exported_at_ms
+    } else {
+      outcome
+        .core_exported_at_ms
+        .max(outcome.manifest_exported_at_ms)
+    };
+    // Core first; large after. A large failure never rolls
+    // back the account apply — it degrades to 消息待重试.
+    let core = outcome.core.expect("core payload present");
+    let mut response = self
+      .apply_sync_bundle(app, core, include_proxy, include_full_config)
+      .await?;
+    let mut status = "已从云端拉取并合并".to_string();
+    if let Some(large) = outcome.large {
+      match self
+        .apply_sync_bundle(app, large, include_proxy, include_full_config)
+        .await
+      {
+        Ok(large_response) => {
+          response.summary.merged_groups += large_response.summary.merged_groups;
+          response.summary.merged_external_agents +=
+            large_response.summary.merged_external_agents;
+          response.summary.restored_app_config |=
+            large_response.summary.restored_app_config;
+          response.snapshot = large_response.snapshot;
+        }
+        Err(err) => {
+          status = format!("账号已同步，消息待重试：{err}");
+          exported_at = outcome.core_exported_at_ms;
+        }
+      }
+    } else if let Some(err) = &outcome.large_error {
+      status = format!("账号已同步，消息待重试：{err}");
+    }
     let _ = self
       .persist_cloud_sync_config(
         app,
@@ -5539,12 +5944,10 @@ impl SessionManager {
         None,
         Some(&passphrase),
         Some(exported_at),
-        Some("已从云端拉取并合并"),
+        Some(&status),
       )
       .await;
-    self
-      .apply_sync_bundle(app, payload, include_proxy, include_full_config)
-      .await
+    Ok(response)
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -6027,8 +6430,11 @@ impl SessionManager {
     }
     let prefix = if is_startup { "启动" } else { "恢复" };
     let _guard = self.webdav_sync_lock.lock().await;
-    let encrypted = match crate::sync_bundle::download_cloud_sync_bundle(app, &req_cfg).await {
-      Ok((data, _remote_revision)) => data,
+    let outcome = match self
+      .download_cloud_payloads(app, &req_cfg, &cfg.sync_passphrase)
+      .await
+    {
+      Ok(outcome) => outcome,
       Err(err) => {
         if err.contains("404") || err.contains("尚无") || err.contains("不存在") {
           self
@@ -6039,6 +6445,10 @@ impl SessionManager {
               "云端尚无备份，变更后将自动创建".to_string(),
               None,
             )
+            .await;
+        } else if err.contains("口令错误") || err.contains("解密") {
+          self
+            .update_webdav_sync_meta(app, None, None, format!("自动解密失败：{err}"), None)
             .await;
         } else {
           self
@@ -6054,17 +6464,11 @@ impl SessionManager {
         return;
       }
     };
-    let payload = match crate::sync_bundle::decrypt_sync_bundle(&encrypted, &cfg.sync_passphrase) {
-      Ok(p) => p,
-      Err(err) => {
-        self
-          .update_webdav_sync_meta(app, None, None, format!("自动解密失败：{err}"), None)
-          .await;
-        return;
-      }
-    };
-    let remote_ts = payload.exported_at_ms;
-    if remote_ts <= cfg.last_remote_exported_at_ms {
+    let core_ts = outcome.core_exported_at_ms;
+    let manifest_ts = outcome.manifest_exported_at_ms;
+    let core_new = core_ts > cfg.last_remote_exported_at_ms;
+    let large_new = manifest_ts > cfg.last_remote_exported_at_ms;
+    if !core_new && !large_new {
       self
         .update_webdav_sync_meta(
           app,
@@ -6076,52 +6480,80 @@ impl SessionManager {
         .await;
       return;
     }
-    match self
-      .apply_sync_bundle(
-        app,
-        payload,
-        cfg.auto_include_proxy,
-        cfg.auto_include_full_config,
-      )
-      .await
-    {
-      Ok(res) => {
-        let mut locked = self.inner.lock().await;
-        locked.notice = None;
-        drop(locked);
-        self
-          .update_webdav_sync_meta(
-            app,
-            Some(now_ms()),
-            Some(remote_ts),
-            format!(
-              "{prefix}已自动合并（新增 {} / 更新 {} 账号 / 同步 {} 登录态）",
-              res.summary.added_accounts,
-              res.summary.updated_accounts,
-              res.summary.imported_cookie_accounts
-            ),
-            None,
-          )
-          .await;
-      }
-      Err(err) => {
-        self
-          .update_webdav_sync_meta(
-            app,
-            None,
-            None,
-            format!("{prefix}自动合并失败：{err}"),
-            None,
-          )
-          .await;
+    // Core first, large after; large failure never rolls back.
+    let mut summary_line: Option<String> = None;
+    let mut applied_ts = cfg.last_remote_exported_at_ms;
+    if core_new {
+      let core = outcome.core.expect("core payload present");
+      match self
+        .apply_sync_bundle(app, core, cfg.auto_include_proxy, cfg.auto_include_full_config)
+        .await
+      {
+        Ok(res) => {
+          applied_ts = applied_ts.max(core_ts);
+          summary_line = Some(format!(
+            "新增 {} / 更新 {} 账号 / 同步 {} 登录态",
+            res.summary.added_accounts,
+            res.summary.updated_accounts,
+            res.summary.imported_cookie_accounts
+          ));
+        }
+        Err(err) => {
+          self
+            .update_webdav_sync_meta(
+              app,
+              None,
+              None,
+              format!("{prefix}自动合并失败：{err}"),
+              None,
+            )
+            .await;
+          return;
+        }
       }
     }
+    let mut large_error = outcome.large_error.clone();
+    if large_new {
+      if let Some(large) = outcome.large {
+        match self
+          .apply_sync_bundle(app, large, cfg.auto_include_proxy, cfg.auto_include_full_config)
+          .await
+        {
+          Ok(_) => {
+            applied_ts = applied_ts.max(manifest_ts);
+          }
+          Err(err) => {
+            large_error = Some(err);
+          }
+        }
+      }
+    }
+    {
+      let mut locked = self.inner.lock().await;
+      locked.notice = None;
+    }
+    // Only advance the remote watermark past halves that
+    // actually applied, so a failed large retries next pull.
+    let status = if let Some(err) = large_error {
+      format!("账号已同步，消息待重试：{err}")
+    } else if let Some(line) = summary_line {
+      format!("{prefix}已自动合并（{line}）")
+    } else {
+      format!("{prefix}已自动合并消息")
+    };
+    self
+      .update_webdav_sync_meta(app, Some(now_ms()), Some(applied_ts), status, None)
+      .await;
   }
 
   pub(super) async fn run_cloud_auto_push(self: &Arc<Self>, app: &AppHandle, bypass_interval: bool) {
     let mut cur_ver = self.store_mutation_version.load(Ordering::SeqCst);
     let pushed_ver = self.last_pushed_mutation_version.load(Ordering::SeqCst);
-    if !bypass_interval && (cur_ver == 0 || cur_ver == pushed_ver) {
+    // A due large-half retry runs even with a clean dirty
+    // marker: core already landed, messages still owe upload.
+    let large_due = self.large_push_pending.load(Ordering::SeqCst)
+      && !self.large_push_backoff_active();
+    if !bypass_interval && (cur_ver == 0 || cur_ver == pushed_ver) && !large_due {
       return;
     }
     let cfg = {
@@ -6138,7 +6570,7 @@ impl SessionManager {
     if crate::sync_bundle::validate_cloud_sync_request_config(&req_cfg, false).is_err() {
       return;
     }
-    if !bypass_interval {
+    if !bypass_interval && !large_due {
       let interval_ms = u64::from(cfg.auto_push_interval_mins.max(1)) * 60_000;
       let now = now_ms();
       if cfg.last_sync_at_ms > 0 && now.saturating_sub(cfg.last_sync_at_ms) < interval_ms {
@@ -6149,16 +6581,19 @@ impl SessionManager {
     // 3s dirty loop and auth-change triggers land here first.
     // While backing off, do not download/decrypt the remote,
     // rebuild the payload, or re-serialize/re-encrypt a large
-    // snapshot that just failed the same way.
-    if Self::auto_push_backoff_blocks(
-      now_ms(),
-      self.auto_push_backoff_until_ms.load(Ordering::SeqCst),
-      self
-        .auto_push_backoff_changed_allow_ms
-        .load(Ordering::SeqCst),
-      self.auto_push_backoff_ver.load(Ordering::SeqCst),
-      cur_ver,
-    ) {
+    // snapshot that just failed the same way. A due large retry
+    // is exempt: its backoff is tracked separately.
+    if !large_due
+      && Self::auto_push_backoff_blocks(
+        now_ms(),
+        self.auto_push_backoff_until_ms.load(Ordering::SeqCst),
+        self
+          .auto_push_backoff_changed_allow_ms
+          .load(Ordering::SeqCst),
+        self.auto_push_backoff_ver.load(Ordering::SeqCst),
+        cur_ver,
+      )
+    {
       return;
     }
 
@@ -6178,41 +6613,46 @@ impl SessionManager {
         && pushed_ver > entry_pushed_ver
         && pushed_ver >= cur_ver
         && cur_ver != 0
+        && !self.large_push_pending.load(Ordering::SeqCst)
       {
         return;
       }
       cur_ver = now_ver;
-      if Self::auto_push_backoff_blocks(
-        now_ms(),
-        self.auto_push_backoff_until_ms.load(Ordering::SeqCst),
-        self
-          .auto_push_backoff_changed_allow_ms
-          .load(Ordering::SeqCst),
-        self.auto_push_backoff_ver.load(Ordering::SeqCst),
-        cur_ver,
-      ) {
+      if !large_due
+        && Self::auto_push_backoff_blocks(
+          now_ms(),
+          self.auto_push_backoff_until_ms.load(Ordering::SeqCst),
+          self
+            .auto_push_backoff_changed_allow_ms
+            .load(Ordering::SeqCst),
+          self.auto_push_backoff_ver.load(Ordering::SeqCst),
+          cur_ver,
+        )
+      {
         return;
       }
     }
     let mut remote_ts_seen = cfg.last_remote_exported_at_ms;
-    // Optimistic lock for the PUT below: revision from the
+    // Optimistic lock for the core PUT below: revision from the
     // pre-merge GET, so a snapshot another device writes between
     // our GET and PUT yields 409 instead of being overwritten.
     // On 409 the dirty marker is retained and the next auto-push
     // pre-merges the newer remote before retrying.
     let mut expected_revision: Option<u64> = None;
     // Pre-merge guard: before overwriting the remote bundle, pull and merge
-    // any newer remote state. ANY failure here (download, decrypt, merge)
-    // aborts this upload — pushing the local bundle anyway would silently
-    // destroy changes that only exist on the remote. The only exception is
-    // an explicitly absent remote backup (first upload) or an unbound Gist
-    // (upload creates it).
-    let premerge_download = match crate::sync_bundle::validate_cloud_sync_request_config(
+    // any newer remote state. Core download/decrypt/merge failure
+    // aborts this upload — pushing anyway would destroy remote-only
+    // changes. A large-half failure only blocks the large upload
+    // (manifest must not be overwritten); core still lands.
+    let mut allow_large = true;
+    let premerge = match crate::sync_bundle::validate_cloud_sync_request_config(
       &req_cfg,
       true,
     ) {
       Ok(()) => Some(
-        crate::sync_bundle::download_cloud_sync_bundle(app, &req_cfg).await,
+        self
+          .download_cloud_payloads(app, &req_cfg, &cfg.sync_passphrase)
+          .await,
       ),
       Err(err) if Self::is_remote_sync_absent_error(&err) => None,
       Err(err) => {
@@ -6228,83 +6668,77 @@ impl SessionManager {
         return;
       }
     };
-    if let Some(download_result) = premerge_download {
+    if let Some(download_result) = premerge {
       match download_result {
-        Ok((encrypted_remote, remote_revision)) if !encrypted_remote.trim().is_empty() => {
-          expected_revision = remote_revision;
-          let decrypted_remote = crate::sync_bundle::decrypt_sync_bundle(
-            &encrypted_remote,
-            &cfg.sync_passphrase,
-          );
-          drop(encrypted_remote);
-          match decrypted_remote {
-            Ok(remote_payload) => {
-              if remote_payload.exported_at_ms > remote_ts_seen {
-                remote_ts_seen = remote_payload.exported_at_ms;
-                match self
-                  .apply_sync_bundle(
-                    app,
-                    remote_payload,
-                    cfg.auto_include_proxy,
-                    cfg.auto_include_full_config,
-                  )
-                  .await
+        Ok(outcome) => {
+          expected_revision = outcome.remote_revision;
+          let core_ts = outcome.core_exported_at_ms;
+          let manifest_ts = outcome.manifest_exported_at_ms;
+          if outcome.large_error.is_some()
+            && manifest_ts > remote_ts_seen
+            && manifest_ts >= core_ts
+          {
+            // Remote messages we could not read: do not
+            // overwrite their manifest with our large half.
+            allow_large = false;
+          }
+          if core_ts > remote_ts_seen {
+            remote_ts_seen = core_ts;
+            let core = outcome.core.expect("core payload present");
+            match self
+              .apply_sync_bundle(
+                app,
+                core,
+                cfg.auto_include_proxy,
+                cfg.auto_include_full_config,
+              )
+              .await
+            {
+              Ok(_) => {
+                let mut locked = self.inner.lock().await;
+                locked.notice = None;
+              }
+              Err(err) => {
+                self.note_auto_push_failure(cur_ver, &err);
+                let msg =
+                  format!("自动同步已暂停（合并云端备份失败，防覆盖）：{err}");
                 {
-                  Ok(_) => {
-                    let mut locked = self.inner.lock().await;
-                    locked.notice = None;
-                  }
-                  Err(err) => {
-                    self.note_auto_push_failure(cur_ver, &err);
-                    let msg =
-                      format!("自动同步已暂停（合并云端备份失败，防覆盖）：{err}");
-                    {
-                      let mut locked = self.inner.lock().await;
-                      locked.notice = Some(msg.clone());
-                    }
-                    self
-                      .update_webdav_sync_meta(
-                        app,
-                        None,
-                        Some(remote_ts_seen),
-                        msg,
-                        None,
-                      )
-                      .await;
-                    return;
-                  }
+                  let mut locked = self.inner.lock().await;
+                  locked.notice = Some(msg.clone());
+                }
+                self
+                  .update_webdav_sync_meta(
+                    app,
+                    None,
+                    Some(remote_ts_seen),
+                    msg,
+                    None,
+                  )
+                  .await;
+                return;
+              }
+            }
+          }
+          if manifest_ts > cfg.last_remote_exported_at_ms {
+            if let Some(large) = outcome.large {
+              match self
+                .apply_sync_bundle(
+                  app,
+                  large,
+                  cfg.auto_include_proxy,
+                  cfg.auto_include_full_config,
+                )
+                .await
+              {
+                Ok(_) => {
+                  remote_ts_seen = remote_ts_seen.max(manifest_ts);
+                }
+                Err(_) => {
+                  allow_large = false;
                 }
               }
             }
-            Err(dec_err) => {
-              self.note_auto_push_failure(cur_ver, &format!("解密失败：{dec_err}"));
-              let msg =
-                format!("云端备份解密失败，已暂停自动上传防覆盖：{dec_err}");
-              let snap = {
-                let mut locked = self.inner.lock().await;
-                locked.notice = Some(msg.clone());
-                locked.store.settings.webdav.last_sync_status = msg;
-                let _ = locked.persist_metadata();
-                Self::snapshot_from_locked(&locked)
-              };
-              self.emit_snapshot(app, &snap);
-              return;
-            }
           }
-        }
-        Ok(_) => {
-          self.note_auto_push_failure(cur_ver, "云端备份内容为空");
-          // Remote answered but the body is empty: unknown state, do not
-          // treat it as "no backup" and overwrite blindly.
-          let msg = "自动同步已暂停（云端备份内容为空，防覆盖）".to_string();
-          {
-            let mut locked = self.inner.lock().await;
-            locked.notice = Some(msg.clone());
-          }
-          self
-            .update_webdav_sync_meta(app, None, Some(remote_ts_seen), msg, None)
-            .await;
-          return;
         }
         Err(err) if Self::is_remote_sync_absent_error(&err) => {
           // Explicitly no remote backup yet: first upload may
@@ -6313,6 +6747,20 @@ impl SessionManager {
           if cfg.provider == CloudSyncProvider::SelfHosted {
             expected_revision = Some(0);
           }
+        }
+        Err(err) if err.contains("口令错误") || err.contains("解密") => {
+          self.note_auto_push_failure(cur_ver, &format!("解密失败：{err}"));
+          let msg =
+            format!("云端备份解密失败，已暂停自动上传防覆盖：{err}");
+          let snap = {
+            let mut locked = self.inner.lock().await;
+            locked.notice = Some(msg.clone());
+            locked.store.settings.webdav.last_sync_status = msg;
+            let _ = locked.persist_metadata();
+            Self::snapshot_from_locked(&locked)
+          };
+          self.emit_snapshot(app, &snap);
+          return;
         }
         Err(err) => {
           self.note_auto_push_failure(cur_ver, &err);
@@ -6330,6 +6778,7 @@ impl SessionManager {
     }
 
     if cfg.provider == CloudSyncProvider::SelfHosted {
+      // No-op unless media-blob sync was explicitly opted in.
       self
         .ensure_self_hosted_media_blobs_uploaded(
           app,
@@ -6347,7 +6796,6 @@ impl SessionManager {
         None,
         false,
         cfg.auto_include_full_config,
-        cfg.provider == CloudSyncProvider::SelfHosted,
       )
       .await
     {
@@ -6367,14 +6815,13 @@ impl SessionManager {
       }
     };
     let new_exported_at = payload.exported_at_ms;
-    // Volume precheck before serialize/encrypt/PBKDF2: a payload
-    // whose segment estimate already exceeds the plaintext cap
-    // can never be read back, so fail deterministically (backoff)
+    // Volume precheck: beyond the 1 GiB large cap nothing can
+    // carry this payload; fail deterministically (backoff)
     // instead of allocating the full envelope first.
     let estimated_plaintext = Self::estimate_sync_payload_bytes(&payload);
-    if estimated_plaintext > crate::sync_bundle::MAX_SYNC_PLAINTEXT_BYTES {
+    if estimated_plaintext as u64 > crate::sync_bundle::MAX_LARGE_TOTAL_BYTES {
       let err = format!(
-        "同步快照体积过大（估算明文约 {:.1} MB），已停止自动上传。请清理群聊历史消息或大附件后重试",
+        "同步快照体积过大（估算明文约 {:.1} MB，超过 1 GB 上限），已停止自动上传。请清理群聊历史消息后重试",
         estimated_plaintext as f64 / (1024.0 * 1024.0)
       );
       self.note_auto_push_failure(target_ver, &err);
@@ -6383,34 +6830,22 @@ impl SessionManager {
         .await;
       return;
     }
-    let encrypted = match crate::sync_bundle::encrypt_sync_bundle(&payload, &cfg.sync_passphrase) {
-      Ok(b) => b,
-      Err(err) => {
-        self.note_auto_push_failure(target_ver, &format!("加密失败：{err}"));
-        self
-          .update_webdav_sync_meta(
-            app,
-            None,
-            Some(remote_ts_seen),
-            format!("自动加密失败：{err}"),
-            None,
-          )
-          .await;
-        return;
-      }
-    };
-    // Free the cloned payload (messages/media/cookies) before the
-    // upload allocates its request body: lower memory peak.
-    drop(payload);
-    let encrypted_len_for_status = encrypted.len();
-    match crate::sync_bundle::upload_cloud_sync_bundle(app, &req_cfg, encrypted, expected_revision)
+    match self
+      .push_cloud_payload(
+        app,
+        &req_cfg,
+        &cfg.sync_passphrase,
+        payload,
+        expected_revision,
+        allow_large,
+      )
       .await
     {
-      Ok((_, resolved_gist_id)) => {
+      Ok(outcome) => {
         self.reset_auto_push_backoff();
-        // Incomplete cookie reads: upload the rest, but keep the
-        // dirty marker so the next push retries the missing login
-        // state instead of silently consuming it.
+        // Core landed: clear dirty even when the large half
+        // still owes a retry (tracked separately). Incomplete
+        // cookie reads keep dirty so login state retries.
         if Self::sync_push_consumes_dirty(incomplete_cookie_accounts.len()) {
           self
             .last_pushed_mutation_version
@@ -6419,9 +6854,6 @@ impl SessionManager {
             .incomplete_retry_attempt
             .store(0, Ordering::SeqCst);
         } else {
-          // Withheld/unreadable login state: delayed retry push
-          // with backoff + cap, so verification completing later
-          // syncs without an infinite 60s upload loop.
           let attempt = self
             .incomplete_retry_attempt
             .fetch_add(1, Ordering::SeqCst);
@@ -6429,22 +6861,26 @@ impl SessionManager {
             self.schedule_auth_cloud_push_delayed(app, delay);
           }
         }
-        let size_warning =
-          crate::sync_bundle::sync_snapshot_size_warning(encrypted_len_for_status);
-        let status_label = if !incomplete_cookie_accounts.is_empty() {
+        let status_label = if let Some(err) = &outcome.large_error {
+          format!("账号已同步，消息待重试：{err}")
+        } else if !incomplete_cookie_accounts.is_empty() {
           format!(
             "自动同步部分完成：{} 个账号登录态读取失败或缺少关键 Cookie（{}），将重试",
             incomplete_cookie_accounts.len(),
             incomplete_cookie_accounts.join(", ")
           )
+        } else if outcome.core_only {
+          "账号已同步，消息未上传（同步包超限）".to_string()
         } else if bypass_interval {
           "登录态变更已自动同步至云端".to_string()
         } else {
           "自动静默同步完成".to_string()
         };
-        let status_label = match size_warning {
-          Some(w) => format!("{status_label}；{w}"),
-          None => status_label,
+        let status_label = match &outcome.warning {
+          Some(w) if outcome.large_error.is_none() && !outcome.core_only => {
+            format!("{status_label}；{w}")
+          }
+          _ => status_label,
         };
         self
           .update_webdav_sync_meta(
@@ -6452,7 +6888,7 @@ impl SessionManager {
             Some(now_ms()),
             Some(new_exported_at.max(remote_ts_seen)),
             status_label,
-            resolved_gist_id.as_deref(),
+            outcome.resolved_gist_id.as_deref(),
           )
           .await;
       }
@@ -6476,20 +6912,77 @@ impl SessionManager {
   ) -> crate::self_hosted_sync::SyncEventPayload {
     let mut slim = g.clone();
     slim.messages.clear();
+    crate::sync_bundle::strip_data_urls_in_text(&mut slim.shared_context);
     crate::self_hosted_sync::SyncEventPayload::GroupUpsert { group: slim }
   }
 
   pub(super) fn sanitize_sync_message_for_event(msg: &GroupChatMessage) -> GroupChatMessage {
     let mut out = msg.clone();
-    for m in &mut out.media {
-      if Self::strip_blobbed_media_data_url(m) == 0
-        && m.url.starts_with("data:")
-        && m.url.len() > 128 * 1024
-      {
-        m.url.clear();
-      }
-    }
+    // Text-only sync events too: media bytes, embedded data
+    // URLs and attachment binaries stay local.
+    crate::sync_bundle::strip_message_media_for_sync(&mut out);
     out
+  }
+
+  /// Same-attachment test across a stripped placeholder and
+  /// the local original: blob sha, content sha, local path, or
+  /// name+kind+size when both sides carry them.
+  pub(super) fn media_attachments_match(
+    a: &crate::storage::GroupMediaAttachment,
+    b: &crate::storage::GroupMediaAttachment,
+  ) -> bool {
+    if a.kind != b.kind {
+      return false;
+    }
+    if a.sync_blob_sha256.is_some() && a.sync_blob_sha256 == b.sync_blob_sha256 {
+      return true;
+    }
+    if a.content_sha256.is_some() && a.content_sha256 == b.content_sha256 {
+      return true;
+    }
+    if a.local_path.is_some() && a.local_path == b.local_path {
+      return true;
+    }
+    if !a.url.is_empty() && a.url == b.url && a.name == b.name {
+      return true;
+    }
+    a.name.is_some()
+      && a.name == b.name
+      && a.size_bytes.is_some()
+      && a.size_bytes == b.size_bytes
+  }
+
+  /// Fill empty fields of `target` from `source` (placeholder
+  /// metadata both ways; a real url/local file always wins
+  /// over a stripped placeholder).
+  pub(super) fn fill_media_placeholder(
+    target: &mut crate::storage::GroupMediaAttachment,
+    source: &crate::storage::GroupMediaAttachment,
+  ) {
+    if target.url.is_empty() && !source.url.is_empty() {
+      target.url = source.url.clone();
+    }
+    if target.local_path.is_none() {
+      target.local_path = source.local_path.clone();
+    }
+    if target.name.is_none() {
+      target.name = source.name.clone();
+    }
+    if target.mime_type.is_none() {
+      target.mime_type = source.mime_type.clone();
+    }
+    if target.size_bytes.is_none() {
+      target.size_bytes = source.size_bytes;
+    }
+    if target.sync_blob_sha256.is_none() {
+      target.sync_blob_sha256 = source.sync_blob_sha256.clone();
+    }
+    if target.content_sha256.is_none() {
+      target.content_sha256 = source.content_sha256.clone();
+    }
+    if target.text_preview.is_none() {
+      target.text_preview = source.text_preview.clone();
+    }
   }
 
   pub(super) fn merge_message_media_sync_blobs(
@@ -6505,17 +6998,16 @@ impl SessionManager {
     }
     let mut changed = false;
     for inc in &incoming.media {
-      let Some(ref sha) = inc.sync_blob_sha256 else {
-        continue;
-      };
-      if let Some(target) = existing.media.iter_mut().find(|em| {
-        em.sync_blob_sha256.is_none()
-          && ((em.local_path.is_some() && em.local_path == inc.local_path)
-            || (!em.url.is_empty() && em.url == inc.url)
-            || (em.name.is_some() && em.name == inc.name && em.kind == inc.kind))
-      }) {
-        target.sync_blob_sha256 = Some(sha.clone());
-        changed = true;
+      if let Some(target) = existing
+        .media
+        .iter_mut()
+        .find(|em| Self::media_attachments_match(em, inc))
+      {
+        let before = target.clone();
+        Self::fill_media_placeholder(target, inc);
+        if *target != before {
+          changed = true;
+        }
       }
     }
     changed
@@ -6533,6 +7025,16 @@ impl SessionManager {
       || passphrase.trim().chars().count() < 4
     {
       return;
+    }
+    // Text-only sync: media-blob upload is off unless the user
+    // explicitly opted in (no UI yet, default false). Images /
+    // files stay on this device; only placeholder metadata
+    // syncs in the snapshot.
+    {
+      let locked = self.inner.lock().await;
+      if !locked.store.settings.webdav.sync_media_blobs_enabled {
+        return;
+      }
     }
     let (app_data_dir, pending_files) = {
       let locked = self.inner.lock().await;
@@ -6661,9 +7163,12 @@ impl SessionManager {
     let url = cfg.url.clone();
     let token = cfg.auth_token.clone();
     let passphrase = cfg.sync_passphrase.clone();
+    // Text-only sync: no media-blob upload unless opted in.
+    let cfg_media_blobs_enabled = cfg.sync_media_blobs_enabled;
     let event_id = Uuid::new_v4().hyphenated().to_string();
     tauri::async_runtime::spawn(async move {
-      if let Some(ref data_dir) = app_data_dir {
+      if cfg_media_blobs_enabled {
+        if let Some(ref data_dir) = app_data_dir {
         match &mut payload {
           crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert { message, .. }
           | crate::self_hosted_sync::SyncEventPayload::DirectMessageUpsert { message, .. } => {
@@ -6697,6 +7202,7 @@ impl SessionManager {
             }
           }
           _ => {}
+        }
         }
       }
       if let Ok(latest_seq) = crate::self_hosted_sync::push_single_event(
@@ -10838,7 +11344,7 @@ mod sync_safety_tests {
   }
 
   #[test]
-  fn strip_blobbed_media_keeps_sha_and_local_path_only() {
+  fn strip_media_keeps_placeholder_metadata_only() {
     use crate::storage::GroupMediaAttachment;
     let mut blobbed = GroupMediaAttachment {
       kind: "image".to_string(),
@@ -10849,29 +11355,66 @@ mod sync_safety_tests {
       text_preview: None,
       size_bytes: Some(75_000),
       sync_blob_sha256: Some("abc123".to_string()),
+      content_sha256: None,
     };
     let n = SessionManager::strip_blobbed_media_data_url(&mut blobbed);
     assert!(n > 100_000);
     assert!(blobbed.url.is_empty());
     assert_eq!(blobbed.sync_blob_sha256.as_deref(), Some("abc123"));
     assert_eq!(blobbed.local_path.as_deref(), Some("shot.png"));
+    assert!(blobbed.content_sha256.is_some());
 
+    // Text-only sync: inline media without blob/local path is
+    // stripped too, placeholder metadata filled from the URL.
     let mut inline = blobbed.clone();
-    inline.url = "data:image/png;base64,AAAA".to_string();
+    inline.url = "data:image/png;base64,aGVsbG8=".to_string();
     inline.sync_blob_sha256 = None;
-    assert_eq!(SessionManager::strip_blobbed_media_data_url(&mut inline), 0);
-    assert!(!inline.url.is_empty());
+    inline.content_sha256 = None;
+    inline.size_bytes = None;
+    inline.local_path = None;
+    assert!(SessionManager::strip_blobbed_media_data_url(&mut inline) > 0);
+    assert!(inline.url.is_empty());
+    assert_eq!(inline.size_bytes, Some(5));
+    assert_eq!(
+      inline.content_sha256.as_deref(),
+      Some(crate::sync_bundle::sha256_hex_bytes(b"hello").as_str())
+    );
 
-    let mut no_path = blobbed.clone();
-    no_path.url = "data:image/png;base64,AAAA".to_string();
-    no_path.local_path = None;
-    assert_eq!(SessionManager::strip_blobbed_media_data_url(&mut no_path), 0);
-    assert!(!no_path.url.is_empty());
-
+    // Remote URLs are text and stay.
     let mut remote = blobbed.clone();
     remote.url = "https://example.com/shot.png".to_string();
     assert_eq!(SessionManager::strip_blobbed_media_data_url(&mut remote), 0);
     assert_eq!(remote.url, "https://example.com/shot.png");
+  }
+
+  #[test]
+  fn media_placeholder_merge_fills_from_local_original() {
+    use crate::storage::GroupMediaAttachment;
+    let placeholder = GroupMediaAttachment {
+      kind: "image".to_string(),
+      url: String::new(),
+      mime_type: Some("image/png".to_string()),
+      name: Some("shot.png".to_string()),
+      local_path: Some("shot.png".to_string()),
+      text_preview: None,
+      size_bytes: Some(5),
+      sync_blob_sha256: None,
+      content_sha256: Some(crate::sync_bundle::sha256_hex_bytes(b"hello")),
+    };
+    let original = GroupMediaAttachment {
+      url: "data:image/png;base64,aGVsbG8=".to_string(),
+      content_sha256: None,
+      ..placeholder.clone()
+    };
+    assert!(SessionManager::media_attachments_match(&placeholder, &original));
+    let mut target = placeholder.clone();
+    SessionManager::fill_media_placeholder(&mut target, &original);
+    assert_eq!(target.url, original.url);
+    // Reverse direction never blanks a real url.
+    let mut target2 = original.clone();
+    SessionManager::fill_media_placeholder(&mut target2, &placeholder);
+    assert_eq!(target2.url, original.url);
+    assert!(target2.content_sha256.is_some());
   }
 
   #[test]

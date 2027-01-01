@@ -333,6 +333,7 @@ impl SessionManager {
                     text_preview,
                     size_bytes: Some(bytes.len() as u64),
                     sync_blob_sha256: None,
+                    content_sha256: None,
                   });
                   if !is_image {
                     cleaned.push_str(if label.trim().is_empty() {
@@ -710,6 +711,7 @@ impl SessionManager {
             text_preview: Some(format!("本地大文件路径：{abs_path}")),
             size_bytes: Some(att.size as u64),
             sync_blob_sha256: None,
+            content_sha256: None,
           });
           continue;
         }
@@ -751,6 +753,7 @@ impl SessionManager {
         text_preview,
         size_bytes: Some(bytes.len() as u64),
         sync_blob_sha256: None,
+        content_sha256: None,
       });
     }
     if out.iter().any(|m| m.local_path.is_some()) {

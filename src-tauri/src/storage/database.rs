@@ -2034,6 +2034,7 @@ mod tests {
       text_preview: None,
       size_bytes: Some(1024),
       sync_blob_sha256: Some("deadbeef1234".to_string()),
+      content_sha256: None,
     });
     store.group_chats.push(make_group("g1", msgs));
     storage.save(&mut store, MessageWrites::All).unwrap();
