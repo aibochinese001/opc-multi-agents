@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-lock-disable"
+description = "Enables the app_lock_disable command without any pre-configured scope."
+commands.allow = ["app_lock_disable"]
+
+[[permission]]
+identifier = "deny-app-lock-disable"
+description = "Denies the app_lock_disable command without any pre-configured scope."
+commands.deny = ["app_lock_disable"]

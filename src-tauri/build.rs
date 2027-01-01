@@ -189,6 +189,16 @@ const APP_COMMANDS: &[&str] = &[
   "pick_composer_media",
   "consume_pending_composer_capture",
   "stop_group_relay",
+  "app_lock_status",
+  "app_lock_set_pin",
+  "app_lock_disable",
+  "app_lock_unlock",
+  "app_lock_lock_now",
+  "app_lock_set_auto_lock",
+  "app_lock_send_reset_email_code",
+  "app_lock_reset_pin",
+  "app_lock_reset_pin_oauth",
+  "app_lock_clear_local",
 ];
 
 fn inject_local_build_env() {

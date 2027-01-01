@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-lock-clear-local"
+description = "Enables the app_lock_clear_local command without any pre-configured scope."
+commands.allow = ["app_lock_clear_local"]
+
+[[permission]]
+identifier = "deny-app-lock-clear-local"
+description = "Denies the app_lock_clear_local command without any pre-configured scope."
+commands.deny = ["app_lock_clear_local"]

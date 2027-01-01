@@ -27,6 +27,7 @@ sha2 = "0.10"
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 aes-gcm = "0.10"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
 hmac = "0.12"
 base64 = "0.22"
 rand = "0.8"

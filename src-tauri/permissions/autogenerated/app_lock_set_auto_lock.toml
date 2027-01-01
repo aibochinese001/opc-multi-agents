@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-lock-set-auto-lock"
+description = "Enables the app_lock_set_auto_lock command without any pre-configured scope."
+commands.allow = ["app_lock_set_auto_lock"]
+
+[[permission]]
+identifier = "deny-app-lock-set-auto-lock"
+description = "Denies the app_lock_set_auto_lock command without any pre-configured scope."
+commands.deny = ["app_lock_set_auto_lock"]
