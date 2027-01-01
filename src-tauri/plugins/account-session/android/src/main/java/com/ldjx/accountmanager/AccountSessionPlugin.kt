@@ -18,6 +18,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.ContextCompat
@@ -36,6 +37,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -221,7 +223,7 @@ class PickComposerMediaArgs {
 }
 
 @TauriPlugin
-class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
+class AccountSessionPlugin(@Volatile private var activity: Activity) : Plugin(activity) {
     init {
         AccountSessionLanguage.init(activity)
         // Cold start with the lock enabled: FLAG_SECURE must hold on
@@ -239,45 +241,109 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     private var lastBackPressMs: Long = 0L
 
     @Volatile
-    private var backCallbackInstalled: Boolean = false
+    private var backCallback: OnBackPressedCallback? = null
+
+    @Volatile
+    private var backCallbackWebViewRef: WeakReference<WebView>? = null
 
     private val localNetPermSeq = AtomicInteger(0)
 
     override fun load(webView: WebView) {
+        // The plugin instance outlives the main activity: after an
+        // activity recreate (renderer-death recovery or a config
+        // change) load() runs again for the new WebView, whose
+        // context is the new activity. Rebind so plugin commands,
+        // AppLockGate registration and the back callback target the
+        // live activity instead of the destroyed one.
+        (webView.context as? Activity)?.let { host ->
+            if (host !== activity) {
+                activity = host
+                CrashLog.append(host, "main_activity_rebound", "via=load")
+            }
+        }
         // Crash forensics at app startup: previous-process exit
         // reason (API 30+) plus the uncaught-exception handler.
         CrashLog.installUncaughtHandler(activity)
         CrashLog.logHistoricalExitReasons(activity)
         AppLockGate.register(activity)
-        if (backCallbackInstalled) return
+        // Guard the management WebView against renderer death
+        // killing the whole process (see MainRendererRecovery).
+        MainRendererRecovery.install(activity, webView)
         val compActivity = activity as? ComponentActivity ?: return
-        backCallbackInstalled = true
         activity.runOnUiThread {
-            compActivity.onBackPressedDispatcher.addCallback(
-                compActivity,
-                object : OnBackPressedCallback(true) {
-                    override fun handleOnBackPressed() {
-                        webView.evaluateJavascript(
-                            "(function(){ try { return typeof window.__maamHandleAndroidBack === 'function' ? Boolean(window.__maamHandleAndroidBack()) : false; } catch (_) { return false; } })()"
-                        ) { result ->
-                            if (result != "true") {
-                                val now = SystemClock.elapsedRealtime()
-                                if (lastBackPressMs > 0L && now - lastBackPressMs <= 2000L) {
-                                    lastBackPressMs = 0L
-                                    activity.moveTaskToBack(true)
-                                } else {
-                                    lastBackPressMs = now
-                                    Toast.makeText(
-                                        activity,
-                                        AccountSessionLanguage.text("再按一次返回退出应用", "Press back again to exit"),
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
+            if (backCallbackWebViewRef?.get() === webView && backCallback != null) {
+                return@runOnUiThread
+            }
+            backCallback?.remove()
+            val callback = object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    webView.evaluateJavascript(
+                        "(function(){ try { return typeof window.__maamHandleAndroidBack === 'function' ? Boolean(window.__maamHandleAndroidBack()) : false; } catch (_) { return false; } })()"
+                    ) { result ->
+                        if (result != "true") {
+                            val now = SystemClock.elapsedRealtime()
+                            if (lastBackPressMs > 0L && now - lastBackPressMs <= 2000L) {
+                                lastBackPressMs = 0L
+                                activity.moveTaskToBack(true)
+                            } else {
+                                lastBackPressMs = now
+                                Toast.makeText(
+                                    activity,
+                                    AccountSessionLanguage.text("再按一次返回退出应用", "Press back again to exit"),
+                                    Toast.LENGTH_SHORT
+                                ).show()
                             }
                         }
                     }
                 }
+            }
+            backCallback = callback
+            backCallbackWebViewRef = WeakReference(webView)
+            compActivity.onBackPressedDispatcher.addCallback(compActivity, callback)
+        }
+    }
+
+    override fun onResume(activity: AppCompatActivity) {
+        super.onResume(activity)
+        // PluginManager passes the live main activity; after a
+        // recreate this is the new instance even if load() has not
+        // re-run yet. Rebind and re-apply the app-lock secure flag
+        // to the new window, and make sure the renderer guard is
+        // installed on its WebView as a fallback.
+        if (activity !== this.activity) {
+            this.activity = activity
+            CrashLog.append(activity, "main_activity_rebound", "via=on_resume")
+            AppLockGate.register(activity)
+            MainRendererRecovery.installFromDecor(activity)
+        }
+        MainRendererRecovery.onMainResumed(activity)
+    }
+
+    override fun onPause(activity: AppCompatActivity) {
+        super.onPause(activity)
+        if (activity === this.activity) {
+            MainRendererRecovery.onMainPaused()
+        }
+    }
+
+    override fun onDestroy(activity: AppCompatActivity) {
+        super.onDestroy(activity)
+        // PluginManager only calls load() for a new WebView when
+        // the plugin is not marked loaded, and the plugin instance
+        // survives an activity recreate. Without clearing the flag
+        // here, the recreated management WebView would get no
+        // renderer guard, no back callback and no AppLockGate
+        // registration. A finishing destroy keeps the flag: the
+        // process is going away with the activity.
+        if (activity.isChangingConfigurations || MainRendererRecovery.isRecreating()) {
+            handle?.loaded = false
+            CrashLog.append(
+                activity, "main_activity_recreating",
+                "changingConfigurations=${activity.isChangingConfigurations}",
             )
+        }
+        if (activity === this.activity) {
+            MainRendererRecovery.onMainPaused()
         }
     }
 
