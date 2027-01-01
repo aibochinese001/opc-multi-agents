@@ -906,6 +906,7 @@ export const english = {
   "正在等待默认浏览器授权...": "Waiting for sign-in in your browser...",
   "打开默认浏览器登录": "Sign in with your default browser",
   "手动打开登录页": "Open sign-in page",
+  "上次自动打开后应用很快退出，已停在管理页，请手动打开": "The app exited soon after the last automatic reopen, so it stayed on the manager page. Please open it manually",
   "打开系统浏览器登录": "Sign in with your browser",
   "Cue 协议账号": "Cue account",
   "ChatGPT · Dot 协议账号": "ChatGPT Dot account",

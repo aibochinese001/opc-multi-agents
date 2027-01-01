@@ -30,7 +30,7 @@
         </provider>
         <activity
             android:name="com.ldjx.accountmanager.AccountWebActivity"
-            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|uiMode|fontScale|density|locale"
             android:windowSoftInputMode="adjustResize"
             android:exported="false"
             android:launchMode="singleTop"
@@ -60,12 +60,12 @@
         </provider>
         <activity
             android:name="com.ldjx.accountmanager.ComposerMediaActivity"
-            android:configChanges="orientation|keyboardHidden|screenSize"
+            android:configChanges="orientation|keyboardHidden|screenSize|smallestScreenSize|screenLayout|uiMode|fontScale|density|locale"
             android:exported="false"
             android:theme="@style/Theme.Maam.ComposerMedia" />
         <activity
             android:name="com.ldjx.accountmanager.QrScannerActivity"
-            android:configChanges="orientation|keyboardHidden|screenSize"
+            android:configChanges="orientation|keyboardHidden|screenSize|smallestScreenSize|screenLayout|uiMode|fontScale|density|locale"
             android:exported="false"
             android:theme="@style/Theme.AppCompat.NoActionBar" />
         <activity

@@ -3044,6 +3044,17 @@ impl SessionManager {
           drop(locked);
           return self.refresh_lightweight_account_status(app, key, true).await;
         }
+        // Debounce: the account is still opening/loading (slot not
+        // committed yet), so its page is already being built fresh.
+        // A sync refresh landing now must not tear it down and
+        // rebuild; the in-flight load picks up current cookies.
+        if locked
+          .active_slot
+          .as_ref()
+          .is_some_and(|s| s.account_key == key && !s.committed)
+        {
+          return Ok(Self::snapshot_from_locked(&locked));
+        }
         if locked.cue_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
           locked.cue_browser_waiting_uuid = None;
         }
@@ -3071,9 +3082,26 @@ impl SessionManager {
       };
 
       if let Some((account, app_data_dir, vid)) = action {
-        return self
+        // Coalesce concurrent rebuilds of the same account (e.g. a
+        // sync refresh racing a manual reload): the first rebuild
+        // already produces a fresh page.
+        let already_reloading = !self
+          .reload_inflight
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .insert(key.clone());
+        if already_reloading {
+          return Ok(self.get_snapshot().await);
+        }
+        let result = self
           .open_desktop_session(app, account, app_data_dir, next_seq, vid, false)
           .await;
+        self
+          .reload_inflight
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .remove(&key);
+        return result;
       }
       return Ok(self.get_snapshot().await);
     }

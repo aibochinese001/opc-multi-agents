@@ -55,6 +55,202 @@ pub fn append_auth_event_log(
   }
 }
 
+
+/// Sanitize a crash/panic detail for logs/crash.log: keep the error
+/// wording and source file basenames, but never cookie/token/secret
+/// values, URLs, or full filesystem paths. Same redaction shape as
+/// the persist-error log in session_manager.
+pub fn sanitize_crash_detail(detail: &str) -> String {
+  fn redact_path(token: &str) -> String {
+    let base = token.rsplit(['/', '\\']).next().unwrap_or("");
+    let base = base.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | ':'));
+    // Keep `file.rs:123` style locations readable.
+    let (name, line) = match base.split_once(':') {
+      Some((name, line)) if line.chars().all(|c| c.is_ascii_digit()) => (name, Some(line)),
+      _ => (base, None),
+    };
+    if name.ends_with(".rs") || name.ends_with(".kt") || name.ends_with(".log") {
+      match line {
+        Some(line) => format!("<path>/{name}:{line}"),
+        None => format!("<path>/{name}"),
+      }
+    } else {
+      "<path>".to_string()
+    }
+  }
+
+  let cleaned: String = detail
+    .chars()
+    .map(|c| if c.is_control() { ' ' } else { c })
+    .collect();
+  let mut out: Vec<String> = Vec::new();
+  let mut redact_next = false;
+  for token in cleaned.split_whitespace() {
+    if redact_next {
+      redact_next = false;
+      out.push("<redacted>".to_string());
+      continue;
+    }
+    let lower = token.to_ascii_lowercase();
+    let bare_key = lower.trim_end_matches([':', '=']);
+    if matches!(
+      bare_key,
+      "cookie" | "token" | "password" | "secret" | "authorization" | "bearer" | "session" | "auth"
+    ) {
+      redact_next = true;
+      out.push(token.to_string());
+      continue;
+    }
+    if token.contains("://") {
+      out.push("<url>".to_string());
+      continue;
+    }
+    // Path tokens first: a source path may contain a secret-looking
+    // directory name (session_manager/mod.rs:123) and must keep its
+    // basename, not be treated as a key=value credential. A real
+    // `token=/path` still redacts via the '=' check below.
+    if token.len() > 4
+      && (token.contains('/') || token.contains('\\'))
+      && !token
+        .split('=')
+        .next()
+        .is_some_and(|k| {
+          let k = k.to_ascii_lowercase();
+          ["cookie", "token", "password", "secret", "authorization", "api_key", "apikey", "session", "auth", "credential"]
+            .iter()
+            .any(|needle| k.contains(needle))
+            && !k.contains('/')
+        })
+    {
+      out.push(redact_path(token));
+      continue;
+    }
+    if let Some(sep) = token.find(['=', ':']) {
+      let key = lower[..sep].trim_matches(|c| matches!(c, '"' | '\''));
+      if [
+        "cookie",
+        "token",
+        "password",
+        "secret",
+        "authorization",
+        "api_key",
+        "apikey",
+        "session",
+        "auth",
+        "credential",
+      ]
+      .iter()
+      .any(|needle| key.contains(needle))
+      {
+        out.push(format!("{}=<redacted>", &token[..sep]));
+        continue;
+      }
+      let value = &token[sep + 1..];
+      if value.starts_with("//") {
+        out.push(format!("{}=<url>", &token[..sep]));
+        continue;
+      }
+      if value.len() > 4 && (value.contains('/') || value.contains('\\')) {
+        out.push(format!("{}={}", &token[..sep], redact_path(value)));
+        continue;
+      }
+    }
+    let core = token.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']'));
+    if core.len() >= 32
+      && core
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '='))
+      && core.chars().any(|c| c.is_ascii_digit())
+    {
+      out.push("<redacted>".to_string());
+      continue;
+    }
+    out.push(token.to_string());
+  }
+  out.join(" ").chars().take(2000).collect()
+}
+
+/// Append one crash-forensics line to app_data_dir/logs/crash.log
+/// (same rotation shape as auth-events.log). Android writes the
+/// same file from Kotlin (dataDir/logs/crash.log) for
+/// onRenderProcessGone / activity-recreate events, so one file
+/// tells the whole restart story. Best-effort and never panics:
+/// this runs inside the panic hook.
+pub fn append_crash_log(app_data_dir: &std::path::Path, kind: &str, detail: &str) {
+  use std::io::Write as _;
+  const CRASH_LOG_MAX_BYTES: u64 = 1024 * 1024;
+  let log_dir = app_data_dir.join("logs");
+  if std::fs::create_dir_all(&log_dir).is_err() {
+    return;
+  }
+  let log_path = log_dir.join("crash.log");
+  if let Ok(meta) = std::fs::metadata(&log_path) {
+    if meta.len() > CRASH_LOG_MAX_BYTES {
+      let rotated = log_dir.join("crash.log.1");
+      let _ = std::fs::remove_file(&rotated);
+      let _ = std::fs::rename(&log_path, &rotated);
+    }
+  }
+  if let Ok(mut file) = std::fs::OpenOptions::new()
+    .create(true)
+    .append(true)
+    .open(&log_path)
+  {
+    let ts_ms = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map(|d| d.as_millis() as u64)
+      .unwrap_or(0);
+    let clean_kind: String = kind
+      .chars()
+      .map(|c| if c.is_control() || c == ' ' { '_' } else { c })
+      .take(64)
+      .collect();
+    let _ = writeln!(
+      file,
+      "{} {} {}",
+      ts_ms,
+      clean_kind,
+      sanitize_crash_detail(detail)
+    );
+    let _ = file.flush();
+  }
+}
+
+/// Install a panic hook that records every Rust panic (time, thread,
+/// location, sanitized message) to logs/crash.log before chaining
+/// to the previous hook. Without this a panic in a background task
+/// or a process abort leaves no on-device evidence at all.
+/// Idempotent: only the first call installs.
+pub fn install_crash_log_hook(app_data_dir: std::path::PathBuf) {
+  static INSTALLED: std::sync::Once = std::sync::Once::new();
+  INSTALLED.call_once(|| {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+      let message: String = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        (*s).to_string()
+      } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+      } else {
+        "non-string panic payload".to_string()
+      };
+      let location = info
+        .location()
+        .map(|loc| format!("{}:{}", loc.file(), loc.line()))
+        .unwrap_or_else(|| "unknown".to_string());
+      let thread = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_string();
+      append_crash_log(
+        &app_data_dir,
+        "rust_panic",
+        &format!("thread={thread} at {location} {message}"),
+      );
+      previous(info);
+    }));
+  });
+}
+
 pub fn current_platform_name() -> &'static str {
   #[cfg(target_os = "macos")]
   {
@@ -5571,6 +5767,39 @@ pub use tauri_plugin_account_session as mobile;
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn crash_detail_sanitizer_redacts_secrets_urls_and_paths() {
+    let cleaned = sanitize_crash_detail(
+      "panic at /home/someone/app/src/session_manager/mod.rs:123 token=supersecretvalue        cookie: sessionid=abc123 https://example.com/path?token=xyz        bearer abcdefghijklmnopqrstuvwxyz0123456789",
+    );
+    assert!(cleaned.contains("<path>/mod.rs:123"), "{cleaned}");
+    assert!(!cleaned.contains("someone"), "{cleaned}");
+    assert!(!cleaned.contains("supersecretvalue"), "{cleaned}");
+    assert!(!cleaned.contains("abc123"), "{cleaned}");
+    assert!(!cleaned.contains("example.com"), "{cleaned}");
+    assert!(!cleaned.contains("abcdefghijklmnopqrstuvwxyz0123456789"), "{cleaned}");
+  }
+
+  #[test]
+  fn crash_log_appends_and_rotates() {
+    let dir = std::env::temp_dir().join(format!(
+      "maam-crash-log-test-{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    append_crash_log(&dir, "rust_panic", "thread=main at src/lib.rs:1 boom");
+    let log = std::fs::read_to_string(dir.join("logs/crash.log")).unwrap();
+    assert!(log.contains("rust_panic"), "{log}");
+    assert!(log.contains("boom"), "{log}");
+    // Force rotation with an oversized existing log.
+    std::fs::write(dir.join("logs/crash.log"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    append_crash_log(&dir, "render_process_gone", "didCrash=true");
+    assert!(dir.join("logs/crash.log.1").exists());
+    let log = std::fs::read_to_string(dir.join("logs/crash.log")).unwrap();
+    assert!(log.contains("render_process_gone"), "{log}");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 
   #[test]
   fn reqwest_alpn_offers_are_exact() {
