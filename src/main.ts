@@ -23,6 +23,13 @@ import {
   type MobileRestoreAttempt,
 } from "./mobileRestoreGuard";
 import {
+  loadDirectDrafts,
+  loadDirectScrollEntries,
+  saveDirectDrafts,
+  saveDirectScrollEntries,
+} from "./directDraftStore";
+import { shouldDeferDirectStageSnapshot, type DirectStageSnapshotLike } from "./cueAuthDefer";
+import {
   bindAppLockSettingsEvents,
   initAppLock,
   interceptNotificationTarget,
@@ -2049,7 +2056,27 @@ let directSearchQuery = "";
 let groupSearchOpen = false;
 let groupSearchQuery = "";
 let groupRoundExpanded = false;
-const cueDirectDrafts: Record<string, string> = {};
+const cueDirectDrafts: Record<string, string> = loadDirectDrafts();
+// Draft/scroll persistence is throttled (typing and streaming
+// scroll updates are frequent) and flushed on pagehide /
+// visibility-hidden, so the last keystrokes survive a kill.
+let directDraftPersistTimer: number | null = null;
+function flushDirectDraftPersistence(): void {
+  if (directDraftPersistTimer !== null) {
+    window.clearTimeout(directDraftPersistTimer);
+    directDraftPersistTimer = null;
+  }
+  saveDirectDrafts(cueDirectDrafts);
+  saveDirectScrollEntries(chatScrollStates);
+}
+function scheduleDirectDraftPersistence(): void {
+  if (directDraftPersistTimer !== null) return;
+  directDraftPersistTimer = window.setTimeout(() => {
+    directDraftPersistTimer = null;
+    saveDirectDrafts(cueDirectDrafts);
+    saveDirectScrollEntries(chatScrollStates);
+  }, 300);
+}
 const directAttachedFiles: Record<string, DirectDraftAttachment[]> = {};
 
 type ProviderLogoSpec = { src: string; fullBleed: boolean; monoDark?: boolean };
@@ -3584,6 +3611,10 @@ type MobileUiState = {
   groupListOpen: boolean;
   account: AccountKey | null;
   groupId: string | null;
+  // The native direct session modal was open for `account`, so
+  // restore must reopen the session itself, not just switch the
+  // backend account and land on the list.
+  sessionModal?: boolean;
   updatedAt: number;
 };
 // Until the startup restore has run, persist is a no-op so the first
@@ -3594,13 +3625,122 @@ let mobileUiRestorePending = true;
 let mobileUiRestoringAccount: AccountKey | null = null;
 let mobileUiRestoringGroupId: string | null = null;
 let lastPersistedMobileUiState = "";
+let lastPersistedMobileUiStateAtMs = 0;
+// Last session the user actually had open. A transient backend
+// failure (sessionFailed, auth flip, active account cleared by a
+// sync) must not erase the restore target: persist falls back to
+// this when the snapshot momentarily reports no active account.
+// Only an explicit user back (close button / backdrop / Esc /
+// Android back) clears it, via the explicitly-closed latch below,
+// because the backend keeps reporting the account as active after
+// the modal closes.
+let mobileUiOpenAccount: AccountKey | null = null;
+let mobileUiOpenSessionModal = false;
+let mobileUiOpenGroupId: string | null = null;
+let mobileUiExplicitlyClosedAccountKey: string | null = null;
+// Target whose auto-restore exhausted its failure budget: kept in
+// the saved state for the manual entry, while the blocked guard
+// record stops later launches from auto-opening it again.
+let mobileUiBlockedTarget: string | null = null;
+
+function mobileUiAccountKeyString(account: AccountKey): string {
+  return `${account.providerId}:${account.uuid}`;
+}
+
+function noteMobileUiAccountOpened(
+  account: AccountKey,
+  sessionModal: boolean
+): void {
+  mobileUiOpenAccount = { providerId: account.providerId, uuid: account.uuid };
+  mobileUiOpenSessionModal = sessionModal;
+  if (
+    mobileUiExplicitlyClosedAccountKey ===
+    mobileUiAccountKeyString(account)
+  ) {
+    mobileUiExplicitlyClosedAccountKey = null;
+  }
+}
+
+/// Explicit user back from a direct session: the only path that
+/// clears the saved account target.
+function clearMobileUiAccountExplicitly(): void {
+  const target =
+    modal.kind === "cue-auth"
+      ? {
+          providerId: modal.providerId ?? snapshot?.activeAccount?.providerId ?? "cue",
+          uuid: modal.uuid,
+        }
+      : (mobileUiOpenAccount ?? snapshot?.activeAccount ?? null);
+  if (target) {
+    mobileUiExplicitlyClosedAccountKey = mobileUiAccountKeyString(target);
+    if (
+      mobileRestoreAttempt?.target ===
+      mobileRestoreTargetForAccount(target.providerId, target.uuid)
+    ) {
+      clearMobileRestoreAttempt();
+    }
+    if (
+      mobileUiBlockedTarget ===
+      mobileRestoreTargetForAccount(target.providerId, target.uuid)
+    ) {
+      mobileUiBlockedTarget = null;
+    }
+  }
+  mobileUiOpenAccount = null;
+  mobileUiOpenSessionModal = false;
+  mobileUiRestoringAccount = null;
+}
+
+/// Explicit user back from a group chat to the list.
+function clearMobileUiGroupExplicitly(): void {
+  const groupId = mobileUiOpenGroupId ?? snapshot?.activeGroupId ?? null;
+  if (groupId) {
+    if (
+      mobileRestoreAttempt?.target === mobileRestoreTargetForGroup(groupId)
+    ) {
+      clearMobileRestoreAttempt();
+    }
+    if (mobileUiBlockedTarget === mobileRestoreTargetForGroup(groupId)) {
+      mobileUiBlockedTarget = null;
+    }
+  }
+  mobileUiOpenGroupId = null;
+  mobileUiRestoringGroupId = null;
+}
+
 // Restore loop guard (see mobileRestoreGuard.ts): the attempt is
 // persisted before auto-reopening and cleared after a stable
-// window or when the user navigates away. An uncleared record at
-// startup means the previous auto-restore died while opening.
+// window or an explicit user back. Consecutive unstabilized
+// restores back off, and only an exhausted budget stops at the
+// list for a manual open.
 const MOBILE_RESTORE_ATTEMPT_KEY = "maam.mobile.restoreAttempt.v1";
 let mobileRestoreAttempt: MobileRestoreAttempt | null = null;
 let mobileRestoreStableTimer: number | null = null;
+
+function persistMobileRestoreAttempt(): void {
+  try {
+    if (mobileRestoreAttempt) {
+      localStorage.setItem(
+        MOBILE_RESTORE_ATTEMPT_KEY,
+        JSON.stringify(mobileRestoreAttempt)
+      );
+    } else {
+      localStorage.removeItem(MOBILE_RESTORE_ATTEMPT_KEY);
+    }
+  } catch {
+    // Storage blocked: restore proceeds without loop protection.
+  }
+}
+
+function armMobileRestoreStableTimer(): void {
+  if (mobileRestoreStableTimer !== null) {
+    window.clearTimeout(mobileRestoreStableTimer);
+  }
+  mobileRestoreStableTimer = window.setTimeout(() => {
+    mobileRestoreStableTimer = null;
+    clearMobileRestoreAttempt();
+  }, MOBILE_RESTORE_STABLE_MS);
+}
 
 function clearMobileRestoreAttempt(): void {
   mobileRestoreAttempt = null;
@@ -3608,17 +3748,18 @@ function clearMobileRestoreAttempt(): void {
     window.clearTimeout(mobileRestoreStableTimer);
     mobileRestoreStableTimer = null;
   }
-  try {
-    localStorage.removeItem(MOBILE_RESTORE_ATTEMPT_KEY);
-  } catch {
-    // ignore
-  }
+  persistMobileRestoreAttempt();
 }
 
-/// Returns false when this launch must not auto-restore `target`
-/// (previous restore never stabilized); the caller then stays on
-/// the manager page, drops the saved target, and tells the user.
-function beginMobileRestoreGuard(target: string): boolean {
+/// Counting-backoff guard for this launch. `allowed: false` means
+/// the failure budget is exhausted: stay on the list, keep the
+/// saved target, and let the user open it manually. `delayMs` is
+/// the backoff to wait before reopening after a previous
+/// unstabilized restore.
+function beginMobileRestoreGuard(target: string): {
+  allowed: boolean;
+  delayMs: number;
+} {
   let prev: MobileRestoreAttempt | null = null;
   try {
     const raw = localStorage.getItem(MOBILE_RESTORE_ATTEMPT_KEY);
@@ -3627,33 +3768,20 @@ function beginMobileRestoreGuard(target: string): boolean {
     prev = null;
   }
   const decision = decideMobileRestore(prev, target, Date.now());
-  if (decision.action === "block" || !decision.attempt) {
-    clearMobileRestoreAttempt();
+  mobileRestoreAttempt = decision.attempt;
+  persistMobileRestoreAttempt();
+  if (decision.action === "block") {
+    mobileUiBlockedTarget = target;
     window.setTimeout(() => {
       showInlineNotice(
         t("上次自动打开后应用很快退出，已停在管理页，请手动打开"),
         "warn"
       );
     }, 600);
-    return false;
+    return { allowed: false, delayMs: 0 };
   }
-  mobileRestoreAttempt = decision.attempt;
-  try {
-    localStorage.setItem(
-      MOBILE_RESTORE_ATTEMPT_KEY,
-      JSON.stringify(decision.attempt)
-    );
-  } catch {
-    // Storage blocked: restore proceeds without loop protection.
-  }
-  if (mobileRestoreStableTimer !== null) {
-    window.clearTimeout(mobileRestoreStableTimer);
-  }
-  mobileRestoreStableTimer = window.setTimeout(() => {
-    mobileRestoreStableTimer = null;
-    clearMobileRestoreAttempt();
-  }, MOBILE_RESTORE_STABLE_MS);
-  return true;
+  armMobileRestoreStableTimer();
+  return { allowed: true, delayMs: decision.delayMs };
 }
 
 function persistMobileUiState(): void {
@@ -3677,39 +3805,133 @@ function persistMobileUiState(): void {
         providerId: modal.providerId ?? snapshot.activeAccount?.providerId ?? "cue",
         uuid: modal.uuid,
       };
+      noteMobileUiAccountOpened(account, true);
     } else {
-      account =
+      const candidate =
         snapshot.activeAccount ?? snapshot.switchingAccount ?? mobileUiRestoringAccount;
+      const candidateClosed =
+        candidate !== null &&
+        mobileUiExplicitlyClosedAccountKey ===
+          mobileUiAccountKeyString(candidate) &&
+        !(
+          snapshot.switchingAccount &&
+          sameAccountKey(snapshot.switchingAccount, candidate)
+        );
+      if (candidate && !candidateClosed) {
+        account = candidate;
+        noteMobileUiAccountOpened(
+          candidate,
+          Boolean(
+            mobileUiOpenSessionModal &&
+              ((mobileUiRestoringAccount &&
+                sameAccountKey(mobileUiRestoringAccount, candidate)) ||
+                mobileUiBlockedTarget ===
+                  mobileRestoreTargetForAccount(
+                    candidate.providerId,
+                    candidate.uuid
+                  ))
+          )
+        );
+      } else if (candidateClosed) {
+        mobileUiOpenAccount = null;
+        mobileUiOpenSessionModal = false;
+      } else if (
+        mobileUiOpenAccount &&
+        mobileTab === "messages" &&
+        mobileUiExplicitlyClosedAccountKey !==
+          mobileUiAccountKeyString(mobileUiOpenAccount)
+      ) {
+        // Transient failure cleared the active account: keep the
+        // session the user was in as the restore target.
+        account = mobileUiOpenAccount;
+      }
     }
   }
-  const groupId =
-    viewMode === "groups" && !mobileGroupListOpen
-      ? (snapshot.activeGroupId ?? mobileUiRestoringGroupId)
-      : null;
+  let groupId: string | null = null;
+  if (viewMode === "groups" && !mobileGroupListOpen) {
+    groupId =
+      snapshot.activeGroupId ?? mobileUiRestoringGroupId ?? mobileUiOpenGroupId;
+    if (snapshot.activeGroupId) {
+      mobileUiOpenGroupId = snapshot.activeGroupId;
+    }
+  } else if (mobileGroupListOpen) {
+    // On the list: the open group is closed, unless auto-restore
+    // was blocked and the target is kept for the manual entry.
+    if (
+      mobileUiBlockedTarget?.startsWith("group:") &&
+      viewMode === "groups"
+    ) {
+      groupId = mobileUiBlockedTarget.slice("group:".length);
+    } else {
+      mobileUiOpenGroupId = null;
+    }
+  }
   const state: MobileUiState = {
     tab: mobileTab,
     viewMode,
     groupListOpen: mobileGroupListOpen,
     account: account ? { providerId: account.providerId, uuid: account.uuid } : null,
     groupId,
+    sessionModal: Boolean(
+      account &&
+        mobileUiOpenSessionModal &&
+        mobileUiOpenAccount &&
+        sameAccountKey(mobileUiOpenAccount, account)
+    ),
     updatedAt: Date.now(),
   };
   if (mobileRestoreAttempt) {
-    const currentTarget = state.groupId
+    const currentTarget = state.groupId && !mobileGroupListOpen
       ? mobileRestoreTargetForGroup(state.groupId)
-      : state.account
+      : state.account && modal.kind === "cue-auth"
         ? mobileRestoreTargetForAccount(state.account.providerId, state.account.uuid)
-        : null;
-    if (
-      currentTarget !== mobileRestoreAttempt.target ||
-      Date.now() - mobileRestoreAttempt.startedAt >= MOBILE_RESTORE_STABLE_MS
-    ) {
+        : state.groupId && mobileUiBlockedTarget === mobileRestoreTargetForGroup(state.groupId)
+          ? null
+          : state.account &&
+              mobileUiBlockedTarget ===
+                mobileRestoreTargetForAccount(state.account.providerId, state.account.uuid) &&
+              modal.kind !== "cue-auth"
+            ? null
+            : state.groupId
+              ? mobileRestoreTargetForGroup(state.groupId)
+              : state.account
+                ? mobileRestoreTargetForAccount(state.account.providerId, state.account.uuid)
+                : null;
+    if (currentTarget === mobileRestoreAttempt.target) {
+      if (mobileRestoreAttempt.blocked) {
+        // Manual open of the blocked target: restart the stable
+        // window; surviving it clears the failure count.
+        mobileRestoreAttempt = {
+          target: mobileRestoreAttempt.target,
+          startedAt: Date.now(),
+          failures: mobileRestoreAttempt.failures,
+        };
+        mobileUiBlockedTarget = null;
+        persistMobileRestoreAttempt();
+        armMobileRestoreStableTimer();
+      } else if (
+        Date.now() - mobileRestoreAttempt.startedAt >= MOBILE_RESTORE_STABLE_MS
+      ) {
+        clearMobileRestoreAttempt();
+      }
+    } else if (currentTarget !== null) {
+      // The user opened something else: the restore target moved.
       clearMobileRestoreAttempt();
+      mobileUiBlockedTarget = null;
     }
+    // currentTarget === null is a transient/list state: keep the
+    // counting record. Explicit back and the stable timer are
+    // the paths that clear it.
   }
   const signature = JSON.stringify({ ...state, updatedAt: 0 });
-  if (signature === lastPersistedMobileUiState) return;
+  if (
+    signature === lastPersistedMobileUiState &&
+    Date.now() - lastPersistedMobileUiStateAtMs < 60 * 60 * 1000
+  ) {
+    return;
+  }
   lastPersistedMobileUiState = signature;
+  lastPersistedMobileUiStateAtMs = Date.now();
   try {
     localStorage.setItem(MOBILE_UI_STATE_KEY, JSON.stringify(state));
   } catch {
@@ -3741,95 +3963,103 @@ function restoreMobileUiState(state: ManagerSnapshot): void {
   }
   // Group chat stage was open: reopen it if the group still exists.
   if (saved.groupId && state.groupChats.some((g) => g.id === saved!.groupId)) {
-    if (!beginMobileRestoreGuard(mobileRestoreTargetForGroup(saved.groupId))) {
-      viewMode = "groups";
-      mobileTab = "messages";
-      mobileGroupListOpen = true;
-      try {
-        localStorage.setItem(
-          MOBILE_UI_STATE_KEY,
-          JSON.stringify({ ...saved, groupId: null, groupListOpen: true })
-        );
-      } catch {
-        // ignore
-      }
-      return;
-    }
+    const groupId = saved.groupId;
+    const guard = beginMobileRestoreGuard(mobileRestoreTargetForGroup(groupId));
     viewMode = "groups";
     mobileTab = "messages";
+    if (!guard.allowed) {
+      // Failure budget exhausted: list + manual entry, target kept.
+      mobileGroupListOpen = true;
+      mobileUiOpenGroupId = groupId;
+      return;
+    }
     mobileGroupListOpen = false;
-    if (state.activeGroupId !== saved.groupId) {
-      mobileUiRestoringGroupId = saved.groupId;
-      void callCommand("select_group_chat", { groupId: saved.groupId }).then((ok) => {
-        if (!ok) {
-          mobileUiRestoringGroupId = null;
-          clearMobileRestoreAttempt();
-        }
-      });
+    mobileUiOpenGroupId = groupId;
+    if (state.activeGroupId !== groupId) {
+      mobileUiRestoringGroupId = groupId;
+      window.setTimeout(() => {
+        // The user navigated during the backoff: do not yank them.
+        if (mobileUiRestoringGroupId !== groupId || mobileGroupListOpen) return;
+        void callCommand("select_group_chat", { groupId }).then((ok) => {
+          if (!ok) {
+            // Transient switch failure: keep the target for the
+            // next launch instead of dropping to the list state.
+            mobileUiRestoringGroupId = groupId;
+          }
+        });
+      }, guard.delayMs);
     }
     return;
   }
   // Single-account chat was open: reopen it if the account still exists.
-  if (saved.account && state.conflicts.length === 0) {
+  if (saved.account) {
     const target = saved.account;
     const exists =
       state.accounts.some(
         (a) => a.providerId === target.providerId && a.uuid === target.uuid
       ) || Boolean(findDirectExternalAgentById(state, target.uuid));
     if (exists) {
-      if (
-        !beginMobileRestoreGuard(
-          mobileRestoreTargetForAccount(target.providerId, target.uuid)
-        )
-      ) {
+      noteMobileUiAccountOpened(target, Boolean(saved.sessionModal));
+      if (state.conflicts.length > 0) {
+        // Conflict resolution first; the target stays saved and
+        // persist keeps it while the conflict UI is up.
         viewMode = "provider";
         mobileTab = "messages";
         mobileGroupListOpen = true;
-        try {
-          localStorage.setItem(
-            MOBILE_UI_STATE_KEY,
-            JSON.stringify({ ...saved, account: null, groupListOpen: true })
-          );
-        } catch {
-          // ignore
-        }
         return;
       }
+      const guard = beginMobileRestoreGuard(
+        mobileRestoreTargetForAccount(target.providerId, target.uuid)
+      );
       viewMode = "provider";
       mobileTab = "messages";
       mobileGroupListOpen = true;
+      if (!guard.allowed) {
+        // Failure budget exhausted: list + manual entry, target kept.
+        return;
+      }
       mobileUiRestoringAccount = target;
-      void (async () => {
-        if (!snapshot?.activeAccount || !sameAccountKey(snapshot.activeAccount, target)) {
-          const ok = await callCommand(
-            "switch_account",
-            { providerId: target.providerId, uuid: target.uuid },
-            null
-          );
-          if (!ok) {
-            mobileUiRestoringAccount = null;
-            clearMobileRestoreAttempt();
-            persistMobileUiState();
+      window.setTimeout(() => {
+        void (async () => {
+          // The user navigated during the backoff: do not yank them.
+          if (
+            !mobileUiRestoringAccount ||
+            !sameAccountKey(mobileUiRestoringAccount, target) ||
+            mobileUiExplicitlyClosedAccountKey ===
+              mobileUiAccountKeyString(target) ||
+            (modal.kind !== "none" && modal.kind !== "cue-auth")
+          ) {
             return;
           }
-        }
-        const refreshed = snapshot?.accounts.find(
-          (a) => a.providerId === target.providerId && a.uuid === target.uuid
-        );
-        syncCookieOnlyPasteVisibilityForOpen(refreshed);
-        const ext = snapshot ? findDirectExternalAgentById(snapshot, target.uuid) : null;
-        if (
-          snapshot &&
-          (usesNativeDirectStage(refreshed) || ext) &&
-          modal.kind === "none"
-        ) {
-          await setModal({
-            kind: "cue-auth",
-            providerId: target.providerId,
-            uuid: target.uuid,
-          });
-        }
-      })();
+          if (!snapshot?.activeAccount || !sameAccountKey(snapshot.activeAccount, target)) {
+            await callCommand(
+              "switch_account",
+              { providerId: target.providerId, uuid: target.uuid },
+              null
+            );
+            // Even when the switch fails transiently, a session
+            // that was open must reopen as a session: the modal
+            // renders history/draft from the direct chat record
+            // and the target stays saved for the next launch.
+          }
+          const refreshed = snapshot?.accounts.find(
+            (a) => a.providerId === target.providerId && a.uuid === target.uuid
+          );
+          syncCookieOnlyPasteVisibilityForOpen(refreshed);
+          const ext = snapshot ? findDirectExternalAgentById(snapshot, target.uuid) : null;
+          if (
+            snapshot &&
+            (saved.sessionModal || usesNativeDirectStage(refreshed) || ext) &&
+            modal.kind === "none"
+          ) {
+            await setModal({
+              kind: "cue-auth",
+              providerId: target.providerId,
+              uuid: target.uuid,
+            });
+          }
+        })();
+      }, guard.delayMs);
       return;
     }
   }
@@ -4893,7 +5123,12 @@ type ChatScrollState = {
   scrollTop: number;
   atBottom: boolean;
 };
-const chatScrollStates: Record<string, ChatScrollState> = {};
+const chatScrollStates: Record<string, ChatScrollState> = Object.fromEntries(
+  Object.entries(loadDirectScrollEntries()).map(([key, entry]) => [
+    key,
+    { scrollTop: entry.scrollTop, atBottom: entry.atBottom },
+  ])
+);
 const forceChatScrollBottomKeys = new Set<string>();
 let groupSending = false;
 let imeComposing = false;
@@ -4920,11 +5155,6 @@ function cancelScheduledSnapshotRender(): void {
 }
 
 function scheduleSnapshotRender(): void {
-  if (!isDesktopPerfGate()) {
-    render();
-    restoreScrollPosition();
-    return;
-  }
   if (document.hidden) {
     pendingRenderWhileHidden = true;
     return;
@@ -8728,6 +8958,9 @@ function bindChatMessageScrollTracking(): void {
         scrollTop: msgEl.scrollTop,
         atBottom,
       };
+      if (key.startsWith("direct:")) {
+        scheduleDirectDraftPersistence();
+      }
       if (!atBottom) {
         forceChatScrollBottomKeys.delete(key);
       }
@@ -9141,6 +9374,10 @@ async function requestCloseCurrentModal(): Promise<void> {
     return;
   }
   discardConfirmArmedModal = null;
+  if (modal.kind === "cue-auth" && modalReturnStack.length === 0) {
+    clearMobileUiAccountExplicitly();
+    flushDirectDraftPersistence();
+  }
   await closeCurrentModal();
 }
 
@@ -12143,7 +12380,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     if (!acc) return "";
     const accProvider = state.providers.find((p) => p.id === acc.providerId) ?? provider;
     const directOverlay =
-      acc.authState === "authenticated" ? fullscreenOverlay : "";
+      acc.authState === "authenticated" || usesNativeDirectStage(acc)
+        ? fullscreenOverlay
+        : "";
     return `
       <div class="${modalOverlayClass()} ${directOverlay}" role="dialog" aria-modal="true">
         ${renderNativeDirectStageCard(state, accProvider, acc, true)}
@@ -14000,7 +14239,10 @@ function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
   if (acc.providerId === "xiaodou") {
     return Boolean(acc.lightweightChat) || isMobilePlatform(snapshot?.platform);
   }
-  if (acc.authState !== "authenticated") return false;
+  // Muse/Hark lightweight mode is a persisted user choice: a
+  // transient auth flip to logged_out/unknown must not make the
+  // session stage vanish to the list. The stage renders history
+  // and draft with a re-auth warning instead.
   return (acc.providerId === "hark" || acc.providerId === "muse") && Boolean(acc.lightweightChat);
 }
 
@@ -14717,7 +14959,10 @@ function renderNativeDirectStageCard(
       `
       : "";
 
-  if (isAuthed) {
+  const lightweightSession =
+    (acc.providerId === "muse" || acc.providerId === "hark") &&
+    Boolean(acc.lightweightChat);
+  if (isAuthed || lightweightSession) {
     const headerAvatarUrl = resolveAccountAvatarUrl(acc);
     const headerAvatar = headerAvatarUrl
       ? `<img loading="lazy" decoding="async" src="${escapeHtml(headerAvatarUrl)}" alt="" class="cue-direct-avatar" />`
@@ -14780,8 +15025,9 @@ function renderNativeDirectStageCard(
         : cueQuotaLabel
           ? `<span class="wx-stage-quota-pill ${presence.state === "low" ? "low" : ""}" title="${escapeHtml(cueQuotaTitle)}">${escapeHtml(cueQuotaLabel)}</span>`
           : "";
-    const limitBannerHtml =
-      presence.state === "limited"
+    const limitBannerHtml = !isAuthed
+      ? `<div class="wx-limit-banner warn"><span>${tHtml("登录态失效，请重登")}</span></div>`
+      : presence.state === "limited"
         ? `
           <div class="wx-limit-banner">
             <span>${tHtml("当前账号额度已耗尽{0}，建议切换同平台有余量账号。", presence.resetText ? `（${escapeHtml(presence.resetText)}）` : "")}</span>
@@ -18387,6 +18633,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   const openAccountSession = async (targetPid: ProviderId, uuid: string) => {
     if (modal.kind !== "none" || state.conflicts.length > 0) return;
+    noteMobileUiAccountOpened(
+      { providerId: targetPid, uuid },
+      usesNativeDirectStage(
+        state.accounts.find((a) => a.providerId === targetPid && a.uuid === uuid)
+      )
+    );
     clearUnreadForTarget(unreadKeyForAccount(targetPid, uuid));
     directTopicsOpen = false;
     if (
@@ -18428,6 +18680,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   const openExternalDirectSession = async (ext: ExternalAgentRecord) => {
     const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
+    noteMobileUiAccountOpened({ providerId: pid, uuid: ext.id }, true);
     clearUnreadForTarget(unreadKeyForAccount(pid, ext.id));
     directTopicsOpen = false;
     cueStageError = "";
@@ -18446,6 +18699,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       resetMobileBottomNav();
       mobileQuickMenuOpen = false;
       mobileGroupToolsOpen = false;
+      clearMobileUiGroupExplicitly();
       mobileGroupListOpen = true;
       render();
     });
@@ -19731,6 +19985,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#mobile-group-back-btn")?.addEventListener("click", () => {
     mobileGroupToolsOpen = false;
+    clearMobileUiGroupExplicitly();
     mobileGroupListOpen = true;
     render();
   });
@@ -25122,6 +25377,7 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         });
         forceChatScrollBottomKeys.add(directScrollKey);
         cueDirectDrafts[activeDraftKey] = "";
+        flushDirectDraftPersistence();
         directAttachedFiles[activeDraftKey] = [];
       } catch (err) {
         cueStageError = String(err);
@@ -25134,7 +25390,19 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
     autoResizeComposerTextarea(cueDirectInput);
     cueDirectInput?.addEventListener("input", () => {
       cueDirectDrafts[activeDraftKey] = cueDirectInput.value;
+      scheduleDirectDraftPersistence();
       autoResizeComposerTextarea(cueDirectInput);
+    });
+    cueDirectInput?.addEventListener("blur", () => {
+      flushDirectDraftPersistence();
+      if (pendingFullRenderAfterBlur) {
+        pendingFullRenderAfterBlur = false;
+        requestAnimationFrame(() => {
+          if (!imeComposing && document.activeElement?.id !== "cue-direct-input") {
+            render();
+          }
+        });
+      }
     });
     cueDirectInput?.addEventListener("dragover", (e) => {
       e.preventDefault();
@@ -27988,6 +28256,13 @@ function syncModalVisualSignature(s: ManagerSnapshot): string {
 
 
 
+// "cue-auth" (the native direct session) is deliberately not in
+// this set: the mobile idle-sheet rule below would defer every
+// snapshot while a session is open, including terminal reply
+// states. It gets signature-based deferral instead (see
+// shouldDeferDirectStageSnapshot): unchanged or content-only
+// snapshots do not rebuild the stage while typing/generating,
+// terminal changes render immediately.
 const INPUT_FORM_MODAL_KINDS: ReadonlySet<ModalMode["kind"]> = new Set([
   "add",
   "rename",
@@ -27997,11 +28272,86 @@ const INPUT_FORM_MODAL_KINDS: ReadonlySet<ModalMode["kind"]> = new Set([
   "feedback",
 ]);
 
+function directStageLikeFor(
+  state: ManagerSnapshot,
+  providerId: string,
+  uuid: string
+): DirectStageSnapshotLike {
+  const acc = state.accounts.find(
+    (a) => a.providerId === providerId && a.uuid === uuid
+  );
+  const chat = (state.cueDirectChats ?? []).find(
+    (c) => (c.providerId ?? "cue") === providerId && c.accountUuid === uuid
+  );
+  return {
+    authState: acc?.authState ?? null,
+    lightweightChat: acc?.lightweightChat ?? null,
+    identityMismatch: acc?.identityMismatch ?? null,
+    quotaText: acc?.quotaText ?? null,
+    activeCueAgentUid: acc?.activeCueAgentUid ?? null,
+    cueAgentIds: (acc?.cueAgents ?? []).map((agent) => agent.agentUid),
+    activeTopicId: chat?.activeTopicId ?? null,
+    archivedTopicCount: chat?.archivedTopics?.length ?? 0,
+    messages: chat?.messages ?? [],
+    notice: state.notice,
+    waiting:
+      state.cueBrowserWaitingUuid === uuid ||
+      state.harkBrowserWaitingUuid === uuid ||
+      state.dotBrowserWaitingUuid === uuid,
+  };
+}
+
+/// Direct-session snapshot deferral: the session modal, or the
+/// desktop direct stage while its composer is focused. Sync /
+/// retry / quota snapshots that change nothing session-visible
+/// (or only streaming content, which the stream patch already
+/// applied in place) must not rebuild the stage under the user.
+function shouldDeferDirectStageStateChanged(
+  prevSnapshot: ManagerSnapshot | null,
+  nextSnapshot: ManagerSnapshot
+): boolean {
+  if (!prevSnapshot) return false;
+  const activeEl = document.activeElement;
+  const composerFocused =
+    activeEl?.id === "cue-direct-input" ||
+    Boolean(
+      modal.kind === "cue-auth" &&
+        activeEl &&
+        (activeEl.tagName === "INPUT" ||
+          activeEl.tagName === "TEXTAREA" ||
+          activeEl.tagName === "SELECT") &&
+        activeEl.closest(".inline-modal")
+    );
+  let target: { providerId: string; uuid: string } | null = null;
+  if (modal.kind === "cue-auth") {
+    target = { providerId: modal.providerId ?? "cue", uuid: modal.uuid };
+  } else if (modal.kind === "none" && composerFocused && nextSnapshot.activeAccount) {
+    target = {
+      providerId: nextSnapshot.activeAccount.providerId,
+      uuid: nextSnapshot.activeAccount.uuid,
+    };
+  }
+  if (!target) return false;
+  const defer = shouldDeferDirectStageSnapshot({
+    prev: directStageLikeFor(prevSnapshot, target.providerId, target.uuid),
+    next: directStageLikeFor(nextSnapshot, target.providerId, target.uuid),
+    composerFocused,
+  });
+  if (defer && composerFocused) {
+    // Render the stored snapshot once the composer loses focus.
+    pendingFullRenderAfterBlur = true;
+  }
+  return defer;
+}
+
 function shouldDeferStateChangedWhileModalOpen(
   prevSnapshot: ManagerSnapshot | null,
   nextSnapshot: ManagerSnapshot
 ): boolean {
   if (suppressStateChangedRenderDuringSetModal) return true;
+  if (shouldDeferDirectStageStateChanged(prevSnapshot, nextSnapshot)) {
+    return true;
+  }
   if (modal.kind === "none") return false;
   if (
     modal.kind === "group" &&
@@ -28624,7 +28974,10 @@ async function bootstrap(): Promise<void> {
 
   
 
-  window.addEventListener("pagehide", () => persistMobileUiState());
+  window.addEventListener("pagehide", () => {
+    persistMobileUiState();
+    flushDirectDraftPersistence();
+  });
   document.addEventListener(
     "error",
     (ev) => {
@@ -28644,6 +28997,7 @@ async function bootstrap(): Promise<void> {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       persistMobileUiState();
+      flushDirectDraftPersistence();
     }
     if (document.visibilityState === "visible") {
       triggerUnconfirmedAutoSyncNow();
@@ -29184,6 +29538,7 @@ function stopImStatusPolling(): void {
         }
         mobileGroupToolsOpen = false;
         groupSearchOpen = false;
+        clearMobileUiGroupExplicitly();
         mobileGroupListOpen = true;
         render();
         return true;
