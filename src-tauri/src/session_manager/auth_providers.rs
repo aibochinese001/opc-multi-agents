@@ -430,6 +430,13 @@ impl SessionManager {
 
   #[cfg(any(desktop, target_os = "android"))]
   pub(crate) async fn handle_cue_desktop_callback(self: &Arc<Self>, app: &AppHandle, callback_url: &str) {
+    if self.app_lock.is_locked() {
+      // Do not complete a login behind the PIN lock screen; replay the
+      // callback after unlock (the nonce may expire meanwhile, in which
+      // case the user retries from the account page).
+      self.stash_pending_cue_callback(callback_url.to_string());
+      return;
+    }
     let Ok(url) = Url::parse(callback_url.trim()) else {
       return;
     };

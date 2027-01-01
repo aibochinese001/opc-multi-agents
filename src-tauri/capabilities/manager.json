@@ -197,6 +197,16 @@
     "allow-pick-local-attachment-files",
     "allow-pick-composer-media",
     "allow-consume-pending-composer-capture",
-    "allow-stop-group-relay"
+    "allow-stop-group-relay",
+    "allow-app-lock-status",
+    "allow-app-lock-set-pin",
+    "allow-app-lock-disable",
+    "allow-app-lock-unlock",
+    "allow-app-lock-lock-now",
+    "allow-app-lock-set-auto-lock",
+    "allow-app-lock-send-reset-email-code",
+    "allow-app-lock-reset-pin",
+    "allow-app-lock-reset-pin-oauth",
+    "allow-app-lock-clear-local"
   ]
 }

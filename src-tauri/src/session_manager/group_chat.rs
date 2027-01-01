@@ -5936,7 +5936,7 @@ impl SessionManager {
                 return true;
             }
             if text_only
-                && Self::emit_stream_text(app, &format!("group:{group_id}"), msg_id, &m.content)
+                && self.emit_stream_text(app, &format!("group:{group_id}"), msg_id, &m.content)
             {
                 return true;
             }

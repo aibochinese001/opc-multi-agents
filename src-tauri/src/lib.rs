@@ -1,3 +1,4 @@
+mod app_lock;
 #[cfg(desktop)]
 mod browser_bridge;
 mod desktop_tools;
@@ -60,7 +61,10 @@ struct TrayItems {
 }
 
 #[tauri::command]
-async fn get_manager_state(mgr: State<'_, Arc<SessionManager>>) -> Result<ManagerSnapshot, String> {
+async fn get_manager_state(webview: tauri::Webview, mgr: State<'_, Arc<SessionManager>>) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   if let Some(error) = mgr.storage_error().await {
     return Err(error);
   }
@@ -69,16 +73,21 @@ async fn get_manager_state(mgr: State<'_, Arc<SessionManager>>) -> Result<Manage
 
 #[tauri::command]
 async fn select_provider(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   provider_id: String,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr.select_provider(&app, &provider_id).await
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn add_account(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   provider_id: String,
@@ -90,6 +99,9 @@ async fn add_account(
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr
     .add_account(
       &app,
@@ -108,6 +120,7 @@ async fn add_account(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn rename_account(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   provider_id: String,
@@ -120,6 +133,9 @@ async fn rename_account(
   proxy_via_relay: Option<bool>,
   custom_avatar_url: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr
     .update_account_settings(
       &app,
@@ -196,34 +212,47 @@ async fn import_cue_token_or_cookies(
 
 #[tauri::command]
 async fn refresh_cue_account_status(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr.refresh_cue_account_status(&app, &uuid).await
 }
 
 #[tauri::command]
 async fn sync_cue_agents(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr.sync_cue_agents(&app, &uuid).await
 }
 
 #[tauri::command]
 async fn select_cue_agent(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   uuid: String,
   agent_uid: String,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr.select_cue_agent(&app, &uuid, &agent_uid).await
 }
 
 #[tauri::command]
 async fn save_cue_custom_role(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   uuid: String,
@@ -232,6 +261,9 @@ async fn save_cue_custom_role(
   session_uid: Option<String>,
   role_prompt: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr
     .save_cue_custom_role(
       &app,
@@ -246,20 +278,28 @@ async fn save_cue_custom_role(
 
 #[tauri::command]
 async fn delete_cue_custom_role(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   uuid: String,
   role_id: String,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr.delete_cue_custom_role(&app, &uuid, &role_id).await
 }
 
 #[tauri::command]
 async fn logout_cue_account(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr.logout_cue_account(&app, &uuid).await
 }
 
@@ -700,11 +740,15 @@ async fn export_protocol_capture(
 
 #[tauri::command]
 async fn remove_account(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   provider_id: String,
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr.remove_account(&app, &provider_id, &uuid).await
 }
 
@@ -1119,20 +1163,28 @@ async fn consume_pending_composer_capture(
 
 #[tauri::command]
 async fn switch_account(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   provider_id: String,
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr.switch_account(&app, &provider_id, &uuid).await
 }
 
 #[tauri::command]
 async fn set_modal_active(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   active: bool,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr.set_modal_active(&app, active).await
 }
 
@@ -1154,15 +1206,20 @@ async fn set_ui_zoom(
 
 #[tauri::command]
 async fn set_desktop_drawer_open(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   open: bool,
 ) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr.set_desktop_drawer_open(&app, open).await
 }
 
 #[tauri::command]
 async fn set_desktop_left_pane_width(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   width: f64,
@@ -1172,6 +1229,9 @@ async fn set_desktop_left_pane_width(
   viewport_width: Option<f64>,
   viewport_height: Option<f64>,
 ) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr
     .set_desktop_left_pane_width(
       &app,
@@ -1238,32 +1298,47 @@ async fn set_app_language(
 
 #[tauri::command]
 async fn open_official_site(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   provider_id: String,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr.open_official_site(&app, &provider_id).await
 }
 
 #[tauri::command]
 async fn resolve_uuid_conflict(
+  webview: tauri::Webview,
   mgr: State<'_, Arc<SessionManager>>,
   keep_provider_id: String,
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr.resolve_uuid_conflict(&keep_provider_id, &uuid).await
 }
 
 #[tauri::command]
-async fn dismiss_notice(mgr: State<'_, Arc<SessionManager>>) -> Result<ManagerSnapshot, String> {
+async fn dismiss_notice(webview: tauri::Webview, mgr: State<'_, Arc<SessionManager>>) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   Ok(mgr.dismiss_notice().await)
 }
 
 #[tauri::command]
 async fn trigger_quota_sync(
+  webview: tauri::Webview,
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
 ) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   mgr.trigger_silent_sync(&app, true).await;
   Ok(mgr.get_snapshot().await)
 }
@@ -3517,30 +3592,46 @@ async fn reset_site_adapter_overrides(
 // so there is no safe in-app update channel; users install new builds
 // manually from the release page.
 #[tauri::command]
-async fn check_for_updates(_app: AppHandle) -> Result<UpdateCheckResult, String> {
+async fn check_for_updates(webview: tauri::Webview, _app: AppHandle) -> Result<UpdateCheckResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   Err("自有版不支持在线更新，请从发布页手动下载新版安装".to_string())
 }
 
 #[tauri::command]
 async fn download_and_install_update(
+  webview: tauri::Webview,
   _app: AppHandle,
   _request: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   Err("自有版不支持在线更新，请从发布页手动下载新版安装".to_string())
 }
 
 #[tauri::command]
-async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+async fn open_external_url(webview: tauri::Webview, app: AppHandle, url: String) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   updater::open_external_url(&app, &url).await
 }
 
 #[tauri::command]
-async fn get_community_qr(force: Option<bool>) -> Result<updater::CommunityQrInfo, String> {
+async fn get_community_qr(webview: tauri::Webview, force: Option<bool>) -> Result<updater::CommunityQrInfo, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   updater::fetch_community_qr(force.unwrap_or(false)).await
 }
 
 #[tauri::command]
-async fn get_special_thanks(force: Option<bool>) -> Result<updater::SpecialThanksInfo, String> {
+async fn get_special_thanks(webview: tauri::Webview, force: Option<bool>) -> Result<updater::SpecialThanksInfo, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以执行此操作".to_string());
+  }
   updater::fetch_special_thanks(force.unwrap_or(false)).await
 }
 
@@ -3582,6 +3673,253 @@ async fn window_control(
   #[cfg(not(desktop))]
   let _ = (app, action);
   Ok(())
+}
+
+
+fn ensure_manager_webview(webview: &tauri::Webview) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以操作应用锁".to_string());
+  }
+  Ok(())
+}
+
+/// After any lock transition: mirror the flag into InnerState, hide or
+/// restore the account stage, replay stashed navigation/callbacks on
+/// unlock, and push a fresh (redacted while locked) snapshot.
+async fn after_app_lock_transition(
+  app: &AppHandle,
+  mgr: &Arc<SessionManager>,
+  was_locked: bool,
+  status: &app_lock::AppLockStatus,
+) {
+  mgr.sync_app_lock_flag().await;
+  #[cfg(desktop)]
+  mgr.recompute_desktop_bounds(app).await;
+  #[cfg(not(desktop))]
+  let _ = app;
+  if was_locked && !status.locked {
+    if let Some(target) = mgr.take_pending_notification_target() {
+      use tauri::Emitter;
+      let _ = app.emit("notification-open-target", &target);
+    }
+    #[cfg(any(desktop, target_os = "android"))]
+    if let Some(callback_url) = mgr.take_pending_cue_callback() {
+      let mgr_cb = Arc::clone(mgr);
+      let app_cb = app.clone();
+      tauri::async_runtime::spawn(async move {
+        mgr_cb.handle_cue_desktop_callback(&app_cb, &callback_url).await;
+      });
+    }
+  }
+  mgr.emit_current_snapshot(app).await;
+}
+
+#[tauri::command]
+async fn app_lock_status(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<app_lock::AppLockStatus, String> {
+  ensure_manager_webview(&webview)?;
+  Ok(mgr.app_lock().status())
+}
+
+#[tauri::command]
+async fn app_lock_set_pin(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  pin: String,
+  current_pin: Option<String>,
+) -> Result<app_lock::AppLockStatus, String> {
+  ensure_manager_webview(&webview)?;
+  let was_locked = mgr.app_lock().is_locked();
+  let status = mgr.app_lock().set_pin(&pin, current_pin.as_deref())?;
+  after_app_lock_transition(&app, &mgr, was_locked, &status).await;
+  Ok(status)
+}
+
+#[tauri::command]
+async fn app_lock_disable(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  current_pin: String,
+) -> Result<app_lock::AppLockStatus, String> {
+  ensure_manager_webview(&webview)?;
+  let was_locked = mgr.app_lock().is_locked();
+  let status = mgr.app_lock().disable(&current_pin)?;
+  after_app_lock_transition(&app, &mgr, was_locked, &status).await;
+  Ok(status)
+}
+
+#[tauri::command]
+async fn app_lock_unlock(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  pin: String,
+) -> Result<app_lock::AppLockStatus, String> {
+  ensure_manager_webview(&webview)?;
+  let was_locked = mgr.app_lock().is_locked();
+  let status = mgr.app_lock().unlock(&pin)?;
+  after_app_lock_transition(&app, &mgr, was_locked, &status).await;
+  Ok(status)
+}
+
+#[tauri::command]
+async fn app_lock_lock_now(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<app_lock::AppLockStatus, String> {
+  ensure_manager_webview(&webview)?;
+  let was_locked = mgr.app_lock().is_locked();
+  let status = mgr.app_lock().lock_now();
+  after_app_lock_transition(&app, &mgr, was_locked, &status).await;
+  Ok(status)
+}
+
+#[tauri::command]
+async fn app_lock_set_auto_lock(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  minutes: u32,
+  current_pin: Option<String>,
+) -> Result<app_lock::AppLockStatus, String> {
+  ensure_manager_webview(&webview)?;
+  let was_locked = mgr.app_lock().is_locked();
+  let status = mgr.app_lock().set_auto_lock(minutes, current_pin.as_deref())?;
+  after_app_lock_transition(&app, &mgr, was_locked, &status).await;
+  Ok(status)
+}
+
+/// Local cloud account session required for forgot-PIN verification. The
+/// server URL and bound email always come from the stored session, never
+/// from the frontend.
+async fn cloud_account_for_pin_reset(
+  mgr: &Arc<SessionManager>,
+) -> Result<storage::CloudAccountSession, String> {
+  if !mgr.app_lock().status().enabled {
+    return Err("尚未启用应用锁".to_string());
+  }
+  let account = mgr.cloud_account_session().await;
+  if !account.is_logged_in() {
+    return Err(
+      "未登录云账号，无法通过云账号验证重置 PIN；可清除本地锁配置后重新设置".to_string(),
+    );
+  }
+  Ok(account)
+}
+
+#[tauri::command]
+async fn app_lock_send_reset_email_code(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<self_hosted_sync::EmailCodeResult, String> {
+  ensure_manager_webview(&webview)?;
+  let account = cloud_account_for_pin_reset(&mgr).await?;
+  if account.email.trim().is_empty() {
+    return Err("云账号未绑定邮箱，请使用第三方账号验证重置 PIN".to_string());
+  }
+  self_hosted_sync::send_email_code(&app, &account.server_url, &account.email, "login", None)
+    .await
+}
+
+fn verify_reset_identity(
+  account: &storage::CloudAccountSession,
+  clean_base: &str,
+  auth: &self_hosted_sync::SelfHostedAuthResult,
+) -> Result<(), String> {
+  if !self_hosted_sync::same_server_origin(clean_base, &account.server_url)
+    || auth.user_id != account.user_id
+  {
+    return Err("云账号验证失败：与本地登录账号不一致".to_string());
+  }
+  Ok(())
+}
+
+/// Forgot-PIN reset via email code. The code is verified by a fresh
+/// email-code login against the stored server/bound email; the returned
+/// session token is discarded and the existing session is NOT replaced
+/// (no finish_account_auth). Only a user_id match resets the PIN.
+#[tauri::command]
+async fn app_lock_reset_pin(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  new_pin: String,
+  email_code: String,
+) -> Result<app_lock::AppLockStatus, String> {
+  ensure_manager_webview(&webview)?;
+  app_lock::validate_pin(&new_pin)?;
+  let account = cloud_account_for_pin_reset(&mgr).await?;
+  if account.email.trim().is_empty() {
+    return Err("云账号未绑定邮箱，请使用第三方账号验证重置 PIN".to_string());
+  }
+  let (device_id, _) =
+    self_hosted_sync::resolve_stable_device_identity(&app, &account.device_id).await;
+  let (clean_base, auth) = self_hosted_sync::login_email_code(
+    &app,
+    &account.server_url,
+    &account.email,
+    &email_code,
+    Some(&device_id),
+  )
+  .await?;
+  verify_reset_identity(&account, &clean_base, &auth)?;
+  let was_locked = mgr.app_lock().is_locked();
+  let status = mgr.app_lock().reset_pin_verified(&new_pin)?;
+  after_app_lock_transition(&app, &mgr, was_locked, &status).await;
+  Ok(status)
+}
+
+/// Forgot-PIN reset via OAuth (for accounts without a bound email). Same
+/// identity check as the email path; the OAuth session is discarded.
+#[tauri::command]
+async fn app_lock_reset_pin_oauth(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  new_pin: String,
+  provider: String,
+) -> Result<app_lock::AppLockStatus, String> {
+  ensure_manager_webview(&webview)?;
+  app_lock::validate_pin(&new_pin)?;
+  let account = cloud_account_for_pin_reset(&mgr).await?;
+  let (device_id, _) =
+    self_hosted_sync::resolve_stable_device_identity(&app, &account.device_id).await;
+  let (clean_base, start) =
+    self_hosted_sync::oauth_start(&app, &account.server_url, &provider, Some(&device_id), None)
+      .await?;
+  updater::open_external_url(&app, &start.authorize_url).await?;
+  let auth = self_hosted_sync::oauth_poll(&app, &clean_base, &start.poll_token).await?;
+  verify_reset_identity(&account, &clean_base, &auth)?;
+  let was_locked = mgr.app_lock().is_locked();
+  let status = mgr.app_lock().reset_pin_verified(&new_pin)?;
+  after_app_lock_transition(&app, &mgr, was_locked, &status).await;
+  Ok(status)
+}
+
+/// Clear the local lock config. Only allowed while no cloud account is
+/// logged in (while locked, account_logout is gate-denied, so this cannot
+/// be used to bypass a lock on a logged-in device).
+#[tauri::command]
+async fn app_lock_clear_local(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  confirm: bool,
+) -> Result<app_lock::AppLockStatus, String> {
+  ensure_manager_webview(&webview)?;
+  if mgr.cloud_account_session().await.is_logged_in() {
+    return Err("已登录云账号，不能清除本地锁配置；请通过忘记 PIN 验证重置".to_string());
+  }
+  let was_locked = mgr.app_lock().is_locked();
+  let status = mgr.app_lock().clear_local(confirm)?;
+  after_app_lock_transition(&app, &mgr, was_locked, &status).await;
+  Ok(status)
 }
 
 #[cfg(desktop)]
@@ -3829,6 +4167,14 @@ pub fn run() {
           }
           tauri::WindowEvent::Focused(focused) => {
             mgr_for_resize.set_main_window_focused(*focused);
+            if mgr_for_resize.app_lock().on_focus_changed(*focused) {
+              let app_inner = app_for_resize.clone();
+              let mgr_inner = Arc::clone(&mgr_for_resize);
+              tauri::async_runtime::spawn(async move {
+                let status = mgr_inner.app_lock().status();
+                after_app_lock_transition(&app_inner, &mgr_inner, false, &status).await;
+              });
+            }
             #[cfg(target_os = "macos")]
             if let Some(win) = app_for_resize.get_window("main") {
               let z = mgr_for_resize.ui_zoom_factor();
@@ -3870,8 +4216,18 @@ pub fn run() {
         let app_for_mobile = app.handle().clone();
         let mgr_for_mobile = Arc::clone(&session_mgr);
         mobile_wv.on_window_event(move |event| {
-          if let tauri::WindowEvent::Focused(true) = event {
-            mgr_for_mobile.trigger_cloud_pull_on_resume(&app_for_mobile, 60_000);
+          if let tauri::WindowEvent::Focused(focused) = event {
+            if mgr_for_mobile.app_lock().on_focus_changed(*focused) {
+              let app_inner = app_for_mobile.clone();
+              let mgr_inner = Arc::clone(&mgr_for_mobile);
+              tauri::async_runtime::spawn(async move {
+                let status = mgr_inner.app_lock().status();
+                after_app_lock_transition(&app_inner, &mgr_inner, false, &status).await;
+              });
+            }
+            if *focused {
+              mgr_for_mobile.trigger_cloud_pull_on_resume(&app_for_mobile, 60_000);
+            }
           }
         });
       }
@@ -3893,12 +4249,24 @@ pub fn run() {
           }
           if let Some(notif_id) = performed.notification().map(|n| n.id()) {
             if let Some(target) = mgr_notif.take_notification_target(notif_id) {
-              let _ = app_notif.emit("notification-open-target", &target);
+              if mgr_notif.app_lock().is_locked() {
+                mgr_notif.stash_pending_notification_target(target);
+              } else {
+                let _ = app_notif.emit("notification-open-target", &target);
+              }
             }
           }
         });
       }
 
+      if session_mgr.app_lock().is_locked() {
+        let app_lock_boot = app.handle().clone();
+        let mgr_lock_boot = Arc::clone(&session_mgr);
+        tauri::async_runtime::spawn(async move {
+          let status = mgr_lock_boot.app_lock().status();
+          after_app_lock_transition(&app_lock_boot, &mgr_lock_boot, true, &status).await;
+        });
+      }
       let app_for_boot = app.handle().clone();
       let mgr_for_boot = Arc::clone(&session_mgr);
       #[cfg(desktop)]
@@ -3926,7 +4294,9 @@ pub fn run() {
 
       Ok(())
     })
-    .invoke_handler(tauri::generate_handler![
+    .invoke_handler({
+      let handler: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
+        Box::new(tauri::generate_handler![
       get_manager_state,
       select_provider,
       add_account,
@@ -4117,7 +4487,34 @@ pub fn run() {
       delete_im_channel,
       start_wechat_ilink_qr_login,
       poll_wechat_ilink_qr_login,
-    ])
+      app_lock_status,
+      app_lock_set_pin,
+      app_lock_disable,
+      app_lock_unlock,
+      app_lock_lock_now,
+      app_lock_set_auto_lock,
+      app_lock_send_reset_email_code,
+      app_lock_reset_pin,
+      app_lock_reset_pin_oauth,
+      app_lock_clear_local,
+      ]);
+      move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+        // PIN-lock gate: default-deny while locked, allowlist in app_lock.
+        // Internal background tasks do not go through the invoke layer and
+        // are unaffected (sync/keepalive keep running behind the lock).
+        if let Some(mgr) = invoke
+          .message
+          .webview_ref()
+          .try_state::<Arc<SessionManager>>()
+        {
+          if let Err(err) = mgr.app_lock().guard_command(invoke.message.command()) {
+            invoke.resolver.reject(err);
+            return true;
+          }
+        }
+        handler(invoke)
+      }
+    })
     .build(tauri::generate_context!())
     .expect("error while building tauri application")
     .run(|app_handle, event| {

@@ -192,6 +192,8 @@ pub struct ManagerSnapshot {
   pub remote_control_sync_allowed: bool,
   #[serde(default)]
   pub cloud_account: crate::storage::CloudAccountSnapshot,
+  #[serde(default)]
+  pub app_lock: crate::app_lock::AppLockStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -837,6 +839,11 @@ pub(crate) struct InnerState {
   xiaodou_sms_pre_cookies: HashMap<String, Vec<platform::ImportedCookieSpec>>,
   pub(crate) notice: Option<String>,
   modal_active: bool,
+  /// App PIN lock state mirrored from `AppLock` (authoritative there);
+  /// drives stage hiding in `apply_desktop_layout_locked` and snapshot
+  /// redaction in `snapshot_from_locked`. Never reuse `modal_active`.
+  app_locked: bool,
+  app_lock_status: crate::app_lock::AppLockStatus,
   #[cfg_attr(not(desktop), allow(dead_code))]
   desktop_drawer_open: bool,
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -1500,6 +1507,7 @@ fn build_desktop_delta_payload(
   domain!("remoteHosts", remote_hosts);
   domain!("remoteControlSyncAllowed", remote_control_sync_allowed);
   domain!("cloudAccount", cloud_account);
+  domain!("appLock", app_lock);
   if changed.is_empty() {
     // No emit: do not consume a seq, or the frontend reads the gap as a
     // dropped event and falls back to a full snapshot pull.
@@ -1644,6 +1652,13 @@ pub struct SessionManager {
   pub(crate) im_channels: Arc<crate::im_channel::ImChannelRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
+  pub(crate) app_lock: Arc<crate::app_lock::AppLock>,
+  /// Cue login callback received while the app was PIN-locked; processed
+  /// after unlock instead of completing the login behind the lock screen.
+  pending_cue_callback: std::sync::Mutex<Option<String>>,
+  /// Notification-click navigation target received while PIN-locked;
+  /// delivered to the frontend after unlock.
+  pending_notification_target: std::sync::Mutex<Option<NotificationClickTarget>>,
   pub(crate) inner: Mutex<InnerState>,
 }
 
@@ -1736,6 +1751,74 @@ pub(crate) enum MuseTurnAcquire {
   /// Another turn for the same Muse account is running; await this lock
   /// after marking the waiting message as queued.
   Queued(Arc<tokio::sync::Mutex<()>>),
+}
+
+fn mask_email_for_lock(email: &str) -> String {
+  let email = email.trim();
+  match email.split_once('@') {
+    Some((local, domain)) if !local.is_empty() && !domain.is_empty() => {
+      let head: String = local.chars().take(1).collect();
+      format!("{head}***@{domain}")
+    }
+    _ => String::new(),
+  }
+}
+
+/// Strip everything sensitive from a snapshot while the app is PIN-locked.
+/// Only platform, provider catalog, UI zoom, lock status and a masked
+/// cloud-account hint survive; theme/language live in the frontend.
+pub(crate) fn redact_snapshot_for_lock(snap: &mut ManagerSnapshot) {
+  snap.accounts.clear();
+  snap.active_account = None;
+  snap.switching_account = None;
+  snap.warm_accounts.clear();
+  snap.last_committed = None;
+  snap.pending_cleanup.clear();
+  snap.conflicts.clear();
+  snap.notice = None;
+  snap.modal_active = false;
+  let ui_zoom_percent = snap.settings.ui_zoom_percent;
+  snap.settings = AppSettings {
+    ui_zoom_percent,
+    ..AppSettings::default()
+  };
+  snap.global_shortcut_error = None;
+  snap.group_chats.clear();
+  snap.history_starts.clear();
+  snap.active_group_id = None;
+  snap.external_agents.clear();
+  snap.cue_direct_chats.clear();
+  snap.proxy_pools.clear();
+  snap.account_errors.clear();
+  snap.cue_browser_waiting_uuid = None;
+  snap.hark_browser_waiting_uuid = None;
+  snap.dot_browser_waiting_uuid = None;
+  snap.dot_oauth_authorize_url = None;
+  snap.protocol_capture_enabled = false;
+  snap.custom_providers.clear();
+  snap.prompt_templates.clear();
+  snap.notes.clear();
+  snap.self_hosted_sync_status = Default::default();
+  snap.local_device_id.clear();
+  snap.local_device_name.clear();
+  snap.remote_hosts.clear();
+  snap.remote_control_sync_allowed = false;
+  let cloud = &mut snap.cloud_account;
+  cloud.server_url.clear();
+  cloud.user_id.clear();
+  cloud.username.clear();
+  cloud.device_id.clear();
+  cloud.plan.clear();
+  cloud.plan_expires_at_ms = 0;
+  cloud.trial_expires_at_ms = 0;
+  cloud.paid_at_ms = 0;
+  cloud.paid_until_ms = 0;
+  cloud.max_devices = 0;
+  cloud.logged_in_at_ms = 0;
+  cloud.avatar_url.clear();
+  cloud.email = mask_email_for_lock(&cloud.email);
+  cloud.nickname.clear();
+  cloud.bindings.clear();
 }
 
 impl SessionManager {
@@ -1842,6 +1925,11 @@ impl SessionManager {
     #[cfg(not(desktop))]
     let slim_proxy_notice: Option<String> = None;
 
+    let app_lock = Arc::new(crate::app_lock::AppLock::new());
+    app_lock.init(app_data_dir.clone());
+    let app_lock_status = app_lock.status();
+    let app_locked = app_lock_status.locked;
+
     Self {
       #[cfg(desktop)]
       emit_throttle: Arc::new(std::sync::Mutex::new(DesktopEmitThrottle::default())),
@@ -1914,6 +2002,9 @@ impl SessionManager {
       im_channels,
       self_hosted_rt,
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
+      app_lock,
+      pending_cue_callback: std::sync::Mutex::new(None),
+      pending_notification_target: std::sync::Mutex::new(None),
       inner: Mutex::new(InnerState {
         storage: loaded.storage,
         app_data_dir,
@@ -1954,6 +2045,8 @@ impl SessionManager {
         xiaodou_sms_pre_cookies: HashMap::new(),
         notice: loaded.startup_notice.or(slim_proxy_notice),
         modal_active: false,
+        app_locked,
+        app_lock_status,
         desktop_drawer_open: false,
         desktop_left_pane_width: LEFT_PANE_WIDTH,
         desktop_top_offset: DESKTOP_WEBVIEW_TOP_OFFSET,
@@ -2632,6 +2725,54 @@ impl SessionManager {
       .and_then(|mut map| map.remove(&id))
   }
 
+  pub fn app_lock(&self) -> Arc<crate::app_lock::AppLock> {
+    Arc::clone(&self.app_lock)
+  }
+
+  /// Mirror the authoritative `AppLock` state into `InnerState` after any
+  /// lock transition, so layout/snapshot code holding only `InnerState`
+  /// sees it.
+  pub async fn sync_app_lock_flag(&self) {
+    let status = self.app_lock.status();
+    let mut locked = self.inner.lock().await;
+    locked.app_locked = status.locked;
+    locked.app_lock_status = status;
+  }
+
+  /// Locally stored cloud account session (internal use only; never sent
+  /// to the frontend). Used by the forgot-PIN reset verification.
+  pub async fn cloud_account_session(&self) -> crate::storage::CloudAccountSession {
+    self.inner.lock().await.store.cloud_account.clone()
+  }
+
+  pub fn stash_pending_cue_callback(&self, callback_url: String) {
+    if let Ok(mut slot) = self.pending_cue_callback.lock() {
+      *slot = Some(callback_url);
+    }
+  }
+
+  pub fn take_pending_cue_callback(&self) -> Option<String> {
+    self
+      .pending_cue_callback
+      .lock()
+      .ok()
+      .and_then(|mut slot| slot.take())
+  }
+
+  pub fn stash_pending_notification_target(&self, target: NotificationClickTarget) {
+    if let Ok(mut slot) = self.pending_notification_target.lock() {
+      *slot = Some(target);
+    }
+  }
+
+  pub fn take_pending_notification_target(&self) -> Option<NotificationClickTarget> {
+    self
+      .pending_notification_target
+      .lock()
+      .ok()
+      .and_then(|mut slot| slot.take())
+  }
+
   pub(crate) fn mark_store_dirty(&self) {
     self.store_mutation_version.fetch_add(1, Ordering::SeqCst);
   }
@@ -2761,12 +2902,23 @@ impl SessionManager {
     &self,
     app: &AppHandle,
     kind: &str,
-    title: String,
-    body: String,
-    provider_id: Option<String>,
-    account_uuid: Option<String>,
-    group_id: Option<String>,
+    mut title: String,
+    mut body: String,
+    mut provider_id: Option<String>,
+    mut account_uuid: Option<String>,
+    mut group_id: Option<String>,
   ) {
+    if self.app_lock.is_locked() {
+      title = self
+        .notification_text("智能组织引擎", "Smart Organization Engine")
+        .to_string();
+      body = self
+        .notification_text("收到新回复，解锁后查看", "New reply received. Unlock to view.")
+        .to_string();
+      provider_id = None;
+      account_uuid = None;
+      group_id = None;
+    }
     let (show_popup, play_sound, only_when_background, is_same_chat) = {
       let locked = self.inner.lock().await;
       let settings = &locked.store.settings;
@@ -3139,7 +3291,7 @@ impl SessionManager {
       })
       .collect::<Vec<_>>();
 
-    ManagerSnapshot {
+    let mut snap = ManagerSnapshot {
       platform: current_platform_name(),
       providers,
       accounts: locked.store.accounts.clone(),
@@ -3189,7 +3341,12 @@ impl SessionManager {
       } else {
         Vec::new()
       },
+      app_lock: locked.app_lock_status.clone(),
+    };
+    if locked.app_locked {
+      redact_snapshot_for_lock(&mut snap);
     }
+    snap
   }
 
   fn resolve_account_pool_route_candidates(
@@ -3571,6 +3728,17 @@ impl SessionManager {
   }
 
   pub(crate) fn emit_snapshot(&self, app: &AppHandle, snap: &ManagerSnapshot) {
+    // Snapshots built before the lock engaged (or while the InnerState
+    // mirror lagged) must not leak: redact at the emit boundary too.
+    let redacted_snap;
+    let snap = if self.app_lock.is_locked() {
+      let mut clone = snap.clone();
+      redact_snapshot_for_lock(&mut clone);
+      redacted_snap = clone;
+      &redacted_snap
+    } else {
+      snap
+    };
     // Desktop: coalesce snapshot events in a 150ms window (leading +
     // trailing). State changes can fire many times per second during group
     // chat; each event used to trigger a full frontend re-render. Only the
@@ -3613,13 +3781,19 @@ impl SessionManager {
       }
       if let Some(delay) = schedule_delay {
         let throttle = Arc::clone(&self.emit_throttle);
+        let app_lock = Arc::clone(&self.app_lock);
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
           tokio::time::sleep(delay).await;
           loop {
             let payload = {
               let mut guard = throttle.lock().unwrap_or_else(|e| e.into_inner());
-              let pending = guard.pending.take();
+              let pending = guard.pending.take().map(|mut pending| {
+                if app_lock.is_locked() {
+                  redact_snapshot_for_lock(&mut pending);
+                }
+                pending
+              });
               match pending {
                 Some(pending) => {
                   guard.last_emit = Some(std::time::Instant::now());
@@ -3654,7 +3828,10 @@ impl SessionManager {
     }
   }
 
-  fn emit_stream_text(app: &AppHandle, key: &str, id: &str, content: &str) -> bool {
+  fn emit_stream_text(&self, app: &AppHandle, key: &str, id: &str, content: &str) -> bool {
+    if self.app_lock.is_locked() {
+      return false;
+    }
     app.emit_to("manager", "manager-stream-text", (key, id, content)).is_ok()
   }
 
@@ -4717,6 +4894,34 @@ impl SessionManager {
 
   #[cfg(desktop)]
   fn apply_desktop_layout_locked(app: &AppHandle, locked: &InnerState) {
+    if locked.app_locked {
+      // PIN-locked: hide every account stage (warm pool incl. extra/group/
+      // loading views, which are all warm-pool webviews) and popup window,
+      // bring the manager (lock screen) to front, and show nothing else.
+      // Unlocking recomputes the layout, which re-shows the active stage.
+      for entry in locked.warm_pool.values() {
+        if locked.should_hide_webview(&entry.webview_label) {
+          if let Some(wv) = app.get_webview(&entry.webview_label) {
+            let _ = wv.hide();
+          }
+        }
+        if let Some(popup_label) = &entry.popup_label {
+          if let Some(popup_win) = app.get_webview_window(popup_label) {
+            let _ = popup_win.hide();
+          }
+        }
+      }
+      for (label, win) in app.webview_windows() {
+        if label.starts_with("auth-popup-") || label.starts_with("xiaodou-sso-") {
+          let _ = win.hide();
+        }
+      }
+      if let Some(mgr_wv) = app.get_webview("manager") {
+        platform::raise_desktop_webview_to_front(&mgr_wv);
+        let _ = mgr_wv.set_focus();
+      }
+      return;
+    }
     let Some(main_win) = app.get_window("main") else {
       return;
     };

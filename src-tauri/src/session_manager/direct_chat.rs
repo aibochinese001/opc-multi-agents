@@ -2101,7 +2101,7 @@ impl SessionManager {
       }
       if let Some(text) = stream_text {
         let key = format!("direct:{}:{account_uuid}", provider_id.as_str());
-        if Self::emit_stream_text(app, &key, msg_id, &text) {
+        if self.emit_stream_text(app, &key, msg_id, &text) {
           return;
         }
       }

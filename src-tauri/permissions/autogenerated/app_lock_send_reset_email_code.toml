@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-lock-send-reset-email-code"
+description = "Enables the app_lock_send_reset_email_code command without any pre-configured scope."
+commands.allow = ["app_lock_send_reset_email_code"]
+
+[[permission]]
+identifier = "deny-app-lock-send-reset-email-code"
+description = "Denies the app_lock_send_reset_email_code command without any pre-configured scope."
+commands.deny = ["app_lock_send_reset_email_code"]
