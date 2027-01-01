@@ -196,6 +196,7 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "自动同步已关闭": "Auto sync is off",
   "云端尚无备份，变更后将自动创建": "No cloud backup yet; will create after changes",
   "Cue 登录成功，已接入原生协议通道": "Cue signed in via direct protocol",
+  "Cue 网络暂时连不上，稍后自动重试": "Cue is temporarily unreachable. It will retry automatically.",
   "Hark Google 登录成功，正在打开账号…": "Hark Google sign-in succeeded. Opening account…",
   "已同步 ChatGPT Dot 协议状态与额度信息": "Synced ChatGPT Dot status and quota",
   "已同步 Hark 轻量协议状态与额度": "Synced Hark status and quota",

@@ -475,7 +475,9 @@ impl SessionManager {
       let _ = win_cold_summary;
 
       if created_key.provider_id.is_cue() {
-        let _ = self.refresh_cue_account_status(app, &created_key.uuid).await;
+        let _ = self
+          .refresh_cue_account_status_with_notice(app, &created_key.uuid, false)
+          .await;
       } else if created_key.provider_id.is_xiaodou() || created_key.provider_id.is_dot() {
         let _ = self
           .refresh_lightweight_account_status(app, created_key.clone(), false)

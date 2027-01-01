@@ -4092,7 +4092,9 @@ impl SessionManager {
       };
       for key in lw_keys {
         if key.provider_id.is_cue() {
-          let _ = mgr_periodic.refresh_cue_account_status(&app_periodic, &key.uuid).await;
+          let _ = mgr_periodic
+            .refresh_cue_account_status_with_notice(&app_periodic, &key.uuid, false)
+            .await;
         } else {
           let _ = mgr_periodic
             .refresh_lightweight_account_status(&app_periodic, key, false)

@@ -3012,6 +3012,23 @@ impl SessionManager {
     raw_provider: &str,
     raw_uuid: &str,
   ) -> Result<ManagerSnapshot, String> {
+    // User-clicked reload: a transient Cue failure may surface.
+    self
+      .reload_account_with_cue_notice(app, raw_provider, raw_uuid, true)
+      .await
+  }
+
+  /// `emit_cue_notice=false` is for background reloads (e.g. after
+  /// a cloud-sync pull rebuilds the active/warm account): the Cue
+  /// status probe inside must stay silent. Other providers keep
+  /// their existing reload notice behavior either way.
+  pub(super) async fn reload_account_with_cue_notice(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    emit_cue_notice: bool,
+  ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let key = AccountKey {
@@ -3040,7 +3057,9 @@ impl SessionManager {
         }
         if acc.provider_id.is_cue() && acc.auth_state == AuthState::Authenticated {
           drop(locked);
-          return self.refresh_cue_account_status(app, &uuid).await;
+          return self
+            .refresh_cue_account_status_with_notice(app, &uuid, emit_cue_notice)
+            .await;
         }
         if Self::uses_native_direct_stage(&acc) {
           drop(locked);
@@ -3122,7 +3141,9 @@ impl SessionManager {
       };
       if acc.provider_id.is_cue() && acc.auth_state == AuthState::Authenticated {
         drop(locked);
-        return self.refresh_cue_account_status(app, &uuid).await;
+        return self
+          .refresh_cue_account_status_with_notice(app, &uuid, emit_cue_notice)
+          .await;
       }
       if Self::uses_native_direct_stage(&acc) {
         drop(locked);

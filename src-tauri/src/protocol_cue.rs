@@ -423,6 +423,47 @@ pub fn classify_cue_rpc_http(status: u16, code: &str) -> CueAuthClass {
   }
 }
 
+/// User-facing copy for a transient Cue status-check failure.
+/// Deliberately free of failure/error wording: the frontend
+/// classifies backend notices by wording, and this must stay an
+/// auto-dismissing info notice, never a sticky error banner.
+/// The raw transport/HTTP detail is logged, not shown.
+pub const CUE_TRANSIENT_NOTICE: &str = "Cue 网络暂时连不上，稍后自动重试";
+
+/// Read-only Cue RPCs that are safe to retry after a transport
+/// failure: repeating them has no server-side effect. Everything
+/// else defaults to no retry — ExchangeTokenByCode consumes a
+/// one-time login code and InitManusAgent creates/initializes an
+/// agent session, so a blind retry after a lost response could
+/// burn the code or duplicate the session.
+fn cue_rpc_is_readonly_retryable(service_method: &str) -> bool {
+  matches!(
+    service_method,
+    "user.v1.UserService/UserInfo"
+      | "user.v1.UserService/GetAvailableCredits"
+      | "user.v1.UserService/GetFreeQuota"
+      | "agents.v1.AgentsService/ListAgentsV2"
+  )
+}
+
+/// Transport failures worth a short-backoff retry (same
+/// classification as the Xiaodou recent_conv pull): connect /
+/// timeout / request-send. HTTP statuses — including 401/403 —
+/// and business errors are conclusive server answers and are
+/// never retried here.
+fn cue_rpc_transport_retryable(err: &reqwest::Error) -> bool {
+  err.is_connect() || err.is_timeout() || err.is_request()
+}
+
+fn cue_rpc_retry_jitter(base: Duration) -> Duration {
+  let span = (base.as_millis() / 4).max(1) as u64;
+  let nanos = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.subsec_nanos() as u64)
+    .unwrap_or(0);
+  Duration::from_millis(nanos % span)
+}
+
 async fn cue_rpc_post(
   client: &reqwest::Client,
   cookie_header: &str,
@@ -431,15 +472,37 @@ async fn cue_rpc_post(
   body: Value,
 ) -> ProtocolOutcome<Value> {
   let url = format!("{CUE_API_ORIGIN}/{service_method}");
-  let resp = match client
-    .post(&url)
-    .headers(cue_rpc_headers(cookie_header, token))
-    .json(&body)
-    .send()
-    .await
-  {
-    Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Cue RPC 请求失败: {e}")),
+  // Read-only RPCs get up to two short-backoff retries so a
+  // transient transport jitter self-heals instead of surfacing;
+  // non-idempotent calls keep single-attempt semantics.
+  let max_attempts = if cue_rpc_is_readonly_retryable(service_method) {
+    3
+  } else {
+    1
+  };
+  let backoffs = [Duration::from_millis(250), Duration::from_millis(1_000)];
+  let mut attempt = 0usize;
+  let resp = loop {
+    match client
+      .post(&url)
+      .headers(cue_rpc_headers(cookie_header, token))
+      .json(&body)
+      .send()
+      .await
+    {
+      Ok(r) => break r,
+      Err(e) => {
+        attempt += 1;
+        if attempt >= max_attempts || !cue_rpc_transport_retryable(&e) {
+          return ProtocolOutcome::FallbackWebView(format!("Cue RPC 请求失败: {e}"));
+        }
+        let base = backoffs
+          .get(attempt - 1)
+          .copied()
+          .unwrap_or(Duration::from_millis(1_000));
+        tokio::time::sleep(base + cue_rpc_retry_jitter(base)).await;
+      }
+    }
   };
 
   let status = resp.status();
@@ -3119,6 +3182,42 @@ mod tests {
       CueAuthClass::NeedsAuth
     );
     assert_eq!(classify_cue_rpc_http(200, ""), CueAuthClass::Ok);
+  }
+
+  #[test]
+  fn cue_rpc_retry_only_for_readonly_methods() {
+    for method in [
+      "user.v1.UserService/UserInfo",
+      "user.v1.UserService/GetAvailableCredits",
+      "user.v1.UserService/GetFreeQuota",
+      "agents.v1.AgentsService/ListAgentsV2",
+    ] {
+      assert!(cue_rpc_is_readonly_retryable(method), "{method}");
+    }
+    // Non-idempotent / unknown methods must never blind-retry.
+    for method in [
+      "user.v1.UserAuthPublicService/ExchangeTokenByCode",
+      "agents.v1.AgentsService/InitManusAgent",
+      "user.v1.UserService/Unknown",
+      "",
+    ] {
+      assert!(!cue_rpc_is_readonly_retryable(method), "{method}");
+    }
+  }
+
+  #[test]
+  fn cue_transient_notice_stays_info_wording() {
+    // Mirrors the frontend notice-kind wording guess: none of
+    // these may appear, or the notice becomes a sticky error.
+    for word in [
+      "失败", "错误", "出错", "异常", "拒绝", "无法", "未能", "失效", "超时",
+      "断开", "无响应", "failed", "error", "timeout", "HTTP 4", "HTTP 5",
+    ] {
+      assert!(
+        !CUE_TRANSIENT_NOTICE.contains(word),
+        "notice must not contain {word:?}"
+      );
+    }
   }
 
 

@@ -1308,7 +1308,9 @@ impl SessionManager {
           let app_q = app.clone();
           let uuid_q = base_key.uuid.clone();
           tauri::async_runtime::spawn(async move {
-            let _ = mgr_q.refresh_cue_account_status(&app_q, &uuid_q).await;
+            let _ = mgr_q
+              .refresh_cue_account_status_with_notice(&app_q, &uuid_q, false)
+              .await;
           });
         } else if member_key.provider_id.is_dot() && !await_dispatch {
           if let Some(dmeta) = dot_followup_meta {
