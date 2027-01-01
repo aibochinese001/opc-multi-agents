@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.MutableContextWrapper
 import android.content.pm.PackageManager
@@ -79,6 +80,13 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var refreshBtn: Button
     private lateinit var closePopupBtn: Button
     private lateinit var mainWebContainer: FrameLayout
+    private lateinit var contentFrame: FrameLayout
+    private lateinit var recoveryOverlay: FrameLayout
+    private lateinit var recoveryProgress: ProgressBar
+    private lateinit var recoveryTitle: TextView
+    private lateinit var recoveryHint: TextView
+    private lateinit var recoveryRetryBtn: Button
+    private lateinit var recoveryBackBtn: Button
     private lateinit var loadingView: ProgressBar
     private lateinit var popupOverlayRoot: LinearLayout
     private lateinit var popupDomainLabel: TextView
@@ -105,6 +113,7 @@ class AccountWebActivity : AppCompatActivity() {
     private var pendingWebPermissionAllowedResources: Array<String>? = null
     private val uiHandler = Handler(Looper.getMainLooper())
     private var identityProbeRunnable: Runnable? = null
+    private var draftCaptureRunnable: Runnable? = null
     private var verifyTimeoutRunnable: Runnable? = null
     private var disallowedUserAgentReported: Boolean = false
     private var cookieOnlyBlockedVid: Long = -1L
@@ -118,6 +127,21 @@ class AccountWebActivity : AppCompatActivity() {
     private val blobBridge = AndroidBlobDownloadBridge()
     private val desktopBridge = AndroidDesktopBridge()
     private var downloadBannerHideRunnable: Runnable? = null
+    // Renderer-death in-place recovery state. Attempts are kept for a
+    // rolling 5-minute window (max 3 automatic recreations) and are
+    // not cleared by a successful reveal, so a crash loop still
+    // stops at the in-activity error page instead of spinning.
+    private val rendererGoneAt = mutableListOf<Long>()
+    private var recoveryRunnable: Runnable? = null
+    private var recoveryInProgress: Boolean = false
+    private var lastPersistedUrl: String? = null
+    private var lastPersistedDraft: String? = null
+    private var lastPersistedScroll: Int = -1
+    private var restoreStateEligible: Boolean = false
+    private var restoreDraftResolved: Boolean = false
+    private var restoreAttempts: Int = 0
+    private var restoreInFlight: Boolean = false
+    private var draftCaptureInFlight: Boolean = false
     private var lastDownloadedUri: Uri? = null
     private var lastDownloadedMime: String = "*/*"
     private var lastDownloadedFallbackDir: File? = null
@@ -1306,7 +1330,11 @@ class AccountWebActivity : AppCompatActivity() {
         )
 
         val resolvedSpec = if (savedInstanceState != null) {
-            AccountSessionCoordinator.recoverSpecOnActivityRecreate()
+            AccountSessionCoordinator.recoverSpecOnActivityRecreate(
+                this,
+                savedInstanceState.getString("maam_provider_id"),
+                savedInstanceState.getString("maam_uuid"),
+            )
         } else {
             AccountSessionCoordinator.currentActiveSpec()
         }
@@ -1317,7 +1345,10 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
 
-        bindSessionSpec(resolvedSpec)
+        bindSessionSpec(
+            resolvedSpec,
+            preferredUrl = savedInstanceState?.getString("maam_current_url"),
+        )
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -1330,6 +1361,10 @@ class AccountWebActivity : AppCompatActivity() {
             outState.putLong("maam_switch_seq", spec.switchSeq)
         }
         mainWebView?.url?.let { outState.putString("maam_current_url", it) }
+        currentSpec?.let { spec ->
+            SessionRestoreStore.saveSpec(this, spec)
+            persistCurrentUrl(spec, mainWebView?.url)
+        }
         super.onSaveInstanceState(outState)
     }
 
@@ -1353,6 +1388,10 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        currentSpec?.let { spec ->
+            persistCurrentUrl(spec, mainWebView?.url)
+            captureDraftAndScroll(spec)
+        }
         stopIdentityProbeLoop()
         flushWebViewProfileCookies(mainWebView)
         flushWebViewProfileCookies(popupWebView)
@@ -1384,6 +1423,20 @@ class AccountWebActivity : AppCompatActivity() {
             AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)
         }
         super.onDestroy()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // Memory pressure is what gets the renderer reclaimed in the
+        // first place: parked pages go first, then the live page's
+        // cache. The live session itself is never torn down here.
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            RecentAccountPages.discardAll()
+        }
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            runCatching { mainWebView?.clearCache(false) }
+            runCatching { popupWebView?.clearCache(false) }
+        }
     }
 
     private fun dp(value: Int): Int {
@@ -1453,7 +1506,10 @@ class AccountWebActivity : AppCompatActivity() {
             isAllCaps = false
             setOnClickListener {
                 val target = popupWebView ?: mainWebView
-                if (target != null) {
+                if (target == null) {
+                    // Recovery error page: Refresh means retry in place.
+                    currentSpec?.let { manualRetryRecovery(it) }
+                } else {
                     if (target.url.isNullOrBlank()) {
                         currentSpec?.let { target.loadUrl(it.entryUrl) }
                     } else {
@@ -1467,7 +1523,7 @@ class AccountWebActivity : AppCompatActivity() {
         topBar.addView(headerTitleView)
         topBar.addView(refreshBtn)
 
-        val contentFrame = FrameLayout(this).apply {
+        contentFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
@@ -1492,6 +1548,8 @@ class AccountWebActivity : AppCompatActivity() {
 
         contentFrame.addView(loadingView)
         contentFrame.addView(mainWebContainer)
+        recoveryOverlay = buildRecoveryOverlay()
+        contentFrame.addView(recoveryOverlay)
         column.addView(topBar)
         column.addView(contentFrame)
 
@@ -1666,6 +1724,98 @@ class AccountWebActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(root)
     }
 
+    /**
+     * In-place session recovery cover: sits over the web content
+     * only, so the native top bar (back / title / refresh) stays
+     * visible and usable while the renderer is recreated. Doubles
+     * as the terminal error page (retry / back to list) once the
+     * automatic attempts are exhausted; the activity never finishes
+     * on its own from a renderer death.
+     */
+    private fun buildRecoveryOverlay(): FrameLayout {
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(28), dp(28), dp(28), dp(28))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        recoveryProgress = ProgressBar(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+        }
+        recoveryTitle = TextView(this).apply {
+            textSize = 17f
+            setTextColor(Color.parseColor("#191919"))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(16), 0, 0)
+        }
+        recoveryHint = TextView(this).apply {
+            textSize = 13.5f
+            setTextColor(Color.parseColor("#666666"))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(20))
+        }
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        recoveryRetryBtn = Button(this).apply {
+            isAllCaps = false
+            setOnClickListener { currentSpec?.let { manualRetryRecovery(it) } }
+        }
+        recoveryBackBtn = Button(this).apply {
+            isAllCaps = false
+            setOnClickListener { returnToAccountList() }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(12) }
+        }
+        buttons.addView(recoveryRetryBtn)
+        buttons.addView(recoveryBackBtn)
+        column.addView(recoveryProgress)
+        column.addView(recoveryTitle)
+        column.addView(recoveryHint)
+        column.addView(buttons)
+        return FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#F7F7F7"))
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+            addView(column)
+        }
+    }
+
+    private fun showRecoveryOverlay(error: Boolean) {
+        recoveryProgress.visibility = if (error) View.GONE else View.VISIBLE
+        recoveryTitle.text = AccountSessionLanguage.text(
+            if (error) "会话恢复失败" else "正在恢复会话",
+            if (error) "Session recovery failed" else "Restoring session",
+        )
+        recoveryHint.text = AccountSessionLanguage.text(
+            if (error) "页面多次被系统回收。可以重试恢复，或返回账号列表后重新打开；未发送的草稿已保留。"
+            else "页面被系统回收，正在原地重建并回到刚才的对话…",
+            if (error) "The page was reclaimed repeatedly. Retry, or go back to the account list and reopen; your unsent draft is kept."
+            else "The page was reclaimed by the system. Rebuilding it in place and returning to your conversation…",
+        )
+        recoveryRetryBtn.text = AccountSessionLanguage.text("重试恢复", "Retry")
+        recoveryBackBtn.text = AccountSessionLanguage.text("返回账号列表", "Back to accounts")
+        recoveryRetryBtn.visibility = if (error) View.VISIBLE else View.GONE
+        recoveryBackBtn.visibility = if (error) View.VISIBLE else View.GONE
+        recoveryOverlay.visibility = View.VISIBLE
+        recoveryOverlay.bringToFront()
+    }
+
+    private fun hideRecoveryOverlay() {
+        if (::recoveryOverlay.isInitialized) recoveryOverlay.visibility = View.GONE
+    }
+
     private fun buildLockOverlay(): FrameLayout {
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1736,11 +1886,30 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
-    fun bindSessionSpec(spec: AndroidAccountSessionSpec) {
+    fun bindSessionSpec(
+        spec: AndroidAccountSessionSpec,
+        preferredUrl: String? = null,
+        rendererRecovery: Boolean = false,
+    ) {
+        if (!rendererRecovery) {
+            // A fresh bind from the manager supersedes any pending
+            // automatic recovery and its attempt window.
+            cancelPendingRecovery()
+            rendererGoneAt.clear()
+        }
+        recoveryInProgress = rendererRecovery
         releaseSessionViews(keepPage = true)
         if (!spec.proxyUrl.isNullOrBlank()) RecentAccountPages.discardAll()
 
         currentSpec = spec
+        SessionRestoreStore.saveSpec(this, spec)
+        lastPersistedUrl = null
+        lastPersistedDraft = null
+        lastPersistedScroll = -1
+        restoreDraftResolved = false
+        restoreAttempts = 0
+        restoreInFlight = false
+        draftCaptureInFlight = false
         activeSessionGeneration.incrementAndGet()
         mainInputEnabled = false
         backBtn.text = AccountSessionLanguage.text("← 账号", "← Accounts")
@@ -1748,10 +1917,18 @@ class AccountWebActivity : AppCompatActivity() {
         closePopupBtn.text = AccountSessionLanguage.text("关闭认证", "Close")
         downloadOpenBtn.text = AccountSessionLanguage.text("打开", "Open")
         downloadDirBtn.text = AccountSessionLanguage.text("下载目录", "Downloads")
-        headerTitleView.text = AccountSessionLanguage.text("正在核验会话…", "Verifying session…")
+        headerTitleView.text = if (rendererRecovery) {
+            AccountSessionLanguage.text("正在恢复会话…", "Restoring session…")
+        } else {
+            AccountSessionLanguage.text("正在核验会话…", "Verifying session…")
+        }
         loadingView.visibility = View.VISIBLE
+        if (rendererRecovery) showRecoveryOverlay(error = false)
         disallowedUserAgentReported = false
-        scheduleVerifyTimeout(spec)
+        // Recovery must not sit behind the cover for the full verify
+        // window if Rust does not re-send the title after the
+        // re-commit; reveal what loaded sooner.
+        scheduleVerifyTimeout(spec, if (rendererRecovery) 8_000L else 18_000L)
 
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             AccountSessionCoordinator.emitSessionFailed(
@@ -1768,6 +1945,9 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         val cached = RecentAccountPages.take(this, spec)
+        // Draft/scroll replay only on a fresh page; a parked page
+        // still holds the composer text and scroll itself.
+        restoreStateEligible = cached == null
         var wv: WebView? = cached
         try {
             val created = wv ?: WebView(MutableContextWrapper(applicationContext))
@@ -1790,6 +1970,13 @@ class AccountWebActivity : AppCompatActivity() {
             }
 
             (created.context as MutableContextWrapper).baseContext = this
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                // The visible account page is the last renderer the
+                // system should reclaim; parked pages are waived.
+                runCatching {
+                    created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                }
+            }
             created.visibility = View.INVISIBLE
             created.isFocusable = false
             created.isFocusableInTouchMode = false
@@ -1884,11 +2071,14 @@ class AccountWebActivity : AppCompatActivity() {
                     }
 
                     committedAuthority = if (mainLoadFailed) null else uri.encodedAuthority
+                    if (!mainLoadFailed) persistCurrentUrl(spec, url)
                     AccountSessionCoordinator.emitPageCommitVisible(spec, url)
                 }
 
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!ownsMainView(view, spec)) return
+                    persistCurrentUrl(spec, url)
+                    attemptRestoreDraftAndScroll(spec)
                     checkDisallowedUserAgent(view, spec, url)
                     if (!isGoogleLoginHost(url?.let(Uri::parse))) {
                         spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
@@ -1910,15 +2100,12 @@ class AccountWebActivity : AppCompatActivity() {
                         this@AccountWebActivity, "main", spec.providerId, spec.uuid, detail,
                     )
                     if (view === mainWebView && currentSpec === spec) {
-                        AccountSessionCoordinator.emitSessionFailed(
-                            spec.switchSeq,
-                            spec.viewInstanceId,
-                            AccountSessionLanguage.text(
-                                "账号页面已被系统回收，请重新打开",
-                                "Account page was reclaimed by the system. Please reopen.",
-                            ),
-                        )
-                        closeAndFinishFromManager()
+                        // Head trigger for "page refreshed / kicked to
+                        // the list": recover in place, same profile,
+                        // saved conversation URL. No sessionFailed is
+                        // emitted before recovery succeeds or the user
+                        // chooses to leave from the error page.
+                        handleMainRendererGone(spec, detail)
                     }
                     return true
                 }
@@ -2014,10 +2201,17 @@ class AccountWebActivity : AppCompatActivity() {
                 ),
             )
             val restoredUrl = cached?.url
+            // Saved conversation URL wins over the entry URL so a
+            // renderer death, a process kill or a plain reopen lands
+            // back in the conversation, not on the provider home.
+            val loadUrl = restorableLoadUrl(spec, preferredUrl)
+                ?: SessionRestoreStore.loadUrl(this, spec)
+                    ?.let { restorableLoadUrl(spec, it) }
+                ?: spec.entryUrl
             applyAndroidProxyIfNeeded(spec) {
                 if (isDestroyed || isFinishing || !ownsMainView(created, spec)) return@applyAndroidProxyIfNeeded
                 if (restoredUrl == null) {
-                    created.loadUrl(spec.entryUrl)
+                    created.loadUrl(loadUrl)
                 } else {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
@@ -2040,6 +2234,15 @@ class AccountWebActivity : AppCompatActivity() {
             mainWebContainer.removeAllViews()
             flushWebViewProfileCookies(wv)
             runCatching { wv?.destroy() }
+            if (rendererRecovery) {
+                CrashLog.append(
+                    this, "renderer_recovery_failed",
+                    "provider=${spec.providerId} uuid=${spec.uuid} " +
+                        "error=${t.javaClass.simpleName}",
+                )
+                showRecoveryError(spec)
+                return
+            }
             val detail = t.message ?: t.javaClass.simpleName
             AccountSessionCoordinator.emitSessionFailed(
                 spec.switchSeq,
@@ -2079,6 +2282,10 @@ class AccountWebActivity : AppCompatActivity() {
         val proxyTimeout = Runnable {
             if (!proxyCompleted && currentSpec === spec) {
                 proxyCompleted = true
+                if (recoveryInProgress) {
+                    showRecoveryError(spec)
+                    return@Runnable
+                }
                 AccountSessionCoordinator.emitSessionFailed(
                     spec.switchSeq,
                     spec.viewInstanceId,
@@ -2117,6 +2324,10 @@ class AccountWebActivity : AppCompatActivity() {
             }
         } catch (_: Throwable) {
             uiHandler.removeCallbacks(proxyTimeout)
+            if (recoveryInProgress && currentSpec === spec) {
+                showRecoveryError(spec)
+                return
+            }
             AccountSessionCoordinator.emitSessionFailed(
                 spec.switchSeq,
                 spec.viewInstanceId,
@@ -2292,6 +2503,342 @@ class AccountWebActivity : AppCompatActivity() {
         return true
     }
 
+    // ---- Renderer-death in-place recovery + session state restore ----
+
+    private fun cancelPendingRecovery() {
+        recoveryRunnable?.let { uiHandler.removeCallbacks(it) }
+        recoveryRunnable = null
+    }
+
+    /** URL gate for persistence: allowed host, not a login page. */
+    private fun persistCurrentUrl(spec: AndroidAccountSessionSpec, url: String?) {
+        if (url.isNullOrBlank() || url == lastPersistedUrl) return
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
+        if (isLoginRelatedUrl(uri) || isCookieOnlyBlockedHost(spec, uri)) return
+        if (!SessionRestoreStore.isRestorableUrl(spec, url)) return
+        lastPersistedUrl = url
+        SessionRestoreStore.saveUrl(this, spec, url)
+    }
+
+    /** Saved/preferred URL may be loaded only if it still passes
+     *  every gate a fresh navigation would: allowed host, not a
+     *  login or cookie-only-blocked page, same Gemini slot. */
+    private fun restorableLoadUrl(spec: AndroidAccountSessionSpec, url: String?): String? {
+        if (!SessionRestoreStore.isRestorableUrl(spec, url)) return null
+        val uri = Uri.parse(url)
+        if (isLoginRelatedUrl(uri) || isCookieOnlyBlockedHost(spec, uri)) return null
+        val entryHost = runCatching { Uri.parse(spec.entryUrl).host }.getOrNull()
+        if (entryHost.equals("gemini.google.com", ignoreCase = true)) {
+            fun slotOf(u: Uri): Int =
+                Regex("^/u/(\\d+)(?:/|$)").find(u.path ?: "")?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            if (slotOf(uri) != slotOf(Uri.parse(spec.entryUrl))) return null
+        }
+        return url
+    }
+
+    private fun destroyMainViewForRecovery() {
+        val view = mainWebView
+        mainWebView = null
+        committedAuthority = null
+        mainInputEnabled = false
+        stopIdentityProbeLoop()
+        cancelVerifyTimeout()
+        destroyPopupWebView()
+        // Free every other renderer before recreating this one: the
+        // recreation load is the memory peak that got the process
+        // reclaimed, parked pages must not compete with it.
+        RecentAccountPages.discardAll()
+        mainWebContainer.removeAllViews()
+        if (view != null) {
+            flushWebViewProfileCookies(view)
+            view.setDownloadListener(null)
+            view.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
+            view.removeJavascriptInterface("__diehaoDesktop")
+            runCatching { view.stopLoading() }
+            runCatching { view.destroy() }
+        }
+    }
+
+    private fun handleMainRendererGone(
+        spec: AndroidAccountSessionSpec,
+        detail: RenderProcessGoneDetail,
+    ) {
+        persistCurrentUrl(spec, mainWebView?.url)
+        destroyMainViewForRecovery()
+        if (isFinishing || isDestroyed) return
+        val now = System.currentTimeMillis()
+        rendererGoneAt.removeAll { now - it > 5 * 60_000L }
+        if (rendererGoneAt.size >= 3) {
+            CrashLog.append(
+                this, "renderer_recovery_exhausted",
+                "provider=${spec.providerId} uuid=${spec.uuid} attempts=${rendererGoneAt.size}",
+            )
+            showRecoveryError(spec)
+            return
+        }
+        rendererGoneAt.add(now)
+        val didCrash = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { detail.didCrash() }.getOrDefault(true)
+        } else {
+            true
+        }
+        // System reclaim (didCrash=false) recreates immediately; a
+        // renderer crash backs off 1s, then 3s, so a crashing page
+        // does not spin the CPU/memory peak in a tight loop.
+        val delayMs = when {
+            !didCrash -> 0L
+            rendererGoneAt.size <= 1 -> 1_000L
+            else -> 3_000L
+        }
+        recoveryInProgress = true
+        headerTitleView.text = AccountSessionLanguage.text("正在恢复会话…", "Restoring session…")
+        loadingView.visibility = View.VISIBLE
+        showRecoveryOverlay(error = false)
+        CrashLog.append(
+            this, "renderer_recovery_scheduled",
+            "provider=${spec.providerId} uuid=${spec.uuid} " +
+                "attempt=${rendererGoneAt.size} didCrash=$didCrash delayMs=$delayMs",
+        )
+        val runnable = Runnable {
+            recoveryRunnable = null
+            if (isFinishing || isDestroyed || currentSpec !== spec) return@Runnable
+            if (!AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
+                return@Runnable
+            }
+            bindSessionSpec(spec, rendererRecovery = true)
+        }
+        recoveryRunnable = runnable
+        uiHandler.postDelayed(runnable, delayMs)
+    }
+
+    private fun showRecoveryError(spec: AndroidAccountSessionSpec) {
+        if (currentSpec !== spec || isFinishing || isDestroyed) return
+        cancelPendingRecovery()
+        destroyMainViewForRecovery()
+        recoveryInProgress = false
+        headerTitleView.text = AccountSessionLanguage.text("会话恢复失败", "Session recovery failed")
+        loadingView.visibility = View.GONE
+        showRecoveryOverlay(error = true)
+    }
+
+    private fun manualRetryRecovery(spec: AndroidAccountSessionSpec) {
+        if (currentSpec !== spec || isFinishing || isDestroyed) return
+        rendererGoneAt.clear()
+        bindSessionSpec(spec, rendererRecovery = true)
+    }
+
+    private val composerFinderJs = """
+        const __maamFindComposer = () => {
+          const els = document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="textbox"]');
+          let best = null; let bestArea = 0;
+          for (const el of els) {
+            if (el.disabled || el.readOnly) continue;
+            if (el.getAttribute && el.getAttribute('aria-readonly') === 'true') continue;
+            const label = (((el.getAttribute && el.getAttribute('aria-label')) || '') + ' ' +
+              ((el.getAttribute && el.getAttribute('placeholder')) || '')).toLowerCase();
+            if (label.includes('search') || label.includes('搜索')) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 60 || r.height <= 16) continue;
+            try {
+              const st = getComputedStyle(el);
+              if (st.display === 'none' || st.visibility === 'hidden') continue;
+            } catch (_) {}
+            const area = r.width * r.height;
+            if (area > bestArea) { bestArea = area; best = el; }
+          }
+          return best;
+        };
+        const __maamComposerText = (el) => {
+          if (!el) return '';
+          let t = typeof el.value === 'string' ? el.value : (el.innerText || el.textContent || '');
+          t = t.replace(/ /g, ' ');
+          const ph = el.getAttribute && (el.getAttribute('data-placeholder') || el.getAttribute('placeholder') || '');
+          if (ph && t.trim() === ph.trim()) return '';
+          return t;
+        };
+        const __maamScrollEl = () => {
+          const cached = window.__maamScrollElCache;
+          if (cached && cached.isConnected && cached.clientHeight > 200 &&
+              cached.scrollHeight > cached.clientHeight + 200) return cached;
+          let best = null; let bestH = 0;
+          const all = document.querySelectorAll('div, main, section');
+          for (const el of all) {
+            if (el.clientHeight > 200 && el.scrollHeight > el.clientHeight + 200 &&
+                el.clientHeight > bestH) { bestH = el.clientHeight; best = el; }
+          }
+          window.__maamScrollElCache = best;
+          return best;
+        };
+        const __maamScrollY = () => {
+          let y = Math.max(window.scrollY || 0,
+            document.documentElement ? document.documentElement.scrollTop : 0);
+          const sc = __maamScrollEl();
+          if (sc && sc.scrollTop > y) y = sc.scrollTop;
+          return Math.round(y);
+        };
+    """.trimIndent()
+
+    private val draftCaptureScript = """
+        (() => {
+          try {
+            const host = (location.hostname || '').toLowerCase();
+            if (host === 'accounts.google.com' || host.endsWith('.accounts.google.com')) {
+              return JSON.stringify({ found: false, text: '', scroll: 0, url: location.href });
+            }
+            $composerFinderJs
+            if (!window.__maamDraftHooked) {
+              window.__maamDraftHooked = true;
+              document.addEventListener('input', (e) => {
+                try {
+                  const el = e.target;
+                  if (el && (el.tagName === 'TEXTAREA' || el.isContentEditable ||
+                      (el.getAttribute && el.getAttribute('role') === 'textbox'))) {
+                    window.__maamDraftText = __maamComposerText(el);
+                  }
+                } catch (_) {}
+              }, true);
+            }
+            const el = __maamFindComposer();
+            return JSON.stringify({
+              found: Boolean(el),
+              text: el ? __maamComposerText(el).slice(0, 20000) : '',
+              scroll: __maamScrollY(),
+              url: location.href,
+            });
+          } catch (_) {
+            return JSON.stringify({ found: false, text: '', scroll: 0, url: location.href });
+          }
+        })()
+    """.trimIndent()
+
+    /**
+     * Read the composer draft + scroll back from the page and persist
+     * them (same cadence family as the identity probe, slightly
+     * faster so a renderer death loses at most ~1.5s of typing).
+     * A found-but-empty composer clears the saved draft: that is the
+     * send / manual-clear signal, and a sent draft must never
+     * resurrect. No composer found changes nothing.
+     */
+    private fun captureDraftAndScroll(spec: AndroidAccountSessionSpec) {
+        val view = mainWebView ?: return
+        if (currentSpec !== spec || !mainInputEnabled || draftCaptureInFlight) return
+        draftCaptureInFlight = true
+        view.evaluateJavascript(draftCaptureScript) { raw ->
+            draftCaptureInFlight = false
+            if (currentSpec !== spec || view !== mainWebView) return@evaluateJavascript
+            val obj = runCatching {
+                val decoded = JSONTokener(raw ?: "null").nextValue() as? String
+                    ?: return@evaluateJavascript
+                JSONObject(decoded)
+            }.getOrNull() ?: return@evaluateJavascript
+            val pageUrl = obj.optString("url")
+            if (!SessionRestoreStore.isRestorableUrl(spec, pageUrl)) return@evaluateJavascript
+            val uri = Uri.parse(pageUrl)
+            if (isLoginRelatedUrl(uri) || isCookieOnlyBlockedHost(spec, uri)) {
+                return@evaluateJavascript
+            }
+            persistCurrentUrl(spec, pageUrl)
+            val scroll = obj.optInt("scroll", 0)
+            if (scroll > 0 && kotlin.math.abs(scroll - lastPersistedScroll) >= 100) {
+                lastPersistedScroll = scroll
+                SessionRestoreStore.saveScroll(this, spec, pageUrl, scroll)
+            }
+            if (!obj.optBoolean("found", false)) return@evaluateJavascript
+            val text = obj.optString("text")
+            if (text == lastPersistedDraft) return@evaluateJavascript
+            lastPersistedDraft = text
+            SessionRestoreStore.saveDraft(this, spec, pageUrl, text)
+        }
+    }
+
+    /**
+     * Replay the saved draft/scroll into a fresh page. The draft is
+     * only filled into an empty composer on the exact URL it was
+     * captured on, and is never sent: no Enter, no send-button
+     * click. Once filled (or found occupied), later scroll retries
+     * pass an empty draft so a just-sent message cannot refill.
+     */
+    private fun attemptRestoreDraftAndScroll(spec: AndroidAccountSessionSpec) {
+        if (!restoreStateEligible || currentSpec !== spec || restoreInFlight) return
+        val view = mainWebView ?: return
+        val pageUrl = view.url ?: return
+        if (!SessionRestoreStore.isRestorableUrl(spec, pageUrl)) return
+        val draft = if (restoreDraftResolved) "" else {
+            SessionRestoreStore.loadDraft(this, spec, pageUrl).orEmpty()
+        }
+        val scroll = SessionRestoreStore.loadScroll(this, spec, pageUrl)
+        if (draft.isEmpty() && scroll <= 0) {
+            restoreDraftResolved = true
+            return
+        }
+        if (restoreAttempts >= 6) return
+        restoreAttempts += 1
+        restoreInFlight = true
+        val script = """
+            (() => {
+              try {
+                $composerFinderJs
+                const draft = ${JSONObject.quote(draft)};
+                const scroll = $scroll;
+                let state = 'none';
+                if (draft) {
+                  const el = __maamFindComposer();
+                  if (el) {
+                    const cur = __maamComposerText(el);
+                    if (cur.trim() === draft.trim()) {
+                      state = 'already';
+                    } else if (cur.trim()) {
+                      state = 'occupied';
+                    } else {
+                      el.focus();
+                      if (typeof el.value === 'string') {
+                        const proto = el.tagName === 'TEXTAREA'
+                          ? window.HTMLTextAreaElement.prototype
+                          : window.HTMLInputElement.prototype;
+                        const setter = Object.getOwnPropertyDescriptor(proto, 'value');
+                        if (setter && setter.set) setter.set.call(el, draft);
+                        else el.value = draft;
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                      } else {
+                        let ok = false;
+                        try { ok = document.execCommand('insertText', false, draft); } catch (_) {}
+                        if (!ok) el.textContent = draft;
+                        el.dispatchEvent(new InputEvent('input',
+                          { bubbles: true, inputType: 'insertText', data: draft }));
+                      }
+                      state = 'filled';
+                    }
+                  }
+                } else {
+                  state = 'already';
+                }
+                if (scroll > 0) {
+                  window.scrollTo(0, scroll);
+                  const sc = __maamScrollEl();
+                  if (sc) sc.scrollTop = scroll;
+                }
+                return state;
+              } catch (_) { return 'error'; }
+            })()
+        """.trimIndent()
+        view.evaluateJavascript(script) { raw ->
+            restoreInFlight = false
+            if (currentSpec !== spec || view !== mainWebView) return@evaluateJavascript
+            val state = raw?.trim('"')
+            if (state == "filled" || state == "already" || state == "occupied") {
+                restoreDraftResolved = true
+            }
+            // A few retries cover SPA render lag for both the
+            // composer mount and the scroll container height.
+            if ((!restoreDraftResolved || restoreAttempts < 3) && restoreAttempts < 6) {
+                uiHandler.postDelayed({
+                    if (currentSpec === spec) attemptRestoreDraftAndScroll(spec)
+                }, 900L)
+            }
+        }
+    }
+
     fun revealCommittedSession(switchSeq: Long, viewInstanceId: Long, title: String) {
         val spec = currentSpec ?: return
         if (spec.switchSeq != switchSeq || spec.viewInstanceId != viewInstanceId) {
@@ -2299,18 +2846,23 @@ class AccountWebActivity : AppCompatActivity() {
         }
         cancelVerifyTimeout()
         val wv = mainWebView ?: return
+        recoveryInProgress = false
+        hideRecoveryOverlay()
         headerTitleView.text = AccountSessionLanguage.localizeTitle(title)
         loadingView.visibility = View.GONE
         wv.visibility = View.VISIBLE
         wv.isFocusable = true
         wv.isFocusableInTouchMode = true
         mainInputEnabled = true
+        attemptRestoreDraftAndScroll(spec)
         if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) startIdentityProbeLoop(spec)
     }
 
     private fun stopIdentityProbeLoop() {
         identityProbeRunnable?.let { uiHandler.removeCallbacks(it) }
         identityProbeRunnable = null
+        draftCaptureRunnable?.let { uiHandler.removeCallbacks(it) }
+        draftCaptureRunnable = null
         probeAwaitingConfirm = false
     }
 
@@ -2410,6 +2962,21 @@ class AccountWebActivity : AppCompatActivity() {
         }
         identityProbeRunnable = task
         uiHandler.postDelayed(task, 250L)
+        // Draft/scroll capture runs faster than the identity probe
+        // so a renderer death loses at most ~1.5s of typing; the
+        // script is small and prefs writes are deduped.
+        val draftTask = object : Runnable {
+            override fun run() {
+                if (draftCaptureRunnable !== this) return
+                if (!AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
+                    return
+                }
+                captureDraftAndScroll(spec)
+                uiHandler.postDelayed(this, 1_500L)
+            }
+        }
+        draftCaptureRunnable = draftTask
+        uiHandler.postDelayed(draftTask, 1_500L)
     }
 
     private fun parseProbeOutput(raw: String?): ProbeData? {
@@ -2491,8 +3058,11 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     private fun releaseSessionViews(keepPage: Boolean = false) {
+        cancelPendingRecovery()
+        hideRecoveryOverlay()
         val spec = currentSpec
         val view = mainWebView
+        if (spec != null) persistCurrentUrl(spec, view?.url)
         val retain = keepPage && spec?.proxyUrl.isNullOrBlank() && mainInputEnabled &&
             popupWebView == null && committedAuthority != null &&
             view?.url?.let(Uri::parse)?.encodedAuthority == committedAuthority
@@ -2726,7 +3296,7 @@ class AccountWebActivity : AppCompatActivity() {
             "h === 'consent.google.com' || h.endsWith('.consent.google.com')) return;\n" +
             script + "\n})();"
 
-    private fun scheduleVerifyTimeout(spec: AndroidAccountSessionSpec) {
+    private fun scheduleVerifyTimeout(spec: AndroidAccountSessionSpec, delayMs: Long = 18_000L) {
         cancelVerifyTimeout()
         val runnable = Runnable {
             if (currentSpec === spec && !mainInputEnabled &&
@@ -2736,7 +3306,7 @@ class AccountWebActivity : AppCompatActivity() {
             }
         }
         verifyTimeoutRunnable = runnable
-        uiHandler.postDelayed(runnable, 18_000L)
+        uiHandler.postDelayed(runnable, delayMs)
     }
 
     private fun cancelVerifyTimeout() {
@@ -2757,6 +3327,8 @@ class AccountWebActivity : AppCompatActivity() {
         }
         val wv = mainWebView ?: return
         cancelVerifyTimeout()
+        recoveryInProgress = false
+        hideRecoveryOverlay()
         headerTitleView.text = AccountSessionLanguage.localizeTitle(
             "${spec.providerName} \u00b7 ${spec.alias}",
         )
@@ -2775,6 +3347,7 @@ class AccountWebActivity : AppCompatActivity() {
             committedAuthority = uri.encodedAuthority
             AccountSessionCoordinator.emitPageCommitVisible(spec, url)
         }
+        attemptRestoreDraftAndScroll(spec)
         if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             startIdentityProbeLoop(spec)
         }

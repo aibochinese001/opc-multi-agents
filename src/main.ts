@@ -11244,6 +11244,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         </div>
         ${renderAiNoteAccessToggleHtml(state, saving)}
       </div>
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <span class="modal-desc">${tHtml("诊断")}</span>
+        </div>
+        <div class="sync-ops-row">
+          <button id="modal-export-crash-log-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("导出崩溃日志")}</button>
+        </div>
+        <div class="modal-hint">${tHtml("账号页面被系统回收、闪退或重启后，可导出 crash.log 发给支持排查；日志不含网址与凭据。")}</div>
+      </div>
     `;
 
     const languagePref = getLanguagePreference();
@@ -26300,6 +26309,19 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
   });
   document.querySelector("#modal-battery-optimization-btn")?.addEventListener("click", () => {
     void invoke("open_battery_optimization_settings").catch(() => {});
+  });
+  document.querySelector("#modal-export-crash-log-btn")?.addEventListener("click", () => {
+    void invoke<{ savedPath?: string | null }>("export_crash_log")
+      .then((res) => {
+        showInlineNotice(
+          res?.savedPath
+            ? t("已导出崩溃日志：{0}", res.savedPath)
+            : t("已导出崩溃日志到下载目录"),
+        );
+      })
+      .catch((err) => {
+        showInlineNotice(tBackend(String(err ?? t("导出崩溃日志失败"))));
+      });
   });
   document.querySelector<HTMLInputElement>("#modal-reply-sound-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
