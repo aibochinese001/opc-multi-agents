@@ -257,7 +257,14 @@ impl SessionManager {
         .accounts
         .iter()
         .filter(|a| {
-          a.auth_state == AuthState::Authenticated
+          // Muse/Hark Unknown+lightweight is a pending auth
+          // confirmation: keepalive must keep probing it (also
+          // after a restart lost the in-memory streak) until it
+          // recovers to Authenticated or confirms LoggedOut.
+          (a.auth_state == AuthState::Authenticated
+            || (a.auth_state == AuthState::Unknown
+              && a.lightweight_chat
+              && (a.provider_id.is_muse() || a.provider_id.is_hark())))
             && !a.provider_id.is_custom()
             && !a.provider_id.is_external()
         })
@@ -269,20 +276,33 @@ impl SessionManager {
           if locked.store.pending_cleanup.contains(&key) {
             return None;
           }
+          let pending_confirm = a.auth_state == AuthState::Unknown;
+          let pacing_ms = if pending_confirm {
+            MUSE_HARK_AUTH_RECENT_SEPARATION_MS
+          } else {
+            KEEPALIVE_PROBE_INTERVAL_MS
+          };
           if locked
             .keepalive_last_probe_ms
             .get(&key)
-            .is_some_and(|&t| now.saturating_sub(t) < KEEPALIVE_PROBE_INTERVAL_MS)
+            .is_some_and(|&t| now.saturating_sub(t) < pacing_ms)
           {
             return None;
           }
           let last = a.last_session_verified_at_ms;
-          let eligible = if last == 0 {
+          let eligible = if pending_confirm {
+            true
+          } else if last == 0 {
             keepalive_hash(&a.uuid) % 16 <= tick_index.min(15)
           } else {
             now.saturating_sub(last) > KEEPALIVE_PROBE_INTERVAL_MS
           };
-          eligible.then_some((last, keepalive_hash(&a.uuid), key))
+          // Pending confirmations sort first (last = 0).
+          eligible.then_some((
+            if pending_confirm { 0 } else { last },
+            keepalive_hash(&a.uuid),
+            key,
+          ))
         })
         .collect();
       candidates.sort_by_key(|(last, hash, _)| (*last, *hash));

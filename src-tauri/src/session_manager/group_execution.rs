@@ -3238,6 +3238,9 @@ impl SessionManager {
           self
             .apply_logged_out_state_with_context(app, member_key.clone(), view_instance_id, "group_execution", None)
             .await;
+          // Muse/Hark verdict may be pending confirmation:
+          // schedule its separated re-probe (no-op otherwise).
+          self.schedule_muse_hark_auth_reprobe(app, member_key.clone());
           GroupReplyStatus::NeedsAuth
         } else if status_str == "page_error" {
           self

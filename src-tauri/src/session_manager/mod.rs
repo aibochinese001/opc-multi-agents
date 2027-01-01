@@ -59,6 +59,50 @@ const AUTO_ROUTE_STICKY_MAX_USED_PCT: u8 = 85;
 #[cfg_attr(not(desktop), allow(dead_code))]
 const AUTO_ROUTE_COOLDOWN_MS: u64 = 120_000;
 const LEFT_PANE_WIDTH: f64 = 340.0;
+/// Muse/Hark protocol auth verdicts (401 / ok=false) are not a
+/// one-vote logout: a single verdict only downgrades the account
+/// to Unknown (pending confirmation, lightweight stage kept), and
+/// LoggedOut requires a second verdict at least this far after
+/// the first, so a burst of background triggers (sync pull +
+/// keepalive + reload) sharing one stale/rotating cookie cannot
+/// confirm itself.
+const MUSE_HARK_AUTH_CONFIRM_SEPARATION_MS: u64 = 90_000;
+/// A session verified this recently is stronger evidence than a
+/// protocol verdict: confirming its logout needs verdicts spread
+/// over the longer separation below (cookie-rotation races and
+/// sync propagation settle well inside it). The account sits in
+/// Unknown (grey, not green) meanwhile, so this never shows a
+/// long false green.
+const MUSE_HARK_AUTH_RECENT_VERIFIED_MS: u64 = 30 * 60_000;
+const MUSE_HARK_AUTH_RECENT_SEPARATION_MS: u64 = 10 * 60_000;
+/// Delayed confirmation re-probe after a pending verdict, and
+/// the cap on chained re-probes (generation deferral / recent
+/// verification). After the cap, the next background trigger
+/// (keepalive, silent sync, opening the account, post-reply
+/// quota refresh) resumes confirmation.
+const MUSE_HARK_AUTH_REPROBE_DELAY_MS: u64 = 120_000;
+const MUSE_HARK_AUTH_REPROBE_MAX: u8 = 20;
+
+/// Consecutive conclusive protocol logged-out verdicts for one
+/// Muse/Hark account awaiting confirmation. In-memory only: the
+/// persisted Unknown state survives a restart and keepalive /
+/// silent-sync / account-open probes restart confirmation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MuseHarkAuthStreak {
+  pub(crate) count: u8,
+  pub(crate) first_ms: u64,
+  pub(crate) reprobes_scheduled: u8,
+  /// Dedupes chained confirmation re-probes from burst triggers.
+  pub(crate) reprobe_not_before_ms: u64,
+}
+
+/// Outcome of the Muse/Hark logged-out verdict gate: fall
+/// through to the LoggedOut flip, or the verdict was handled as
+/// pending confirmation (snapshot to emit, if state changed).
+pub(crate) enum MuseHarkVerdict {
+  FlipAllowed,
+  Handled(Option<ManagerSnapshot>),
+}
 #[cfg_attr(not(desktop), allow(dead_code))]
 const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
 #[cfg(desktop)]
@@ -826,6 +870,9 @@ pub(crate) struct InnerState {
   /// Consecutive conclusive logged-out verdicts for Gemini from
   /// bypass paths (protocol/group/silent sync); two required.
   gemini_logged_out_streak: HashMap<AccountKey, u8>,
+  /// Muse/Hark protocol logged-out verdicts awaiting a separated
+  /// confirmation verdict before flipping to LoggedOut.
+  muse_hark_logged_out_streak: HashMap<AccountKey, MuseHarkAuthStreak>,
   /// view_instance_ids whose Gemini accounts.google.com navigation
   /// was already blocked once (one-shot latch per WebView instance
   /// so nav + page-load + popup callbacks cannot re-fire the
@@ -2046,6 +2093,7 @@ impl SessionManager {
         cookie_identity_hints: HashMap::new(),
         recent_synced_cookie_keys: HashMap::new(),
         gemini_logged_out_streak: HashMap::new(),
+        muse_hark_logged_out_streak: HashMap::new(),
         cookie_only_blocked_vids: HashSet::new(),
         cue_browser_waiting_uuid: None,
         hark_browser_waiting_uuid: None,

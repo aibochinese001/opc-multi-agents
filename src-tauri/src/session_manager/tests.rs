@@ -1839,6 +1839,32 @@
       "登录态异常，请退出或清理重登",
     )
     .expect("re-insert page error");
+    // First Muse verdict only downgrades to Unknown (pending
+    // confirmation); the separated confirmation verdict flips.
+    let snap_pending = SessionManager::apply_logged_out_state_locked(&mut locked, &k1, vid)
+      .expect("should emit snapshot when downgrading to unknown");
+    assert!(snap_pending.account_errors.is_empty());
+    assert_eq!(
+      snap_pending
+        .accounts
+        .iter()
+        .find(|a| a.uuid == k1.uuid)
+        .unwrap()
+        .auth_state,
+      AuthState::Unknown
+    );
+    // Simulate the confirmation verdict arriving after the
+    // separation window with no intervening verification.
+    for acc in locked.store.accounts.iter_mut() {
+      if acc.uuid == k1.uuid {
+        acc.last_session_verified_at_ms = 1;
+      }
+    }
+    if let Some(streak) = locked.muse_hark_logged_out_streak.get_mut(&k1) {
+      streak.first_ms = streak
+        .first_ms
+        .saturating_sub(MUSE_HARK_AUTH_CONFIRM_SEPARATION_MS + 1_000);
+    }
     let snap_logged_out = SessionManager::apply_logged_out_state_locked(&mut locked, &k1, vid)
       .expect("should emit snapshot when transitioning to logged_out");
     assert!(snap_logged_out.account_errors.is_empty());
@@ -1994,6 +2020,16 @@
     // 4. Logout on a soft-fallback placeholder reverts "已登录账号" -> "待登录账号".
     locked.store.accounts[0].alias = "已登录账号".to_string();
     locked.store.accounts[0].auto_alias = true;
+    let snap_pending = SessionManager::apply_logged_out_state_locked(&mut locked, &key, vid)
+      .expect("first verdict should downgrade to unknown");
+    assert_eq!(snap_pending.accounts[0].auth_state, AuthState::Unknown);
+    assert_eq!(snap_pending.accounts[0].alias, "已登录账号");
+    locked.store.accounts[0].last_session_verified_at_ms = 1;
+    if let Some(streak) = locked.muse_hark_logged_out_streak.get_mut(&key) {
+      streak.first_ms = streak
+        .first_ms
+        .saturating_sub(MUSE_HARK_AUTH_CONFIRM_SEPARATION_MS + 1_000);
+    }
     let snap_out = SessionManager::apply_logged_out_state_locked(&mut locked, &key, vid)
       .expect("logout should emit snapshot");
     let out_acc = &snap_out.accounts[0];
@@ -4290,6 +4326,187 @@
     assert!(SessionManager::gemini_logged_out_downgrade_allowed(
       "protocol_status", false, 0, now, 1
     ));
+  }
+
+  #[test]
+  fn muse_hark_logged_out_flip_requires_separated_confirmation() {
+    let now = 1_700_000_000_000u64;
+    let old_verified = now - 86_400_000;
+    // Single verdict never flips, however stale the verification.
+    assert!(!SessionManager::muse_hark_logged_out_flip_allowed(
+      "protocol_status", old_verified, now, 1, now, false
+    ));
+    // Burst of background triggers sharing one stale cookie:
+    // second verdict inside the separation window does not flip.
+    assert!(!SessionManager::muse_hark_logged_out_flip_allowed(
+      "protocol_status",
+      old_verified,
+      now,
+      2,
+      now - MUSE_HARK_AUTH_CONFIRM_SEPARATION_MS + 1_000,
+      false
+    ));
+    // Separated confirmation flips: true expiry is recognized.
+    assert!(SessionManager::muse_hark_logged_out_flip_allowed(
+      "protocol_status",
+      old_verified,
+      now,
+      2,
+      now - MUSE_HARK_AUTH_CONFIRM_SEPARATION_MS,
+      false
+    ));
+    // Recently verified: base separation is not enough, the
+    // longer recent-verification separation is required.
+    assert!(!SessionManager::muse_hark_logged_out_flip_allowed(
+      "protocol_status",
+      now - 60_000,
+      now,
+      3,
+      now - MUSE_HARK_AUTH_CONFIRM_SEPARATION_MS,
+      false
+    ));
+    assert!(SessionManager::muse_hark_logged_out_flip_allowed(
+      "protocol_status",
+      now - MUSE_HARK_AUTH_RECENT_SEPARATION_MS - 60_000,
+      now,
+      3,
+      now - MUSE_HARK_AUTH_RECENT_SEPARATION_MS,
+      false
+    ));
+    // Generating defers any background verdict; the webview
+    // probe watcher (already consecutive) stays conclusive.
+    assert!(!SessionManager::muse_hark_logged_out_flip_allowed(
+      "protocol_status",
+      old_verified,
+      now,
+      5,
+      now - 3_600_000,
+      true
+    ));
+    assert!(SessionManager::muse_hark_logged_out_flip_allowed(
+      "webview_probe", now, now, 1, now, true
+    ));
+  }
+
+  #[test]
+  fn muse_hark_unknown_lightweight_keeps_stage_and_send() {
+    for pid in [ProviderId::muse(), ProviderId::hark()] {
+      let mut acc = make_test_account(
+        pid,
+        "00000000-0000-4000-8000-0000000009a1",
+        "pending",
+      );
+      acc.lightweight_chat = true;
+      acc.auth_state = AuthState::Unknown;
+      assert!(SessionManager::uses_native_direct_stage(&acc));
+      assert!(SessionManager::direct_send_auth_allowed(&acc));
+      acc.auth_state = AuthState::Authenticated;
+      assert!(SessionManager::uses_native_direct_stage(&acc));
+      assert!(SessionManager::direct_send_auth_allowed(&acc));
+      // Confirmed logout keeps the stage (history/draft +
+      // re-auth warning) but blocks sending.
+      acc.auth_state = AuthState::LoggedOut;
+      assert!(SessionManager::uses_native_direct_stage(&acc));
+      assert!(!SessionManager::direct_send_auth_allowed(&acc));
+      // Unknown without lightweight stays on the web stage.
+      acc.auth_state = AuthState::Unknown;
+      acc.lightweight_chat = false;
+      assert!(!SessionManager::uses_native_direct_stage(&acc));
+      assert!(!SessionManager::direct_send_auth_allowed(&acc));
+    }
+  }
+
+  #[tokio::test]
+  async fn muse_hark_pending_verdict_preserves_state_until_confirmed() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-mh-auth-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mut acc = make_test_account(
+      ProviderId::hark(),
+      "00000000-0000-4000-8000-0000000009a2",
+      "Hark-Pending",
+    );
+    acc.auth_state = AuthState::Authenticated;
+    acc.lightweight_chat = true;
+    acc.quota_text = Some("额度充足".to_string());
+    acc.cookie_expires_at_ms = Some(now_ms() + 86_400_000);
+    acc.synced_cookie_hash = "hash-keep".to_string();
+    acc.auth_updated_at_ms = 123_456;
+    acc.last_session_verified_at_ms = 1;
+    let key = AccountKey {
+      provider_id: acc.provider_id.clone(),
+      uuid: acc.uuid.clone(),
+    };
+    save_store_atomic(
+      &temp_dir.join("accounts.json"),
+      &make_test_store(vec![acc]),
+    )
+    .unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let mut locked = mgr.inner.lock().await;
+
+    // Generating: verdict deferred entirely, auth untouched.
+    let snap = SessionManager::apply_logged_out_state_locked_generating(
+      &mut locked,
+      &key,
+      0,
+      "protocol_status",
+      Some(401),
+      true,
+    );
+    assert!(snap.is_none());
+    assert_eq!(locked.store.accounts[0].auth_state, AuthState::Authenticated);
+
+    // Not generating: downgrade to Unknown only; quota, cookie
+    // expiry, synced hash and auth timestamp all preserved.
+    let snap = SessionManager::apply_logged_out_state_locked_generating(
+      &mut locked,
+      &key,
+      0,
+      "protocol_status",
+      Some(401),
+      false,
+    )
+    .expect("pending downgrade emits snapshot");
+    assert_eq!(snap.accounts[0].auth_state, AuthState::Unknown);
+    let kept = &locked.store.accounts[0];
+    assert_eq!(kept.quota_text.as_deref(), Some("额度充足"));
+    assert!(kept.cookie_expires_at_ms.is_some());
+    assert_eq!(kept.synced_cookie_hash, "hash-keep");
+    assert_eq!(kept.auth_updated_at_ms, 123_456);
+
+    // Immediate repeat verdict (burst) still does not flip.
+    let snap = SessionManager::apply_logged_out_state_locked_generating(
+      &mut locked,
+      &key,
+      0,
+      "protocol_status",
+      Some(401),
+      false,
+    );
+    assert!(snap.is_none());
+    assert_eq!(locked.store.accounts[0].auth_state, AuthState::Unknown);
+
+    // Separated confirmation flips and clears as before.
+    if let Some(streak) = locked.muse_hark_logged_out_streak.get_mut(&key) {
+      streak.first_ms = streak
+        .first_ms
+        .saturating_sub(MUSE_HARK_AUTH_CONFIRM_SEPARATION_MS + 1_000);
+    }
+    let snap = SessionManager::apply_logged_out_state_locked_generating(
+      &mut locked,
+      &key,
+      0,
+      "protocol_status",
+      Some(401),
+      false,
+    )
+    .expect("confirmed logout emits snapshot");
+    assert_eq!(snap.accounts[0].auth_state, AuthState::LoggedOut);
+    assert!(locked.store.accounts[0].quota_text.is_none());
+    assert!(!locked.muse_hark_logged_out_streak.contains_key(&key));
+
+    drop(locked);
+    let _ = std::fs::remove_dir_all(&temp_dir);
   }
 
   #[test]

@@ -541,7 +541,11 @@ impl SessionManager {
           .accounts
           .iter()
           .filter(|a| {
-            a.auth_state == AuthState::Authenticated
+            // Unknown Muse/Hark lightweight = pending auth
+            // confirmation; silent sync keeps re-probing it.
+            (a.auth_state == AuthState::Authenticated
+              || (a.auth_state == AuthState::Unknown
+                && (a.provider_id.is_hark() || a.provider_id.is_muse())))
               && a.lightweight_chat
               && (a.provider_id.is_hark()
                 || a.provider_id.is_muse()
@@ -735,7 +739,11 @@ impl SessionManager {
             .accounts
             .iter()
             .filter(|a| {
-              a.auth_state == AuthState::Authenticated
+              // Unknown Muse/Hark lightweight = pending auth
+              // confirmation; silent sync keeps re-probing it.
+              (a.auth_state == AuthState::Authenticated
+                || (a.auth_state == AuthState::Unknown
+                  && (a.provider_id.is_hark() || a.provider_id.is_muse())))
                 && a.lightweight_chat
                 && (a.provider_id.is_hark()
                   || a.provider_id.is_muse()
@@ -813,12 +821,17 @@ impl SessionManager {
       {
         (
           key.provider_id.is_cue() && acc.auth_state != AuthState::Authenticated,
-          (key.provider_id.is_xiaodou()
+          ((key.provider_id.is_xiaodou()
             || key.provider_id.is_dot()
             || key.provider_id.is_gemini()
             || (cfg!(mobile) && (key.provider_id.is_hark() || key.provider_id.is_muse())))
-            && acc.lightweight_chat
-            && acc.auth_state != AuthState::Authenticated,
+            && acc.auth_state != AuthState::Authenticated
+            // Desktop too: opening a Muse/Hark account whose auth
+            // is pending confirmation (Unknown) re-probes it, so
+            // it recovers or confirms instead of sitting grey.
+            || ((key.provider_id.is_hark() || key.provider_id.is_muse())
+              && acc.auth_state == AuthState::Unknown))
+            && acc.lightweight_chat,
           acc.auth_state != AuthState::Authenticated
             && locked.store.settings.webdav.auto_sync_enabled
             && locked.store.settings.webdav.auto_pull_on_resume,
@@ -4965,6 +4978,24 @@ impl SessionManager {
     source: &str,
     http_status: Option<u16>,
   ) -> Option<ManagerSnapshot> {
+    Self::apply_logged_out_state_locked_generating(
+      locked,
+      key,
+      view_instance_id,
+      source,
+      http_status,
+      false,
+    )
+  }
+
+  pub(super) fn apply_logged_out_state_locked_generating(
+    locked: &mut InnerState,
+    key: &AccountKey,
+    view_instance_id: u64,
+    source: &str,
+    http_status: Option<u16>,
+    direct_generating: bool,
+  ) -> Option<ManagerSnapshot> {
     if key.provider_id.is_custom() || !Self::is_view_instance_valid(locked, key, view_instance_id) {
       return None;
     }
@@ -4989,6 +5020,25 @@ impl SessionManager {
         .map(|a| &a.auth_state),
     ) {
       return None;
+    }
+
+    if key.provider_id.is_muse() || key.provider_id.is_hark() {
+      // Protocol verdicts are not a one-vote logout for Muse/Hark
+      // (mirrors the Gemini guard below): an unconfirmed verdict
+      // only downgrades to Unknown / defers while generating, and
+      // the lightweight stage survives Unknown. Only a separated
+      // confirmation verdict (or the already-consecutive webview
+      // probe) falls through to the LoggedOut flip below.
+      match Self::apply_muse_hark_logged_out_verdict_locked(
+        locked,
+        key,
+        source,
+        http_status,
+        direct_generating,
+      ) {
+        MuseHarkVerdict::FlipAllowed => {}
+        MuseHarkVerdict::Handled(snap) => return snap,
+      }
     }
 
     if key.provider_id.is_gemini() {
@@ -5120,14 +5170,24 @@ impl SessionManager {
     if key.provider_id.is_dot() {
       self.cancel_dot_watchers_for_account(&key.uuid);
     }
+    let direct_generating = self
+      .direct_inflight_cancels
+      .lock()
+      .map(|map| {
+        map
+          .keys()
+          .any(|(pid, uuid, _)| pid == &key.provider_id && uuid == &key.uuid)
+      })
+      .unwrap_or(false);
     let snap_opt = {
       let mut locked = self.inner.lock().await;
-      Self::apply_logged_out_state_locked_with_context(
+      Self::apply_logged_out_state_locked_generating(
         &mut locked,
         &key,
         view_instance_id,
         source,
         http_status,
+        direct_generating,
       )
     };
 
@@ -5407,6 +5467,195 @@ impl SessionManager {
       != crate::protocol_gemini::GeminiSlotIdentity::Mismatch
   }
 
+  /// Whether a Muse/Hark protocol logged-out verdict may flip the
+  /// account to LoggedOut. The webview probe watcher already
+  /// requires consecutive probes and is exempt. Otherwise a
+  /// single verdict never flips: a second verdict separated from
+  /// the first is required, with a longer separation when the
+  /// session verified recently. While a direct reply is
+  /// generating, background verdicts never flip (the stage and
+  /// the in-flight reply are left untouched; confirmation
+  /// resumes on the delayed re-probe / post-reply refresh).
+  pub(super) fn muse_hark_logged_out_flip_allowed(
+    source: &str,
+    last_verified_at_ms: u64,
+    now: u64,
+    streak_count: u8,
+    streak_first_ms: u64,
+    generating: bool,
+  ) -> bool {
+    if source == "webview_probe" {
+      return true;
+    }
+    if generating || streak_count < 2 {
+      return false;
+    }
+    let recently_verified = last_verified_at_ms > 0
+      && now.saturating_sub(last_verified_at_ms) < MUSE_HARK_AUTH_RECENT_VERIFIED_MS;
+    let separation = if recently_verified {
+      MUSE_HARK_AUTH_RECENT_SEPARATION_MS
+    } else {
+      MUSE_HARK_AUTH_CONFIRM_SEPARATION_MS
+    };
+    now.saturating_sub(streak_first_ms) >= separation
+  }
+
+  /// Muse/Hark verdict gate for apply_logged_out_state: records
+  /// the streak, logs every verdict to auth-events.log, and
+  /// either allows the LoggedOut flip or handles the verdict as
+  /// pending confirmation (Unknown downgrade, or full deferral
+  /// while generating). Quota, cookie expiry, the synced-cookie
+  /// hash and auth timestamps are never touched by a pending
+  /// verdict, so it cannot propagate as a logout through sync.
+  pub(super) fn apply_muse_hark_logged_out_verdict_locked(
+    locked: &mut InnerState,
+    key: &AccountKey,
+    source: &str,
+    http_status: Option<u16>,
+    direct_generating: bool,
+  ) -> MuseHarkVerdict {
+    let Some((auth_state, last_verified)) = locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      .map(|a| (a.auth_state.clone(), a.last_session_verified_at_ms))
+    else {
+      return MuseHarkVerdict::Handled(None);
+    };
+    if auth_state == AuthState::LoggedOut || source == "webview_probe" {
+      locked.muse_hark_logged_out_streak.remove(key);
+      return MuseHarkVerdict::FlipAllowed;
+    }
+    let now = now_ms();
+    let sync_import_ts = locked
+      .recent_synced_cookie_keys
+      .get(key)
+      .copied()
+      .unwrap_or(0);
+    let streak = {
+      let entry = locked
+        .muse_hark_logged_out_streak
+        .entry(key.clone())
+        .or_insert(MuseHarkAuthStreak {
+          count: 0,
+          first_ms: now,
+          reprobes_scheduled: 0,
+          reprobe_not_before_ms: 0,
+        });
+      // Verified, or a synced cookie imported, after the streak
+      // began: earlier verdicts were judged against the old
+      // cookie and no longer count.
+      if entry.count > 0 && (last_verified > entry.first_ms || sync_import_ts > entry.first_ms) {
+        *entry = MuseHarkAuthStreak {
+          count: 0,
+          first_ms: now,
+          reprobes_scheduled: 0,
+          reprobe_not_before_ms: 0,
+        };
+      }
+      if entry.count == 0 {
+        entry.first_ms = now;
+      }
+      entry.count = entry.count.saturating_add(1);
+      *entry
+    };
+    let base_key = base_account_key(key);
+    #[cfg(desktop)]
+    let group_generating = locked
+      .in_flight_group_members
+      .get(&base_key)
+      .copied()
+      .unwrap_or(0)
+      > 0;
+    #[cfg(not(desktop))]
+    let group_generating = false;
+    let generating = direct_generating
+      || group_generating
+      || locked
+        .in_flight_protocol_muse
+        .get(&base_key)
+        .copied()
+        .unwrap_or(0)
+        > 0;
+    let since_verified = if last_verified > 0 {
+      now.saturating_sub(last_verified).to_string()
+    } else {
+      "unknown".to_string()
+    };
+    let http = http_status
+      .map(|v| v.to_string())
+      .unwrap_or_else(|| "unknown".to_string());
+    if Self::muse_hark_logged_out_flip_allowed(
+      source,
+      last_verified,
+      now,
+      streak.count,
+      streak.first_ms,
+      generating,
+    ) {
+      locked.muse_hark_logged_out_streak.remove(key);
+      super::keepalive::append_auth_event_log(
+        &locked.app_data_dir,
+        key.provider_id.as_str(),
+        &key.uuid,
+        "logged_out_confirmed",
+        &format!(
+          "source={source} http_status={http} streak={} streak_age_ms={} since_verified_ms={since_verified}",
+          streak.count,
+          now.saturating_sub(streak.first_ms)
+        ),
+      );
+      return MuseHarkVerdict::FlipAllowed;
+    }
+    let reason = if generating {
+      "deferred_generating"
+    } else if streak.count < 2 {
+      "first_verdict"
+    } else if last_verified > 0
+      && now.saturating_sub(last_verified) < MUSE_HARK_AUTH_RECENT_VERIFIED_MS
+    {
+      "recent_verified"
+    } else {
+      "awaiting_separation"
+    };
+    super::keepalive::append_auth_event_log(
+      &locked.app_data_dir,
+      key.provider_id.as_str(),
+      &key.uuid,
+      "auth_pending_confirm",
+      &format!(
+        "reason={reason} source={source} http_status={http} streak={} streak_age_ms={} since_verified_ms={since_verified} generating={}",
+        streak.count,
+        now.saturating_sub(streak.first_ms),
+        u8::from(generating)
+      ),
+    );
+    if generating {
+      // Defer applying the verdict at all: auth state (and the
+      // stage / composer / in-flight reply) stay exactly as-is.
+      return MuseHarkVerdict::Handled(None);
+    }
+    let cleared_err = locked.account_page_errors.remove(key).is_some();
+    let mut changed = cleared_err;
+    if let Some(target) = locked
+      .store
+      .accounts
+      .iter_mut()
+      .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+    {
+      if target.auth_state == AuthState::Authenticated {
+        target.auth_state = AuthState::Unknown;
+        changed = true;
+      }
+    }
+    if !changed {
+      return MuseHarkVerdict::Handled(None);
+    }
+    let _ = locked.persist_metadata();
+    MuseHarkVerdict::Handled(Some(Self::snapshot_from_locked(locked)))
+  }
+
   /// Whether a conclusive logged-out verdict may downgrade a Gemini
   /// account. Recent web-verified evidence (<24h) exempts protocol /
   /// group / silent-sync verdicts entirely; without it, two
@@ -5485,6 +5734,7 @@ impl SessionManager {
 
     let cleared_err = locked.account_page_errors.remove(key).is_some();
     locked.gemini_logged_out_streak.remove(key);
+    locked.muse_hark_logged_out_streak.remove(key);
     let suppressed_by_recent_sync = locked
       .recent_synced_cookie_keys
       .remove(key)
