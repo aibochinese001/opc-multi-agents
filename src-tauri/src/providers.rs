@@ -596,9 +596,16 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "uniocontent.com".to_string(),
       ],
     },
-    // Today (personal agent): domestic web entry todayai.cn (today.ai is
-    // the international mirror of the same app). Login page offers
-    // phone / email / WeChat (verified from page copy).
+    // Today (personal agent): Chinese web entry todayai.cn with
+    // phone-code (SMS) login served from auth.todayai.cn /
+    // api.todayai.cn (site research 2027-01-02; today.ai is the
+    // international mirror of the same app and stays allowed).
+    // Generic web provider like WorkBuddy: login state is judged by
+    // the generic web probe / manual confirm (is_generic_web), the
+    // session cookie rides the encrypted sync bundle via
+    // cookie_hosts, and single chat is the web-isolated page.
+    // verified_methods only claims what the Chinese entry evidences
+    // (phone + cookie import); email/WeChat are not claimed.
     ProviderSpec {
       info: ProviderInfo {
         id: ProviderId::today(),
@@ -610,20 +617,24 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         homepage_url: "https://todayai.cn/".to_string(),
         callback_origins: vec![
           "https://todayai.cn".to_string(),
+          "https://www.todayai.cn".to_string(),
           "https://today.ai".to_string(),
         ],
-        verified_methods: vec![
-          "phone".to_string(),
-          "email".to_string(),
-          "wechat".to_string(),
-          "cookie".to_string(),
-        ],
+        verified_methods: vec!["phone".to_string(), "cookie".to_string()],
         is_custom: false,
       },
-      // WeChat login jumps through qq.com/tencent.com QR auth; without
-      // these hosts the popup is treated as an external link.
+      // auth/api subdomains are listed explicitly (not just covered
+      // by the todayai.cn suffix) so cookie_hosts enumerates them:
+      // mobile cookie export is URL-scoped and desktop cookie reads
+      // iterate these hosts, so a host-only session cookie set on
+      // auth.todayai.cn still syncs. The qq.com/tencent.com hosts
+      // stay as a defensive allowance in case a WeChat QR jump
+      // appears; without them such a popup would be treated as an
+      // external link.
       allowed_hosts: vec![
         "todayai.cn".to_string(),
+        "auth.todayai.cn".to_string(),
+        "api.todayai.cn".to_string(),
         "today.ai".to_string(),
         "qq.com".to_string(),
         "tencent.com".to_string(),
@@ -1128,4 +1139,110 @@ pub fn is_verified_callback_origin(spec: &ProviderSpec, url: &Url) -> bool {
     .callback_origins
     .iter()
     .any(|allowed| allowed.eq_ignore_ascii_case(&origin))
+}
+
+#[cfg(test)]
+mod today_provider_tests {
+  use super::*;
+
+  fn today_spec() -> ProviderSpec {
+    builtin_provider_specs()
+      .into_iter()
+      .find(|spec| spec.info.id.as_str() == "today")
+      .expect("today provider spec")
+  }
+
+  #[test]
+  fn today_cn_generic_web_parity_with_workbuddy() {
+    // Restored 2027-01-02 as a mature generic web provider (the
+    // WorkBuddy shape): is_generic_web is the single switch behind
+    // generic-probe login judgement, manual confirm eligibility and
+    // green-travels-with-cookie sync, so Today must stay in it.
+    let today = ProviderId::today();
+    assert!(today.is_builtin());
+    assert!(today.is_generic_web());
+    assert!(!today.is_cookie_only());
+    assert_eq!(ProviderId::parse("today"), Some(today));
+    assert!(ProviderId::workbuddy().is_generic_web());
+  }
+
+  #[test]
+  fn today_cn_spec_order_entry_and_methods() {
+    let specs = builtin_provider_specs();
+    let ids: Vec<&str> = specs.iter().map(|s| s.info.id.as_str()).collect();
+    let pos = |id: &str| ids.iter().position(|x| *x == id).expect(id);
+    // Add-list order: after Lingguang, before Yuanbao.
+    assert!(pos("lingguang") < pos("today") && pos("today") < pos("yuanbao"));
+
+    let spec = today_spec();
+    assert!(spec.info.enabled);
+    assert_eq!(spec.info.entry_url, "https://todayai.cn/");
+    assert!(
+      spec
+        .info
+        .callback_origins
+        .iter()
+        .any(|o| o == "https://www.todayai.cn"),
+      "callback_origins must include www: {:?}",
+      spec.info.callback_origins
+    );
+    // Only evidenced Chinese-entry methods are claimed.
+    assert_eq!(
+      spec.info.verified_methods,
+      vec!["phone".to_string(), "cookie".to_string()]
+    );
+  }
+
+  #[test]
+  fn today_cn_cookie_hosts_enumerate_auth_and_api() {
+    // cookie_hosts drives encrypted-sync cookie collection (mobile
+    // export is URL-scoped per host), so the auth/api subdomains
+    // must be enumerated explicitly, and the defensive WeChat QR
+    // hosts stay allowed.
+    let spec = today_spec();
+    for host in [
+      "todayai.cn",
+      "auth.todayai.cn",
+      "api.todayai.cn",
+      "today.ai",
+      "qq.com",
+      "tencent.com",
+    ] {
+      assert!(
+        spec.allowed_hosts.iter().any(|h| h == host),
+        "allowed_hosts missing {host}: {:?}",
+        spec.allowed_hosts
+      );
+      assert!(
+        spec.cookie_hosts().iter().any(|h| h == host),
+        "cookie_hosts missing {host}"
+      );
+    }
+  }
+
+  #[test]
+  fn today_cn_navigation_stays_internal() {
+    let spec = today_spec();
+    for url in [
+      "https://todayai.cn/",
+      "https://auth.todayai.cn/login",
+      "https://api.todayai.cn/",
+      "https://today.ai/",
+      "https://open.weixin.qq.com/connect/qrconnect",
+    ] {
+      assert_eq!(
+        classify_top_level_url(&spec, &Url::parse(url).unwrap(), false),
+        NavigationDecision::AllowHttps,
+        "{url} must stay in the account WebView"
+      );
+    }
+    assert_eq!(
+      classify_top_level_url(
+        &spec,
+        &Url::parse("https://example.com/article").unwrap(),
+        false
+      ),
+      NavigationDecision::Deny
+    );
+  }
 }
