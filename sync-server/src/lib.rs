@@ -32,6 +32,17 @@ const PASSWORD_PBKDF2_ITERS: u32 = 200_000;
 const DUMMY_PASSWORD_HASH: &str =
   "v1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const MAX_EVENTS_BATCH: usize = 200;
+/// Large (chunked) snapshot manifest limits: at most 256 content-addressed
+/// chunks totalling at most 1 GiB. Chunks themselves are ordinary blobs
+/// (each still bounded by MAX_BLOB_BYTES) tagged kind='snapshot-chunk'.
+pub const MAX_LARGE_SNAPSHOT_CHUNKS: usize = 256;
+pub const MAX_LARGE_SNAPSHOT_BYTES: i64 = 1024 * 1024 * 1024;
+/// A snapshot-chunk blob not referenced by the newly committed manifest is
+/// only garbage-collected once it is older than this grace window, so an
+/// in-flight upload/download of another device is never cut off.
+const LARGE_CHUNK_GC_GRACE_MS: i64 = 3600 * 1000;
+const BLOB_KIND_MEDIA: &str = "media";
+const BLOB_KIND_SNAPSHOT_CHUNK: &str = "snapshot-chunk";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -265,7 +276,19 @@ impl AppState {
           sha256 TEXT NOT NULL,
           size_bytes INTEGER NOT NULL,
           created_at_ms INTEGER NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'media',
           PRIMARY KEY(user_id, sha256),
+          FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS snapshot_manifests (
+          user_id TEXT PRIMARY KEY,
+          revision INTEGER NOT NULL,
+          chunk_sha256s TEXT NOT NULL,
+          total_bytes INTEGER NOT NULL,
+          sha256 TEXT NOT NULL,
+          exported_at_ms INTEGER NOT NULL,
+          updated_at_ms INTEGER NOT NULL,
           FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
         );
 
@@ -429,6 +452,11 @@ impl AppState {
         "device_id",
         "ALTER TABLE web_sessions ADD COLUMN device_id TEXT",
       ),
+      (
+        "blobs",
+        "kind",
+        "ALTER TABLE blobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'media'",
+      ),
     ] {
       let cols: HashSet<String> = conn
         .prepare(&format!("PRAGMA table_info({table})"))
@@ -443,6 +471,13 @@ impl AppState {
           .map_err(|e| format!("failed to migrate {table}.{col}: {e}"))?;
       }
     }
+    // Index for manifest-commit GC scans; created only after the kind
+    // column migration above so pre-existing blobs tables do not fail.
+    conn
+      .execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_blobs_user_kind_created ON blobs(user_id, kind, created_at_ms);",
+      )
+      .map_err(|e| format!("failed to create blobs kind index: {e}"))?;
     // Adopt legacy web rows (created per entry, full-power, no expiry):
     // mark them web, expire 7 days after last use, and keep only the
     // most recent one per user so stale browser tokens stop working.
@@ -1402,7 +1437,7 @@ pub fn cleanup_expired_service_data(state: &AppState) -> usize {
     let Ok(mut conn) = state.db.lock() else { return 0 };
     let ids: Vec<String> = {
       let Ok(mut stmt) = conn.prepare(
-        "SELECT id FROM users WHERE plan = 'paid' AND paid_until_ms IS NOT NULL          AND paid_until_ms <= ?1          AND (trial_expires_at_ms IS NULL OR trial_expires_at_ms <= ?2)          AND (EXISTS (SELECT 1 FROM snapshots WHERE snapshots.user_id = users.id)            OR EXISTS (SELECT 1 FROM events WHERE events.user_id = users.id)            OR EXISTS (SELECT 1 FROM blobs WHERE blobs.user_id = users.id)            OR EXISTS (SELECT 1 FROM orders WHERE orders.user_id = users.id))",
+        "SELECT id FROM users WHERE plan = 'paid' AND paid_until_ms IS NOT NULL          AND paid_until_ms <= ?1          AND (trial_expires_at_ms IS NULL OR trial_expires_at_ms <= ?2)          AND (EXISTS (SELECT 1 FROM snapshots WHERE snapshots.user_id = users.id)            OR EXISTS (SELECT 1 FROM events WHERE events.user_id = users.id)            OR EXISTS (SELECT 1 FROM blobs WHERE blobs.user_id = users.id)            OR EXISTS (SELECT 1 FROM snapshot_manifests WHERE snapshot_manifests.user_id = users.id)            OR EXISTS (SELECT 1 FROM orders WHERE orders.user_id = users.id))",
       ) else { return 0 };
       let now = now_ms() as i64;
       let Ok(rows) = stmt.query_map(params![cutoff, now], |r| r.get::<_, String>(0)) else {
@@ -1422,6 +1457,10 @@ pub fn cleanup_expired_service_data(state: &AppState) -> usize {
       let _ = tx.execute("DELETE FROM blobs WHERE user_id = ?1", params![user_id]);
       let _ = tx.execute("DELETE FROM events WHERE user_id = ?1", params![user_id]);
       let _ = tx.execute("DELETE FROM snapshots WHERE user_id = ?1", params![user_id]);
+      let _ = tx.execute(
+        "DELETE FROM snapshot_manifests WHERE user_id = ?1",
+        params![user_id],
+      );
     }
     if tx.commit().is_err() {
       return 0;
@@ -1497,6 +1536,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
       axum::routing::put(put_avatar_handler).delete(delete_avatar_handler),
     )
     .route("/v1/snapshot", get(get_snapshot_handler).put(put_snapshot_handler))
+    .route(
+      "/v1/snapshot/large",
+      get(get_large_snapshot_handler).put(put_large_snapshot_handler),
+    )
     .route("/v1/events", get(get_events_handler).post(post_events_handler))
     .route("/v1/ws", get(ws_handler))
     .route(
@@ -1985,6 +2028,12 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
     "requiresInviteCode": state.config.invite_code.is_some(),
     "emailAuth": email_auth,
     "commerce": commerce,
+    "features": { "snapshotLargeV1": true },
+    "snapshotLarge": {
+      "maxChunks": MAX_LARGE_SNAPSHOT_CHUNKS,
+      "maxTotalBytes": MAX_LARGE_SNAPSHOT_BYTES,
+      "maxBlobBytes": state.config.max_blob_bytes,
+    },
   }))
   .into_response()
 }
@@ -2626,6 +2675,10 @@ async fn delete_account_handler(
       tx.execute("DELETE FROM blobs WHERE user_id = ?1", params![authed.user_id])?;
       tx.execute("DELETE FROM events WHERE user_id = ?1", params![authed.user_id])?;
       tx.execute("DELETE FROM snapshots WHERE user_id = ?1", params![authed.user_id])?;
+      tx.execute(
+        "DELETE FROM snapshot_manifests WHERE user_id = ?1",
+        params![authed.user_id],
+      )?;
       tx.execute("DELETE FROM web_sessions WHERE user_id = ?1", params![authed.user_id])?;
       tx.execute("DELETE FROM devices WHERE user_id = ?1", params![authed.user_id])?;
       tx.execute("DELETE FROM users WHERE id = ?1", params![authed.user_id])?;
@@ -3192,6 +3245,7 @@ async fn put_snapshot_handler(
 
   let notify = json!({
     "type": "snapshot_updated",
+    "kind": "core",
     "revision": new_revision,
     "updatedAtMs": updated_at_ms,
     "sourceDeviceId": authed.device_id,
@@ -3206,6 +3260,414 @@ async fn put_snapshot_handler(
     "sizeBytes": clean_payload.len(),
   }))
   .into_response()
+}
+
+
+// ----- large (chunked) snapshot manifest -----
+// The core /v1/snapshot path is unchanged for old clients. A large
+// snapshot is stored as content-addressed blobs (PUT /v1/blobs/:sha256
+// with header X-Blob-Kind: snapshot-chunk) plus one manifest row naming
+// the ordered chunk hashes. Committing a manifest garbage-collects
+// snapshot-chunk blobs that are in neither the new nor the previous
+// manifest and are older than the 1h grace window; media blobs are
+// never garbage-collected.
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct LargeSnapshotManifestReq {
+  chunk_sha256s: Vec<String>,
+  total_bytes: i64,
+  sha256: String,
+  exported_at_ms: i64,
+}
+
+/// Accepts both the nested shape {manifest:{...}, expectedRevision} and
+/// the flat shape {chunkSha256s,totalBytes,sha256,exportedAtMs,
+/// expectedRevision} so either client encoding commits identically.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PutLargeSnapshotReq {
+  manifest: Option<LargeSnapshotManifestReq>,
+  chunk_sha256s: Option<Vec<String>>,
+  total_bytes: Option<i64>,
+  sha256: Option<String>,
+  exported_at_ms: Option<i64>,
+  expected_revision: Option<i64>,
+}
+
+fn large_snapshot_json(
+  exists: bool,
+  revision: i64,
+  chunk_sha256s: &[String],
+  total_bytes: i64,
+  sha256: &str,
+  exported_at_ms: i64,
+  updated_at_ms: i64,
+) -> Value {
+  json!({
+    "exists": exists,
+    "revision": revision,
+    "updatedAtMs": updated_at_ms,
+    "chunkSha256s": chunk_sha256s,
+    "totalBytes": total_bytes,
+    "sha256": sha256,
+    "exportedAtMs": exported_at_ms,
+    "manifest": {
+      "chunkSha256s": chunk_sha256s,
+      "totalBytes": total_bytes,
+      "sha256": sha256,
+      "exportedAtMs": exported_at_ms,
+    },
+  })
+}
+
+async fn get_large_snapshot_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  if let Err(resp) = require_entitlement(&authed) {
+    return resp;
+  }
+  let conn = match state.db.lock() {
+    Ok(c) => c,
+    Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+  };
+  let row: Option<(i64, String, i64, String, i64, i64)> = conn
+    .query_row(
+      "SELECT revision, chunk_sha256s, total_bytes, sha256, exported_at_ms, updated_at_ms FROM snapshot_manifests WHERE user_id = ?1",
+      params![authed.user_id],
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    )
+    .optional()
+    .ok()
+    .flatten();
+  match row {
+    Some((revision, chunks_json, total_bytes, sha256, exported_at_ms, updated_at_ms)) => {
+      let chunks: Vec<String> = serde_json::from_str(&chunks_json).unwrap_or_default();
+      Json(large_snapshot_json(
+        true,
+        revision,
+        &chunks,
+        total_bytes,
+        &sha256,
+        exported_at_ms,
+        updated_at_ms,
+      ))
+      .into_response()
+    }
+    None => Json(large_snapshot_json(false, 0, &[], 0, "", 0, 0)).into_response(),
+  }
+}
+
+async fn put_large_snapshot_handler(
+  State(state): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Json(req): Json<PutLargeSnapshotReq>,
+) -> Response {
+  let authed = match authenticate_request(&state, &headers, None) {
+    Ok(a) => a,
+    Err(resp) => return resp,
+  };
+  if let Err(resp) = require_client_scope(&authed) {
+    return resp;
+  }
+  if let Err(resp) = require_entitlement(&authed) {
+    return resp;
+  }
+  let manifest = match req.manifest {
+    Some(m) => m,
+    None => match (req.chunk_sha256s, req.total_bytes, req.sha256, req.exported_at_ms) {
+      (Some(chunk_sha256s), Some(total_bytes), Some(sha256), Some(exported_at_ms)) => {
+        LargeSnapshotManifestReq {
+          chunk_sha256s,
+          total_bytes,
+          sha256,
+          exported_at_ms,
+        }
+      }
+      _ => {
+        return json_error(
+          StatusCode::BAD_REQUEST,
+          "invalid_manifest",
+          "manifest 需包含 chunkSha256s、totalBytes、sha256、exportedAtMs",
+        );
+      }
+    },
+  };
+  if manifest.chunk_sha256s.len() > MAX_LARGE_SNAPSHOT_CHUNKS {
+    return json_error(
+      StatusCode::BAD_REQUEST,
+      "too_many_chunks",
+      format!("分片数量超出上限（最多 {MAX_LARGE_SNAPSHOT_CHUNKS} 片）"),
+    );
+  }
+  if manifest.total_bytes < 0 || manifest.exported_at_ms < 0 {
+    return json_error(
+      StatusCode::BAD_REQUEST,
+      "invalid_manifest",
+      "totalBytes 与 exportedAtMs 不能为负数",
+    );
+  }
+  if manifest.total_bytes > MAX_LARGE_SNAPSHOT_BYTES {
+    return json_error(
+      StatusCode::PAYLOAD_TOO_LARGE,
+      "large_snapshot_too_large",
+      "大快照总量超出服务端限制（上限 1GiB）",
+    );
+  }
+  if manifest.chunk_sha256s.is_empty() && manifest.total_bytes != 0 {
+    return json_error(
+      StatusCode::BAD_REQUEST,
+      "invalid_manifest",
+      "空分片列表的 totalBytes 必须为 0",
+    );
+  }
+  let whole_sha256 = match validate_blob_sha256(&manifest.sha256) {
+    Ok(h) => h,
+    Err(resp) => return resp,
+  };
+  let mut chunk_sha256s: Vec<String> = Vec::with_capacity(manifest.chunk_sha256s.len());
+  for raw in &manifest.chunk_sha256s {
+    match validate_blob_sha256(raw) {
+      Ok(h) => chunk_sha256s.push(h),
+      Err(resp) => return resp,
+    }
+  }
+
+  let (new_revision, updated_at_ms, gc_hashes) = {
+    let mut conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    let tx = match conn.transaction() {
+      Ok(t) => t,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_tx", "事务开启失败"),
+    };
+    let current: Option<(i64, String)> = tx
+      .query_row(
+        "SELECT revision, chunk_sha256s FROM snapshot_manifests WHERE user_id = ?1",
+        params![authed.user_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+      )
+      .optional()
+      .ok()
+      .flatten();
+    let (current_rev, prev_chunks) = match &current {
+      Some((rev, chunks_json)) => (
+        *rev,
+        serde_json::from_str::<Vec<String>>(chunks_json).unwrap_or_default(),
+      ),
+      None => (0, Vec::new()),
+    };
+    if let Some(exp) = req.expected_revision {
+      if exp != current_rev {
+        return (
+          StatusCode::CONFLICT,
+          Json(json!({
+            "error": "revision_conflict",
+            "message": "云端大快照已被其他设备更新，请先拉取合并后重试",
+            "currentRevision": current_rev,
+          })),
+        )
+          .into_response();
+      }
+    }
+    // Every chunk must already be an uploaded blob of this user (row and
+    // file). Kind is not required to be snapshot-chunk: identical content
+    // may already exist as a media blob (dedup), which is then simply
+    // retained forever like all media.
+    let unique_chunks: HashSet<&str> = chunk_sha256s.iter().map(String::as_str).collect();
+    let mut sizes: HashMap<String, i64> = HashMap::new();
+    let mut missing: Vec<String> = Vec::new();
+    for hash in &unique_chunks {
+      let size: Option<i64> = tx
+        .query_row(
+          "SELECT size_bytes FROM blobs WHERE user_id = ?1 AND sha256 = ?2",
+          params![authed.user_id, hash],
+          |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+      let file_ok = blob_path_for(&state.blobs_dir, &authed.user_id, hash).exists();
+      match size {
+        Some(size) if file_ok => {
+          sizes.insert(hash.to_string(), size);
+        }
+        _ => missing.push(hash.to_string()),
+      }
+    }
+    if !missing.is_empty() {
+      missing.sort();
+      return (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+          "error": "chunk_missing",
+          "message": "manifest 引用的分片尚未上传或不属于该账号，请补传后重试",
+          "missingChunkSha256s": missing,
+        })),
+      )
+        .into_response();
+    }
+    // Duplicated chunk hashes count once per occurrence in the total.
+    let mut sum_bytes: i64 = 0;
+    for hash in &chunk_sha256s {
+      sum_bytes = match sum_bytes.checked_add(sizes[hash]) {
+        Some(v) => v,
+        None => {
+          return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "large_snapshot_too_large",
+            "大快照总量超出服务端限制（上限 1GiB）",
+          );
+        }
+      };
+    }
+    if sum_bytes > MAX_LARGE_SNAPSHOT_BYTES {
+      return json_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "large_snapshot_too_large",
+        "大快照总量超出服务端限制（上限 1GiB）",
+      );
+    }
+    if sum_bytes != manifest.total_bytes {
+      return (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+          "error": "total_bytes_mismatch",
+          "message": "totalBytes 与分片大小之和不一致",
+          "chunkBytes": sum_bytes,
+        })),
+      )
+        .into_response();
+    }
+
+    let next_rev = current_rev + 1;
+    let ts = now_ms() as i64;
+    let chunks_json = serde_json::to_string(&chunk_sha256s).unwrap_or_else(|_| "[]".to_string());
+    if tx
+      .execute(
+        r#"
+        INSERT INTO snapshot_manifests
+          (user_id, revision, chunk_sha256s, total_bytes, sha256, exported_at_ms, updated_at_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT(user_id) DO UPDATE SET
+          revision = excluded.revision,
+          chunk_sha256s = excluded.chunk_sha256s,
+          total_bytes = excluded.total_bytes,
+          sha256 = excluded.sha256,
+          exported_at_ms = excluded.exported_at_ms,
+          updated_at_ms = excluded.updated_at_ms
+        "#,
+        params![
+          authed.user_id,
+          next_rev,
+          chunks_json,
+          manifest.total_bytes,
+          whole_sha256,
+          manifest.exported_at_ms,
+          ts
+        ],
+      )
+      .is_err()
+    {
+      return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_write", "写入大快照 manifest 失败");
+    }
+
+    // GC: snapshot-chunk blobs referenced by neither the new nor the
+    // previous manifest and older than the grace window. Previous
+    // manifest chunks just superseded get their clock restarted (touch)
+    // so a device still downloading them has a full grace hour; media
+    // blobs are never collected.
+    let prev_set: HashSet<&str> = prev_chunks.iter().map(String::as_str).collect();
+    let gc_cutoff = ts - LARGE_CHUNK_GC_GRACE_MS;
+    let mut gc_hashes: Vec<String> = Vec::new();
+    {
+      let mut stmt = match tx.prepare(
+        "SELECT sha256 FROM blobs WHERE user_id = ?1 AND kind = 'snapshot-chunk' AND created_at_ms < ?2",
+      ) {
+        Ok(stmt) => stmt,
+        Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_query", "查询失败"),
+      };
+      let rows = stmt.query_map(params![authed.user_id, gc_cutoff], |r| r.get::<_, String>(0));
+      if let Ok(mapped) = rows {
+        for hash in mapped.flatten() {
+          if !unique_chunks.contains(hash.as_str()) && !prev_set.contains(hash.as_str()) {
+            gc_hashes.push(hash);
+          }
+        }
+      }
+    }
+    for hash in &gc_hashes {
+      let _ = tx.execute(
+        "DELETE FROM blobs WHERE user_id = ?1 AND sha256 = ?2 AND kind = 'snapshot-chunk'",
+        params![authed.user_id, hash],
+      );
+    }
+    for hash in &prev_set {
+      if !unique_chunks.contains(hash) {
+        let _ = tx.execute(
+          "UPDATE blobs SET created_at_ms = ?1 WHERE user_id = ?2 AND sha256 = ?3 AND kind = 'snapshot-chunk'",
+          params![ts, authed.user_id, hash],
+        );
+      }
+    }
+    if tx.commit().is_err() {
+      return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_commit", "提交失败");
+    }
+    (next_rev, ts, gc_hashes)
+  };
+
+  // Remove GC'd chunk files under the DB lock, re-checking the row is
+  // still gone so a concurrent re-upload of the same hash (which
+  // re-inserts the row under the same lock) can never lose its file.
+  if !gc_hashes.is_empty() {
+    if let Ok(conn) = state.db.lock() {
+      for hash in &gc_hashes {
+        let still_present: bool = conn
+          .query_row(
+            "SELECT EXISTS(SELECT 1 FROM blobs WHERE user_id = ?1 AND sha256 = ?2)",
+            params![authed.user_id, hash],
+            |r| r.get::<_, i64>(0),
+          )
+          .map(|v| v != 0)
+          .unwrap_or(true);
+        if !still_present {
+          let _ = std::fs::remove_file(blob_path_for(&state.blobs_dir, &authed.user_id, hash));
+        }
+      }
+    }
+  }
+
+  let notify = json!({
+    "type": "snapshot_updated",
+    "kind": "large",
+    "revision": new_revision,
+    "updatedAtMs": updated_at_ms,
+    "exportedAtMs": manifest.exported_at_ms,
+    "totalBytes": manifest.total_bytes,
+    "sha256": whole_sha256,
+    "sourceDeviceId": authed.device_id,
+  })
+  .to_string();
+  state.broadcast_user(&authed.user_id, Some(&authed.device_id), &notify);
+
+  let mut body = large_snapshot_json(
+    true,
+    new_revision,
+    &chunk_sha256s,
+    manifest.total_bytes,
+    &whole_sha256,
+    manifest.exported_at_ms,
+    updated_at_ms,
+  );
+  body["ok"] = json!(true);
+  body["gcDeletedChunks"] = json!(gc_hashes.len());
+  Json(body).into_response()
 }
 
 #[derive(Deserialize)]
@@ -3454,7 +3916,7 @@ async fn handle_ws_socket(state: Arc<AppState>, authed: AuthedDevice, socket: We
     });
   }
 
-  let (latest_seq, snapshot_revision) = state
+  let (latest_seq, snapshot_revision, snapshot_large_revision) = state
     .db
     .lock()
     .ok()
@@ -3476,15 +3938,26 @@ async fn handle_ws_socket(state: Arc<AppState>, authed: AuthedDevice, socket: We
         .ok()
         .flatten()
         .unwrap_or(0);
-      (seq, rev)
+      let large_rev: i64 = conn
+        .query_row(
+          "SELECT revision FROM snapshot_manifests WHERE user_id = ?1",
+          params![authed.user_id],
+          |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+      (seq, rev, large_rev)
     })
-    .unwrap_or((0, 0));
+    .unwrap_or((0, 0, 0));
 
   let welcome = json!({
     "type": "welcome",
     "deviceId": authed.device_id,
     "latestSeq": latest_seq,
     "snapshotRevision": snapshot_revision,
+    "snapshotLargeRevision": snapshot_large_revision,
   })
   .to_string();
   let _ = tx.send(WsOutbound::Text(welcome));
@@ -3573,6 +4046,75 @@ fn blob_path_for(blobs_dir: &StdPath, user_id: &str, sha256: &str) -> PathBuf {
   blobs_dir.join(safe_user).join(sha256)
 }
 
+/// X-Blob-Kind header: absent means media (old clients); only
+/// 'snapshot-chunk' blobs are ever garbage-collected, media never is.
+fn parse_blob_kind(headers: &HeaderMap) -> Result<&'static str, Response> {
+  match headers.get("x-blob-kind").and_then(|v| v.to_str().ok()) {
+    None => Ok(BLOB_KIND_MEDIA),
+    Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+      "media" => Ok(BLOB_KIND_MEDIA),
+      "snapshot-chunk" => Ok(BLOB_KIND_SNAPSHOT_CHUNK),
+      _ => Err(json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_blob_kind",
+        "X-Blob-Kind 仅支持 media 或 snapshot-chunk",
+      )),
+    },
+  }
+}
+
+fn blob_kind_of(state: &AppState, user_id: &str, hash: &str) -> &'static str {
+  let kind: Option<String> = state
+    .db
+    .lock()
+    .ok()
+    .and_then(|conn| {
+      conn
+        .query_row(
+          "SELECT kind FROM blobs WHERE user_id = ?1 AND sha256 = ?2",
+          params![user_id, hash],
+          |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    });
+  match kind.as_deref() {
+    Some(BLOB_KIND_SNAPSHOT_CHUNK) => BLOB_KIND_SNAPSHOT_CHUNK,
+    _ => BLOB_KIND_MEDIA,
+  }
+}
+
+async fn write_blob_file(path: &StdPath, body: &Bytes) -> Result<(), Response> {
+  if let Some(parent) = path.parent() {
+    if tokio::fs::create_dir_all(parent).await.is_err() {
+      return Err(json_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "fs_mkdir",
+        "创建 Blob 目录失败",
+      ));
+    }
+  }
+  let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
+  if tokio::fs::write(&tmp, body).await.is_err() {
+    let _ = tokio::fs::remove_file(&tmp).await;
+    return Err(json_error(
+      StatusCode::INTERNAL_SERVER_ERROR,
+      "fs_write",
+      "写入 Blob 失败",
+    ));
+  }
+  if tokio::fs::rename(&tmp, path).await.is_err() {
+    let _ = tokio::fs::remove_file(&tmp).await;
+    return Err(json_error(
+      StatusCode::INTERNAL_SERVER_ERROR,
+      "fs_rename",
+      "保存 Blob 失败",
+    ));
+  }
+  Ok(())
+}
+
 async fn head_blob_handler(
   State(state): State<Arc<AppState>>,
   headers: HeaderMap,
@@ -3594,7 +4136,11 @@ async fn head_blob_handler(
   };
   let path = blob_path_for(&state.blobs_dir, &authed.user_id, &hash);
   if path.exists() {
-    StatusCode::OK.into_response()
+    let mut resp = StatusCode::OK.into_response();
+    if let Ok(value) = blob_kind_of(&state, &authed.user_id, &hash).parse() {
+      resp.headers_mut().insert("x-blob-kind", value);
+    }
+    resp
   } else {
     StatusCode::NOT_FOUND.into_response()
   }
@@ -3620,6 +4166,10 @@ async fn put_blob_handler(
     Ok(h) => h,
     Err(resp) => return resp,
   };
+  let kind = match parse_blob_kind(&headers) {
+    Ok(k) => k,
+    Err(resp) => return resp,
+  };
   if body.is_empty() {
     return json_error(StatusCode::BAD_REQUEST, "empty_blob", "Blob 内容不能为空");
   }
@@ -3631,29 +4181,44 @@ async fn put_blob_handler(
     return json_error(StatusCode::BAD_REQUEST, "sha256_mismatch", "内容 SHA-256 与路径不一致");
   }
   let path = blob_path_for(&state.blobs_dir, &authed.user_id, &hash);
-  if let Some(parent) = path.parent() {
-    if tokio::fs::create_dir_all(parent).await.is_err() {
-      return json_error(StatusCode::INTERNAL_SERVER_ERROR, "fs_mkdir", "创建 Blob 目录失败");
-    }
-  }
   if !path.exists() {
-    let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
-    if tokio::fs::write(&tmp, &body).await.is_err() {
-      let _ = tokio::fs::remove_file(&tmp).await;
-      return json_error(StatusCode::INTERNAL_SERVER_ERROR, "fs_write", "写入 Blob 失败");
-    }
-    if tokio::fs::rename(&tmp, &path).await.is_err() {
-      let _ = tokio::fs::remove_file(&tmp).await;
-      return json_error(StatusCode::INTERNAL_SERVER_ERROR, "fs_rename", "保存 Blob 失败");
+    if let Err(resp) = write_blob_file(&path, &body).await {
+      return resp;
     }
   }
+  // Media is sticky: identical content used both as media and as a
+  // snapshot chunk stays media (never GC'd). Re-uploading a chunk
+  // refreshes its GC grace clock; media timestamps never move.
   if let Ok(conn) = state.db.lock() {
     let _ = conn.execute(
-      "INSERT OR IGNORE INTO blobs (user_id, sha256, size_bytes, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
-      params![authed.user_id, hash, body.len() as i64, now_ms() as i64],
+      r#"
+      INSERT INTO blobs (user_id, sha256, size_bytes, created_at_ms, kind)
+      VALUES (?1, ?2, ?3, ?4, ?5)
+      ON CONFLICT(user_id, sha256) DO UPDATE SET
+        size_bytes = excluded.size_bytes,
+        kind = CASE
+          WHEN blobs.kind = 'media' OR excluded.kind = 'media' THEN 'media'
+          ELSE 'snapshot-chunk'
+        END,
+        created_at_ms = CASE
+          WHEN excluded.kind = 'snapshot-chunk' AND blobs.kind = 'snapshot-chunk'
+            THEN excluded.created_at_ms
+          ELSE blobs.created_at_ms
+        END
+      "#,
+      params![authed.user_id, hash, body.len() as i64, now_ms() as i64, kind],
     );
   }
-  Json(json!({ "ok": true, "sha256": hash, "sizeBytes": body.len() })).into_response()
+  // A manifest-commit GC may have removed the file between the existence
+  // check above and the row upsert; rewrite it so row and file agree.
+  if !path.exists() {
+    if let Err(resp) = write_blob_file(&path, &body).await {
+      return resp;
+    }
+  }
+  let effective_kind = blob_kind_of(&state, &authed.user_id, &hash);
+  Json(json!({ "ok": true, "sha256": hash, "sizeBytes": body.len(), "kind": effective_kind }))
+    .into_response()
 }
 
 async fn get_blob_handler(
@@ -3679,7 +4244,11 @@ async fn get_blob_handler(
   let Ok(bytes) = tokio::fs::read(&path).await else {
     return json_error(StatusCode::NOT_FOUND, "blob_not_found", "未找到目标 Blob");
   };
-  ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
+  let mut resp = ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response();
+  if let Ok(value) = blob_kind_of(&state, &authed.user_id, &hash).parse() {
+    resp.headers_mut().insert("x-blob-kind", value);
+  }
+  resp
 }
 
 // ---------------------------------------------------------------------------

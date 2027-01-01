@@ -24,6 +24,33 @@ Server listens on `http://0.0.0.0:8787` by default. Put Nginx / Caddy / Cloudfla
 > Without this, oversize snapshots fail with HTTP 413 even though
 > the client accepts them.
 
+> **Large chunked snapshot (`snapshotLargeV1`):** snapshots beyond the
+> core cap upload as content-addressed chunks plus a manifest. Upload
+> each chunk with `PUT /v1/blobs/:sha256` and header
+> `X-Blob-Kind: snapshot-chunk` (each chunk still bounded by
+> `MAX_BLOB_BYTES`; no header means `media`, the legacy kind), then
+> commit with `PUT /v1/snapshot/large`
+> `{manifest:{chunkSha256s,totalBytes,sha256,exportedAtMs},expectedRevision}`
+> (the flat shape without the `manifest` wrapper is also accepted).
+> At most 256 chunks and 1 GiB total; every chunk must already be a
+> blob of the same account and `totalBytes` must equal the sum of
+> chunk sizes (duplicates count per occurrence), otherwise the commit
+> fails (`400 chunk_missing` / `total_bytes_mismatch`, `409
+> revision_conflict` on a stale `expectedRevision`, `413` over 1 GiB).
+> `GET /v1/snapshot/large` returns `{exists,revision,updatedAtMs,
+> chunkSha256s,totalBytes,sha256,exportedAtMs,manifest:{...}}`.
+> Committing garbage-collects `snapshot-chunk` blobs referenced by
+> neither the new nor the previous manifest once they are older than
+> 1 hour (superseded chunks get a fresh 1-hour grace); `media` blobs
+> are never garbage-collected, and content used as both stays `media`.
+> `GET /health` advertises `features.snapshotLargeV1` plus
+> `snapshotLarge.{maxChunks,maxTotalBytes,maxBlobBytes}`; WebSocket
+> pushes `{"type":"snapshot_updated","kind":"large",...}` (core pushes
+> carry `"kind":"core"`) and the welcome frame carries
+> `snapshotLargeRevision`. The core `/v1/snapshot` path is unchanged.
+> Reverse proxies only need the existing `/v1/` body limit to cover a
+> single chunk (e.g. 40m for 20 MiB chunks); the manifest is tiny.
+
 ## One-Click Deploy (Cloudflare Workers)
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf)
