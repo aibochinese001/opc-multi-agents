@@ -988,6 +988,7 @@ export const english = {
   "未返回结果，还在工作中。回复确认中（自动同步第 {0}/{1} 次），请稍候，不要重发，以免重复提问。": "No result yet — still working. Confirming the reply (auto-sync {0}/{1}); please wait and do not resend, to avoid asking twice.",
   "回复还在生成中：{0}": "The reply is still being generated: {0}",
   "未返回结果，还在工作中…": "No result yet — still working…",
+  "账号页面正在恢复，未返回结果，还在工作中": "The account page is recovering — no result yet, still working",
   "回复待确认，尚未拉取到内容": "Reply awaiting confirmation; nothing pulled back yet",
   "已拉取部分，完整回复确认中…": "Partial reply pulled back; confirming the complete reply…",
   "已拉取部分，完整回复待确认…": "Partial reply pulled back; the complete reply is awaiting confirmation…",
