@@ -2602,7 +2602,7 @@ systemDarkQuery.addEventListener("change", () => {
 
 const inFlightGroupApprovals = new Set<string>();
 let snapshotEventSeq = 0;
-// Desktop delta-event sequence tracking (see manager-state-changed handler).
+// Delta-event sequence tracking (see manager-state-changed handler).
 let lastDeltaSeq = 0;
 
 let snapshot: ManagerSnapshot | null = null;

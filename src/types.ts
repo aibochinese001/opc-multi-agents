@@ -899,10 +899,9 @@ export interface AccountPageError {
   message: string;
 }
 
-// Desktop incremental state event: either a full snapshot wrapper or a
-// delta carrying only changed top-level domains (merged into the current
-// snapshot by the manager-state-changed handler). Mobile sends plain
-// ManagerSnapshot payloads.
+// Incremental state event (desktop and mobile): either a full snapshot
+// wrapper or a delta carrying only changed top-level domains (merged into
+// the current snapshot by the manager-state-changed handler).
 export interface ManagerDeltaPayload {
   __delta: boolean;
   seq: number;
