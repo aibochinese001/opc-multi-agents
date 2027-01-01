@@ -335,9 +335,114 @@ impl SessionManager {
       || ((acc.provider_id.is_claude() || acc.provider_id.is_chatgpt())
         && acc.auth_state == AuthState::LoggedOut)
       || (acc.provider_id.is_xiaodou() && (!cfg!(desktop) || acc.lightweight_chat))
-      || (acc.auth_state == AuthState::Authenticated
-        && (acc.provider_id.is_hark() || acc.provider_id.is_muse())
+      // Muse/Hark lightweight is a persisted user choice: an
+      // auth flip (Unknown pending confirmation, or confirmed
+      // LoggedOut) must not make the session stage vanish and
+      // kick the user out of the chat they are typing/generating
+      // in. The stage renders history/draft with a re-auth
+      // warning; sending stays gated by direct_send_auth_allowed.
+      // Mirrors usesNativeDirectStage in the frontend.
+      || ((acc.provider_id.is_hark() || acc.provider_id.is_muse())
         && acc.lightweight_chat)
+  }
+
+  /// Direct-send auth gate. Muse/Hark Unknown+lightweight is
+  /// pending confirmation, not logged out: sending must stay
+  /// possible so a misjudged probe does not block the chat, and
+  /// the protocol attempt itself judges the session (NeedsAuth
+  /// reply if truly expired). Every other provider/state keeps
+  /// the Authenticated requirement.
+  pub(super) fn direct_send_auth_allowed(acc: &AccountRecord) -> bool {
+    acc.auth_state == AuthState::Authenticated
+      || (acc.auth_state == AuthState::Unknown
+        && acc.lightweight_chat
+        && (acc.provider_id.is_hark() || acc.provider_id.is_muse()))
+  }
+
+  pub(super) fn direct_generating_for(&self, key: &AccountKey) -> bool {
+    self
+      .direct_inflight_cancels
+      .lock()
+      .map(|map| {
+        map
+          .keys()
+          .any(|(pid, uuid, _)| pid == &key.provider_id && uuid == &key.uuid)
+      })
+      .unwrap_or(false)
+  }
+
+  /// Claim one confirmation re-probe slot for a pending
+  /// Muse/Hark verdict (deduped and capped via the streak).
+  async fn claim_muse_hark_auth_reprobe(&self, key: &AccountKey) -> bool {
+    if !key.provider_id.is_muse() && !key.provider_id.is_hark() {
+      return false;
+    }
+    let mut locked = self.inner.lock().await;
+    let now = now_ms();
+    match locked.muse_hark_logged_out_streak.get_mut(key) {
+      Some(entry)
+        if entry.reprobes_scheduled < MUSE_HARK_AUTH_REPROBE_MAX
+          && now >= entry.reprobe_not_before_ms =>
+      {
+        entry.reprobes_scheduled = entry.reprobes_scheduled.saturating_add(1);
+        entry.reprobe_not_before_ms = now.saturating_add(MUSE_HARK_AUTH_REPROBE_DELAY_MS);
+        true
+      }
+      _ => false,
+    }
+  }
+
+  /// Schedule the delayed confirmation re-probe for a Muse/Hark
+  /// account with a pending logged-out verdict. Synchronous
+  /// spawn (claiming happens inside the task) so the refresh
+  /// future stays Send. While a direct reply is still
+  /// generating at fire time, the probe itself is deferred
+  /// (looped, capped) instead of running against the live
+  /// session.
+  pub(super) fn schedule_muse_hark_auth_reprobe(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+  ) {
+    if !key.provider_id.is_muse() && !key.provider_id.is_hark() {
+      return;
+    }
+    let mgr = Arc::clone(self);
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+      if !mgr.claim_muse_hark_auth_reprobe(&key).await {
+        return;
+      }
+      loop {
+        tokio::time::sleep(std::time::Duration::from_millis(
+          MUSE_HARK_AUTH_REPROBE_DELAY_MS,
+        ))
+        .await;
+        // Account may have recovered / been removed meanwhile.
+        let pending = {
+          let locked = mgr.inner.lock().await;
+          locked.muse_hark_logged_out_streak.contains_key(&key)
+            && locked.store.accounts.iter().any(|a| {
+              a.provider_id == key.provider_id
+                && a.uuid == key.uuid
+                && a.auth_state != AuthState::LoggedOut
+            })
+        };
+        if !pending {
+          return;
+        }
+        if mgr.direct_generating_for(&key) {
+          if mgr.claim_muse_hark_auth_reprobe(&key).await {
+            continue;
+          }
+          return;
+        }
+        let _ = mgr
+          .refresh_lightweight_account_status(&app_bg, key, false)
+          .await;
+        return;
+      }
+    });
   }
 
   /// A synced-green Gemini account (sender verified the web page,
@@ -1266,10 +1371,30 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
-          self.apply_logged_out_state_with_context(app, key, 0, "protocol_status", None).await;
+          self
+            .apply_logged_out_state_with_context(app, key.clone(), 0, "protocol_status", None)
+            .await;
+          // Unconfirmed verdict: pending confirmation, not logged
+          // out. Keep the stage, schedule the separated re-probe,
+          // and never surface the expired copy yet.
+          let pending = {
+            let locked = self.inner.lock().await;
+            locked.store.accounts.iter().any(|a| {
+              a.provider_id == key.provider_id
+                && a.uuid == key.uuid
+                && a.auth_state != AuthState::LoggedOut
+            })
+          };
+          if pending {
+            self.schedule_muse_hark_auth_reprobe(app, key.clone());
+          }
           let mut locked = self.inner.lock().await;
           if emit_notice {
-            locked.notice = Some(msg);
+            locked.notice = Some(if pending {
+              "Hark 登录状态待确认，已保留当前对话，稍后自动复核".to_string()
+            } else {
+              msg
+            });
           }
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);
@@ -1280,6 +1405,8 @@ impl SessionManager {
           // Transient: human copy only (raw detail logged), so a
           // surfaced notice stays info, never a sticky error.
           Self::log_transient_status_failure(&key.provider_id, &err);
+          // A pending verdict still needs its confirmation probe.
+          self.schedule_muse_hark_auth_reprobe(app, key.clone());
           let mut locked = self.inner.lock().await;
           if emit_notice {
             locked.notice =
@@ -1333,10 +1460,36 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
-          self.apply_logged_out_state_with_context(app, key, 0, "protocol_status", muse_http_status).await;
+          self
+            .apply_logged_out_state_with_context(
+              app,
+              key.clone(),
+              0,
+              "protocol_status",
+              muse_http_status,
+            )
+            .await;
+          // Unconfirmed verdict: pending confirmation, not logged
+          // out. Keep the stage, schedule the separated re-probe,
+          // and never surface the expired copy yet.
+          let pending = {
+            let locked = self.inner.lock().await;
+            locked.store.accounts.iter().any(|a| {
+              a.provider_id == key.provider_id
+                && a.uuid == key.uuid
+                && a.auth_state != AuthState::LoggedOut
+            })
+          };
+          if pending {
+            self.schedule_muse_hark_auth_reprobe(app, key.clone());
+          }
           let mut locked = self.inner.lock().await;
           if emit_notice {
-            locked.notice = Some(msg);
+            locked.notice = Some(if pending {
+              "Muse 登录状态待确认，已保留当前对话，稍后自动复核".to_string()
+            } else {
+              msg
+            });
           }
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);
@@ -1347,6 +1500,8 @@ impl SessionManager {
           // Transient: human copy only (raw detail logged), so a
           // surfaced notice stays info, never a sticky error.
           Self::log_transient_status_failure(&key.provider_id, &err);
+          // A pending verdict still needs its confirmation probe.
+          self.schedule_muse_hark_auth_reprobe(app, key.clone());
           let mut locked = self.inner.lock().await;
           if emit_notice {
             locked.notice =
@@ -2314,7 +2469,7 @@ impl SessionManager {
           .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
           .ok_or_else(|| format!("未找到对应的 {} 账号", spec.info.short_name))?
           .clone();
-        if acc.auth_state != AuthState::Authenticated {
+        if !Self::direct_send_auth_allowed(&acc) {
           return Err(format!("请先完成该 {} 账号的登录授权", spec.info.short_name));
         }
         let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
@@ -4450,7 +4605,7 @@ impl SessionManager {
           .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
           .ok_or_else(|| format!("未找到对应的 {} 账号", spec.info.short_name))?
           .clone();
-        if acc.auth_state != AuthState::Authenticated {
+        if !Self::direct_send_auth_allowed(&acc) {
           return Err(format!("请先完成该 {} 账号的登录授权", spec.info.short_name));
         }
         let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
@@ -4889,7 +5044,7 @@ impl SessionManager {
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         .ok_or_else(|| format!("未找到对应的 {} 账号", spec.info.short_name))?
         .clone();
-      if acc.auth_state != AuthState::Authenticated {
+      if !Self::direct_send_auth_allowed(&acc) {
         return Err(format!("请先完成该 {} 账号的登录授权", spec.info.short_name));
       }
       let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
