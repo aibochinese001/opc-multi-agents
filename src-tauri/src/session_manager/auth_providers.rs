@@ -2942,6 +2942,9 @@ impl SessionManager {
                 let _ = w.close();
               }
               tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+              // Login just completed: keep the success notice;
+              // a transient failure surfaces as human info copy
+              // only (see transient_status_notice), never raw.
               let _ = mgr.refresh_lightweight_account_status(&app_bg, key_bg.clone(), true).await;
               break;
             }
@@ -3040,6 +3043,9 @@ impl SessionManager {
             if crate::protocol_xiaodou::extract_xiaodou_session(&hdr).is_some() {
               let _ = crate::platform::mobile::close_active_session(&app_bg, expected_seq).await;
               tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+              // Login just completed: keep the success notice;
+              // a transient failure surfaces as human info copy
+              // only (see transient_status_notice), never raw.
               let _ = mgr.refresh_lightweight_account_status(&app_bg, key_bg.clone(), true).await;
               break;
             }

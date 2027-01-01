@@ -3012,22 +3012,23 @@ impl SessionManager {
     raw_provider: &str,
     raw_uuid: &str,
   ) -> Result<ManagerSnapshot, String> {
-    // User-clicked reload: a transient Cue failure may surface.
+    // User-clicked reload: a transient status failure may surface.
     self
-      .reload_account_with_cue_notice(app, raw_provider, raw_uuid, true)
+      .reload_account_with_notice(app, raw_provider, raw_uuid, true)
       .await
   }
 
-  /// `emit_cue_notice=false` is for background reloads (e.g. after
-  /// a cloud-sync pull rebuilds the active/warm account): the Cue
-  /// status probe inside must stay silent. Other providers keep
-  /// their existing reload notice behavior either way.
-  pub(super) async fn reload_account_with_cue_notice(
+  /// `emit_notice=false` is for background reloads (e.g. after a
+  /// silent cloud-sync pull rebuilds the active/warm account):
+  /// the status probe inside (Cue or native direct) must stay
+  /// silent for every provider, so network jitter never raises
+  /// a global banner unprompted. Manual reload passes true.
+  pub(super) async fn reload_account_with_notice(
     self: &Arc<Self>,
     app: &AppHandle,
     raw_provider: &str,
     raw_uuid: &str,
-    emit_cue_notice: bool,
+    emit_notice: bool,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
@@ -3058,12 +3059,12 @@ impl SessionManager {
         if acc.provider_id.is_cue() && acc.auth_state == AuthState::Authenticated {
           drop(locked);
           return self
-            .refresh_cue_account_status_with_notice(app, &uuid, emit_cue_notice)
+            .refresh_cue_account_status_with_notice(app, &uuid, emit_notice)
             .await;
         }
         if Self::uses_native_direct_stage(&acc) {
           drop(locked);
-          return self.refresh_lightweight_account_status(app, key, true).await;
+          return self.refresh_lightweight_account_status(app, key, emit_notice).await;
         }
         // Debounce: the account is still opening/loading (slot not
         // committed yet), so its page is already being built fresh.
@@ -3142,12 +3143,12 @@ impl SessionManager {
       if acc.provider_id.is_cue() && acc.auth_state == AuthState::Authenticated {
         drop(locked);
         return self
-          .refresh_cue_account_status_with_notice(app, &uuid, emit_cue_notice)
+          .refresh_cue_account_status_with_notice(app, &uuid, emit_notice)
           .await;
       }
       if Self::uses_native_direct_stage(&acc) {
         drop(locked);
-        return self.refresh_lightweight_account_status(app, key, true).await;
+        return self.refresh_lightweight_account_status(app, key, emit_notice).await;
       }
       Ok(Self::snapshot_from_locked(&locked))
     }

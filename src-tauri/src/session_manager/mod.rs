@@ -3896,8 +3896,12 @@ impl SessionManager {
       }
       drop(locked);
       if let Err(err) = self.sync_singbox_runtime(app).await {
+        // Startup auto-sync: human copy only, raw detail logged
+        // and kept in last_sync_error for proxy flows.
+        eprintln!("[singbox] startup resync not ready: {err}");
         let mut locked = self.inner.lock().await;
-        locked.notice = Some(err);
+        locked.notice =
+          Some("代理运行时暂时未就绪，请稍后重试或检查代理设置".to_string());
       }
       #[cfg(any(target_os = "macos", windows))]
       {
@@ -3928,7 +3932,9 @@ impl SessionManager {
         }
       }
       if let Err(err) = self.sync_singbox_runtime(app).await {
-        self.inner.lock().await.notice = Some(err);
+        eprintln!("[singbox] startup resync not ready: {err}");
+        self.inner.lock().await.notice =
+          Some("代理运行时暂时未就绪，请稍后重试或检查代理设置".to_string());
       }
       let mgr = Arc::clone(self);
       let app_clone = app.clone();

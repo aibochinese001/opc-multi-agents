@@ -679,9 +679,16 @@ impl SessionManager {
   /// Notice after a synced Gemini cookie was verified on this
   /// device. Fallback (Unknown) means verification was blocked, not
   /// logged out; only NeedsAuth (LoggedOut) asks for re-import.
-  pub(super) fn synced_gemini_verify_notice(auth_state: &AuthState) -> Option<&'static str> {
+  /// Silent (automatic) sync suppresses the Unknown notice so a
+  /// background pull never flashes a banner; a conclusive
+  /// LoggedOut still surfaces either way.
+  pub(super) fn synced_gemini_verify_notice(
+    auth_state: &AuthState,
+    silent: bool,
+  ) -> Option<&'static str> {
     match auth_state {
       AuthState::Authenticated => None,
+      AuthState::Unknown if silent => None,
       AuthState::Unknown => Some(
         "已同步 Gemini 登录态，验证暂被 Google 拦截或无法确认（未判定登出）；请稍后重试，仍无法登录再重新导入 Cookie",
       ),
@@ -3262,12 +3269,20 @@ impl SessionManager {
     true
   }
 
+  /// `silent=true` for automatic sync (auto-pull, auto-push
+  /// pre-merge): no sync-complete banner, no Gemini-Unknown
+  /// banner, and the post-sync reload probe stays silent, so a
+  /// background merge never flashes or sticks a notice. Manual
+  /// import / LAN pull / cloud pull pass false and keep every
+  /// notice. Conclusive outcomes (Gemini LoggedOut, persist
+  /// failure) surface either way.
   pub(super) async fn apply_sync_bundle(
     self: &Arc<Self>,
     app: &AppHandle,
     mut payload: crate::sync_bundle::SyncBundlePayload,
     include_proxy: bool,
     include_full_config: bool,
+    silent: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
     let include_proxy = include_proxy || include_full_config;
     // Dual-bundle enforcement: large never applies accounts /
@@ -4941,7 +4956,11 @@ impl SessionManager {
           skipped_cookie_accounts, reason
         ));
       }
-      locked.notice = Some(notice);
+      if silent {
+        eprintln!("[sync] silent apply: {notice}");
+      } else {
+        locked.notice = Some(notice);
+      }
       Self::snapshot_from_locked(&locked)
     };
 
@@ -5039,7 +5058,7 @@ impl SessionManager {
             .accounts
             .iter()
             .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-            .and_then(|a| Self::synced_gemini_verify_notice(&a.auth_state))
+            .and_then(|a| Self::synced_gemini_verify_notice(&a.auth_state, silent))
         };
         if let Some(notice) = notice {
           let mut locked = self.inner.lock().await;
@@ -5063,7 +5082,7 @@ impl SessionManager {
       };
       if should_reload {
         let _ = self
-          .reload_account_with_cue_notice(app, key.provider_id.as_str(), &key.uuid, false)
+          .reload_account_with_notice(app, key.provider_id.as_str(), &key.uuid, !silent)
           .await;
       }
     }
@@ -5170,7 +5189,7 @@ impl SessionManager {
   ) -> Result<ImportSyncBundleResponse, String> {
     let payload = crate::sync_bundle::decrypt_sync_bundle(&bundle_json, &passphrase)?;
     self
-      .apply_sync_bundle(app, payload, include_proxy, include_full_config)
+      .apply_sync_bundle(app, payload, include_proxy, include_full_config, false)
       .await
   }
 
@@ -5330,7 +5349,7 @@ impl SessionManager {
       let resp = crate::sync_bundle::fetch_relay_drop(app, &target).await?;
       let payload = crate::sync_bundle::decrypt_relay_drop(&resp, &target.key)?;
       return self
-        .apply_sync_bundle(app, payload, include_proxy, include_full_config)
+        .apply_sync_bundle(app, payload, include_proxy, include_full_config, false)
         .await;
     }
     let (ip, port, pass) = crate::sync_bundle::parse_lan_target(&address, &passphrase)?;
@@ -5341,7 +5360,7 @@ impl SessionManager {
     let encrypted = crate::sync_bundle::fetch_lan_sync_bundle(ip, port, &pass).await?;
     let payload = crate::sync_bundle::decrypt_sync_bundle(&encrypted, &pass)?;
     self
-      .apply_sync_bundle(app, payload, include_proxy, include_full_config)
+      .apply_sync_bundle(app, payload, include_proxy, include_full_config, false)
       .await
   }
 
@@ -5915,12 +5934,12 @@ impl SessionManager {
     // back the account apply — it degrades to 消息待重试.
     let core = outcome.core.expect("core payload present");
     let mut response = self
-      .apply_sync_bundle(app, core, include_proxy, include_full_config)
+      .apply_sync_bundle(app, core, include_proxy, include_full_config, false)
       .await?;
     let mut status = "已从云端拉取并合并".to_string();
     if let Some(large) = outcome.large {
       match self
-        .apply_sync_bundle(app, large, include_proxy, include_full_config)
+        .apply_sync_bundle(app, large, include_proxy, include_full_config, false)
         .await
       {
         Ok(large_response) => {
@@ -6488,7 +6507,7 @@ impl SessionManager {
     if core_new {
       let core = outcome.core.expect("core payload present");
       match self
-        .apply_sync_bundle(app, core, cfg.auto_include_proxy, cfg.auto_include_full_config)
+        .apply_sync_bundle(app, core, cfg.auto_include_proxy, cfg.auto_include_full_config, true)
         .await
       {
         Ok(res) => {
@@ -6518,7 +6537,7 @@ impl SessionManager {
     if large_new {
       if let Some(large) = outcome.large {
         match self
-          .apply_sync_bundle(app, large, cfg.auto_include_proxy, cfg.auto_include_full_config)
+          .apply_sync_bundle(app, large, cfg.auto_include_proxy, cfg.auto_include_full_config, true)
           .await
         {
           Ok(_) => {
@@ -6529,10 +6548,6 @@ impl SessionManager {
           }
         }
       }
-    }
-    {
-      let mut locked = self.inner.lock().await;
-      locked.notice = None;
     }
     // Only advance the remote watermark past halves that
     // actually applied, so a failed large retries next pull.
@@ -6661,8 +6676,11 @@ impl SessionManager {
         self.note_auto_push_failure(cur_ver, &format!("配置不可用：{err}"));
         let msg = format!("自动同步已暂停（云端配置不可用，防覆盖）：{err}");
         {
+          // Persistent config problem: keep a banner, but human
+          // copy only; the full reason stays in the sync status.
           let mut locked = self.inner.lock().await;
-          locked.notice = Some(msg.clone());
+          locked.notice =
+            Some("自动同步已暂停，请在同步设置中检查云端配置".to_string());
         }
         self
           .update_webdav_sync_meta(app, None, Some(remote_ts_seen), msg, None)
@@ -6693,21 +6711,18 @@ impl SessionManager {
                 core,
                 cfg.auto_include_proxy,
                 cfg.auto_include_full_config,
+                true,
               )
               .await
             {
-              Ok(_) => {
-                let mut locked = self.inner.lock().await;
-                locked.notice = None;
-              }
+              Ok(_) => {}
               Err(err) => {
+                // Transient until proven otherwise: sync status +
+                // log only, no sticky banner; backoff retries.
                 self.note_auto_push_failure(cur_ver, &err);
+                eprintln!("[sync] auto-push pre-merge apply paused: {err}");
                 let msg =
                   format!("自动同步已暂停（合并云端备份失败，防覆盖）：{err}");
-                {
-                  let mut locked = self.inner.lock().await;
-                  locked.notice = Some(msg.clone());
-                }
                 self
                   .update_webdav_sync_meta(
                     app,
@@ -6729,6 +6744,7 @@ impl SessionManager {
                   large,
                   cfg.auto_include_proxy,
                   cfg.auto_include_full_config,
+                  true,
                 )
                 .await
               {
@@ -6755,8 +6771,11 @@ impl SessionManager {
           let msg =
             format!("云端备份解密失败，已暂停自动上传防覆盖：{err}");
           let snap = {
+            // Persistent passphrase/decrypt problem: keep a
+            // banner, but human copy only; full reason in status.
             let mut locked = self.inner.lock().await;
-            locked.notice = Some(msg.clone());
+            locked.notice =
+              Some("自动同步已暂停，请在同步设置中检查同步口令".to_string());
             locked.store.settings.webdav.last_sync_status = msg;
             let _ = locked.persist_metadata();
             Self::snapshot_from_locked(&locked)
@@ -6765,12 +6784,11 @@ impl SessionManager {
           return;
         }
         Err(err) => {
+          // Transient network failure: sync status + log only,
+          // no sticky banner; backoff retries.
           self.note_auto_push_failure(cur_ver, &err);
+          eprintln!("[sync] auto-push pre-merge pull paused: {err}");
           let msg = format!("自动同步已暂停（拉取云端备份失败，防覆盖）：{err}");
-          {
-            let mut locked = self.inner.lock().await;
-            locked.notice = Some(msg.clone());
-          }
           self
             .update_webdav_sync_meta(app, None, Some(remote_ts_seen), msg, None)
             .await;
