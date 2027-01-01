@@ -12,7 +12,7 @@ export interface AppLockStatus {
 
 export const APP_LOCK_AUTO_LOCK_OPTIONS: readonly number[] = [0, 1, 5, 15];
 
-export const APP_LOCK_PIN_MIN_LENGTH = 4;
+export const APP_LOCK_PIN_MIN_LENGTH = 6;
 export const APP_LOCK_PIN_MAX_LENGTH = 64;
 
 function asRecord(raw: unknown): Record<string, unknown> | null {
@@ -167,7 +167,8 @@ export function parseRetryAfterMs(err: unknown): number {
 // backend re-validates.
 export function validateNewPin(pin: string, confirmPin: string): string | null {
   if (!pin) return "请输入 PIN";
-  if (pin.length < APP_LOCK_PIN_MIN_LENGTH) return "PIN 至少 4 位";
+  if (pin.length < APP_LOCK_PIN_MIN_LENGTH || !/^[A-Za-z0-9]+$/.test(pin))
+    return "PIN 至少 6 位，只能包含数字和字母";
   if (pin.length > APP_LOCK_PIN_MAX_LENGTH) return "PIN 不能超过 64 位";
   if (pin !== confirmPin) return "两次输入的 PIN 不一致";
   return null;

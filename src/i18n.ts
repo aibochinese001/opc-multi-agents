@@ -947,6 +947,7 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
 // Chinese fragments with English and only use the result when no CJK
 // remains, so user content / names are never half-translated.
 const BACKEND_FRAGMENT_EN: ReadonlyArray<readonly [string, string]> = [
+  ["PIN 哈希参数无效", "Invalid PIN hash parameters"],
   // Storage dedupe/quarantine/FK-repair strings (database.rs) and the
   // disk-full probe substring (session_manager): the probe is matched
   // internally and never rendered, but translating it keeps the i18n

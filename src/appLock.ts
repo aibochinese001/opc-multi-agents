@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, t, tBackend, tHtml } from "./i18n";
 import {
   APP_LOCK_AUTO_LOCK_OPTIONS,
@@ -49,7 +50,11 @@ const LOCK_ICON_SVG = `<svg width="26" height="26" viewBox="0 0 24 24" fill="non
 type StatusState = "loading" | "ready" | "missing" | "error";
 type GateView = "pin" | "forgot" | "clear";
 type SettingsMode = "idle" | "enable" | "change" | "disable" | "autoLock";
-type ForgotMethod = "password" | "emailCode";
+// Backend forgot-PIN contract: email code to the BOUND email
+// (app_lock_send_reset_email_code / app_lock_reset_pin), or OAuth
+// re-verification when there is no bound email
+// (app_lock_reset_pin_oauth). No password verification exists.
+type ForgotMethod = "emailCode" | "oauth";
 
 let ctx: AppLockContext | null = null;
 let initialized = false;
@@ -67,17 +72,16 @@ let retryUntilMs = 0;
 let retryTicker: number | null = null;
 let gateFocusPending = true;
 const forgot = {
-  method: "password" as ForgotMethod,
-  manualCloudVerify: false,
-  username: "",
-  password: "",
-  email: "",
+  method: "emailCode" as ForgotMethod,
   emailCode: "",
   newPin: "",
   confirmPin: "",
   busy: false,
   codeBusy: false,
   codeCooldownUntilMs: 0,
+  oauthProviders: null as string[] | null,
+  oauthProvidersLoading: false,
+  oauthBusyProvider: "",
   error: "",
   hint: "",
 };
@@ -364,37 +368,39 @@ async function submitUnlock(): Promise<void> {
   }
 }
 
-function isValidEmail(raw: string): boolean {
-  const email = raw.trim();
-  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+// Bound email as the lock screen may show it: the locked snapshot
+// already masks it (a***@example.com); mask again here in case the
+// full address is still in memory from before the lock engaged.
+function maskedBoundEmail(): string {
+  const email = cloudAccount()?.email?.trim() ?? "";
+  const at = email.indexOf("@");
+  if (at <= 0) return "";
+  const local = email.slice(0, at);
+  if (local.includes("*")) return email;
+  return `${local.slice(0, 1)}***${email.slice(at)}`;
+}
+
+function hasBoundEmail(): boolean {
+  return maskedBoundEmail() !== "";
 }
 
 async function sendForgotEmailCode(): Promise<void> {
   if (forgot.codeBusy || forgot.busy) return;
-  const email = forgot.email.trim() || cloudAccount()?.email?.trim() || "";
-  if (!isValidEmail(email)) {
-    forgot.error = t("请输入正确的邮箱地址");
-    rerender();
-    return;
-  }
   forgot.codeBusy = true;
   forgot.error = "";
   forgot.hint = "";
   rerender();
   try {
-    // Same send-code command and purpose as the account login UI.
+    // No address argument: the backend sends to the bound email of
+    // the locally signed-in cloud account, never a typed-in address.
     const res = await invoke<{ cooldownSeconds?: number }>(
-      "account_send_email_code",
-      {
-        serverUrl: cloudAccount()?.serverUrl?.trim() || null,
-        email,
-        purpose: "login",
-      }
+      "app_lock_send_reset_email_code",
+      {}
     );
     const cooldownSecs =
       res?.cooldownSeconds && res.cooldownSeconds > 0 ? res.cooldownSeconds : 60;
     forgot.codeCooldownUntilMs = Date.now() + cooldownSecs * 1000;
-    forgot.hint = t("验证码已发送到 {0}，请查收邮箱", email);
+    forgot.hint = t("验证码已发送到绑定邮箱 {0}，请查收", maskedBoundEmail());
     ensureRetryTicker();
   } catch (err) {
     forgot.error = tBackend(appLockErrorText(err)) || t("验证码发送失败，请稍后重试");
@@ -404,73 +410,94 @@ async function sendForgotEmailCode(): Promise<void> {
   }
 }
 
-async function submitForgotReset(): Promise<void> {
-  if (forgot.busy) return;
-  const acct = cloudAccount();
-  const username = forgot.username.trim() || acct?.username?.trim() || "";
-  const email = forgot.email.trim() || acct?.email?.trim() || "";
-  if (forgot.method === "password") {
-    if (!username) {
-      forgot.error = t("请输入云账号用户名");
-      rerender();
-      return;
-    }
-    if (!forgot.password) {
-      forgot.error = t("请输入云账号密码");
-      rerender();
-      return;
-    }
-  } else {
-    if (!isValidEmail(email)) {
-      forgot.error = t("请输入正确的邮箱地址");
-      rerender();
-      return;
-    }
-    if (!forgot.emailCode.trim()) {
-      forgot.error = t("请输入邮箱验证码");
-      rerender();
-      return;
-    }
+async function finishForgotReset(raw: unknown): Promise<void> {
+  forgot.emailCode = "";
+  forgot.newPin = "";
+  forgot.confirmPin = "";
+  await applyCommandResult(raw);
+  if (isLocked()) {
+    forgot.error = t("重置未完成，仍处于锁定状态，请重试");
+  } else if (!(await finishUnlock())) {
+    forgot.error = pinError;
   }
+}
+
+function forgotPinProblem(): boolean {
   const pinProblem = validateNewPin(forgot.newPin, forgot.confirmPin);
   if (pinProblem) {
     forgot.error = t(pinProblem);
     rerender();
+    return true;
+  }
+  return false;
+}
+
+async function submitForgotReset(): Promise<void> {
+  if (forgot.busy) return;
+  if (!forgot.emailCode.trim()) {
+    forgot.error = t("请输入邮箱验证码");
+    rerender();
     return;
   }
+  if (forgotPinProblem()) return;
   forgot.busy = true;
   forgot.error = "";
   forgot.hint = "";
   rerender();
   try {
-    // Superset of the plausible verification fields: the backend
-    // picks the method it supports and ignores the rest. Empty
-    // strings (not missing keys) keep required-arg commands happy.
     const raw = await invoke<unknown>("app_lock_reset_pin", {
       newPin: forgot.newPin,
-      pin: forgot.newPin,
-      username,
-      password: forgot.method === "password" ? forgot.password : "",
-      email: forgot.method === "emailCode" ? email : "",
-      emailCode: forgot.method === "emailCode" ? forgot.emailCode.trim() : "",
-      code: forgot.method === "emailCode" ? forgot.emailCode.trim() : "",
-      serverUrl: acct?.serverUrl?.trim() || "",
+      emailCode: forgot.emailCode.trim(),
     });
-    forgot.password = "";
-    forgot.emailCode = "";
-    forgot.newPin = "";
-    forgot.confirmPin = "";
-    await applyCommandResult(raw);
-    if (isLocked()) {
-      forgot.error = t("重置未完成，仍处于锁定状态，请重试");
-    } else if (!(await finishUnlock())) {
-      forgot.error = pinError;
-    }
+    await finishForgotReset(raw);
   } catch (err) {
     forgot.error =
       tBackend(appLockErrorText(err)) || t("云账号验证失败，请检查后重试");
   } finally {
     forgot.busy = false;
+    rerender();
+  }
+}
+
+async function loadForgotOauthProviders(): Promise<void> {
+  if (forgot.oauthProviders !== null || forgot.oauthProvidersLoading) return;
+  forgot.oauthProvidersLoading = true;
+  try {
+    // No serverUrl: while locked the snapshot redacts it; the backend
+    // falls back to the signed-in account's server.
+    const providers = await invoke<string[]>("account_oauth_providers", {
+      serverUrl: cloudAccount()?.serverUrl?.trim() || null,
+    });
+    forgot.oauthProviders = Array.isArray(providers) ? providers : [];
+  } catch {
+    forgot.oauthProviders = [];
+  } finally {
+    forgot.oauthProvidersLoading = false;
+    if (gateView === "forgot") rerender();
+  }
+}
+
+async function submitForgotResetOauth(provider: string): Promise<void> {
+  if (forgot.busy) return;
+  if (forgotPinProblem()) return;
+  forgot.busy = true;
+  forgot.oauthBusyProvider = provider;
+  forgot.error = "";
+  forgot.hint = t("等待浏览器授权…");
+  rerender();
+  try {
+    const raw = await invoke<unknown>("app_lock_reset_pin_oauth", {
+      newPin: forgot.newPin,
+      provider,
+    });
+    await finishForgotReset(raw);
+  } catch (err) {
+    forgot.hint = "";
+    forgot.error =
+      tBackend(appLockErrorText(err)) || t("云账号验证失败，请检查后重试");
+  } finally {
+    forgot.busy = false;
+    forgot.oauthBusyProvider = "";
     rerender();
   }
 }
@@ -504,42 +531,82 @@ function pinInputAttrs(autocomplete: string): string {
   return `type="password" autocomplete="${autocomplete}" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done"`;
 }
 
+// Official provider marks (same artwork as the account login UI in
+// main.ts; duplicated because that helper is not exported).
+function oauthProviderLogoHtml(provider: string): string {
+  const attrs = `width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"`;
+  if (provider === "google") {
+    return `<svg ${attrs}><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg>`;
+  }
+  if (provider === "microsoft") {
+    return `<svg ${attrs}><rect fill="#F25022" width="11.4" height="11.4"/><rect x="12.6" fill="#7FBA00" width="11.4" height="11.4"/><rect y="12.6" fill="#00A4EF" width="11.4" height="11.4"/><rect x="12.6" y="12.6" fill="#FFB900" width="11.4" height="11.4"/></svg>`;
+  }
+  return `<svg ${attrs} fill="currentColor"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>`;
+}
+
+function oauthProviderName(provider: string): string {
+  return provider === "github"
+    ? "GitHub"
+    : provider === "google"
+      ? t("谷歌账号")
+      : t("微软账号");
+}
+
 function renderForgotHtml(): string {
   const acct = cloudAccount();
   const loggedIn = Boolean(acct?.loggedIn);
-  const showForm = loggedIn || forgot.manualCloudVerify;
+  const boundEmail = hasBoundEmail();
+  // Without a bound email the only verification is OAuth; with one,
+  // email code is primary and OAuth stays reachable via the tabs.
+  const method: ForgotMethod = boundEmail ? forgot.method : "oauth";
   const codeRemaining = Math.max(
     0,
     Math.ceil((forgot.codeCooldownUntilMs - Date.now()) / 1000)
   );
-  const methodTabs = `
+  const methodTabs = boundEmail
+    ? `
     <div class="account-auth-tabs account-login-method-tabs" role="tablist">
-      <button class="account-auth-tab ${forgot.method === "password" ? "active" : ""}" data-app-lock-forgot-method="password" type="button" ${forgot.busy ? "disabled" : ""}>${tHtml("密码登录")}</button>
-      <button class="account-auth-tab ${forgot.method === "emailCode" ? "active" : ""}" data-app-lock-forgot-method="emailCode" type="button" ${forgot.busy ? "disabled" : ""}>${tHtml("邮箱验证码登录")}</button>
-    </div>`;
+      <button class="account-auth-tab ${method === "emailCode" ? "active" : ""}" data-app-lock-forgot-method="emailCode" type="button" ${forgot.busy ? "disabled" : ""}>${tHtml("邮箱验证码")}</button>
+      <button class="account-auth-tab ${method === "oauth" ? "active" : ""}" data-app-lock-forgot-method="oauth" type="button" ${forgot.busy ? "disabled" : ""}>${tHtml("第三方账号验证")}</button>
+    </div>`
+    : "";
+  const newPinFields = `
+          <label class="app-lock-field">
+            <span>${tHtml("设置新 PIN")}</span>
+            <input id="app-lock-forgot-new-pin" class="modal-input" ${pinInputAttrs("new-password")} placeholder="${tHtml("6 位以上，可用数字和字母")}" value="${escapeHtml(forgot.newPin)}" ${forgot.busy ? "disabled" : ""} />
+          </label>
+          <label class="app-lock-field">
+            <span>${tHtml("再次输入新 PIN")}</span>
+            <input id="app-lock-forgot-confirm-pin" class="modal-input" ${pinInputAttrs("new-password")} placeholder="${tHtml("再次输入新 PIN")}" value="${escapeHtml(forgot.confirmPin)}" ${forgot.busy ? "disabled" : ""} />
+          </label>`;
   const verifyFields =
-    forgot.method === "password"
+    method === "emailCode"
       ? `
-        <label class="app-lock-field">
-          <span>${tHtml("云账号用户名")}</span>
-          <input id="app-lock-forgot-username" class="modal-input" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="${loggedIn ? tHtml("留空使用本机已登录云账号") : tHtml("云账号用户名")}" value="${escapeHtml(forgot.username)}" ${forgot.busy ? "disabled" : ""} />
-        </label>
-        <label class="app-lock-field">
-          <span>${tHtml("云账号密码")}</span>
-          <input id="app-lock-forgot-password" class="modal-input" ${pinInputAttrs("current-password")} placeholder="${tHtml("云账号密码")}" value="${escapeHtml(forgot.password)}" ${forgot.busy ? "disabled" : ""} />
-        </label>`
-      : `
-        <label class="app-lock-field">
-          <span>${tHtml("绑定邮箱")}</span>
-          <input id="app-lock-forgot-email" class="modal-input" type="email" autocomplete="email" autocapitalize="none" spellcheck="false" placeholder="${loggedIn ? tHtml("留空使用本机已登录云账号") : tHtml("绑定邮箱")}" value="${escapeHtml(forgot.email)}" ${forgot.busy ? "disabled" : ""} />
-        </label>
+        <div class="modal-hint">${escapeHtml(t("验证码将发送到绑定邮箱 {0}", maskedBoundEmail()))}</div>
         <label class="app-lock-field">
           <span>${tHtml("邮箱验证码")}</span>
           <span class="app-lock-code-row">
             <input id="app-lock-forgot-code" class="modal-input" type="text" inputmode="numeric" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="10" placeholder="${tHtml("邮箱验证码")}" value="${escapeHtml(forgot.emailCode)}" ${forgot.busy ? "disabled" : ""} />
             <button id="app-lock-send-code-btn" class="btn email-code-btn" type="button" ${forgot.busy || forgot.codeBusy || codeRemaining > 0 ? "disabled" : ""}>${forgot.codeBusy ? tHtml("发送中...") : codeRemaining > 0 ? tHtml("{0}秒后重发", codeRemaining) : tHtml("获取验证码")}</button>
           </span>
-        </label>`;
+        </label>
+        ${newPinFields}
+        <button id="app-lock-forgot-submit-btn" class="btn primary app-lock-main-btn" type="button" ${forgot.busy ? "disabled" : ""}>${forgot.busy ? tHtml("验证中...") : tHtml("验证并重置 PIN")}</button>`
+      : `
+        <div class="modal-hint">${boundEmail ? tHtml("用已绑定的第三方账号重新授权验证。先设置新 PIN，再点选验证方式。") : tHtml("云账号未绑定邮箱，请用已绑定的第三方账号重新授权验证。先设置新 PIN，再点选验证方式。")}</div>
+        ${newPinFields}
+        ${
+          forgot.oauthProvidersLoading || forgot.oauthProviders === null
+            ? `<div class="modal-hint" role="status">${tHtml("正在读取可用的验证方式...")}</div>`
+            : forgot.oauthProviders.length === 0
+              ? `<div class="update-error-box" role="alert">${tHtml("当前服务器没有可用的第三方验证方式，无法重置 PIN。")}</div>`
+              : `<div class="app-lock-oauth-row">${forgot.oauthProviders
+                  .map(
+                    (provider) =>
+                      `<button class="btn account-oauth-btn${forgot.oauthBusyProvider === provider ? " is-busy" : ""}" type="button" data-app-lock-oauth-provider="${escapeHtml(provider)}" aria-label="${escapeHtml(oauthProviderName(provider))}" title="${escapeHtml(oauthProviderName(provider))}" ${forgot.busy ? "disabled" : ""}><span class="account-oauth-logo">${oauthProviderLogoHtml(provider)}</span><span class="account-oauth-caption">${escapeHtml(forgot.oauthBusyProvider === provider ? t("等待浏览器授权…") : oauthProviderName(provider))}</span></button>`
+                  )
+                  .join("")}</div>`
+        }`;
   return `
     <div class="app-lock-card-title">${tHtml("忘记 PIN")}</div>
     <div class="app-lock-card-sub">${tHtml("用云账号重新验证后，可重置本机 PIN。")}</div>
@@ -549,25 +616,15 @@ function renderForgotHtml(): string {
         : `<div class="app-lock-warn-box" role="alert">${tHtml("本机未登录云账号：没有云账号验证就无法重置 PIN。若确实忘记 PIN，只能清除本机 PIN 锁后重新设置；清除前请确认这是你本人的设备。")}</div>`
     }
     ${
-      showForm
+      loggedIn
         ? `
           ${methodTabs}
           ${verifyFields}
-          <label class="app-lock-field">
-            <span>${tHtml("设置新 PIN")}</span>
-            <input id="app-lock-forgot-new-pin" class="modal-input" ${pinInputAttrs("new-password")} placeholder="${tHtml("4 位以上，可用数字和字母")}" value="${escapeHtml(forgot.newPin)}" ${forgot.busy ? "disabled" : ""} />
-          </label>
-          <label class="app-lock-field">
-            <span>${tHtml("再次输入新 PIN")}</span>
-            <input id="app-lock-forgot-confirm-pin" class="modal-input" ${pinInputAttrs("new-password")} placeholder="${tHtml("再次输入新 PIN")}" value="${escapeHtml(forgot.confirmPin)}" ${forgot.busy ? "disabled" : ""} />
-          </label>
           ${forgot.hint ? `<div class="modal-hint">${escapeHtml(forgot.hint)}</div>` : ""}
           ${forgot.error ? `<div class="update-error-box" role="alert">${escapeHtml(forgot.error)}</div>` : ""}
-          <button id="app-lock-forgot-submit-btn" class="btn primary app-lock-main-btn" type="button" ${forgot.busy ? "disabled" : ""}>${forgot.busy ? tHtml("验证中...") : tHtml("验证并重置 PIN")}</button>
         `
         : `
           ${forgot.error ? `<div class="update-error-box" role="alert">${escapeHtml(forgot.error)}</div>` : ""}
-          <button id="app-lock-manual-verify-btn" class="btn app-lock-main-btn" type="button">${tHtml("我有云账号，手动验证")}</button>
           <button id="app-lock-goto-clear-btn" class="btn danger app-lock-main-btn" type="button">${tHtml("清除本机 PIN 锁")}</button>
         `
     }
@@ -693,12 +750,13 @@ export function bindAppLockGateEvents(): void {
     .querySelector("#app-lock-unlock-btn")
     ?.addEventListener("click", () => void submitUnlock());
   document.querySelector("#app-lock-forgot-btn")?.addEventListener("click", () => {
-    // Do not prefill the cloud username/email on the lock screen:
-    // bystanders should not read them. Empty fields fall back to
-    // the signed-in account at submit time.
+    // Verification always targets the locally signed-in cloud
+    // account (bound email / bound OAuth); nothing is typed in.
     forgot.error = "";
     forgot.hint = "";
+    forgot.method = hasBoundEmail() ? "emailCode" : "oauth";
     gateView = "forgot";
+    if (forgot.method === "oauth") void loadForgotOauthProviders();
     rerender();
   });
   document
@@ -706,16 +764,13 @@ export function bindAppLockGateEvents(): void {
     .forEach((btn) => {
       btn.addEventListener("click", () => {
         forgot.method =
-          btn.dataset.appLockForgotMethod === "emailCode" ? "emailCode" : "password";
+          btn.dataset.appLockForgotMethod === "oauth" ? "oauth" : "emailCode";
         forgot.error = "";
+        forgot.hint = "";
+        if (forgot.method === "oauth") void loadForgotOauthProviders();
         rerender();
       });
     });
-  bindDraftInput("#app-lock-forgot-username", (v) => (forgot.username = v));
-  bindDraftInput("#app-lock-forgot-password", (v) => (forgot.password = v), () =>
-    void submitForgotReset()
-  );
-  bindDraftInput("#app-lock-forgot-email", (v) => (forgot.email = v));
   bindDraftInput("#app-lock-forgot-code", (v) => (forgot.emailCode = v));
   bindDraftInput("#app-lock-forgot-new-pin", (v) => (forgot.newPin = v));
   bindDraftInput(
@@ -730,10 +785,12 @@ export function bindAppLockGateEvents(): void {
     .querySelector("#app-lock-forgot-submit-btn")
     ?.addEventListener("click", () => void submitForgotReset());
   document
-    .querySelector("#app-lock-manual-verify-btn")
-    ?.addEventListener("click", () => {
-      forgot.manualCloudVerify = true;
-      rerender();
+    .querySelectorAll<HTMLButtonElement>("[data-app-lock-oauth-provider]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const provider = btn.dataset.appLockOauthProvider;
+        if (provider) void submitForgotResetOauth(provider);
+      });
     });
   document.querySelector("#app-lock-goto-clear-btn")?.addEventListener("click", () => {
     clearError = "";
@@ -904,6 +961,13 @@ function settingsPinField(
     </label>`;
 }
 
+// Desktop with auto-lock = 立即： any focus loss locks, including
+// clicking a system popup / another window — say so where it is set.
+function desktopImmediateLockHintHtml(selectedMinutes: number): string {
+  if (isMobile() || selectedMinutes > 0) return "";
+  return `<div class="modal-hint">${tHtml("桌面端选「立即」时，窗口一失去焦点就会锁定，包括点击系统弹窗或其他窗口。")}</div>`;
+}
+
 export function renderAppLockSettingsHtml(): string {
   const acct = cloudAccount();
   const loggedIn = Boolean(acct?.loggedIn);
@@ -946,10 +1010,12 @@ export function renderAppLockSettingsHtml(): string {
     body = `
       ${settingsPinField("app-lock-set-new-pin", "设置 PIN", settingsUi.newPin, "new-password")}
       ${settingsPinField("app-lock-set-confirm-pin", "再次输入 PIN", settingsUi.confirmPin, "new-password")}
+      <div class="modal-hint">${tHtml("PIN 至少 6 位，只能包含数字和字母")}</div>
       <div class="app-lock-field">
         <span>${tHtml("切后台后自动锁定")}</span>
         ${autoLockSegHtml(settingsUi.autoMinutesDraft ?? status?.autoLockMinutes ?? 5, settingsUi.busy)}
       </div>
+      ${desktopImmediateLockHintHtml(settingsUi.autoMinutesDraft ?? status?.autoLockMinutes ?? 5)}
       <div class="sync-ops-row">
         <button id="app-lock-enable-submit-btn" class="btn primary" type="button" ${settingsUi.busy ? "disabled" : ""}>${settingsUi.busy ? tHtml("启用中...") : tHtml("确认启用")}</button>
         <button id="app-lock-settings-cancel-btn" class="btn" type="button" ${settingsUi.busy ? "disabled" : ""}>${tHtml("取消")}</button>
@@ -965,6 +1031,7 @@ export function renderAppLockSettingsHtml(): string {
         <span>${tHtml("切后台后自动锁定")}</span>
         ${autoLockSegHtml(segSelected, settingsUi.busy)}
       </div>
+      ${desktopImmediateLockHintHtml(segSelected)}
       ${
         settingsUi.mode === "autoLock"
           ? `
@@ -981,6 +1048,7 @@ export function renderAppLockSettingsHtml(): string {
             ${settingsPinField("app-lock-change-current-pin", "当前 PIN", settingsUi.currentPin, "current-password")}
             ${settingsPinField("app-lock-change-new-pin", "设置新 PIN", settingsUi.newPin, "new-password")}
             ${settingsPinField("app-lock-change-confirm-pin", "再次输入新 PIN", settingsUi.confirmPin, "new-password")}
+            <div class="modal-hint">${tHtml("PIN 至少 6 位，只能包含数字和字母")}</div>
             <div class="sync-ops-row">
               <button id="app-lock-change-submit-btn" class="btn primary" type="button" ${settingsUi.busy ? "disabled" : ""}>${settingsUi.busy ? tHtml("保存中...") : tHtml("确认修改")}</button>
               <button id="app-lock-settings-cancel-btn" class="btn" type="button" ${settingsUi.busy ? "disabled" : ""}>${tHtml("取消")}</button>
@@ -1271,6 +1339,22 @@ export function initAppLock(nextCtx: AppLockContext): void {
       rerender();
     }
   });
+  // Backend entry gate: tray / shortcut / single-instance /
+  // notification / deep-link surfaced the app while locked, and
+  // window focus edges the WebView may not see (desktop popups).
+  // Re-read the authoritative status and re-assert the lock screen.
+  void listen("app-lock-entry", () => {
+    void refreshStatus().then(() => {
+      if (isLocked()) {
+        ctx?.purgeSensitiveState();
+        pushHistorySentinel();
+        gateFocusPending = true;
+      }
+      rerender();
+    });
+  }).catch(() => {});
+  void listen("app-lock-foreground", () => onForegrounded()).catch(() => {});
+  void listen("app-lock-background", () => onBackgrounded()).catch(() => {});
   void refreshStatus().then(() => {
     if (isLocked()) {
       ctx?.purgeSensitiveState();

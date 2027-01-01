@@ -75,12 +75,16 @@ test("error text extraction", () => {
 });
 
 test("pin validation allows alphanumeric, enforces length and match", () => {
-  assert.equal(validateNewPin("a1b2", "a1b2"), null);
+  assert.equal(validateNewPin("a1b2c3", "a1b2c3"), null);
   assert.equal(validateNewPin("123456", "123456"), null);
   assert.equal(validateNewPin("", ""), "请输入 PIN");
-  assert.equal(validateNewPin("123", "123"), "PIN 至少 4 位");
+  assert.equal(validateNewPin("12345", "12345"), "PIN 至少 6 位，只能包含数字和字母");
+  assert.equal(
+    validateNewPin("abc-123", "abc-123"),
+    "PIN 至少 6 位，只能包含数字和字母"
+  );
   assert.equal(validateNewPin("x".repeat(65), "x".repeat(65)), "PIN 不能超过 64 位");
-  assert.equal(validateNewPin("abcd", "abce"), "两次输入的 PIN 不一致");
+  assert.equal(validateNewPin("abcdef", "abcdeg"), "两次输入的 PIN 不一致");
 });
 
 test("auto-lock labels and delays", () => {

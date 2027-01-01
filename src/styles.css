@@ -18308,6 +18308,17 @@ body.wx-split-dragging {
   min-width: 0;
 }
 
+.app-lock-oauth-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.app-lock-oauth-row .account-oauth-btn {
+  flex: 1;
+  min-width: 0;
+}
+
 .app-lock-warn-box {
   padding: 9px 11px;
   border-radius: 9px;

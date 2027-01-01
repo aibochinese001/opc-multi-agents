@@ -8603,11 +8603,11 @@ impl SessionManager {
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(ToString::to_string)
-        .or_else(crate::self_hosted_sync::official_server_url)
         .or_else(|| {
           let u = locked.store.cloud_account.server_url.trim();
           (!u.is_empty()).then(|| u.to_string())
         })
+        .or_else(crate::self_hosted_sync::official_server_url)
         .ok_or_else(|| "请先填写服务器地址".to_string())?
     };
     crate::self_hosted_sync::oauth_providers(app, &url).await
@@ -8625,11 +8625,11 @@ impl SessionManager {
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(ToString::to_string)
-        .or_else(crate::self_hosted_sync::official_server_url)
         .or_else(|| {
           let u = locked.store.cloud_account.server_url.trim();
           (!u.is_empty()).then(|| u.to_string())
         })
+        .or_else(crate::self_hosted_sync::official_server_url)
         .ok_or_else(|| "请先填写服务器地址".to_string())?
     };
     crate::self_hosted_sync::auth_capabilities(app, &url).await

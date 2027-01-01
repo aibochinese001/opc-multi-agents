@@ -3694,10 +3694,12 @@ async fn after_app_lock_transition(
   status: &app_lock::AppLockStatus,
 ) {
   mgr.sync_app_lock_flag().await;
+  // Push to the entry gate (Android FLAG_SECURE/overlay + entry-point
+  // gating + pending deep-link flush on unlock) on EVERY transition:
+  // enable / disable / lock / unlock / reset / clear / auto-lock / boot.
+  crate::app_lock_gate::apply_state(app, status.enabled, status.locked).await;
   #[cfg(desktop)]
   mgr.recompute_desktop_bounds(app).await;
-  #[cfg(not(desktop))]
-  let _ = app;
   if was_locked && !status.locked {
     if let Some(target) = mgr.take_pending_notification_target() {
       use tauri::Emitter;
@@ -4276,12 +4278,15 @@ pub fn run() {
         });
       }
 
-      if session_mgr.app_lock().is_locked() {
+      if session_mgr.app_lock().status().enabled {
+        // Enabled at startup (locked or not): run the transition funnel
+        // once so the gate/Android side get the initial state
+        // (FLAG_SECURE applies while enabled, not only while locked).
         let app_lock_boot = app.handle().clone();
         let mgr_lock_boot = Arc::clone(&session_mgr);
         tauri::async_runtime::spawn(async move {
           let status = mgr_lock_boot.app_lock().status();
-          after_app_lock_transition(&app_lock_boot, &mgr_lock_boot, true, &status).await;
+          after_app_lock_transition(&app_lock_boot, &mgr_lock_boot, status.locked, &status).await;
         });
       }
       let app_for_boot = app.handle().clone();

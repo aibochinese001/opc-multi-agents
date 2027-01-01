@@ -53,7 +53,7 @@ const REGISTERED = {
     "open::that": { count: 2, why: "user-approved desktop tool opening local target/settings" },
   },
   "src-tauri/src/lib.rs": {
-    open_external_url: { count: 3, why: "Tauri command definition/registration" },
+    open_external_url: { count: 4, why: "Tauri command definition/registration + forgot-PIN OAuth authorize (dedicated browser OAuth)" },
     open_official_site: { count: 3, why: "Tauri command definition/registration" },
   },
   "src-tauri/src/platform.rs": {
