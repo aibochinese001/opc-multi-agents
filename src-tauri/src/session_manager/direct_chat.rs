@@ -379,16 +379,50 @@ impl SessionManager {
     ))
   }
 
+  /// User-facing copy for a transient status-check failure
+  /// (FallbackWebView: network / 429 / blocked transport). Like
+  /// Cue's, deliberately free of failure/error wording so the
+  /// frontend keeps it an auto-dismissing info notice instead of
+  /// a sticky error banner; the raw detail is logged, not shown.
+  pub(super) fn transient_status_notice(provider_id: &ProviderId) -> &'static str {
+    if provider_id.is_hark() {
+      "Hark 网络暂时连不上，稍后自动重试"
+    } else if provider_id.is_muse() {
+      "Muse 网络暂时连不上，稍后自动重试"
+    } else if provider_id.is_xiaodou() {
+      "小豆网络暂时连不上，稍后自动重试"
+    } else if provider_id.is_gemini() {
+      "Gemini 网络暂时连不上，稍后自动重试"
+    } else if provider_id.is_dot() {
+      "ChatGPT Dot 网络暂时连不上，稍后自动重试"
+    } else if provider_id.is_cue() {
+      crate::protocol_cue::CUE_TRANSIENT_NOTICE
+    } else {
+      "网络暂时连不上，稍后自动重试"
+    }
+  }
+
+  pub(super) fn log_transient_status_failure(provider_id: &ProviderId, err: &str) {
+    eprintln!(
+      "[status] {} status check transient failure: {}",
+      provider_id.as_str(),
+      crate::protocol_client::strip_url_tokens(err)
+    );
+  }
+
   /// Shared Gemini protocol-failure fallback for direct send and
   /// brain-target send: NeedsAuth and 403-blocked outcomes fall
   /// back to web mode pending confirmation, never judged logged
   /// out. 429/network outcomes must not call this. Group chat
-  /// never calls this (log only, no mode switch).
+  /// never calls this (log only, no mode switch). The mode/auth
+  /// transition always lands; `emit_notice` only gates the
+  /// banner (send paths pass true, background checks false).
   pub(super) async fn apply_gemini_protocol_fallback_to_web(
     &self,
     app: &AppHandle,
     key: &AccountKey,
     reason_kind: &str,
+    emit_notice: bool,
   ) -> bool {
     if !key.provider_id.is_gemini() {
       return false;
@@ -413,10 +447,12 @@ impl SessionManager {
             target.mode_updated_at_ms = mode_ts;
             target.auth_updated_at_ms = auth_ts;
             let _ = locked.persist_metadata();
-            locked.notice = Some(
-              "Gemini 协议校验未通过，已回退网页模式待确认（未判定登出）；请打开账号网页确认，仍无法登录再重新导入 Cookie"
-                .to_string(),
-            );
+            if emit_notice {
+              locked.notice = Some(
+                "Gemini 协议校验未通过，已回退网页模式待确认（未判定登出）；请打开账号网页确认，仍无法登录再重新导入 Cookie"
+                  .to_string(),
+              );
+            }
             (true, app_data_dir)
           }
           None => (false, app_data_dir),
@@ -1241,9 +1277,13 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+          // Transient: human copy only (raw detail logged), so a
+          // surfaced notice stays info, never a sticky error.
+          Self::log_transient_status_failure(&key.provider_id, &err);
           let mut locked = self.inner.lock().await;
           if emit_notice {
-            locked.notice = Some(err);
+            locked.notice =
+              Some(Self::transient_status_notice(&key.provider_id).to_string());
           }
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);
@@ -1304,9 +1344,13 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+          // Transient: human copy only (raw detail logged), so a
+          // surfaced notice stays info, never a sticky error.
+          Self::log_transient_status_failure(&key.provider_id, &err);
           let mut locked = self.inner.lock().await;
           if emit_notice {
-            locked.notice = Some(err);
+            locked.notice =
+              Some(Self::transient_status_notice(&key.provider_id).to_string());
           }
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);
@@ -1355,9 +1399,13 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+          // Transient: human copy only (raw detail logged), so a
+          // surfaced notice stays info, never a sticky error.
+          Self::log_transient_status_failure(&key.provider_id, &err);
           let mut locked = self.inner.lock().await;
           if emit_notice {
-            locked.notice = Some(err);
+            locked.notice =
+              Some(Self::transient_status_notice(&key.provider_id).to_string());
           }
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);
@@ -1444,10 +1492,12 @@ impl SessionManager {
           };
           if falls_back_to_web {
             let mut locked = self.inner.lock().await;
-            locked.notice = Some(
-              "Gemini 协议校验未通过，已回退网页模式待确认（未判定登出）；请打开账号网页确认，仍无法登录再重新导入 Cookie"
-                .to_string(),
-            );
+            if emit_notice {
+              locked.notice = Some(
+                "Gemini 协议校验未通过，已回退网页模式待确认（未判定登出）；请打开账号网页确认，仍无法登录再重新导入 Cookie"
+                  .to_string(),
+              );
+            }
             let snap = Self::snapshot_from_locked(&locked);
             drop(locked);
             self.emit_snapshot(app, &snap);
@@ -1472,14 +1522,19 @@ impl SessionManager {
             // 403-blocked verification falls back to web pending
             // confirmation, same as NeedsAuth; 429/network do not.
             if self
-              .apply_gemini_protocol_fallback_to_web(app, &key, "verify_blocked_403")
+              .apply_gemini_protocol_fallback_to_web(app, &key, "verify_blocked_403", emit_notice)
               .await
             {
               return Ok(self.get_snapshot().await);
             }
           }
+          if !is_mismatch {
+            Self::log_transient_status_failure(&key.provider_id, &err);
+          }
           let mut locked = self.inner.lock().await;
           if is_mismatch {
+            // Flag always lands; only the banner is gated, so a
+            // background check never raises it unprompted.
             if let Some(target) = locked
               .store
               .accounts
@@ -1489,11 +1544,13 @@ impl SessionManager {
               target.identity_mismatch = true;
               let _ = locked.persist_metadata();
             }
-            locked.notice = Some(err);
+            if emit_notice {
+              locked.notice = Some(err);
+            }
           } else if emit_notice {
-            locked.notice = Some(format!(
-              "Cookie 已导入保留，但 Gemini 校验请求失败，可稍后重试校验：{err}"
-            ));
+            locked.notice = Some(
+              "Cookie 已导入保留，Gemini 网络暂时连不上，稍后可重试校验".to_string(),
+            );
           }
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);
@@ -1556,9 +1613,13 @@ impl SessionManager {
           Ok(snap)
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+          // Transient: human copy only (raw detail logged), so a
+          // surfaced notice stays info, never a sticky error.
+          Self::log_transient_status_failure(&key.provider_id, &err);
           let mut locked = self.inner.lock().await;
           if emit_notice {
-            locked.notice = Some(err);
+            locked.notice =
+              Some(Self::transient_status_notice(&key.provider_id).to_string());
           }
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);
@@ -1567,12 +1628,18 @@ impl SessionManager {
         }
         crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
       }
-    } else {
+    } else if key.provider_id.is_cue() {
       // Propagate the caller's notice choice: background
       // lightweight refreshes must not raise a Cue banner.
       self
         .refresh_cue_account_status_with_notice(app, &key.uuid, emit_notice)
         .await
+    } else {
+      // Cookie-only / web providers (Claude, ChatGPT, generic
+      // web, ...) have no lightweight status probe. Never run
+      // their uuid through the Cue probe; just return the
+      // current snapshot.
+      Ok(self.get_snapshot().await)
     }
   }
 
@@ -3371,6 +3438,7 @@ impl SessionManager {
                   &app_handle,
                   &target_key,
                   "brain_needs_auth",
+                  true,
                 )
                 .await;
               }
@@ -3430,6 +3498,7 @@ impl SessionManager {
                     &app_handle,
                     &target_key,
                     "brain_blocked_403",
+                    true,
                   )
                   .await;
                 }
@@ -4078,6 +4147,7 @@ impl SessionManager {
               &app_handle,
               &key,
               "direct_needs_auth",
+              true,
             )
             .await;
           }
@@ -4143,6 +4213,7 @@ impl SessionManager {
                 &app_handle,
                 &key,
                 "direct_blocked_403",
+                true,
               )
               .await;
             }

@@ -3632,10 +3632,12 @@ impl SessionManager {
         };
         self.emit_snapshot(app, &snap);
         if let Some(xd_key) = closed_xiaodou_key {
+          // Page-closed auto check: silent, like other background
+          // probes; a transient failure must not raise a banner.
           let mgr_xd = Arc::clone(self);
           let app_xd = app.clone();
           tauri::async_runtime::spawn(async move {
-            let _ = mgr_xd.refresh_lightweight_account_status(&app_xd, xd_key, true).await;
+            let _ = mgr_xd.refresh_lightweight_account_status(&app_xd, xd_key, false).await;
           });
         }
       }
@@ -3753,9 +3755,13 @@ impl SessionManager {
           tauri::async_runtime::spawn(async move {
             crate::proxy_bridge::invalidate_unreachable_pool_listeners();
             if let Err(err) = mgr_fg.sync_singbox_runtime(&app_fg).await {
+              // Foreground auto-resync: human copy only, raw detail
+              // logged and kept in last_sync_error for proxy flows.
+              eprintln!("[singbox] foreground resync not ready: {err}");
               let snap = {
                 let mut locked = mgr_fg.inner.lock().await;
-                locked.notice = Some(err);
+                locked.notice =
+                  Some("代理运行时暂时未就绪，请稍后重试或检查代理设置".to_string());
                 Self::snapshot_from_locked(&locked)
               };
               mgr_fg.emit_snapshot(&app_fg, &snap);
@@ -4177,7 +4183,7 @@ impl SessionManager {
     let internal_google = resolve_provider(&key.provider_id)
       .is_some_and(|spec| google_login_is_internal(&spec));
     let reason = if internal_google {
-      "Google 登录已保留在应用内完成；如页面提示无法登录，请刷新重试，或在账号设置中通过「导入 Cookie」载入登录态"
+      "Google 登录已保留在应用内完成；如页面提示登录受阻，请刷新重试，或在账号设置中通过「导入 Cookie」载入登录态"
     } else {
       "Google OAuth 按政策禁止内嵌 WebView，请使用邮箱、手机号登录，或点击账号设置使用「导入 Cookie」载入系统浏览器登录态"
     }

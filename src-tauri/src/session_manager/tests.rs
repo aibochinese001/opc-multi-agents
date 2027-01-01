@@ -3957,13 +3957,61 @@
 
   #[test]
   fn synced_gemini_fallback_notice_is_not_logged_out() {
-    let fallback = SessionManager::synced_gemini_verify_notice(&AuthState::Unknown)
+    let fallback = SessionManager::synced_gemini_verify_notice(&AuthState::Unknown, false)
       .expect("fallback notice");
     assert!(fallback.contains("未判定登出"));
-    let expired = SessionManager::synced_gemini_verify_notice(&AuthState::LoggedOut)
+    let expired = SessionManager::synced_gemini_verify_notice(&AuthState::LoggedOut, false)
       .expect("expired notice");
     assert!(expired.contains("确已失效"));
-    assert!(SessionManager::synced_gemini_verify_notice(&AuthState::Authenticated).is_none());
+    assert!(
+      SessionManager::synced_gemini_verify_notice(&AuthState::Authenticated, false).is_none()
+    );
+    // Silent auto-sync: Unknown never banners, LoggedOut still does.
+    assert!(SessionManager::synced_gemini_verify_notice(&AuthState::Unknown, true).is_none());
+    assert!(SessionManager::synced_gemini_verify_notice(&AuthState::LoggedOut, true).is_some());
+    assert!(
+      SessionManager::synced_gemini_verify_notice(&AuthState::Authenticated, true).is_none()
+    );
+  }
+
+  #[test]
+  fn transient_status_notices_stay_info_wording() {
+    // Mirrors the frontend notice-kind wording guess: none of
+    // these may appear, or the notice becomes a sticky error.
+    let providers = [
+      ProviderId::hark(),
+      ProviderId::muse(),
+      ProviderId::xiaodou(),
+      ProviderId::gemini(),
+      ProviderId::dot(),
+      ProviderId::cue(),
+      ProviderId::claude(),
+      ProviderId::chatgpt(),
+    ];
+    for provider in &providers {
+      let notice = SessionManager::transient_status_notice(provider);
+      for word in [
+        "失败", "错误", "出错", "异常", "拒绝", "无法", "未能", "失效", "超时",
+        "断开", "无响应", "failed", "error", "timeout", "HTTP 4", "HTTP 5",
+      ] {
+        assert!(
+          !notice.contains(word),
+          "{notice:?} must not contain {word:?}"
+        );
+      }
+    }
+    // The reworded Google guidance and proxy-runtime copy too.
+    for notice in [
+      "Google 登录已保留在应用内完成；如页面提示登录受阻，请刷新重试，或在账号设置中通过「导入 Cookie」载入登录态",
+      "代理运行时暂时未就绪，请稍后重试或检查代理设置",
+      "Cookie 已导入保留，Gemini 网络暂时连不上，稍后可重试校验",
+      "自动同步已暂停，请在同步设置中检查云端配置",
+      "自动同步已暂停，请在同步设置中检查同步口令",
+    ] {
+      for word in ["失败", "错误", "异常", "无法", "未能", "失效", "超时", "断开", "无响应"] {
+        assert!(!notice.contains(word), "{notice:?} must not contain {word:?}");
+      }
+    }
   }
 
   #[test]
