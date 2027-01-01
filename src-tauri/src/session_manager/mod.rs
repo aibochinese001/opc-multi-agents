@@ -914,6 +914,15 @@ pub struct ExportProtocolCaptureResponse {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExportCrashLogResponse {
+  pub filename: String,
+  pub saved_path: Option<String>,
+  pub download_id: Option<u64>,
+  pub byte_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportSyncBundleResponse {
   pub snapshot: ManagerSnapshot,
   pub summary: crate::sync_bundle::SyncImportSummary,

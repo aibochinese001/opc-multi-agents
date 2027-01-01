@@ -34,7 +34,10 @@ internal fun flushWebViewProfileCookies(view: WebView?) {
 }
 
 internal object RecentAccountPages : ComponentCallbacks2 {
-    private const val MAX_ACCOUNT_PAGES = 2
+    // One parked page, not two: parked renderers are the memory
+    // headroom the visible page needs, and their reclaim is the
+    // head trigger for sessions bouncing to the account list.
+    private const val MAX_ACCOUNT_PAGES = 1
     private const val IDLE_TIMEOUT_MS = 120_000L
     private data class Entry(val view: WebView, val expiresAt: Long)
 

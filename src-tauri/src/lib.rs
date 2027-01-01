@@ -740,6 +740,18 @@ async fn export_protocol_capture(
 }
 
 #[tauri::command]
+async fn export_crash_log(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<session_manager::ExportCrashLogResponse, String> {
+  if webview.label() != "manager" {
+    return Err("仅智能组织引擎主界面可以导出崩溃日志".to_string());
+  }
+  mgr.export_crash_log(&app).await
+}
+
+#[tauri::command]
 async fn remove_account(
   webview: tauri::Webview,
   app: AppHandle,
@@ -4372,6 +4384,7 @@ pub fn run() {
       export_chat_markdown,
       set_protocol_capture_enabled,
       export_protocol_capture,
+      export_crash_log,
       remove_account,
       reorder_accounts,
       reorder_providers,
