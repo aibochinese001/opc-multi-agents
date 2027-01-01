@@ -3006,6 +3006,59 @@ impl SessionManager {
     }
   }
 
+  /// Export logs/crash.log (plus the rotated .1) to Downloads so a
+  /// user hitting renderer reclaim / process death can send the
+  /// on-device evidence instead of describing it. The file is
+  /// already sanitized at write time (no URLs or credentials).
+  pub async fn export_crash_log(
+    &self,
+    app: &AppHandle,
+  ) -> Result<ExportCrashLogResponse, String> {
+    let app_data_dir = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.clone()
+    };
+    let log_dir = app_data_dir.join("logs");
+    let mut content = Vec::new();
+    for name in ["crash.log.1", "crash.log"] {
+      if let Ok(bytes) = std::fs::read(log_dir.join(name)) {
+        if !content.is_empty() && !bytes.is_empty() {
+          content.push(b'\n');
+        }
+        content.extend_from_slice(&bytes);
+      }
+    }
+    if content.is_empty() {
+      return Err("暂无崩溃日志（crash.log 不存在或为空）".to_string());
+    }
+    let filename = format!("maam-crash-log-{}.log", now_ms() / 1000);
+    #[cfg(desktop)]
+    let (saved_path, download_id) = {
+      let base_dir = self
+        .configured_download_directory()
+        .or_else(|| app.path().download_dir().ok().filter(|p| p.is_dir()))
+        .unwrap_or_else(|| app_data_dir.clone());
+      let dest = Self::write_download_file(&base_dir, &filename, |output| {
+        std::io::Write::write_all(output, &content)
+      })
+      .map_err(|err| format!("保存崩溃日志失败: {err}"))?;
+      let id = self.download_counter.fetch_add(1, Ordering::SeqCst);
+      self.record_recent_download(id, dest.clone());
+      (Some(dest.to_string_lossy().to_string()), Some(id))
+    };
+    #[cfg(mobile)]
+    let (saved_path, download_id) = (
+      Some(Self::save_mobile_export(app, &filename, &content, "text/plain").await?),
+      None,
+    );
+    Ok(ExportCrashLogResponse {
+      filename,
+      saved_path,
+      download_id,
+      byte_count: content.len(),
+    })
+  }
+
   pub async fn reload_account(
     self: &Arc<Self>,
     app: &AppHandle,

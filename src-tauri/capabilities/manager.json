@@ -57,6 +57,7 @@
     "allow-export-chat-markdown",
     "allow-set-protocol-capture-enabled",
     "allow-export-protocol-capture",
+    "allow-export-crash-log",
     "allow-remove-account",
     "allow-reorder-accounts",
     "allow-reorder-providers",

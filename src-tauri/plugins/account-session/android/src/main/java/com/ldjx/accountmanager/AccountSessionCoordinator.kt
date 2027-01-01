@@ -145,10 +145,38 @@ object AccountSessionCoordinator {
         }
     }
 
-    fun recoverSpecOnActivityRecreate(): AndroidAccountSessionSpec? {
+    fun recoverSpecOnActivityRecreate(
+        context: Context,
+        savedProviderId: String?,
+        savedUuid: String?,
+    ): AndroidAccountSessionSpec? {
         synchronized(lock) {
-            if (!pluginInitialized) {
-                return null
+            if (committedSpec == null && activeSpec != null) {
+                // Bind was in flight when the activity was recreated;
+                // keep the live spec (same viewInstanceId, so the
+                // Rust commit handshake still matches) rather than
+                // the persisted one.
+                return activeSpec
+            }
+            if (!pluginInitialized || committedSpec == null) {
+                // Whole process was killed while the account page was
+                // open: the in-memory singleton is empty and Rust has
+                // not re-bound yet (the manager activity is recreated
+                // only after the user goes back). Rebuild the minimal
+                // persisted spec so the page reopens in place on its
+                // saved conversation URL instead of bouncing to the
+                // account list. Proxy accounts are never persisted
+                // (see SessionRestoreStore.saveSpec).
+                if (savedProviderId.isNullOrBlank() || savedUuid.isNullOrBlank()) {
+                    return null
+                }
+                val persisted = SessionRestoreStore.loadSpec(context, savedProviderId, savedUuid)
+                    ?: return null
+                val restored = persisted.copy(viewInstanceId = localViewBump.incrementAndGet())
+                latestSwitchSeq = restored.switchSeq
+                activeSpec = restored
+                committedSpec = restored
+                return restored
             }
             val base = committedSpec ?: return null
             if (latestSwitchSeq != base.switchSeq) {

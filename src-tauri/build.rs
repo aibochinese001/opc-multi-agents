@@ -48,6 +48,7 @@ const APP_COMMANDS: &[&str] = &[
   "export_chat_markdown",
   "set_protocol_capture_enabled",
   "export_protocol_capture",
+  "export_crash_log",
   "remove_account",
   "reorder_accounts",
   "reorder_providers",
