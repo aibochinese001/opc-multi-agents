@@ -51,6 +51,7 @@ class QrScannerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         AccountSessionLanguage.init(this)
         super.onCreate(savedInstanceState)
+        AppLockGate.register(this)
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)

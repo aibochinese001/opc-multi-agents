@@ -88,6 +88,7 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var downloadOpenBtn: Button
     private lateinit var downloadDirBtn: Button
     private lateinit var fullscreenContainer: FrameLayout
+    private var lockOverlay: FrameLayout? = null
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -1277,6 +1278,9 @@ class AccountWebActivity : AppCompatActivity() {
         AccountSessionLanguage.init(this)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        // FLAG_SECURE while the app lock is enabled, plus lock-overlay
+        // refreshes on every lock transition.
+        AppLockGate.register(this) { refreshLockOverlay() }
         AccountSessionCoordinator.attachActivity(this)
         buildNativeHierarchy()
         WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -1331,6 +1335,14 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Returning from recents / background while locked must never
+        // surface the account page: opaque overlay, webviews stay
+        // paused, unlock happens on the main lock screen.
+        if (AppLockGate.isLocked(this)) {
+            refreshLockOverlay()
+            return
+        }
+        lockOverlay?.visibility = View.GONE
         val spec = currentSpec
         if (spec != null && !spec.proxyUrl.isNullOrBlank() && proxyOwner?.get() !== this) {
             applyAndroidProxyIfNeeded(spec) {}
@@ -1366,6 +1378,7 @@ class AccountWebActivity : AppCompatActivity() {
         clearAndroidProxyOverride()
         downloadExecutor.shutdownNow()
         probeExecutor.shutdownNow()
+        AppLockGate.unregister(this)
         AccountSessionCoordinator.detachActivity(this)
         if (!closingFromManager && isFinishing && spec != null) {
             AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)
@@ -1620,6 +1633,8 @@ class AccountWebActivity : AppCompatActivity() {
         root.addView(popupOverlayRoot)
         root.addView(downloadBannerRoot)
         root.addView(fullscreenContainer)
+        lockOverlay = buildLockOverlay()
+        root.addView(lockOverlay)
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val sysBars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
@@ -1649,6 +1664,75 @@ class AccountWebActivity : AppCompatActivity() {
         }
         setContentView(root)
         ViewCompat.requestApplyInsets(root)
+    }
+
+    private fun buildLockOverlay(): FrameLayout {
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        column.addView(TextView(this).apply {
+            text = AccountSessionLanguage.text("应用已锁定", "App locked")
+            textSize = 20f
+            setTextColor(Color.parseColor("#191919"))
+            gravity = Gravity.CENTER
+        })
+        column.addView(TextView(this).apply {
+            text = AccountSessionLanguage.text("请先解锁后继续", "Unlock to continue")
+            textSize = 14f
+            setTextColor(Color.parseColor("#666666"))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(20))
+        })
+        column.addView(Button(this).apply {
+            text = AccountSessionLanguage.text("去解锁", "Unlock")
+            isAllCaps = false
+            // Back to the main activity's lock screen; the account
+            // page is kept cached for after unlock.
+            setOnClickListener { returnToAccountList() }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        })
+        return FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#F7F7F7"))
+            isClickable = true
+            isFocusable = true
+            // Correct from the first frame, not only after onResume.
+            visibility = if (AppLockGate.isLocked(this@AccountWebActivity)) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+            addView(column)
+        }
+    }
+
+    private fun refreshLockOverlay() {
+        val overlay = lockOverlay ?: return
+        if (AppLockGate.isLocked(this)) {
+            overlay.visibility = View.VISIBLE
+            overlay.bringToFront()
+            stopIdentityProbeLoop()
+            mainWebView?.onPause()
+            popupWebView?.onPause()
+        } else {
+            overlay.visibility = View.GONE
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                mainWebView?.onResume()
+                popupWebView?.onResume()
+                if (mainInputEnabled) currentSpec?.let(::startIdentityProbeLoop)
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")

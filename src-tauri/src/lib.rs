@@ -1,4 +1,5 @@
 mod app_lock;
+mod app_lock_gate;
 #[cfg(desktop)]
 mod browser_bridge;
 mod desktop_tools;
@@ -4026,7 +4027,9 @@ pub fn run() {
   #[cfg(desktop)]
   let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
     if let Some(cb_url) = extract_cue_callback_arg(args.iter().map(|s| s.as_str())) {
-      if let Some(mgr) = app.try_state::<Arc<SessionManager>>() {
+      if app_lock_gate::hold_cue_callback_if_locked(&cb_url) {
+        // Locked: callback held until unlock; only the lock screen shows.
+      } else if let Some(mgr) = app.try_state::<Arc<SessionManager>>() {
         let mgr_cb = Arc::clone(&mgr);
         let app_cb = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -4039,6 +4042,8 @@ pub fn run() {
       let _ = win.show();
       let _ = win.set_focus();
     }
+    // Locked: relaunch / deep link only surfaces the lock screen.
+    app_lock_gate::emit_entry_while_locked(app, "single-instance");
   }));
 
   let builder = builder.plugin(tauri_plugin_notification::init());
@@ -4175,6 +4180,11 @@ pub fn run() {
                 after_app_lock_transition(&app_inner, &mgr_inner, false, &status).await;
               });
             }
+            if *focused {
+              app_lock_gate::emit_foreground(&app_for_resize, "window-focused");
+            } else {
+              app_lock_gate::emit_background(&app_for_resize, "window-unfocused");
+            }
             #[cfg(target_os = "macos")]
             if let Some(win) = app_for_resize.get_window("main") {
               let z = mgr_for_resize.ui_zoom_factor();
@@ -4193,6 +4203,7 @@ pub fn run() {
             if !QUIT_REQUESTED.load(Ordering::SeqCst) && mgr_for_resize.minimize_to_tray_enabled() {
               api.prevent_close();
               mgr_for_resize.set_main_window_focused(false);
+              app_lock_gate::emit_background(&app_for_resize, "close-to-tray");
               if let Some(win) = app_for_resize.get_window("main") {
                 let _ = win.hide();
               }
@@ -4226,7 +4237,10 @@ pub fn run() {
               });
             }
             if *focused {
+              app_lock_gate::emit_foreground(&app_for_mobile, "window-focused");
               mgr_for_mobile.trigger_cloud_pull_on_resume(&app_for_mobile, 60_000);
+            } else {
+              app_lock_gate::emit_background(&app_for_mobile, "window-unfocused");
             }
           }
         });
@@ -4250,7 +4264,10 @@ pub fn run() {
           if let Some(notif_id) = performed.notification().map(|n| n.id()) {
             if let Some(target) = mgr_notif.take_notification_target(notif_id) {
               if mgr_notif.app_lock().is_locked() {
+                // Locked: stash the target for replay after unlock and
+                // re-assert the lock screen; never jump to content now.
                 mgr_notif.stash_pending_notification_target(target);
+                app_lock_gate::emit_entry_while_locked(&app_notif, "notification");
               } else {
                 let _ = app_notif.emit("notification-open-target", &target);
               }
@@ -4538,9 +4555,11 @@ pub fn run() {
           let _ = win.show();
           let _ = win.set_focus();
         }
+        app_lock_gate::emit_foreground(app_handle, "macos-reopen");
       }
       #[cfg(mobile)]
       if let tauri::RunEvent::Resumed = event {
+        app_lock_gate::emit_foreground(app_handle, "resumed");
         if let Some(mgr) = app_handle.try_state::<Arc<SessionManager>>() {
           mgr.trigger_cloud_pull_on_resume(app_handle, 60_000);
         }

@@ -758,6 +758,23 @@ pub async fn consume_pending_composer_capture(
     .map_err(|e| e.to_string())
 }
 
+/// App lock (PIN): push enabled/locked to Android so it can apply or
+/// clear FLAG_SECURE on the main and account activities and gate the
+/// account page behind a lock overlay while locked.
+#[cfg(target_os = "android")]
+pub async fn set_app_lock_state(app: &AppHandle, enabled: bool, locked: bool) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "setAppLockState",
+      serde_json::json!({ "enabled": enabled, "locked": locked }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod chunk_tests {
   use super::chunk_http_body;

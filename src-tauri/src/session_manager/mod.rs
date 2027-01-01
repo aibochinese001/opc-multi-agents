@@ -2960,6 +2960,9 @@ impl SessionManager {
     #[cfg(not(desktop))]
     let window_focused = false;
 
+    // App-lock notification redaction lives at the top of this fn
+    // (backend state, localized text, ids cleared) — single place.
+
     let payload = AiReplyNotificationPayload {
       kind: kind.to_string(),
       title: title.clone(),
@@ -3192,10 +3195,13 @@ impl SessionManager {
     let focused = win.is_focused().unwrap_or(false);
     if visible && focused {
       let _ = win.hide();
+      crate::app_lock_gate::emit_background(app, "tray-hide");
     } else {
       let _ = win.unminimize();
       let _ = win.show();
       let _ = win.set_focus();
+      // Tray / global shortcut while locked: lock screen only.
+      crate::app_lock_gate::emit_entry_while_locked(app, "toggle-main-window");
     }
   }
 
