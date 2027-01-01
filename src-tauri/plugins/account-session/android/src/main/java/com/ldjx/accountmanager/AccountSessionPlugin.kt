@@ -189,6 +189,10 @@ class HttpRequestArgs {
     var url: String = ""
     var headers: Map<String, String>? = null
     var body: String? = null
+    // Large bodies arrive chunked (<8 MiB each) because Jackson's
+    // default single-string limit (20M chars) rejects a whole
+    // >20 MB snapshot body inside parseArgs. Concatenated below.
+    var bodyChunks: Array<String>? = null
 }
 
 @InvokeArg
@@ -851,15 +855,16 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 conn = (parsed.openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = false
                     connectTimeout = 15_000
-                    readTimeout = 60_000
+                    readTimeout = 180_000
                     requestMethod = method
                     useCaches = false
                     args.headers?.forEach { (k, v) ->
                         setRequestProperty(k, v)
                     }
-                    if (args.body != null && (method == "POST" || method == "PUT" || method == "PATCH")) {
+                    val effectiveBody = args.body ?: args.bodyChunks?.joinToString("")
+                    if (effectiveBody != null && (method == "POST" || method == "PUT" || method == "PATCH")) {
                         doOutput = true
-                        val bytes = args.body!!.toByteArray(Charsets.UTF_8)
+                        val bytes = effectiveBody.toByteArray(Charsets.UTF_8)
                         setFixedLengthStreamingMode(bytes.size)
                         outputStream.use { it.write(bytes) }
                     }
@@ -875,7 +880,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                             val n = input.read(buf)
                             if (n <= 0) break
                             totalRead += n
-                            if (totalRead > 24 * 1024 * 1024) {
+                            if (totalRead > 40 * 1024 * 1024) {
                                 throw IllegalStateException(AccountSessionLanguage.text("响应内容过大", "Response body too large"))
                             }
                             out.write(buf, 0, n)

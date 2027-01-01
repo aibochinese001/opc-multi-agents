@@ -2962,12 +2962,19 @@ pub async fn push_snapshot(
   let clean_base = normalize_self_hosted_url(base_url)?;
   let headers = bearer_headers(token, true)?;
   let url = format!("{clean_base}/v1/snapshot");
-  let mut req_body = json!({ "payload": encrypted_json });
+  // Build the JSON body directly: routing a multi-MB envelope
+  // through a serde_json::Value copies it twice more.
+  let mut req_body = String::with_capacity(encrypted_json.len() + 64);
+  req_body.push_str("{\"payload\":");
+  req_body.push_str(
+    &serde_json::to_string(encrypted_json).map_err(|e| format!("编码快照请求失败: {e}"))?,
+  );
   if let Some(rev) = expected_revision {
-    req_body["expectedRevision"] = json!(rev);
+    req_body.push_str(&format!(",\"expectedRevision\":{rev}"));
   }
+  req_body.push('}');
   let (status, body) =
-    cloud_http_request(app, "PUT", &url, headers, Some(req_body.to_string()), false).await?;
+    cloud_http_request(app, "PUT", &url, headers, Some(req_body), false).await?;
   if status == 401 {
     return Err("自建同步登录已失效，请重新登录".to_string());
   }

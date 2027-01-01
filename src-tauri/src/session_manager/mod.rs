@@ -1574,6 +1574,15 @@ pub struct SessionManager {
   auth_sync_push_seq: AtomicU64,
   incomplete_retry_attempt: AtomicU64,
   last_resume_pull_ms: AtomicU64,
+  /// Auto-push failure backoff: without it the 3s self-hosted
+  /// dirty loop re-downloads/decrypts/rebuilds/re-encrypts a
+  /// multi-MB snapshot every few seconds forever when the upload
+  /// deterministically fails (oversize, 413, auth), spiking
+  /// memory/CPU and re-emitting full snapshots to the UI.
+  auto_push_backoff_until_ms: AtomicU64,
+  auto_push_backoff_changed_allow_ms: AtomicU64,
+  auto_push_backoff_ver: AtomicU64,
+  auto_push_fail_attempt: AtomicU64,
   webdav_sync_lock: tokio::sync::Mutex<()>,
   #[cfg(desktop)]
   download_counter: AtomicU64,
@@ -1853,6 +1862,10 @@ impl SessionManager {
       auth_sync_push_seq: AtomicU64::new(0),
       incomplete_retry_attempt: AtomicU64::new(0),
       last_resume_pull_ms: AtomicU64::new(0),
+      auto_push_backoff_until_ms: AtomicU64::new(0),
+      auto_push_backoff_changed_allow_ms: AtomicU64::new(0),
+      auto_push_backoff_ver: AtomicU64::new(0),
+      auto_push_fail_attempt: AtomicU64::new(0),
       webdav_sync_lock: tokio::sync::Mutex::new(()),
       #[cfg(desktop)]
       download_counter: AtomicU64::new(1),

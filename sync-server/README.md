@@ -14,6 +14,16 @@ docker compose up -d
 
 Server listens on `http://0.0.0.0:8787` by default. Put Nginx / Caddy / Cloudflare Tunnel with HTTPS in front for public access.
 
+> **Snapshot size (32 MiB):** clients may upload encrypted snapshot
+> envelopes up to 32 MiB. Existing deployments must raise the limit
+> explicitly — set `MAX_SNAPSHOT_BYTES=33554432` in the compose
+> environment (both the commercial and personal instances) and
+> recreate the container, and raise the reverse-proxy body limit
+> for the API, e.g. nginx `location /v1/ { client_max_body_size 40m; }`
+> (the PUT body wraps the envelope in JSON, so allow headroom).
+> Without this, oversize snapshots fail with HTTP 413 even though
+> the client accepts them.
+
 ## One-Click Deploy (Cloudflare Workers)
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf)
@@ -28,7 +38,7 @@ After deploying, adjust `ALLOW_REGISTER` / `INVITE_CODE` or bind a custom domain
 | `DATA_DIR` | `./data` | Directory for `sync.db` and `blobs/` |
 | `ALLOW_REGISTER` | `first_only` | `first_only` (auto-lock after first user), `true`, or `false` |
 | `INVITE_CODE` | *(empty)* | Optional invite code required by `/v1/auth/register` |
-| `MAX_SNAPSHOT_BYTES` | `16777216` | Maximum snapshot JSON size (16 MiB) |
+| `MAX_SNAPSHOT_BYTES` | `33554432` | Maximum snapshot JSON size (32 MiB) |
 | `MAX_BLOB_BYTES` | `20971520` | Maximum encrypted blob size (20 MiB) |
 | `ADMIN_TOKEN` | *(empty)* | Enables the `/admin` panel and `/v1/admin/*` API (Bearer token). Empty = admin disabled |
 | `PUBLIC_BASE_URL` | *(empty)* | Public origin (e.g. `https://ai.opcgrow.org`) used for epay notify/return URLs; falls back to Host/X-Forwarded-Proto |
