@@ -472,6 +472,29 @@ pub async fn fetch_text(
     .map_err(|e| e.to_string())
 }
 
+/// Split a request body into chunks safely under Jackson's
+/// default 20M-char single-string limit (Android Tauri bridge
+/// `parseArgs`): a >20 MB snapshot body in one JSON string is
+/// rejected before the request is even sent. Chunks split on
+/// char boundaries; Kotlin concatenates them back verbatim.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn chunk_http_body(body: &str, max_chunk_bytes: usize) -> Vec<String> {
+  let mut chunks = Vec::new();
+  let mut start = 0usize;
+  while start < body.len() {
+    let mut end = (start + max_chunk_bytes).min(body.len());
+    while end < body.len() && !body.is_char_boundary(end) {
+      end -= 1;
+    }
+    if end == start {
+      end = start + body[start..].chars().next().map_or(1, |c| c.len_utf8());
+    }
+    chunks.push(body[start..end].to_string());
+    start = end;
+  }
+  chunks
+}
+
 #[cfg(mobile)]
 pub async fn http_request(
   app: &AppHandle,
@@ -481,17 +504,53 @@ pub async fn http_request(
   body: Option<String>,
 ) -> Result<MobileFetchTextResponse, String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  // Android: large bodies go as bodyChunks (<8 MiB each) so no
+  // single JSON string hits Jackson's limit; small bodies keep
+  // the legacy `body` field. iOS has no such limit and keeps
+  // `body` (its args struct does not know bodyChunks).
+  #[cfg(target_os = "android")]
+  let args = {
+    // Move chunk strings into the Value tree; json! would clone
+    // every chunk (another full copy of a multi-MB body).
+    let mut map = serde_json::Map::new();
+    map.insert("method".to_string(), serde_json::Value::String(method.to_string()));
+    map.insert("url".to_string(), serde_json::Value::String(url.to_string()));
+    map.insert(
+      "headers".to_string(),
+      serde_json::to_value(headers).unwrap_or(serde_json::Value::Null),
+    );
+    match body {
+      Some(b) if b.len() > 4 * 1024 * 1024 => {
+        map.insert("body".to_string(), serde_json::Value::Null);
+        map.insert(
+          "bodyChunks".to_string(),
+          serde_json::Value::Array(
+            chunk_http_body(&b, 4 * 1024 * 1024)
+              .into_iter()
+              .map(serde_json::Value::String)
+              .collect(),
+          ),
+        );
+      }
+      other => {
+        map.insert(
+          "body".to_string(),
+          other.map_or(serde_json::Value::Null, serde_json::Value::String),
+        );
+      }
+    }
+    serde_json::Value::Object(map)
+  };
+  #[cfg(not(target_os = "android"))]
+  let args = serde_json::json!({
+    "method": method,
+    "url": url,
+    "headers": headers,
+    "body": body,
+  });
   bridge
     .0
-    .run_mobile_plugin_async(
-      "httpRequest",
-      serde_json::json!({
-        "method": method,
-        "url": url,
-        "headers": headers,
-        "body": body,
-      }),
-    )
+    .run_mobile_plugin_async("httpRequest", args)
     .await
     .map_err(|e| e.to_string())
 }
@@ -697,4 +756,28 @@ pub async fn consume_pending_composer_capture(
     .run_mobile_plugin_async("consumePendingComposerCapture", serde_json::json!({}))
     .await
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod chunk_tests {
+  use super::chunk_http_body;
+
+  #[test]
+  fn chunks_stay_under_cap_and_reassemble_verbatim() {
+    let body = "x".repeat(21_000_000);
+    let chunks = chunk_http_body(&body, 4 * 1024 * 1024);
+    assert!(chunks.len() >= 6);
+    assert!(chunks.iter().all(|c| c.len() <= 4 * 1024 * 1024));
+    assert_eq!(chunks.concat(), body);
+  }
+
+  #[test]
+  fn chunks_respect_char_boundaries() {
+    let body = "同步快照".repeat(1000);
+    let chunks = chunk_http_body(&body, 7);
+    assert!(chunks.iter().all(|c| c.len() <= 7));
+    assert_eq!(chunks.concat(), body);
+    assert!(chunk_http_body("", 7).is_empty());
+    assert_eq!(chunk_http_body("ab", 7), vec!["ab".to_string()]);
+  }
 }

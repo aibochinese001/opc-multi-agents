@@ -1060,6 +1060,7 @@ export interface CloudSyncPushResult {
   accountCount: number;
   cookieAccountCount: number;
   sizeBytes: number;
+  warning?: string | null;
 }
 
 export interface CloudSyncConfigQrResult {

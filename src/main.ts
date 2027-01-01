@@ -23605,7 +23605,8 @@ document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev
         }
         cur.webdavHint =
           t("已加密上传 {0} 个账号（含 {1} 个登录态，约 {2} KB）", res.accountCount, res.cookieAccountCount, kb) +
-          gistNote;
+          gistNote +
+          (res.warning ? `；${res.warning}` : "");
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);

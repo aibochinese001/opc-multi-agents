@@ -272,7 +272,7 @@ export class SyncHubDO {
     return {
       allowRegister,
       inviteCode: inviteCodeRaw || null,
-      maxSnapshotBytes: parsePositiveBound(this.env.MAX_SNAPSHOT_BYTES, 16 * 1024 * 1024),
+      maxSnapshotBytes: parsePositiveBound(this.env.MAX_SNAPSHOT_BYTES, 32 * 1024 * 1024),
       maxBlobBytes: parsePositiveBound(this.env.MAX_BLOB_BYTES, 20 * 1024 * 1024),
     };
   }

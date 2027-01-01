@@ -30,7 +30,19 @@ use url::Url;
 pub const SYNC_BUNDLE_MAGIC: &str = "MAAM_SYNC";
 pub const SYNC_BUNDLE_VERSION: u32 = 1;
 pub const PBKDF2_ITERATIONS: u32 = 120_000;
-pub const MAX_SYNC_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Hard cap for an encrypted sync envelope on the wire / on disk.
+/// Raised 16 -> 32 MiB: snapshots outgrew 16 MiB (message window +
+/// inline media), and v2 gzip envelopes (below) keep typical
+/// payloads far under this. Servers must allow it too
+/// (MAX_SNAPSHOT_BYTES=33554432, nginx client_max_body_size 40m).
+pub const MAX_SYNC_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Envelope size old (pre-v2) clients can still read. Writers keep
+/// emitting v1 while the envelope fits here, so mixed-version
+/// devices keep syncing; only oversize payloads switch to v2,
+/// which old devices could not have pulled anyway (>16 MiB cap).
+pub const LEGACY_SYNC_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Zip-bomb guard for gzip-decompressed plaintext.
+pub const MAX_SYNC_PLAINTEXT_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_RELAY_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const OFFICIAL_RELAY_URL: &str = match option_env!("MAAM_RELAY_URL") {
   Some(v) => v,
@@ -174,6 +186,11 @@ pub struct EncryptedSyncEnvelope {
   pub salt_b64: String,
   pub nonce_b64: String,
   pub ciphertext_b64: String,
+  /// v2 only: "gzip" when the plaintext was gzipped before
+  /// encryption. Absent in v1 (and in v2 raw fallback), so old
+  /// envelopes parse unchanged.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub compression: Option<String>,
   pub created_at_ms: u64,
   pub source_platform: String,
   pub account_count: usize,
@@ -286,6 +303,69 @@ pub fn validate_sync_passphrase(raw: &str) -> Result<String, String> {
   Ok(trimmed.to_string())
 }
 
+
+fn gzip_compress(data: &[u8]) -> Result<Vec<u8>, String> {
+  use std::io::Write;
+  let mut enc =
+    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+  enc
+    .write_all(data)
+    .map_err(|_| "压缩同步数据失败".to_string())?;
+  enc.finish().map_err(|_| "压缩同步数据失败".to_string())
+}
+
+fn gzip_decompress_limited(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+  use std::io::Read;
+  let mut dec = flate2::read::GzDecoder::new(data);
+  let mut out = Vec::new();
+  let mut buf = [0u8; 64 * 1024];
+  loop {
+    let n = dec
+      .read(&mut buf)
+      .map_err(|_| "同步数据解压失败，备份可能已损坏".to_string())?;
+    if n == 0 {
+      break;
+    }
+    if out.len() + n > max_out {
+      return Err("同步数据解压后体积超出限制".to_string());
+    }
+    out.extend_from_slice(&buf[..n]);
+  }
+  Ok(out)
+}
+
+/// Upper-bound estimate of the v1 envelope JSON length for a
+/// plaintext of `plaintext_len` bytes (base64 ciphertext + fields).
+fn estimated_v1_envelope_len(plaintext_len: usize) -> usize {
+  let cipher_len = plaintext_len + 16; // AES-GCM tag
+  let b64_len = cipher_len.div_ceil(3) * 4;
+  b64_len + 1024
+}
+
+/// Human warning when a snapshot envelope exceeds what old-version
+/// devices can pull; None when it fits the legacy cap.
+pub fn sync_snapshot_size_warning(envelope_len: usize) -> Option<String> {
+  if envelope_len > LEGACY_SYNC_BODY_BYTES {
+    Some(format!(
+      "同步快照约 {:.1} MB，已超过旧版设备的 16 MB 上限：旧版设备将无法拉取，请先把所有设备升级到最新版",
+      envelope_len as f64 / (1024.0 * 1024.0)
+    ))
+  } else {
+    None
+  }
+}
+
+/// Pre-push size gate shared by every snapshot transport.
+pub fn validate_sync_snapshot_size(envelope_len: usize) -> Result<(), String> {
+  if envelope_len > MAX_SYNC_BODY_BYTES {
+    return Err(format!(
+      "同步快照约 {:.1} MB，超过 32 MB 上限，已停止上传以免覆盖云端快照。请清理群聊历史消息或大附件后重试，或分批选择账号同步",
+      envelope_len as f64 / (1024.0 * 1024.0)
+    ));
+  }
+  Ok(())
+}
+
 pub fn encrypt_sync_bundle(payload: &SyncBundlePayload, passphrase: &str) -> Result<String, String> {
   let pass = validate_sync_passphrase(passphrase)?;
   let plaintext = serde_json::to_vec(payload).map_err(|e| format!("序列化同步数据失败: {e}"))?;
@@ -298,27 +378,57 @@ pub fn encrypt_sync_bundle(payload: &SyncBundlePayload, passphrase: &str) -> Res
   let mut key = [0u8; 32];
   pbkdf2_hmac::<Sha256>(pass.as_bytes(), &salt, PBKDF2_ITERATIONS, &mut key);
 
+  // Write policy: v1 while the envelope fits the legacy 16 MiB
+  // cap (old devices keep reading); only oversize payloads become
+  // v2 with gzip-before-encrypt. JSON snapshots compress well
+  // (repeated task prompts / message text), so a >20 MB plaintext
+  // typically lands far under the cap. Incompressible payloads
+  // fall back to v2 raw rather than growing through gzip.
+  let (version, compression, to_encrypt): (u32, Option<String>, Vec<u8>) =
+    if estimated_v1_envelope_len(plaintext.len()) <= LEGACY_SYNC_BODY_BYTES {
+      (SYNC_BUNDLE_VERSION, None, plaintext)
+    } else {
+      match gzip_compress(&plaintext) {
+        Ok(gz) if gz.len() < plaintext.len() => {
+          drop(plaintext);
+          (2, Some("gzip".to_string()), gz)
+        }
+        _ => (2, None, plaintext),
+      }
+    };
+  let plaintext_len = to_encrypt.len();
+
   let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "初始化加密器失败".to_string())?;
   let nonce = Nonce::from_slice(&nonce_bytes);
   let ciphertext = cipher
-    .encrypt(nonce, plaintext.as_ref())
+    .encrypt(nonce, to_encrypt.as_ref())
     .map_err(|_| "加密同步数据失败".to_string())?;
 
   let env = EncryptedSyncEnvelope {
     magic: SYNC_BUNDLE_MAGIC.to_string(),
-    version: SYNC_BUNDLE_VERSION,
+    version,
     kdf: "pbkdf2-sha256".to_string(),
     iterations: PBKDF2_ITERATIONS,
     cipher: "aes-256-gcm".to_string(),
     salt_b64: B64.encode(salt),
     nonce_b64: B64.encode(nonce_bytes),
     ciphertext_b64: B64.encode(ciphertext),
+    compression,
     created_at_ms: payload.exported_at_ms,
     source_platform: payload.source_platform.clone(),
     account_count: payload.accounts.len(),
   };
 
-  serde_json::to_string(&env).map_err(|e| format!("生成加密包失败: {e}"))
+  let out = serde_json::to_string(&env).map_err(|e| format!("生成加密包失败: {e}"))?;
+  // Lengths only, never content or credentials.
+  eprintln!(
+    "[sync-size] snapshot envelope v{} compression={} encrypted_plain_len={} envelope_len={}",
+    env.version,
+    env.compression.as_deref().unwrap_or("none"),
+    plaintext_len,
+    out.len()
+  );
+  Ok(out)
 }
 
 pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBundlePayload, String> {
@@ -332,7 +442,10 @@ pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBu
   }
   let env: EncryptedSyncEnvelope =
     serde_json::from_str(trimmed).map_err(|_| "同步备份格式无效，请确认使用 .maam 加密文件".to_string())?;
-  if env.magic != SYNC_BUNDLE_MAGIC || env.version != SYNC_BUNDLE_VERSION {
+  if env.magic != SYNC_BUNDLE_MAGIC || !matches!(env.version, 1 | 2) {
+    return Err("不支持的同步备份版本".to_string());
+  }
+  if env.version == 1 && env.compression.is_some() {
     return Err("不支持的同步备份版本".to_string());
   }
   if env.cipher != "aes-256-gcm" || env.kdf != "pbkdf2-sha256" {
@@ -359,9 +472,19 @@ pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBu
   pbkdf2_hmac::<Sha256>(pass.as_bytes(), &salt, env.iterations, &mut key);
   let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "初始化解密器失败".to_string())?;
   let nonce = Nonce::from_slice(&nonce_bytes);
-  let plaintext = cipher
+  let decrypted = cipher
     .decrypt(nonce, ciphertext.as_ref())
     .map_err(|_| "同步口令错误或备份文件已损坏".to_string())?;
+  let plaintext = match env.compression.as_deref() {
+    None => {
+      if decrypted.len() > MAX_SYNC_PLAINTEXT_BYTES {
+        return Err("同步备份内容体积超出限制".to_string());
+      }
+      decrypted
+    }
+    Some("gzip") => gzip_decompress_limited(&decrypted, MAX_SYNC_PLAINTEXT_BYTES)?,
+    Some(_) => return Err("不支持的同步备份压缩方式".to_string()),
+  };
 
   serde_json::from_slice::<SyncBundlePayload>(&plaintext)
     .map_err(|_| "同步备份内容解析失败".to_string())
@@ -375,6 +498,9 @@ struct EncryptedEventEnvelope {
   salt_b64: String,
   nonce_b64: String,
   ciphertext_b64: String,
+  /// v2 only: "gzip" when plaintext was gzipped before encryption.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  compression: Option<String>,
 }
 
 fn cached_event_master_key(passphrase: &str, scope: &str) -> [u8; 32] {
@@ -448,12 +574,18 @@ pub fn encrypt_sync_event_json<T: Serialize>(
   let ciphertext = cipher
     .encrypt(nonce, plaintext.as_ref())
     .map_err(|_| "加密增量事件失败".to_string())?;
+  // Event writer deliberately stays v1 (reader accepts v2):
+  // servers cap event ciphertext at 2 MiB, so an oversize v1
+  // event is rejected and never stored; a stored v2 event would
+  // instead poison old devices, whose pull cursor stops at the
+  // first undecryptable event and never advances past it.
   let env = EncryptedEventEnvelope {
     v: 1,
     cipher: "aes-256-gcm".to_string(),
     salt_b64: B64.encode(salt),
     nonce_b64: B64.encode(nonce_bytes),
     ciphertext_b64: B64.encode(ciphertext),
+    compression: None,
   };
   serde_json::to_string(&env).map_err(|e| format!("编码增量事件失败: {e}"))
 }
@@ -466,7 +598,7 @@ pub fn decrypt_sync_event_json<T: DeserializeOwned>(
   let pass = validate_sync_passphrase(passphrase)?;
   let env: EncryptedEventEnvelope = serde_json::from_str(ciphertext_json.trim())
     .map_err(|_| "增量事件密文格式无效".to_string())?;
-  if env.v != 1 || env.cipher != "aes-256-gcm" {
+  if !matches!(env.v, 1 | 2) || env.cipher != "aes-256-gcm" {
     return Err("不支持的增量事件加密版本".to_string());
   }
   let salt = B64
@@ -486,9 +618,14 @@ pub fn decrypt_sync_event_json<T: DeserializeOwned>(
   let cipher = Aes256Gcm::new_from_slice(&subkey)
     .map_err(|_| "初始化事件解密器失败".to_string())?;
   let nonce = Nonce::from_slice(&nonce_bytes);
-  let plaintext = cipher
+  let decrypted = cipher
     .decrypt(nonce, ciphertext.as_ref())
     .map_err(|_| "同步口令不匹配或增量事件已损坏".to_string())?;
+  let plaintext = match env.compression.as_deref() {
+    None => decrypted,
+    Some("gzip") => gzip_decompress_limited(&decrypted, MAX_SYNC_PLAINTEXT_BYTES)?,
+    Some(_) => return Err("不支持的增量事件压缩方式".to_string()),
+  };
   serde_json::from_slice::<T>(&plaintext).map_err(|_| "解析增量事件内容失败".to_string())
 }
 
@@ -525,12 +662,19 @@ pub fn encrypt_sync_blob_envelope(
   let ciphertext = cipher
     .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
     .map_err(|_| "加密附件失败".to_string())?;
+  // Blob writer deliberately stays v1: the envelope is
+  // deterministic (salt/nonce from plaintext hash) so its sha256
+  // is the content address used for HEAD dedup, and the 14 MiB
+  // raw cap keeps envelopes under the 20 MiB server blob cap.
+  // Compressing would change every sha and strand old devices.
+  // The reader below still accepts v2 for future writers.
   let env = EncryptedEventEnvelope {
     v: 1,
     cipher: "aes-256-gcm".to_string(),
     salt_b64: B64.encode(salt),
     nonce_b64: B64.encode(nonce_bytes),
     ciphertext_b64: B64.encode(ciphertext),
+    compression: None,
   };
   let envelope_json =
     serde_json::to_string(&env).map_err(|e| format!("编码加密附件失败: {e}"))?;
@@ -546,7 +690,7 @@ pub fn decrypt_sync_blob_envelope(
   let pass = validate_sync_passphrase(passphrase)?;
   let env: EncryptedEventEnvelope = serde_json::from_str(envelope_json.trim())
     .map_err(|_| "同步附件密文格式无效".to_string())?;
-  if env.v != 1 || env.cipher != "aes-256-gcm" {
+  if !matches!(env.v, 1 | 2) || env.cipher != "aes-256-gcm" {
     return Err("不支持的同步附件加密版本".to_string());
   }
   let salt = B64
@@ -565,9 +709,14 @@ pub fn decrypt_sync_blob_envelope(
   let subkey = derive_event_subkey(&master, &salt)?;
   let cipher = Aes256Gcm::new_from_slice(&subkey)
     .map_err(|_| "初始化附件解密器失败".to_string())?;
-  cipher
+  let decrypted = cipher
     .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_ref())
-    .map_err(|_| "同步口令不匹配或附件密文已损坏".to_string())
+    .map_err(|_| "同步口令不匹配或附件密文已损坏".to_string())?;
+  match env.compression.as_deref() {
+    None => Ok(decrypted),
+    Some("gzip") => gzip_decompress_limited(&decrypted, MAX_SYNC_BLOB_RAW_BYTES),
+    Some(_) => Err("不支持的同步附件压缩方式".to_string()),
+  }
 }
 
 pub fn generate_lan_pin() -> String {
@@ -1376,6 +1525,8 @@ pub struct CloudSyncPushResult {
   pub account_count: usize,
   pub cookie_account_count: usize,
   pub size_bytes: usize,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1728,7 +1879,7 @@ pub(crate) async fn cloud_http_request(
       .user_agent("MultiAgentAccountManager/0.5")
       .redirect(policy)
       .connect_timeout(Duration::from_secs(15))
-      .timeout(Duration::from_secs(60))
+      .timeout(Duration::from_secs(180))
       .build()
       .map_err(|e| format!("初始化云同步请求失败: {e}"))?;
     let http_method = reqwest::Method::from_bytes(method.as_bytes())
@@ -1919,6 +2070,10 @@ pub async fn upload_cloud_sync_bundle(
   // and non-self-hosted providers, which have no revision).
   expected_revision: Option<u64>,
 ) -> Result<(String, Option<String>), String> {
+  validate_sync_snapshot_size(encrypted_json.len())?;
+  if let Some(warning) = sync_snapshot_size_warning(encrypted_json.len()) {
+    eprintln!("[sync-size] {warning}");
+  }
   match cfg.provider {
     CloudSyncProvider::Webdav => {
       let url = upload_webdav_bundle(
@@ -1980,27 +2135,27 @@ pub async fn upload_cloud_sync_bundle(
         "application/json; charset=utf-8".to_string(),
       );
       let gist_id_opt = normalize_github_gist_id(&cfg.gist_id)?;
-      let files_obj = serde_json::json!({
-        filename: {
-          "content": encrypted_json
-        }
-      });
+      // Direct JSON build: a Value tree would copy the envelope.
+      let files_json = format!(
+        "{{{}:{{\"content\":{}}}}}",
+        serde_json::to_string(&filename).unwrap_or_else(|_| "\"maam-sync.maam\"".to_string()),
+        serde_json::to_string(&encrypted_json)
+          .map_err(|e| format!("编码 Gist 请求失败: {e}"))?
+      );
+      drop(encrypted_json);
       let (method, api_url, body_json) = if let Some(ref gid) = gist_id_opt {
         (
           "PATCH",
           format!("https://api.github.com/gists/{gid}"),
-          serde_json::json!({ "files": files_obj }).to_string(),
+          format!("{{\"files\":{files_json}}}"),
         )
       } else {
         (
           "POST",
           "https://api.github.com/gists".to_string(),
-          serde_json::json!({
-            "description": "Smart Organization Engine Encrypted Cloud Sync Vault (AES-256-GCM)",
-            "public": false,
-            "files": files_obj
-          })
-          .to_string(),
+          format!(
+            "{{\"description\":\"Smart Organization Engine Encrypted Cloud Sync Vault (AES-256-GCM)\",\"public\":false,\"files\":{files_json}}}"
+          ),
         )
       };
       let (status, resp_body) =
@@ -2316,7 +2471,7 @@ async fn webdav_http_request(
       .user_agent("MultiAgentAccountManager/0.2")
       .redirect(reqwest::redirect::Policy::none())
       .connect_timeout(Duration::from_secs(15))
-      .timeout(Duration::from_secs(60))
+      .timeout(Duration::from_secs(180))
       .build()
       .map_err(|e| format!("初始化 WebDAV 请求失败: {e}"))?;
     let http_method = reqwest::Method::from_bytes(method.as_bytes())
@@ -2764,5 +2919,133 @@ mod tests {
     .is_ok());
     assert!(validate_github_gist_raw_url("http://gist.githubusercontent.com/a").is_err());
     assert!(validate_github_gist_raw_url("https://evil.example.com/raw").is_err());
+  }
+
+  fn payload_with_note(content: String) -> SyncBundlePayload {
+    serde_json::from_value(serde_json::json!({
+      "schemaVersion": 1,
+      "exportedAtMs": 1700000000000u64,
+      "sourcePlatform": "android",
+      "accounts": [],
+      "groupChats": [],
+      "externalAgents": [],
+      "cueDirectChats": [],
+      "customProviders": [],
+      "promptTemplates": [],
+      "notes": [{
+        "id": "n1", "title": "big", "content": content,
+        "tags": [], "pinned": false,
+        "createdAtMs": 1, "updatedAtMs": 2
+      }]
+    }))
+    .expect("payload json")
+  }
+
+  #[test]
+  fn small_snapshot_stays_v1_without_compression_field() {
+    let payload = payload_with_note("hello".to_string());
+    let enc = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt");
+    let env: serde_json::Value = serde_json::from_str(&enc).unwrap();
+    assert_eq!(env["version"], 1);
+    assert!(env.get("compression").is_none(), "v1 wire format unchanged");
+    let dec = decrypt_sync_bundle(&enc, "pass1234").expect("decrypt v1");
+    assert_eq!(dec.notes[0].content, "hello");
+  }
+
+  #[test]
+  fn oversize_snapshot_writes_v2_gzip_and_roundtrips() {
+    let content = "同步快照压缩测试 group message task prompt ".repeat(600_000);
+    assert!(content.len() > 20 * 1024 * 1024);
+    let payload = payload_with_note(content.clone());
+    let enc = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt");
+    let env: serde_json::Value = serde_json::from_str(&enc).unwrap();
+    assert_eq!(env["version"], 2);
+    assert_eq!(env["compression"], "gzip");
+    assert!(
+      enc.len() < LEGACY_SYNC_BODY_BYTES,
+      "compressed envelope {} must fit legacy cap",
+      enc.len()
+    );
+    validate_sync_snapshot_size(enc.len()).expect("within gate");
+    let dec = decrypt_sync_bundle(&enc, "pass1234").expect("decrypt v2");
+    assert_eq!(dec.notes[0].content, content);
+    assert!(decrypt_sync_bundle(&enc, "wrong999").is_err());
+  }
+
+  #[test]
+  fn snapshot_size_gate_and_warning_thresholds() {
+    assert!(sync_snapshot_size_warning(LEGACY_SYNC_BODY_BYTES).is_none());
+    let w = sync_snapshot_size_warning(LEGACY_SYNC_BODY_BYTES + 1).unwrap();
+    assert!(w.contains("旧版设备"), "{w}");
+    assert!(validate_sync_snapshot_size(MAX_SYNC_BODY_BYTES).is_ok());
+    let err = validate_sync_snapshot_size(MAX_SYNC_BODY_BYTES + 1).unwrap_err();
+    assert!(err.contains("32 MB"), "{err}");
+  }
+
+  #[test]
+  fn event_writer_stays_v1_and_reader_accepts_v2_gzip() {
+    let big = "a".repeat(13_000_000);
+    let enc = encrypt_sync_event_json(&big, "pass1234", "scope-t").unwrap();
+    let env: serde_json::Value = serde_json::from_str(&enc).unwrap();
+    assert_eq!(env["v"], 1);
+    assert!(env.get("compression").is_none());
+    let dec: String = decrypt_sync_event_json(&enc, "pass1234", "scope-t").unwrap();
+    assert_eq!(dec, big);
+    let master = cached_event_master_key("pass1234", "scope-t");
+    let salt = [3u8; 16];
+    let nonce_bytes = [5u8; 12];
+    let subkey = derive_event_subkey(&master, &salt).unwrap();
+    let cipher = Aes256Gcm::new_from_slice(&subkey).unwrap();
+    let gz = gzip_compress(&serde_json::to_vec(&big).unwrap()).unwrap();
+    let ct = cipher
+      .encrypt(Nonce::from_slice(&nonce_bytes), gz.as_ref())
+      .unwrap();
+    let v2 = serde_json::to_string(&EncryptedEventEnvelope {
+      v: 2,
+      cipher: "aes-256-gcm".to_string(),
+      salt_b64: B64.encode(salt),
+      nonce_b64: B64.encode(nonce_bytes),
+      ciphertext_b64: B64.encode(ct),
+      compression: Some("gzip".to_string()),
+    })
+    .unwrap();
+    let dec2: String = decrypt_sync_event_json(&v2, "pass1234", "scope-t").unwrap();
+    assert_eq!(dec2, big);
+  }
+
+  #[test]
+  fn blob_writer_stays_v1_and_reader_accepts_v2_gzip() {
+    let raw = b"fake-png-bytes".repeat(1000);
+    let (_sha, env_json) =
+      encrypt_sync_blob_envelope(&raw, "pass1234", "scope-t").unwrap();
+    let env: serde_json::Value = serde_json::from_str(&env_json).unwrap();
+    assert_eq!(env["v"], 1);
+    assert!(env.get("compression").is_none());
+    assert_eq!(
+      decrypt_sync_blob_envelope(&env_json, "pass1234", "scope-t").unwrap(),
+      raw
+    );
+    let master = cached_event_master_key("pass1234", "scope-t");
+    let salt = [7u8; 16];
+    let nonce_bytes = [9u8; 12];
+    let subkey = derive_event_subkey(&master, &salt).unwrap();
+    let cipher = Aes256Gcm::new_from_slice(&subkey).unwrap();
+    let gz = gzip_compress(&raw).unwrap();
+    let ct = cipher
+      .encrypt(Nonce::from_slice(&nonce_bytes), gz.as_ref())
+      .unwrap();
+    let v2 = serde_json::to_string(&EncryptedEventEnvelope {
+      v: 2,
+      cipher: "aes-256-gcm".to_string(),
+      salt_b64: B64.encode(salt),
+      nonce_b64: B64.encode(nonce_bytes),
+      ciphertext_b64: B64.encode(ct),
+      compression: Some("gzip".to_string()),
+    })
+    .unwrap();
+    assert_eq!(
+      decrypt_sync_blob_envelope(&v2, "pass1234", "scope-t").unwrap(),
+      raw
+    );
   }
 }
