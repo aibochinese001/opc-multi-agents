@@ -205,6 +205,12 @@ class DownloadApkArgs {
 }
 
 @InvokeArg
+class AppLockStateArgs {
+    var enabled: Boolean = false
+    var locked: Boolean = false
+}
+
+@InvokeArg
 class PickComposerMediaArgs {
     var source: String = ""
     var maxCount: Int = 6
@@ -214,6 +220,9 @@ class PickComposerMediaArgs {
 class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     init {
         AccountSessionLanguage.init(activity)
+        // Cold start with the lock enabled: FLAG_SECURE must hold on
+        // the main activity before any content can be captured.
+        AppLockGate.applySecureFlag(activity)
     }
 
     @Volatile
@@ -231,6 +240,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     private val localNetPermSeq = AtomicInteger(0)
 
     override fun load(webView: WebView) {
+        AppLockGate.register(activity)
         if (backCallbackInstalled) return
         val compActivity = activity as? ComponentActivity ?: return
         backCallbackInstalled = true
@@ -261,6 +271,13 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 }
             )
         }
+    }
+
+    @Command
+    fun setAppLockState(invoke: Invoke) {
+        val args = invoke.parseArgs(AppLockStateArgs::class.java)
+        AppLockGate.setState(activity, args.enabled, args.locked)
+        invoke.resolve(JSObject())
     }
 
     @Command
@@ -304,6 +321,10 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             val args = invoke.parseArgs(OpenSessionArgs::class.java)
             activity.runOnUiThread {
                 try {
+                    if (AppLockGate.isLocked(activity)) {
+                        invoke.reject(AccountSessionLanguage.text("应用已锁定，请先解锁", "App is locked; unlock first"))
+                        return@runOnUiThread
+                    }
                     if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
                         invoke.reject(AccountSessionLanguage.text("系统 WebView 不支持 MULTI_PROFILE", "System WebView does not support MULTI_PROFILE"))
                         return@runOnUiThread

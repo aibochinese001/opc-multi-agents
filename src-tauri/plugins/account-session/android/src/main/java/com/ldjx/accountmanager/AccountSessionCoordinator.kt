@@ -67,6 +67,16 @@ object AccountSessionCoordinator {
     }
 
     fun setEventChannel(context: Context, channel: Channel) {
+        // App lock: a queued OAuth callback must not complete a login
+        // before unlock; it stays pending until AppLockGate reports
+        // unlocked (flushPendingOAuthCallback).
+        if (AppLockGate.isLocked(context)) {
+            synchronized(lock) {
+                pluginInitialized = true
+                eventChannel = channel
+            }
+            return
+        }
         val queuedUrl: String?
         synchronized(lock) {
             pluginInitialized = true
@@ -334,6 +344,16 @@ object AccountSessionCoordinator {
 
     fun emitOAuthCallback(context: Context, url: String) {
         if (url.isBlank()) return
+        if (AppLockGate.isLocked(context)) {
+            // Deep link while locked: hold the callback (persisted,
+            // existing 10-minute TTL) until unlock; the activity only
+            // surfaces the main lock screen.
+            synchronized(lock) {
+                pendingOAuthCallbackUrl = url
+            }
+            savePendingOAuthPrefs(context, url)
+            return
+        }
         val ch = synchronized(lock) {
             val existing = eventChannel
             if (existing == null) {
@@ -356,6 +376,21 @@ object AccountSessionCoordinator {
             }
             savePendingOAuthPrefs(context, url)
         }
+    }
+
+    /** Deliver a callback held while locked; called on unlock. */
+    fun flushPendingOAuthCallback(context: Context) {
+        if (AppLockGate.isLocked(context)) return
+        val url: String?
+        synchronized(lock) {
+            url = pendingOAuthCallbackUrl ?: loadPendingOAuthPrefs(context)
+            if (!url.isNullOrEmpty()) {
+                pendingOAuthCallbackUrl = null
+            }
+        }
+        if (url.isNullOrEmpty()) return
+        savePendingOAuthPrefs(context, null)
+        emitOAuthCallback(context, url)
     }
 
     private fun emitRecreateRequestedLocked(previousSwitchSeq: Long) {

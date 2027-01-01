@@ -2680,6 +2680,17 @@ impl SessionManager {
     #[cfg(not(desktop))]
     let window_focused = false;
 
+    // App lock: while locked, notifications (system popup and the
+    // in-app payload alike) carry no account name or message text,
+    // and the click target carries no ids (clicks are gated in lib.rs).
+    let app_locked = crate::app_lock_gate::is_locked();
+    let (title, body) = crate::app_lock_gate::sanitize_notification(title, body);
+    let (provider_id, account_uuid, group_id) = if app_locked {
+      (None, None, None)
+    } else {
+      (provider_id, account_uuid, group_id)
+    };
+
     let payload = AiReplyNotificationPayload {
       kind: kind.to_string(),
       title: title.clone(),
@@ -2912,10 +2923,13 @@ impl SessionManager {
     let focused = win.is_focused().unwrap_or(false);
     if visible && focused {
       let _ = win.hide();
+      crate::app_lock_gate::emit_background(app, "tray-hide");
     } else {
       let _ = win.unminimize();
       let _ = win.show();
       let _ = win.set_focus();
+      // Tray / global shortcut while locked: lock screen only.
+      crate::app_lock_gate::emit_entry_while_locked(app, "toggle-main-window");
     }
   }
 

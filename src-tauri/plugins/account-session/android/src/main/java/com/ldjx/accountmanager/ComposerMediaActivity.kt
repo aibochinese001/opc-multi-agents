@@ -511,6 +511,7 @@ class ComposerMediaActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         AccountSessionLanguage.init(this)
         super.onCreate(savedInstanceState)
+        AppLockGate.register(this)
 
         val source = intent?.getStringExtra(EXTRA_SOURCE) ?: "album"
         val maxCount = (intent?.getIntExtra(EXTRA_MAX_COUNT, 6) ?: 6).coerceIn(1, 6)
