@@ -951,6 +951,8 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
 // remains, so user content / names are never half-translated.
 const BACKEND_FRAGMENT_EN: ReadonlyArray<readonly [string, string]> = [
   ["账号已同步，消息待重试：", "Accounts synced; messages pending retry: "],
+  ["消息同步分片数量超过上限（最多 256 片）", "Too many message sync chunks (max 256)"],
+  ["整体哈希无效", "whole-bundle hash invalid"],
   ["云端缺少消息同步分片（请在原设备重新同步）", "Cloud is missing a message sync chunk (re-sync on the original device)"],
   ["云端消息包已被其他设备更新，消息待重试", "Cloud message bundle was updated by another device; messages pending retry"],
   ["云端消息包尚未更新（原设备消息待重试）", "Cloud message bundle not updated yet (messages pending retry on the original device)"],
