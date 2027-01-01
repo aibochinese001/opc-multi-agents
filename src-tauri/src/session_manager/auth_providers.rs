@@ -2072,6 +2072,13 @@ impl SessionManager {
     });
   }
 
+  /// Manual-refresh entry (user clicked refresh / reload /
+  /// imported credentials): a transient failure may surface as a
+  /// notice. Background triggers (startup/periodic, silent sync,
+  /// opening an account, post-cloud-sync, post-reply quota
+  /// refresh, keepalive) must call
+  /// `refresh_cue_account_status_with_notice(.., false)` instead,
+  /// so network jitter never raises a banner unprompted.
   pub async fn refresh_cue_account_status(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -2172,10 +2179,17 @@ impl SessionManager {
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
         // Transient (network/429): never mark logout; notice only when
-        // the caller asked for it (keepalive probes stay silent).
+        // the caller asked for it (background probes stay silent).
+        // The raw transport/HTTP detail goes to the log; the banner
+        // gets human copy that stays an auto-dismissing info notice
+        // instead of a sticky error with English internals.
+        eprintln!(
+          "[cue] status check transient failure: {}",
+          crate::protocol_client::strip_url_tokens(&err)
+        );
         let mut locked = self.inner.lock().await;
         if emit_notice {
-          locked.notice = Some(err);
+          locked.notice = Some(crate::protocol_cue::CUE_TRANSIENT_NOTICE.to_string());
         }
         let snap = Self::snapshot_from_locked(&locked);
         drop(locked);

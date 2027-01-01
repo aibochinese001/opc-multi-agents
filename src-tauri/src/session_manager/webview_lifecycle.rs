@@ -560,7 +560,9 @@ impl SessionManager {
         let mgr_cue = Arc::clone(self);
         let app_cue = app.clone();
         tauri::async_runtime::spawn(async move {
-          let _ = mgr_cue.refresh_cue_account_status(&app_cue, &uuid).await;
+          let _ = mgr_cue
+            .refresh_cue_account_status_with_notice(&app_cue, &uuid, false)
+            .await;
         });
       }
       for key in lw_keys {
@@ -752,7 +754,9 @@ impl SessionManager {
           let mgr_cue = Arc::clone(self);
           let app_cue = app.clone();
           tauri::async_runtime::spawn(async move {
-            let _ = mgr_cue.refresh_cue_account_status(&app_cue, &uuid).await;
+            let _ = mgr_cue
+              .refresh_cue_account_status_with_notice(&app_cue, &uuid, false)
+              .await;
           });
         }
         for key in lw_keys {
@@ -832,7 +836,9 @@ impl SessionManager {
         .await
         .unwrap_or_default();
       if crate::protocol_cue::extract_cue_token(&cookie_header).is_some() {
-        let _ = self.refresh_cue_account_status(app, &key.uuid).await;
+        let _ = self
+          .refresh_cue_account_status_with_notice(app, &key.uuid, false)
+          .await;
       }
     } else if needs_lw_probe {
       let _ = self
@@ -963,7 +969,9 @@ impl SessionManager {
               let app_bg = app.clone();
               let uuid_bg = key.uuid.clone();
               tauri::async_runtime::spawn(async move {
-                let _ = mgr_bg.refresh_cue_account_status(&app_bg, &uuid_bg).await;
+                let _ = mgr_bg
+                  .refresh_cue_account_status_with_notice(&app_bg, &uuid_bg, false)
+                  .await;
               });
             } else if (key.provider_id.is_xiaodou()
               || key.provider_id.is_dot()
@@ -1241,7 +1249,9 @@ impl SessionManager {
             let app_bg = app.clone();
             let uuid_bg = key.uuid.clone();
             tauri::async_runtime::spawn(async move {
-              let _ = mgr_bg.refresh_cue_account_status(&app_bg, &uuid_bg).await;
+              let _ = mgr_bg
+                .refresh_cue_account_status_with_notice(&app_bg, &uuid_bg, false)
+                .await;
             });
           } else if key.provider_id.is_xiaodou() && acc.auth_state == AuthState::Authenticated {
             let mgr_bg = Arc::clone(self);

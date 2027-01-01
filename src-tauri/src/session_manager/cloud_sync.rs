@@ -4984,7 +4984,9 @@ impl SessionManager {
         // ensures the listener on success), then ensure once more
         // if the account landed Authenticated.
         self.stop_cue_realtime_listener(&key.uuid);
-        let _ = self.refresh_cue_account_status(app, &key.uuid).await;
+        let _ = self
+          .refresh_cue_account_status_with_notice(app, &key.uuid, false)
+          .await;
         let authenticated = {
           let locked = self.inner.lock().await;
           locked.store.accounts.iter().any(|a| {
@@ -5061,7 +5063,7 @@ impl SessionManager {
       };
       if should_reload {
         let _ = self
-          .reload_account(app, key.provider_id.as_str(), &key.uuid)
+          .reload_account_with_cue_notice(app, key.provider_id.as_str(), &key.uuid, false)
           .await;
       }
     }

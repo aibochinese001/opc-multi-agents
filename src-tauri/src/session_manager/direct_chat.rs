@@ -1568,7 +1568,11 @@ impl SessionManager {
         crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
       }
     } else {
-      self.refresh_cue_account_status(app, &key.uuid).await
+      // Propagate the caller's notice choice: background
+      // lightweight refreshes must not raise a Cue banner.
+      self
+        .refresh_cue_account_status_with_notice(app, &key.uuid, emit_notice)
+        .await
     }
   }
 
@@ -4057,7 +4061,9 @@ impl SessionManager {
           let key_q = key.clone();
           tauri::async_runtime::spawn(async move {
             if key_q.provider_id.is_cue() {
-              let _ = mgr_q.refresh_cue_account_status(&app_q, &key_q.uuid).await;
+              let _ = mgr_q
+                .refresh_cue_account_status_with_notice(&app_q, &key_q.uuid, false)
+                .await;
             } else {
               let _ = mgr_q.refresh_lightweight_account_status(&app_q, key_q, false).await;
             }
