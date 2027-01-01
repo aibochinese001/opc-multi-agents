@@ -4275,14 +4275,16 @@
     assert_eq!(merged, local);
 
     // Newer incoming wins as a group, including clearing
-    // timezone/avatar and unpinning.
+    // timezone and unpinning. Custom avatar is the exception:
+    // text-only sync strips its bytes, so incoming None means
+    // "not carried" and must not clear the local original.
     let mut newer = make_test_account(ProviderId::muse(), uuid, "Even Newer");
     newer.profile_updated_at_ms = 300;
     let mut merged = local.clone();
     SessionManager::merge_account_profile(&mut merged, &newer);
     assert_eq!(merged.alias, "Even Newer");
     assert_eq!(merged.timezone, None);
-    assert_eq!(merged.custom_avatar_url, None);
+    assert_eq!(merged.custom_avatar_url.as_deref(), Some(PNG));
     assert!(!merged.keepalive_pinned);
     assert_eq!(merged.profile_updated_at_ms, 300);
 
