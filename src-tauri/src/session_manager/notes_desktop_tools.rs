@@ -3018,6 +3018,153 @@ impl SessionManager {
       .await
   }
 
+  /// Rebuild-failure recovery for reload_account_with_notice:
+  /// watch the async attach; on failure (active_slot cleared
+  /// and warm entry gone -- distinct from the user leaving to
+  /// the manager, which keeps the warm entry) restore
+  /// last_committed, show a working state, and reopen up to 3
+  /// times. Exhaustion keeps the account as the switching
+  /// target with an error notice instead of dropping to the
+  /// account list. A user switch to another account aborts.
+  #[cfg(desktop)]
+  fn spawn_rebuild_recovery(
+    self: &Arc<Self>,
+    app: AppHandle,
+    key: AccountKey,
+    prev_last_committed: Option<AccountKey>,
+    initial_vid: u64,
+  ) {
+    let mgr = Arc::clone(self);
+    tauri::async_runtime::spawn(async move {
+      let mut current_vid = initial_vid;
+      let mut attempt: u8 = 0;
+      loop {
+        // Wait for commit / failure / user switch (45s cap; a
+        // still-loading page is left alone, not retried).
+        let mut failed = false;
+        let mut settled = false;
+        for _ in 0..90 {
+          tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+          let locked = mgr.inner.lock().await;
+          match &locked.active_slot {
+            Some(slot) if slot.account_key == key && slot.committed => {
+              settled = true;
+              break;
+            }
+            Some(slot) if slot.account_key != key => {
+              settled = true;
+              break;
+            }
+            Some(slot) if slot.view_instance_id != current_vid => {
+              settled = true;
+              break;
+            }
+            Some(_) => {}
+            None => {
+              if locked.warm_pool.contains_key(&key) {
+                // User left to the manager; warm page kept.
+                settled = true;
+              } else {
+                failed = true;
+              }
+              break;
+            }
+          }
+        }
+        if settled || !failed {
+          return;
+        }
+        if !Self::rebuild_retry_allowed(attempt) {
+          let snap = {
+            let mut locked = mgr.inner.lock().await;
+            locked.store.last_committed =
+              prev_last_committed.clone().or_else(|| Some(key.clone()));
+            locked.active_slot = Some(ActiveSessionSlot {
+              account_key: key.clone(),
+              view_instance_id: current_vid,
+              switch_seq: mgr.current_seq.load(Ordering::SeqCst),
+              committed: false,
+            });
+            locked.notice = Some(
+              "账号页面重建失败，已保留在该账号，请点击重新加载".to_string(),
+            );
+            Self::apply_desktop_layout_locked(&app, &locked);
+            Self::snapshot_from_locked(&locked)
+          };
+          mgr.emit_snapshot(&app, &snap);
+          return;
+        }
+        attempt += 1;
+        let snap = {
+          let mut locked = mgr.inner.lock().await;
+          // User may have switched during the failure window.
+          if locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|slot| slot.account_key != key)
+          {
+            return;
+          }
+          locked.store.last_committed =
+            prev_last_committed.clone().or_else(|| Some(key.clone()));
+          locked.notice =
+            Some("账号页面正在恢复，未返回结果，还在工作中".to_string());
+          Self::snapshot_from_locked(&locked)
+        };
+        mgr.emit_snapshot(&app, &snap);
+        tokio::time::sleep(tokio::time::Duration::from_secs(
+          u64::from(attempt),
+        ))
+        .await;
+        let reopen = {
+          let locked = mgr.inner.lock().await;
+          if locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|slot| slot.account_key != key)
+            || (locked.active_slot.is_none()
+              && locked.warm_pool.contains_key(&key))
+          {
+            return;
+          }
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+            .cloned()
+            .map(|acc| (acc, locked.app_data_dir.clone()))
+        };
+        let Some((account, app_data_dir)) = reopen else {
+          return;
+        };
+        let next_seq = mgr.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let vid = mgr.view_counter.fetch_add(1, Ordering::SeqCst);
+        current_vid = vid;
+        if mgr
+          .open_desktop_session(&app, account, app_data_dir, next_seq, vid, false)
+          .await
+          .is_err()
+        {
+          // Immediate reopen failure counts as a failed attempt;
+          // loop back through the wait/failure path by forcing
+          // the discard state the monitor keys off.
+          let mut locked = mgr.inner.lock().await;
+          if locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|slot| slot.account_key == key)
+          {
+            locked.active_slot = None;
+          }
+          if let Some(entry) = locked.warm_pool.remove(&key) {
+            Self::close_warm_entry(&app, entry);
+          }
+        }
+      }
+    });
+  }
+
   /// `emit_notice=false` is for background reloads (e.g. after a
   /// silent cloud-sync pull rebuilds the active/warm account):
   /// the status probe inside (Cue or native direct) must stay
@@ -3042,6 +3189,13 @@ impl SessionManager {
       let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
       let action = {
         let mut locked = self.inner.lock().await;
+        // Explicit/deferred rebuild: a pinned sync mode/auth
+        // stash takes effect as part of this rebuild, and any
+        // queued sync reload for the account is superseded.
+        Self::apply_pending_sync_session_locked(&mut locked, &key);
+        locked.sync_reload_pending.remove(&key);
+        locked.sync_stale_warm.remove(&key);
+        let prev_last_committed = locked.store.last_committed.clone();
         let Some(acc) = locked
           .store
           .accounts
@@ -3096,14 +3250,14 @@ impl SessionManager {
           self.hide_foreground_slot(app, next_seq, &mut locked).await;
           let app_data_dir = locked.app_data_dir.clone();
           let vid = self.view_counter.fetch_add(1, Ordering::SeqCst);
-          Some((acc, app_data_dir, vid))
+          Some((acc, app_data_dir, vid, prev_last_committed))
         } else {
           Self::apply_desktop_layout_locked(app, &locked);
           None
         }
       };
 
-      if let Some((account, app_data_dir, vid)) = action {
+      if let Some((account, app_data_dir, vid, prev_last_committed)) = action {
         // Coalesce concurrent rebuilds of the same account (e.g. a
         // sync refresh racing a manual reload): the first rebuild
         // already produces a fresh page.
@@ -3123,6 +3277,13 @@ impl SessionManager {
           .lock()
           .unwrap_or_else(|e| e.into_inner())
           .remove(&key);
+        if result.is_ok() {
+          // Attach is async: if it fails, discard would clear
+          // active_slot and drop the user on the account list.
+          // The recovery monitor restores the slot/last_committed
+          // and reopens with finite retries instead.
+          self.spawn_rebuild_recovery(app.clone(), key.clone(), prev_last_committed, vid);
+        }
         return result;
       }
       return Ok(self.get_snapshot().await);

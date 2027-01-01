@@ -1708,6 +1708,10 @@ impl SessionManager {
       // re-assertion stamps (and pushes below): it is an explicit
       // user decision and the only heal for a peer stuck in the
       // opposite mode at an equal stamp.
+      // Explicit user mode decision supersedes any pinned sync
+      // mode/auth stash for this account.
+      locked.sync_pending_session.remove(&key);
+      locked.sync_reload_pending.remove(&key);
       let changed = Self::apply_lightweight_mode(
         &mut locked.store.accounts[idx],
         enabled,
@@ -1844,6 +1848,14 @@ impl SessionManager {
       // Stamp every Muse/Hark target (explicit global decision),
       // so it propagates newer-wins including back to web mode
       // and heals peers stuck at an equal stamp.
+      for (provider_id, uuid) in &target_keys {
+        let key = AccountKey {
+          provider_id: provider_id.clone(),
+          uuid: uuid.clone(),
+        };
+        locked.sync_pending_session.remove(&key);
+        locked.sync_reload_pending.remove(&key);
+      }
       let changed_count =
         Self::batch_apply_lightweight_mode(&mut locked.store.accounts, enabled, now_ms());
       if enabled {

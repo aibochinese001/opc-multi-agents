@@ -2607,6 +2607,7 @@ impl SessionManager {
         committed: false,
       });
       self.active_view_id.store(view_instance_id, Ordering::SeqCst);
+      locked.sync_stale_warm.remove(&key);
       locked.warm_pool.insert(
         key.clone(),
         WarmDesktopEntry {
@@ -3059,6 +3060,7 @@ impl SessionManager {
         return Ok(None);
       }
       let (ready_tx, ready_rx) = tokio::sync::watch::channel(Ok(false));
+      locked.sync_stale_warm.remove(&key);
       locked.warm_pool.insert(
         key.clone(),
         WarmDesktopEntry {

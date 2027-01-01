@@ -663,7 +663,166 @@ impl SessionManager {
   /// equal to the incoming content hash skips the rewrite (state
   /// repair still runs on that path).
   pub(super) fn synced_cookie_unchanged(stored_hash: &str, content_hash: &str) -> bool {
-    !stored_hash.is_empty() && stored_hash == content_hash
+    // Stored form is "{full}:{critical}" (legacy rows are the
+    // bare full hash); identity is judged on the full part, so
+    // the skip-rewrite behaviour is unchanged.
+    let stored_full = stored_hash.split(':').next().unwrap_or("");
+    !stored_full.is_empty() && stored_full == content_hash
+  }
+
+  /// Critical-login-cookie part of a stored combined hash.
+  /// Empty for legacy rows that predate the critical split.
+  pub(super) fn stored_critical_cookie_hash(stored_hash: &str) -> &str {
+    stored_hash.split_once(':').map(|(_, c)| c).unwrap_or("")
+  }
+
+  /// Whether a cookie name carries the login session itself, as
+  /// opposed to rotating companion cookies (TS/OSID rotation,
+  /// cf_clearance, analytics, csrf, device ids). Only a critical
+  /// change may rebuild a live WebView; ordinary rotation is
+  /// written to the profile and picked up on the next open.
+  pub(super) fn is_critical_login_cookie_name(
+    provider_id: &ProviderId,
+    name: &str,
+  ) -> bool {
+    let raw = name.trim();
+    let n = raw.to_ascii_lowercase();
+    if n.is_empty()
+      || n == "cf_clearance"
+      || n.starts_with("__cf")
+      || n.starts_with("_ga")
+      || n.contains("csrf")
+      || n.contains("xsrf")
+      || n.contains("analytics")
+      || n.contains("fingerprint")
+    {
+      return false;
+    }
+    if provider_id.is_gemini() {
+      // __Secure-1PSIDTS / OSID rotate constantly under a stable
+      // 1PSID login; only the PSID identity itself is critical.
+      raw == "__Secure-1PSID" || raw == "__Secure-3PSID"
+    } else if provider_id.is_claude() {
+      n == "sessionkey" || n == "sessionkeylc"
+    } else if provider_id.is_chatgpt() {
+      n.contains("next-auth.session-token") || n.contains("authjs.session-token")
+    } else if provider_id.is_muse()
+      || provider_id.is_hark()
+      || provider_id.is_cue()
+      || provider_id.is_xiaodou()
+      || provider_id.is_dot()
+    {
+      Self::is_key_session_cookie_name(provider_id, raw)
+    } else {
+      // Generic web / custom: session-like names only. A page
+      // whose login cookie has an opaque name still rebuilds on
+      // an auth-state transition, which is checked separately.
+      n.contains("session")
+        || n.contains("auth")
+        || n.contains("token")
+        || n.contains("login")
+        || n.contains("passport")
+        || n.contains("ticket")
+        || n.contains("credential")
+        || n == "sid"
+        || n.ends_with("_sid")
+        || n.ends_with("-sid")
+    }
+  }
+
+  /// Hash over critical login cookies only (order-insensitive,
+  /// same FNV-1a scheme as the full content hash). Empty when
+  /// the set carries no critical cookie.
+  pub(super) fn critical_cookie_hash(
+    provider_id: &ProviderId,
+    specs: &[platform::ImportedCookieSpec],
+  ) -> String {
+    let critical: Vec<platform::ImportedCookieSpec> = specs
+      .iter()
+      .filter(|c| {
+        Self::is_critical_login_cookie_name(provider_id, &c.name)
+          && !c.value.trim().is_empty()
+      })
+      .cloned()
+      .collect();
+    if critical.is_empty() {
+      return String::new();
+    }
+    Self::synced_cookie_content_hash(&critical)
+  }
+
+  /// May a synced cookie write rebuild a live page? Only a
+  /// critical-login-cookie change or an auth-state transition
+  /// (or a Dot credential replacement) qualifies. Ordinary
+  /// rotation under a stable authenticated session never does.
+  /// Legacy rows without a stored critical hash: an already
+  /// authenticated session receiving an authenticated set is
+  /// treated as rotation (the hash is established silently);
+  /// anything else is a transition and qualifies.
+  pub(super) fn sync_reload_eligible(
+    prev_critical_hash: &str,
+    incoming_critical_hash: &str,
+    prev_auth: &AuthState,
+    incoming_auth: &AuthState,
+    dot_credentials_written: bool,
+  ) -> bool {
+    if dot_credentials_written || prev_auth != incoming_auth {
+      return true;
+    }
+    if !prev_critical_hash.is_empty() {
+      return prev_critical_hash != incoming_critical_hash;
+    }
+    !(*prev_auth == AuthState::Authenticated
+      && *incoming_auth == AuthState::Authenticated)
+  }
+
+  /// Coalesce window for sync-triggered reloads of one account:
+  /// due 30s after the last sync in a burst, capped at 60s
+  /// after the first so a steady sync stream cannot starve it.
+  pub(super) fn sync_reload_due_ms(first_queued_ms: u64, last_queued_ms: u64) -> u64 {
+    last_queued_ms
+      .saturating_add(30_000)
+      .min(first_queued_ms.saturating_add(60_000))
+      .max(first_queued_ms.saturating_add(30_000))
+  }
+
+  /// A deferred reload must not tear down a page in use: the
+  /// on-stage account while the window is focused, a visible
+  /// extra webview, a generating/in-flight turn, or interaction
+  /// within the last minute all block it until switch-away,
+  /// unfocus, or generation end.
+  pub(super) fn sync_reload_blocked(
+    is_active: bool,
+    window_focused: bool,
+    extra_visible: bool,
+    generating: bool,
+    last_interaction_ms: u64,
+    now: u64,
+  ) -> bool {
+    if generating || extra_visible {
+      return true;
+    }
+    if is_active && window_focused {
+      return true;
+    }
+    last_interaction_ms > 0 && now.saturating_sub(last_interaction_ms) < 60_000
+  }
+
+  /// snapshot_updated trailing debounce decision: only the
+  /// latest generation fires, and never while a pull is already
+  /// running (that pull absorbs the event into one follow-up).
+  pub(super) fn snapshot_pull_should_fire(
+    scheduled_seq: u64,
+    current_seq: u64,
+    pull_running: bool,
+  ) -> bool {
+    scheduled_seq == current_seq && !pull_running
+  }
+
+  /// Finite rebuild recovery: at most 3 reopen attempts after a
+  /// sync/manual reload attach failure.
+  pub(super) fn rebuild_retry_allowed(attempt: u8) -> bool {
+    attempt < 3
   }
 
   pub(super) fn gemini_withheld_counts_incomplete(
@@ -3269,6 +3428,336 @@ impl SessionManager {
     true
   }
 
+  /// snapshot_updated (and welcome-revision) pull scheduling:
+  /// 3s trailing debounce, single-flight. A burst of events
+  /// collapses into one pull; events landing during a pull set
+  /// one pending follow-up instead of queueing a pull each.
+  pub(crate) fn schedule_debounced_snapshot_pull(
+    self: &Arc<Self>,
+    app: &AppHandle,
+  ) {
+    let seq = self.snapshot_pull_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    if self.snapshot_pull_running.load(Ordering::SeqCst) {
+      self.snapshot_pull_pending.store(true, Ordering::SeqCst);
+      return;
+    }
+    let mgr = Arc::clone(self);
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+      tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+      if !Self::snapshot_pull_should_fire(
+        seq,
+        mgr.snapshot_pull_seq.load(Ordering::SeqCst),
+        mgr.snapshot_pull_running.load(Ordering::SeqCst),
+      ) {
+        // Superseded by a newer event (its task fires), or a
+        // pull started meanwhile (it absorbs us as pending).
+        if mgr.snapshot_pull_running.load(Ordering::SeqCst) {
+          mgr.snapshot_pull_pending.store(true, Ordering::SeqCst);
+        }
+        return;
+      }
+      if mgr
+        .snapshot_pull_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+      {
+        mgr.snapshot_pull_pending.store(true, Ordering::SeqCst);
+        return;
+      }
+      loop {
+        mgr.snapshot_pull_pending.store(false, Ordering::SeqCst);
+        mgr.run_cloud_auto_pull(&app_handle, false).await;
+        if !mgr.snapshot_pull_pending.load(Ordering::SeqCst) {
+          break;
+        }
+        // Trailing edge for events absorbed during the pull.
+        tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+      }
+      mgr.snapshot_pull_running.store(false, Ordering::SeqCst);
+      // An event may have landed between the pending check and
+      // clearing running; reschedule instead of losing it.
+      if mgr.snapshot_pull_pending.load(Ordering::SeqCst) {
+        mgr.schedule_debounced_snapshot_pull(&app_handle);
+      }
+    });
+  }
+
+  /// Queue sync-triggered desktop reloads through the coalescing
+  /// pending queue instead of rebuilding immediately. Warm-only
+  /// accounts are closed + marked stale right away (next open
+  /// rebuilds); the on-stage account waits for switch-away,
+  /// unfocus+idle, or generation end. Ordinary cookie rotation
+  /// never reaches here (see sync_reload_eligible).
+  #[cfg(desktop)]
+  pub(super) async fn enqueue_sync_reloads(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    keys: &[AccountKey],
+  ) {
+    if keys.is_empty() {
+      return;
+    }
+    let now = now_ms();
+    let mut snap_opt = None;
+    {
+      let mut locked = self.inner.lock().await;
+      for key in keys {
+        let is_active = locked
+          .active_slot
+          .as_ref()
+          .is_some_and(|slot| &slot.account_key == key);
+        let in_flight = locked
+          .in_flight_group_members
+          .get(key)
+          .copied()
+          .unwrap_or(0)
+          > 0;
+        let extra_visible = locked
+          .desktop_extra_webviews
+          .iter()
+          .any(|(k, ..)| k == key);
+        if !is_active && !in_flight && !extra_visible {
+          // Warm-only: close the entry and mark stale; the next
+          // open builds a fresh page on the synced login state.
+          // No reload is queued and nothing on stage is touched.
+          if let Some(entry) = locked.warm_pool.remove(key) {
+            Self::close_warm_entry(app, entry);
+            locked.sync_stale_warm.insert(key.clone());
+            snap_opt = Some(Self::snapshot_from_locked(&locked));
+          }
+          locked.sync_reload_pending.remove(key);
+          continue;
+        }
+        locked
+          .sync_reload_pending
+          .entry(key.clone())
+          .and_modify(|pending| pending.last_queued_ms = now)
+          .or_insert(PendingSyncReload {
+            first_queued_ms: now,
+            last_queued_ms: now,
+            attempts: 0,
+          });
+      }
+    }
+    if let Some(snap) = snap_opt {
+      self.emit_snapshot(app, &snap);
+    }
+    self.ensure_sync_reload_processor(app);
+  }
+
+  #[cfg(desktop)]
+  fn ensure_sync_reload_processor(self: &Arc<Self>, app: &AppHandle) {
+    if self
+      .sync_reload_processor_running
+      .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+      .is_err()
+    {
+      return;
+    }
+    let mgr = Arc::clone(self);
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+      loop {
+        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+        // Collect due, unblocked entries. Blocked entries stay
+        // queued (switch-away closes them stale via
+        // hide_foreground_slot; unfocus/idle/generation-end let
+        // them fire here).
+        let due: Vec<(AccountKey, u8)> = {
+          let mut locked = mgr.inner.lock().await;
+          if locked.sync_reload_pending.is_empty() {
+            mgr
+              .sync_reload_processor_running
+              .store(false, Ordering::SeqCst);
+            // Recheck after clearing the flag: an enqueue that
+            // raced the clear must not strand its entry.
+            if locked.sync_reload_pending.is_empty() {
+              return;
+            }
+            if mgr
+              .sync_reload_processor_running
+              .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+              .is_err()
+            {
+              return;
+            }
+            continue;
+          }
+          let now = now_ms();
+          let focused = mgr.main_window_focused.load(Ordering::SeqCst);
+          let mut due = Vec::new();
+          let keys: Vec<AccountKey> =
+            locked.sync_reload_pending.keys().cloned().collect();
+          for key in keys {
+            let Some(pending) = locked.sync_reload_pending.get(&key) else {
+              continue;
+            };
+            if now < Self::sync_reload_due_ms(
+              pending.first_queued_ms,
+              pending.last_queued_ms,
+            ) {
+              continue;
+            }
+            let is_active = locked
+              .active_slot
+              .as_ref()
+              .is_some_and(|slot| &slot.account_key == &key);
+            if !is_active {
+              // Left the stage while queued: close warm stale
+              // (unless a group turn is still driving it) and
+              // drop the entry; next open rebuilds.
+              let in_flight = locked
+                .in_flight_group_members
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                > 0;
+              if !in_flight {
+                Self::apply_pending_sync_session_locked(&mut locked, &key);
+                if let Some(entry) = locked.warm_pool.remove(&key) {
+                  Self::close_warm_entry(&app_handle, entry);
+                  locked.sync_stale_warm.insert(key.clone());
+                }
+                locked.sync_reload_pending.remove(&key);
+              }
+              continue;
+            }
+            let generating = locked
+              .in_flight_group_members
+              .get(&key)
+              .copied()
+              .unwrap_or(0)
+              > 0
+              || locked
+                .in_flight_protocol_muse
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                > 0
+              || mgr
+                .direct_inflight_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .any(|(pid, uuid, _)| pid == &key.provider_id && uuid == &key.uuid);
+            let extra_visible = locked
+              .desktop_extra_webviews
+              .iter()
+              .any(|(k, ..)| k == &key);
+            let last_interaction = locked
+              .warm_pool
+              .get(&key)
+              .map(|e| e.last_used_ms)
+              .unwrap_or(0)
+              .max(
+                locked
+                  .recent_muse_activity_ms
+                  .get(&key)
+                  .copied()
+                  .unwrap_or(0),
+              );
+            if Self::sync_reload_blocked(
+              is_active,
+              focused,
+              extra_visible,
+              generating,
+              last_interaction,
+              now,
+            ) {
+              continue;
+            }
+            let attempts = pending.attempts;
+            locked.sync_reload_pending.remove(&key);
+            due.push((key, attempts));
+          }
+          due
+        };
+        for (key, attempts) in due {
+          // Deferred mode/auth takes effect as part of the
+          // rebuild, then the page is rebuilt once.
+          {
+            let mut locked = mgr.inner.lock().await;
+            Self::apply_pending_sync_session_locked(&mut locked, &key);
+          }
+          let result = mgr
+            .reload_account_with_notice(
+              &app_handle,
+              key.provider_id.as_str(),
+              &key.uuid,
+              false,
+            )
+            .await;
+          if result.is_err() {
+            // Finite requeue through the same coalesce window;
+            // after that the stale mark forces a fresh build on
+            // next open instead of looping forever.
+            let now = now_ms();
+            let mut locked = mgr.inner.lock().await;
+            if Self::rebuild_retry_allowed(attempts) {
+              locked.sync_reload_pending.insert(
+                key.clone(),
+                PendingSyncReload {
+                  first_queued_ms: now,
+                  last_queued_ms: now,
+                  attempts: attempts + 1,
+                },
+              );
+            } else {
+              locked.sync_stale_warm.insert(key.clone());
+            }
+          }
+        }
+      }
+    });
+  }
+
+  /// Pin the on-stage account's pre-sync mode/auth presentation:
+  /// if this sync changed lightweight/auth for the active
+  /// account, stash the merged values and revert the store to
+  /// the pinned ones, so the live session (stage, snapshot, dot)
+  /// does not flip mid-use. The stash applies on leave or when
+  /// the deferred reload fires. Returns the previous stash so a
+  /// persist failure can restore it exactly.
+  pub(super) fn stash_active_sync_session_locked(
+    locked: &mut InnerState,
+    pin: &Option<(AccountKey, bool, u64, AuthState)>,
+  ) -> Option<PendingSyncSessionState> {
+    let (key, pinned_lightweight, pinned_mode_ts, pinned_auth) = pin.as_ref()?;
+    let prev_pending = locked.sync_pending_session.get(key).cloned();
+    if !locked
+      .active_slot
+      .as_ref()
+      .is_some_and(|slot| &slot.account_key == key)
+    {
+      return prev_pending;
+    }
+    let Some(acc) = locked
+      .store
+      .accounts
+      .iter_mut()
+      .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+    else {
+      locked.sync_pending_session.remove(key);
+      return prev_pending;
+    };
+    if acc.lightweight_chat == *pinned_lightweight && acc.auth_state == *pinned_auth {
+      // Sync converged back to the pinned presentation.
+      locked.sync_pending_session.remove(key);
+      return prev_pending;
+    }
+    let pending = PendingSyncSessionState {
+      lightweight_chat: acc.lightweight_chat,
+      mode_updated_at_ms: acc.mode_updated_at_ms,
+      auth_state: acc.auth_state.clone(),
+    };
+    acc.lightweight_chat = *pinned_lightweight;
+    acc.mode_updated_at_ms = *pinned_mode_ts;
+    acc.auth_state = pinned_auth.clone();
+    locked.sync_pending_session.insert(key.clone(), pending);
+    prev_pending
+  }
+
   /// `silent=true` for automatic sync (auto-pull, auto-push
   /// pre-merge): no sync-complete banner, no Gemini-Unknown
   /// banner, and the post-sync reload probe stays silent, so a
@@ -3317,6 +3806,15 @@ impl SessionManager {
     let mut accepted_incoming_auth: HashMap<(ProviderId, String), AuthState> = HashMap::new();
     let mut accepted_incoming_mode: HashMap<(ProviderId, String), (bool, u64)> = HashMap::new();
     let mut unchanged_cookie_keys: Vec<AccountKey> = Vec::new();
+    let mut accepted_critical_hash: HashMap<(ProviderId, String), String> =
+      HashMap::new();
+    let mut dot_written_keys: HashSet<AccountKey> = HashSet::new();
+    // Pre-sync presentation of the on-stage account (pin) and of
+    // every account (auth/mode transition detection), captured
+    // before any merge mutation below.
+    let mut active_session_pin: Option<(AccountKey, bool, u64, AuthState)> = None;
+    let mut pre_sync_state: HashMap<AccountKey, (AuthState, bool, String)> =
+      HashMap::new();
 
     {
       let mut locked = self.inner.lock().await;
@@ -3324,6 +3822,32 @@ impl SessionManager {
         return Err("存在 UUID 归属冲突，请先处理冲突后再导入".to_string());
       }
       let previous = locked.store.clone();
+      for acc in &locked.store.accounts {
+        pre_sync_state.insert(
+          AccountKey {
+            provider_id: acc.provider_id.clone(),
+            uuid: acc.uuid.clone(),
+          },
+          (
+            acc.auth_state.clone(),
+            acc.lightweight_chat,
+            Self::stored_critical_cookie_hash(&acc.synced_cookie_hash).to_string(),
+          ),
+        );
+      }
+      if let Some(slot) = &locked.active_slot {
+        if let Some(acc) = locked.store.accounts.iter().find(|a| {
+          a.provider_id == slot.account_key.provider_id
+            && a.uuid == slot.account_key.uuid
+        }) {
+          active_session_pin = Some((
+            slot.account_key.clone(),
+            acc.lightweight_chat,
+            acc.mode_updated_at_ms,
+            acc.auth_state.clone(),
+          ));
+        }
+      }
 
       // Account deletion tombstones first: they remove local copies
       // deleted on another device and block older incoming copies
@@ -3393,6 +3917,10 @@ impl SessionManager {
             locked.last_active_per_provider.remove(&key.provider_id);
           }
           locked.account_page_errors.remove(key);
+          locked.sync_pending_session.remove(key);
+          locked.sync_reload_pending.remove(key);
+          #[cfg(desktop)]
+          locked.sync_stale_warm.remove(key);
           locked.cookie_identity_hints.remove(key);
           if locked.cue_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
             locked.cue_browser_waiting_uuid = None;
@@ -4554,9 +5082,19 @@ impl SessionManager {
           });
           continue;
         }
+        let critical_hash =
+          Self::critical_cookie_hash(&acc.provider_id, &merged_specs);
+        accepted_critical_hash.insert(
+          (acc.provider_id.clone(), acc.uuid.clone()),
+          critical_hash.clone(),
+        );
         accepted_cookie_hash.insert(
           (acc.provider_id.clone(), acc.uuid.clone()),
-          content_hash,
+          if critical_hash.is_empty() {
+            content_hash
+          } else {
+            format!("{content_hash}:{critical_hash}")
+          },
         );
         let key = AccountKey {
           provider_id: acc.provider_id.clone(),
@@ -4664,8 +5202,22 @@ impl SessionManager {
         }
       }
 
+      // Pin the on-stage session presentation before persisting
+      // the merge (see stash_active_sync_session_locked).
+      let prev_pending =
+        Self::stash_active_sync_session_locked(&mut locked, &active_session_pin);
       if let Err(error) = locked.persist() {
         locked.store = previous;
+        if let Some((pin_key, ..)) = &active_session_pin {
+          match prev_pending {
+            Some(pending) => {
+              locked.sync_pending_session.insert(pin_key.clone(), pending);
+            }
+            None => {
+              locked.sync_pending_session.remove(pin_key);
+            }
+          }
+        }
         crate::providers::sync_custom_providers(&locked.store.custom_providers);
         return Err(error);
       }
@@ -4789,6 +5341,7 @@ impl SessionManager {
       match crate::protocol_dot::save_oauth_credentials(&profile_dir, &creds) {
         Ok(_) => {
           self.invalidate_protocol_caches_for_key(&key);
+          dot_written_keys.insert(key.clone());
           cookie_ok_keys.insert(key.clone());
           if !refreshed_keys.contains(&key) {
             refreshed_keys.push(key);
@@ -4923,9 +5476,17 @@ impl SessionManager {
         #[cfg(desktop)]
         crate::platform::set_prevent_sleep(false); // Slim build
       }
+      // Cookie-phase auth/mode changes (auth after write, Gemini
+      // force-web) are pinned the same way as the merge phase.
+      Self::stash_active_sync_session_locked(&mut locked, &active_session_pin);
       if let Err(error) = locked.persist_metadata() {
         if let Some(store) = rollback_store {
           locked.store = store;
+          // Rollback restored merged values; re-pin presentation.
+          Self::stash_active_sync_session_locked(
+            &mut locked,
+            &active_session_pin,
+          );
         }
         if restored_app_config {
           self.auto_approve.store(prev_auto_approve, Ordering::SeqCst);
@@ -4997,6 +5558,21 @@ impl SessionManager {
     }
 
     for key in &refreshed_keys {
+      // On-stage account with a pinned sync stash: a status
+      // probe now would flip the pinned auth presentation
+      // mid-session. Verification runs when the stash applies
+      // (leave / deferred reload).
+      let pinned_pending = {
+        let locked = self.inner.lock().await;
+        locked.sync_pending_session.contains_key(key)
+          && locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|slot| &slot.account_key == key)
+      };
+      if pinned_pending {
+        continue;
+      }
       if key.provider_id.is_cue() {
         // Restart against the newly written cookie: stop anything
         // that (re)started during the write, refresh status (which
@@ -5070,23 +5646,123 @@ impl SessionManager {
       }
     }
 
+    // Sync-triggered rebuild suppression: only a critical
+    // login-cookie change, an auth transition, a Dot credential
+    // replacement, a Gemini identity-binding change, or a
+    // mode/auth flip on a warm page may rebuild/close a page.
+    // Ordinary cookie rotation was written to the profile above
+    // and is picked up on the next open -- the live page, warm
+    // or on stage, is never torn down for it. Eligible accounts
+    // go through the coalescing pending queue (warm closes
+    // stale immediately; the on-stage account waits for
+    // switch-away / unfocus+idle / generation end).
     #[cfg(desktop)]
-    for key in &refreshed_keys {
-      let should_reload = {
+    {
+      let mut eligible: Vec<AccountKey> = Vec::new();
+      {
         let locked = self.inner.lock().await;
-        locked
-          .active_slot
-          .as_ref()
-          .is_some_and(|s| &s.account_key == key)
-          || locked.warm_pool.contains_key(key)
-      };
-      if should_reload {
-        let _ = self
-          .reload_account_with_notice(app, key.provider_id.as_str(), &key.uuid, !silent)
-          .await;
+        for key in &refreshed_keys {
+          let (prev_auth, _prev_lightweight, prev_critical) = pre_sync_state
+            .get(key)
+            .cloned()
+            .unwrap_or((AuthState::Unknown, false, String::new()));
+          let incoming_auth = accepted_incoming_auth
+            .get(&(key.provider_id.clone(), key.uuid.clone()))
+            .cloned()
+            .unwrap_or_else(|| prev_auth.clone());
+          // Post-write auth (pending stash counts as the merged
+          // value) is the transition that matters on stage.
+          let post_auth = locked
+            .sync_pending_session
+            .get(key)
+            .map(|pending| pending.auth_state.clone())
+            .or_else(|| {
+              locked
+                .store
+                .accounts
+                .iter()
+                .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+                .map(|a| a.auth_state.clone())
+            })
+            .unwrap_or_else(|| incoming_auth.clone());
+          let incoming_critical = accepted_critical_hash
+            .get(&(key.provider_id.clone(), key.uuid.clone()))
+            .cloned()
+            .unwrap_or_default();
+          let native_stage = locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+            .is_some_and(|a| {
+              let mut probe = a.clone();
+              if let Some(pending) = locked.sync_pending_session.get(key) {
+                probe.lightweight_chat = pending.lightweight_chat;
+                probe.auth_state = pending.auth_state.clone();
+              }
+              Self::uses_native_direct_stage(&probe)
+            });
+          if !native_stage
+            && (Self::sync_reload_eligible(
+              &prev_critical,
+              &incoming_critical,
+              &prev_auth,
+              &post_auth,
+              dot_written_keys.contains(key),
+            ) || gemini_binding_changed_keys.contains(key))
+            && (locked
+              .active_slot
+              .as_ref()
+              .is_some_and(|slot| &slot.account_key == key)
+              || locked.warm_pool.contains_key(key))
+          {
+            eligible.push(key.clone());
+          }
+        }
+        // Mode/auth flips without a cookie write (green travels,
+        // mode merge): a warm page built under the old state is
+        // stale; the on-stage account is pinned + queued.
+        for (key, (prev_auth, prev_lightweight, _)) in &pre_sync_state {
+          if eligible.contains(key) || refreshed_keys.contains(key) {
+            continue;
+          }
+          let Some(acc) = locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          else {
+            continue;
+          };
+          let pending = locked.sync_pending_session.get(key);
+          let post_auth = pending
+            .map(|p| p.auth_state.clone())
+            .unwrap_or_else(|| acc.auth_state.clone());
+          let post_lightweight = pending
+            .map(|p| p.lightweight_chat)
+            .unwrap_or(acc.lightweight_chat);
+          if (post_auth != *prev_auth || post_lightweight != *prev_lightweight)
+            && (locked
+              .active_slot
+              .as_ref()
+              .is_some_and(|slot| &slot.account_key == key)
+              || locked.warm_pool.contains_key(key))
+          {
+            eligible.push(key.clone());
+          }
+        }
+      }
+      if !eligible.is_empty() {
+        eprintln!(
+          "[sync] deferred reload queued for {} account(s); ordinary rotation suppressed",
+          eligible.len()
+        );
+        self.enqueue_sync_reloads(app, &eligible).await;
       }
     }
 
+    #[cfg(not(desktop))]
+    let _ = (&pre_sync_state, &accepted_critical_hash, &dot_written_keys);
     let final_snap = self.get_snapshot().await;
 
     Ok(ImportSyncBundleResponse {
@@ -5932,6 +6608,8 @@ impl SessionManager {
     };
     // Core first; large after. A large failure never rolls
     // back the account apply — it degrades to 消息待重试.
+    // Both applies coalesce into one snapshot emit.
+    let _emit_guard = self.coalesce_snapshot_emits(app);
     let core = outcome.core.expect("core payload present");
     let mut response = self
       .apply_sync_bundle(app, core, include_proxy, include_full_config, false)
@@ -5958,6 +6636,7 @@ impl SessionManager {
     } else if let Some(err) = &outcome.large_error {
       status = format!("账号已同步，消息待重试：{err}");
     }
+    drop(_emit_guard);
     let _ = self
       .persist_cloud_sync_config(
         app,
@@ -6502,6 +7181,8 @@ impl SessionManager {
       return;
     }
     // Core first, large after; large failure never rolls back.
+    // Both applies coalesce into one snapshot emit.
+    let _emit_guard = self.coalesce_snapshot_emits(app);
     let mut summary_line: Option<String> = None;
     let mut applied_ts = cfg.last_remote_exported_at_ms;
     if core_new {
@@ -6549,6 +7230,7 @@ impl SessionManager {
         }
       }
     }
+    drop(_emit_guard);
     // Only advance the remote watermark past halves that
     // actually applied, so a failed large retries next pull.
     let status = if let Some(err) = large_error {
@@ -6702,6 +7384,8 @@ impl SessionManager {
             // overwrite their manifest with our large half.
             allow_large = false;
           }
+          // Pre-merge core+large applies coalesce into one emit.
+          let _emit_guard = self.coalesce_snapshot_emits(app);
           if core_ts > remote_ts_seen {
             remote_ts_seen = core_ts;
             let core = outcome.core.expect("core payload present");

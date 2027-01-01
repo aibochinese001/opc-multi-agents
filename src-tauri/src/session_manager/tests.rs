@@ -2165,6 +2165,212 @@
   }
 
   #[test]
+  fn sync_reload_only_for_critical_cookie_or_auth_transition() {
+    let spec = |name: &str, value: &str, domain: &str| platform::ImportedCookieSpec {
+      name: name.to_string(),
+      value: value.to_string(),
+      domain: domain.to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: None,
+    };
+    // Gemini: 1PSIDTS/OSID rotation under a stable 1PSID is
+    // ordinary rotation -- critical hash unchanged, no reload.
+    let gemini = ProviderId::gemini();
+    let before = vec![
+      spec("__Secure-1PSID", "psid", ".google.com"),
+      spec("__Secure-1PSIDTS", "ts1", ".google.com"),
+      spec("OSID", "osid1", ".google.com"),
+    ];
+    let rotated = vec![
+      spec("__Secure-1PSID", "psid", ".google.com"),
+      spec("__Secure-1PSIDTS", "ts2", ".google.com"),
+      spec("OSID", "osid2", ".google.com"),
+    ];
+    let relogin = vec![
+      spec("__Secure-1PSID", "psid-new", ".google.com"),
+      spec("__Secure-1PSIDTS", "ts2", ".google.com"),
+    ];
+    let crit_before = SessionManager::critical_cookie_hash(&gemini, &before);
+    assert!(!crit_before.is_empty());
+    assert_eq!(
+      crit_before,
+      SessionManager::critical_cookie_hash(&gemini, &rotated)
+    );
+    assert_ne!(
+      crit_before,
+      SessionManager::critical_cookie_hash(&gemini, &relogin)
+    );
+    // Full hash still changes on rotation (profile write path),
+    // but reload eligibility does not.
+    assert_ne!(
+      SessionManager::synced_cookie_content_hash(&before),
+      SessionManager::synced_cookie_content_hash(&rotated)
+    );
+    assert!(!SessionManager::sync_reload_eligible(
+      &crit_before,
+      &SessionManager::critical_cookie_hash(&gemini, &rotated),
+      &AuthState::Authenticated,
+      &AuthState::Authenticated,
+      false,
+    ));
+    assert!(SessionManager::sync_reload_eligible(
+      &crit_before,
+      &SessionManager::critical_cookie_hash(&gemini, &relogin),
+      &AuthState::Authenticated,
+      &AuthState::Authenticated,
+      false,
+    ));
+    // Auth transition qualifies even with identical critical set.
+    assert!(SessionManager::sync_reload_eligible(
+      &crit_before,
+      &crit_before,
+      &AuthState::LoggedOut,
+      &AuthState::Authenticated,
+      false,
+    ));
+    // Legacy row (no critical hash): stable authenticated
+    // session is rotation; recovery from logged-out qualifies.
+    assert!(!SessionManager::sync_reload_eligible(
+      "",
+      &crit_before,
+      &AuthState::Authenticated,
+      &AuthState::Authenticated,
+      false,
+    ));
+    assert!(SessionManager::sync_reload_eligible(
+      "",
+      &crit_before,
+      &AuthState::Unknown,
+      &AuthState::Authenticated,
+      false,
+    ));
+    // Dot credential replacement always qualifies.
+    assert!(SessionManager::sync_reload_eligible(
+      &crit_before,
+      &crit_before,
+      &AuthState::Authenticated,
+      &AuthState::Authenticated,
+      true,
+    ));
+    // Claude/ChatGPT critical names; cf_clearance never critical.
+    assert!(SessionManager::is_critical_login_cookie_name(
+      &ProviderId::claude(),
+      "sessionKey"
+    ));
+    assert!(SessionManager::is_critical_login_cookie_name(
+      &ProviderId::chatgpt(),
+      "__Secure-next-auth.session-token.0"
+    ));
+    assert!(!SessionManager::is_critical_login_cookie_name(
+      &ProviderId::chatgpt(),
+      "cf_clearance"
+    ));
+    assert!(!SessionManager::is_critical_login_cookie_name(
+      &ProviderId::gemini(),
+      "__Secure-1PSIDTS"
+    ));
+    // Combined stored hash: full part drives skip-rewrite.
+    assert!(SessionManager::synced_cookie_unchanged("full:crit", "full"));
+    assert!(!SessionManager::synced_cookie_unchanged("full:crit", "other"));
+    assert_eq!(SessionManager::stored_critical_cookie_hash("full:crit"), "crit");
+    assert_eq!(SessionManager::stored_critical_cookie_hash("full"), "");
+  }
+
+  #[test]
+  fn sync_reload_coalesce_blocked_and_debounce_decisions() {
+    // 30s after last in a burst, capped 60s after first.
+    assert_eq!(SessionManager::sync_reload_due_ms(0, 0), 30_000);
+    assert_eq!(SessionManager::sync_reload_due_ms(0, 10_000), 40_000);
+    assert_eq!(SessionManager::sync_reload_due_ms(0, 50_000), 60_000);
+    assert_eq!(SessionManager::sync_reload_due_ms(100_000, 100_000), 130_000);
+    // On-stage + focused blocks; unfocused + idle + not
+    // generating allows; generating/extra/recent always block.
+    assert!(SessionManager::sync_reload_blocked(
+      true, true, false, false, 0, 1_000_000
+    ));
+    assert!(!SessionManager::sync_reload_blocked(
+      true, false, false, false, 0, 1_000_000
+    ));
+    assert!(SessionManager::sync_reload_blocked(
+      true, false, false, true, 0, 1_000_000
+    ));
+    assert!(SessionManager::sync_reload_blocked(
+      false, false, true, false, 0, 1_000_000
+    ));
+    assert!(SessionManager::sync_reload_blocked(
+      true, false, false, false, 970_000, 1_000_000
+    ));
+    assert!(!SessionManager::sync_reload_blocked(
+      true, false, false, false, 900_000, 1_000_000
+    ));
+    // snapshot_updated debounce: only latest, never while running.
+    assert!(SessionManager::snapshot_pull_should_fire(3, 3, false));
+    assert!(!SessionManager::snapshot_pull_should_fire(2, 3, false));
+    assert!(!SessionManager::snapshot_pull_should_fire(3, 3, true));
+    // Finite rebuild recovery.
+    assert!(SessionManager::rebuild_retry_allowed(0));
+    assert!(SessionManager::rebuild_retry_allowed(2));
+    assert!(!SessionManager::rebuild_retry_allowed(3));
+  }
+
+  #[tokio::test]
+  async fn sync_session_pin_stashes_until_leave() {
+    let temp_dir =
+      std::env::temp_dir().join(format!("maam-sync-pin-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mut acc = make_test_account(
+      ProviderId::muse(),
+      "00000000-0000-4000-8000-000000000777",
+      "pin@example.com",
+    );
+    acc.auth_state = AuthState::Authenticated;
+    acc.lightweight_chat = false;
+    let key = AccountKey {
+      provider_id: acc.provider_id.clone(),
+      uuid: acc.uuid.clone(),
+    };
+    let initial = make_test_store(vec![acc]);
+    save_store_atomic(&temp_dir.join("accounts.json"), &initial).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let mut locked = mgr.inner.lock().await;
+    locked.active_slot = Some(ActiveSessionSlot {
+      account_key: key.clone(),
+      view_instance_id: 7,
+      switch_seq: 1,
+      committed: true,
+    });
+    let pin = Some((
+      key.clone(),
+      false,
+      0,
+      AuthState::Authenticated,
+    ));
+    // Sync flips mode + auth: presentation stays pinned, stash holds merged.
+    locked.store.accounts[0].lightweight_chat = true;
+    locked.store.accounts[0].mode_updated_at_ms = 500;
+    locked.store.accounts[0].auth_state = AuthState::LoggedOut;
+    SessionManager::stash_active_sync_session_locked(&mut locked, &pin);
+    assert!(!locked.store.accounts[0].lightweight_chat);
+    assert_eq!(locked.store.accounts[0].auth_state, AuthState::Authenticated);
+    let pending = locked.sync_pending_session.get(&key).expect("stash");
+    assert!(pending.lightweight_chat);
+    assert_eq!(pending.auth_state, AuthState::LoggedOut);
+    // Leaving applies the stash.
+    assert!(SessionManager::apply_pending_sync_session_locked(
+      &mut locked, &key
+    ));
+    assert!(locked.store.accounts[0].lightweight_chat);
+    assert_eq!(locked.store.accounts[0].mode_updated_at_ms, 500);
+    assert_eq!(locked.store.accounts[0].auth_state, AuthState::LoggedOut);
+    assert!(locked.sync_pending_session.is_empty());
+    drop(locked);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
   fn synced_cookie_hash_dedupes_identical_content() {
     let spec = |name: &str, value: &str| platform::ImportedCookieSpec {
       name: name.to_string(),

@@ -258,6 +258,27 @@ struct ActiveSessionSlot {
   committed: bool,
 }
 
+/// Sync-merged mode/auth for the account currently on stage.
+/// The live session keeps presenting the pinned (pre-sync)
+/// lightweight/auth values; this stash takes effect when the
+/// user leaves the account or a deferred sync reload fires.
+#[derive(Debug, Clone)]
+pub(super) struct PendingSyncSessionState {
+  pub(super) lightweight_chat: bool,
+  pub(super) mode_updated_at_ms: u64,
+  pub(super) auth_state: AuthState,
+}
+
+/// One coalesced sync-triggered desktop reload. Repeated syncs
+/// for the same account merge into a single entry instead of
+/// tearing the WebView down per bundle.
+#[derive(Debug, Clone)]
+pub(super) struct PendingSyncReload {
+  pub(super) first_queued_ms: u64,
+  pub(super) last_queued_ms: u64,
+  pub(super) attempts: u8,
+}
+
 #[cfg_attr(not(desktop), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AccountQuotaEval {
@@ -823,6 +844,16 @@ pub(crate) struct InnerState {
   keepalive_last_probe_ms: HashMap<AccountKey, u64>,
   cookie_identity_hints: HashMap<AccountKey, String>,
   recent_synced_cookie_keys: HashMap<AccountKey, u64>,
+  /// Deferred sync mode/auth for the on-stage account (see
+  /// PendingSyncSessionState); applied on leave / deferred reload.
+  sync_pending_session: HashMap<AccountKey, PendingSyncSessionState>,
+  /// Coalesced sync-triggered reloads awaiting an idle moment.
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  sync_reload_pending: HashMap<AccountKey, PendingSyncReload>,
+  /// Warm entries closed by sync; next open rebuilds fresh
+  /// instead of reusing a page built on the old login state.
+  #[cfg(desktop)]
+  sync_stale_warm: HashSet<AccountKey>,
   /// Consecutive conclusive logged-out verdicts for Gemini from
   /// bypass paths (protocol/group/silent sync); two required.
   gemini_logged_out_streak: HashMap<AccountKey, u8>,
@@ -1586,6 +1617,20 @@ pub struct SessionManager {
   /// the just-opened page down again.
   #[cfg(desktop)]
   reload_inflight: std::sync::Mutex<HashSet<AccountKey>>,
+  /// Single-flight flag for the deferred sync-reload processor.
+  #[cfg(desktop)]
+  sync_reload_processor_running: AtomicBool,
+  /// snapshot_updated trailing debounce: generation bumped per
+  /// event, only the latest generation may start a pull, and a
+  /// pull already running absorbs events into one follow-up.
+  snapshot_pull_seq: AtomicU64,
+  snapshot_pull_running: AtomicBool,
+  snapshot_pull_pending: AtomicBool,
+  /// Dual-bundle apply emit coalescing: while depth > 0 snapshot
+  /// emits stash the latest snapshot instead of pushing, and the
+  /// outermost guard emits once (core+large = one UI update).
+  emit_coalesce_depth: std::sync::Mutex<usize>,
+  emit_coalesced_snapshot: std::sync::Mutex<Option<ManagerSnapshot>>,
   last_resume_pull_ms: AtomicU64,
   /// Auto-push failure backoff: without it the 3s self-hosted
   /// dirty loop re-downloads/decrypts/rebuilds/re-encrypts a
@@ -1828,6 +1873,17 @@ pub(crate) fn redact_snapshot_for_lock(snap: &mut ManagerSnapshot) {
   cloud.bindings.clear();
 }
 
+pub(super) struct EmitCoalesceGuard<'a> {
+  mgr: &'a SessionManager,
+  app: &'a AppHandle,
+}
+
+impl Drop for EmitCoalesceGuard<'_> {
+  fn drop(&mut self) {
+    self.mgr.end_coalesce_snapshot_emits(self.app);
+  }
+}
+
 impl SessionManager {
   pub fn new(app_data_dir: PathBuf) -> Self {
     let mut loaded = load_or_migrate_store(&app_data_dir.join("accounts.json"));
@@ -1963,6 +2019,13 @@ impl SessionManager {
       incomplete_retry_attempt: AtomicU64::new(0),
       #[cfg(desktop)]
       reload_inflight: std::sync::Mutex::new(HashSet::new()),
+      #[cfg(desktop)]
+      sync_reload_processor_running: AtomicBool::new(false),
+      snapshot_pull_seq: AtomicU64::new(0),
+      snapshot_pull_running: AtomicBool::new(false),
+      snapshot_pull_pending: AtomicBool::new(false),
+      emit_coalesce_depth: std::sync::Mutex::new(0),
+      emit_coalesced_snapshot: std::sync::Mutex::new(None),
       last_resume_pull_ms: AtomicU64::new(0),
       auto_push_backoff_until_ms: AtomicU64::new(0),
       auto_push_backoff_changed_allow_ms: AtomicU64::new(0),
@@ -2045,6 +2108,10 @@ impl SessionManager {
         keepalive_last_probe_ms: HashMap::new(),
         cookie_identity_hints: HashMap::new(),
         recent_synced_cookie_keys: HashMap::new(),
+        sync_pending_session: HashMap::new(),
+        sync_reload_pending: HashMap::new(),
+        #[cfg(desktop)]
+        sync_stale_warm: HashSet::new(),
         gemini_logged_out_streak: HashMap::new(),
         cookie_only_blocked_vids: HashSet::new(),
         cue_browser_waiting_uuid: None,
@@ -3743,7 +3810,86 @@ impl SessionManager {
     Ok(())
   }
 
+  /// Begin coalescing snapshot emits (dual-bundle core+large
+  /// apply): emits stash the latest snapshot; the returned guard
+  /// emits it once when dropped. Nested guards only emit at the
+  /// outermost drop, so a core apply followed by a large apply
+  /// produces a single frontend update instead of two full
+  /// re-renders (mobile included; desktop already throttles).
+  pub(super) fn coalesce_snapshot_emits<'a>(
+    &'a self,
+    app: &'a AppHandle,
+  ) -> EmitCoalesceGuard<'a> {
+    *self
+      .emit_coalesce_depth
+      .lock()
+      .unwrap_or_else(|e| e.into_inner()) += 1;
+    EmitCoalesceGuard { mgr: self, app }
+  }
+
+  fn end_coalesce_snapshot_emits(&self, app: &AppHandle) {
+    let pending = {
+      let mut depth = self
+        .emit_coalesce_depth
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      *depth = depth.saturating_sub(1);
+      if *depth > 0 {
+        return;
+      }
+      self
+        .emit_coalesced_snapshot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    };
+    if let Some(snap) = pending {
+      self.emit_snapshot(app, &snap);
+    }
+  }
+
+  /// Apply a deferred sync mode/auth stash for `key` (the user
+  /// left the account, or a deferred reload is about to rebuild
+  /// it). Returns whether anything was applied. Caller holds the
+  /// lock; persistence is the coalesced metadata path.
+  pub(super) fn apply_pending_sync_session_locked(
+    locked: &mut InnerState,
+    key: &AccountKey,
+  ) -> bool {
+    let Some(pending) = locked.sync_pending_session.remove(key) else {
+      return false;
+    };
+    if let Some(acc) = locked
+      .store
+      .accounts
+      .iter_mut()
+      .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+    {
+      acc.lightweight_chat = pending.lightweight_chat;
+      if pending.mode_updated_at_ms > acc.mode_updated_at_ms {
+        acc.mode_updated_at_ms = pending.mode_updated_at_ms;
+      }
+      acc.auth_state = pending.auth_state;
+      locked.persist_or_notify(MessageWrites::Unchanged);
+      true
+    } else {
+      false
+    }
+  }
+
   pub(crate) fn emit_snapshot(&self, app: &AppHandle, snap: &ManagerSnapshot) {
+    if *self
+      .emit_coalesce_depth
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      > 0
+    {
+      *self
+        .emit_coalesced_snapshot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(snap.clone());
+      return;
+    }
     // Snapshots built before the lock engaged (or while the InnerState
     // mirror lagged) must not leak: redact at the emit boundary too.
     let redacted_snap;
@@ -4798,6 +4944,34 @@ impl SessionManager {
   async fn hide_foreground_slot(&self, app: &AppHandle, next_seq: u64, locked: &mut InnerState) {
     self.active_view_id.store(0, Ordering::SeqCst);
     if let Some(old_slot) = locked.active_slot.take() {
+      // Leaving the account: a sync mode/auth stash pinned during
+      // the session takes effect now. The warm page was built
+      // under the pinned session, so close it stale instead of
+      // reusing it under the new mode/auth on the next open.
+      #[cfg(desktop)]
+      let had_pending = locked
+        .sync_pending_session
+        .contains_key(&old_slot.account_key);
+      #[cfg(not(desktop))]
+      let had_pending = false;
+      if Self::apply_pending_sync_session_locked(locked, &old_slot.account_key) && had_pending {
+        #[cfg(desktop)]
+        {
+          if locked
+            .in_flight_group_members
+            .get(&old_slot.account_key)
+            .copied()
+            .unwrap_or(0)
+            == 0
+          {
+            if let Some(entry) = locked.warm_pool.remove(&old_slot.account_key) {
+              Self::close_warm_entry(app, entry);
+            }
+            locked.sync_stale_warm.insert(old_slot.account_key.clone());
+          }
+          locked.sync_reload_pending.remove(&old_slot.account_key);
+        }
+      }
       #[cfg(desktop)]
       {
         let _ = next_seq;

@@ -3701,11 +3701,9 @@ impl SelfHostedRealtimeRuntime {
                           let _ = mgr.self_hosted_sync_pull_events_internal(&app).await;
                         }
                         if snap_rev > 0 || large_rev > 0 {
-                          let mgr_pull = Arc::clone(&mgr);
-                          let app_pull = app.clone();
-                          tauri::async_runtime::spawn(async move {
-                            mgr_pull.run_cloud_auto_pull(&app_pull, false).await;
-                          });
+                          // Debounced + single-flight: welcome and
+                          // snapshot_updated bursts share one pull.
+                          mgr.schedule_debounced_snapshot_pull(&app);
                         }
                       }
                       "events" => {
@@ -3729,11 +3727,10 @@ impl SelfHostedRealtimeRuntime {
                       "snapshot_updated" => {
                         let source_dev = val.get("sourceDeviceId").and_then(|v| v.as_str()).unwrap_or("");
                         if source_dev != local_device_id {
-                          let mgr_pull = Arc::clone(&mgr);
-                          let app_pull = app.clone();
-                          tauri::async_runtime::spawn(async move {
-                            mgr_pull.run_cloud_auto_pull(&app_pull, false).await;
-                          });
+                          // 3s trailing debounce, single-flight:
+                          // core+large double-push from a peer
+                          // fires two events but one pull here.
+                          mgr.schedule_debounced_snapshot_pull(&app);
                         }
                       }
                       _ => {}
