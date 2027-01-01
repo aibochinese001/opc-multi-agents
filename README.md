@@ -32,8 +32,8 @@
 | 类别 | 智能体 | 状态 |
 | :--- | :--- | :--- |
 | 🌍 **国际** | <img src="public/logos/muse.png" width="20" /> Muse（Meta） · <img src="public/logos/hark.svg" width="20" /> Hark · <img src="public/logos/dot.png" width="20" /> Dot（ChatGPT） · <img src="public/logos/gemini.svg" width="20" /> Gemini（Google） · <img src="public/logos/grok.png" width="20" /> Grok Bot · <img src="public/logos/duet.png" width="20" /> Claude Duet | ✅ 可用（Claude Duet 需官方开通资格） |
-| 🇨🇳 **国内** | <img src="public/logos/xiaodou.png" width="20" /> 小豆 · 豆包 · <img src="public/logos/cue.png" width="20" /> Cue · <img src="public/logos/lingguang.png" width="20" /> 灵光（蚂蚁集团） · <img src="public/logos/yuanbao.png" width="20" /> 元宝（腾讯） · <img src="public/logos/qianwen.png" width="20" /> 千问（阿里） · <img src="public/logos/workbuddy.svg" width="20" /> WorkBuddy（腾讯） · <img src="public/logos/qoder.png" width="20" /> Qoder（阿里） · <img src="public/logos/lightvela.png" width="20" /> LightVela（腾讯轻量云） | ✅ 可用 |
-| ⏳ **暂不支持 / 效果待优化** | <img src="public/logos/instinct.svg" width="20" /> Instinct · <img src="public/logos/today.png" width="20" /> Today · <img src="public/logos/manus.png" width="20" /> Manus | ⚠️ 客户端添加列表中置灰，暂不可添加；已有账号不受影响（Instinct、Today 目前为 App 端产品，无网页登录；Manus 效果待优化） |
+| 🇨🇳 **国内** | <img src="public/logos/xiaodou.png" width="20" /> 小豆 · 豆包 · <img src="public/logos/cue.png" width="20" /> Cue · <img src="public/logos/lingguang.png" width="20" /> 灵光（蚂蚁集团） · <img src="public/logos/today.png" width="20" /> Today · <img src="public/logos/yuanbao.png" width="20" /> 元宝（腾讯） · <img src="public/logos/qianwen.png" width="20" /> 千问（阿里） · <img src="public/logos/workbuddy.svg" width="20" /> WorkBuddy（腾讯） · <img src="public/logos/qoder.png" width="20" /> Qoder（阿里） · <img src="public/logos/lightvela.png" width="20" /> LightVela（腾讯轻量云） | ✅ 可用 |
+| ⏳ **暂不支持 / 效果待优化** | <img src="public/logos/instinct.svg" width="20" /> Instinct · <img src="public/logos/manus.png" width="20" /> Manus | ⚠️ 客户端添加列表中置灰，暂不可添加；已有账号不受影响（Instinct 目前为 App 端产品，无网页登录；Manus 效果待优化） |
 
 > 💡 即使某个智能体暂时不能加入群聊协作，能在一个平台里统一管理、保持登录状态，本身就很有价值——未来一个人会有很多智能体，不用再到处找账号和界面。
 

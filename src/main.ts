@@ -2114,7 +2114,7 @@ const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
 // add list. Do not pre-grey unverified providers: try binding first
 // (aggregation alone is valuable even without group chat), and only
 // list a provider here after a real-device test shows it cannot bind.
-const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set<string>(["instinct", "today", "manus"]); // Lb real-device test 2026-12-20: instinct/today app-only, manus poor results
+const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set<string>(["instinct", "manus"]); // Lb real-device test 2026-12-20: instinct app-only, manus poor results. Today restored 2027-01-02: the Chinese web entry (todayai.cn, phone-code login) binds as a generic web provider like WorkBuddy, so it is clickable again (add / single chat / manual confirm); group-chat selectors stay uncalibrated.
 
 // Providers pinned to the end of the add list while still clickable
 // (unverified binding, e.g. Duet is waitlist-gated). Kept separate
