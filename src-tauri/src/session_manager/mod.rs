@@ -1496,28 +1496,29 @@ struct RemoteToolExecResult {
   outbound_file_size_bytes: Option<u64>,
 }
 
-#[cfg(desktop)]
 #[derive(Default)]
-struct DesktopEmitThrottle {
+struct EmitThrottle {
   last_emit: Option<std::time::Instant>,
   pending: Option<ManagerSnapshot>,
   scheduled: bool,
   // Delta-event state: last snapshot actually sent to the frontend, so the
-  // next emit only carries domains that changed (desktop only; mobile keeps
-  // full snapshots). A full calibration snapshot is forced periodically.
+  // next emit only carries domains that changed. A full calibration
+  // snapshot is forced periodically.
   last_sent: Option<ManagerSnapshot>,
   seq: u64,
   since_full: u32,
   last_full: Option<std::time::Instant>,
 }
 
-/// Build the desktop `manager-state-changed` payload: either a full snapshot
+/// Build the `manager-state-changed` payload: either a full snapshot
 /// wrapper or a delta carrying only changed top-level domains. Field
 /// comparison is typed PartialEq (no serialization of unchanged domains);
-/// only changed domains are serialized into the payload.
-#[cfg(desktop)]
-fn build_desktop_delta_payload(
-  throttle: &mut DesktopEmitThrottle,
+/// only changed domains are serialized into the payload. The frontend
+/// handler merges deltas platform-agnostically and recovers from a
+/// sequence gap (e.g. WebView reload resetting its seq) with a full
+/// `get_manager_state` fetch.
+fn build_delta_payload(
+  throttle: &mut EmitThrottle,
   snap: &ManagerSnapshot,
 ) -> Option<serde_json::Value> {
   const FULL_EVERY_EMITS: u32 = 200;
@@ -1645,8 +1646,7 @@ pub(super) struct PendingDirectPromptSections {
 }
 
 pub struct SessionManager {
-  #[cfg(desktop)]
-  emit_throttle: Arc<std::sync::Mutex<DesktopEmitThrottle>>,
+  emit_throttle: Arc<std::sync::Mutex<EmitThrottle>>,
   current_seq: Arc<AtomicU64>,
   active_view_id: Arc<AtomicU64>,
   #[cfg(desktop)]
@@ -1771,44 +1771,40 @@ pub struct SessionManager {
 }
 
 
-// Desktop snapshot slimming: notes / prompt templates / external agents /
-// proxy pools are being removed from the desktop UI, and their bulky fields
-// (note bodies, template bodies, API keys, subscription nodes) used to be
-// cloned + serialized on every state change. On desktop we keep only the
-// identity/metadata the remaining UI needs; storage and sync bundles are
-// untouched. Mobile snapshots keep the full data.
+// Snapshot slimming: notes / prompt templates / external agents / proxy
+// pools carry bulky fields (note bodies, template bodies, API keys,
+// subscription node configs) that used to be cloned + serialized on every
+// state change. Storage and sync bundles are untouched; only the snapshot
+// handed to the frontend is slimmed, and only in fields the frontend never
+// reads from the snapshot (verified against src/main.ts):
+// - notes / prompt templates: the UI no longer reads snapshot bodies on
+//   any platform, so content is stripped everywhere.
+// - external agents: desktop UI is being removed, so desktop keeps only
+//   identity/metadata. Mobile still displays model/baseUrl/command/args/
+//   workdir from the snapshot, so mobile strips only api_key (the edit
+//   flow already fetches the full record via get_external_agent).
+// - proxy pools: desktop keeps only identity/metadata. Mobile reads only
+//   pool id/name plus node id/name/enabled (pinned-node display name), so
+//   mobile strips proxies, the subscription URL/filter, and each node's
+//   protocol/server/port/outbound config.
 fn slim_notes_for_snapshot(notes: &[NoteRecord]) -> Vec<NoteRecord> {
-  #[cfg(desktop)]
-  {
-    notes
-      .iter()
-      .map(|n| NoteRecord {
-        content: String::new(),
-        ..n.clone()
-      })
-      .collect()
-  }
-  #[cfg(not(desktop))]
-  {
-    notes.to_vec()
-  }
+  notes
+    .iter()
+    .map(|n| NoteRecord {
+      content: String::new(),
+      ..n.clone()
+    })
+    .collect()
 }
 
 fn slim_prompt_templates_for_snapshot(templates: &[PromptTemplate]) -> Vec<PromptTemplate> {
-  #[cfg(desktop)]
-  {
-    templates
-      .iter()
-      .map(|t| PromptTemplate {
-        content: String::new(),
-        ..t.clone()
-      })
-      .collect()
-  }
-  #[cfg(not(desktop))]
-  {
-    templates.to_vec()
-  }
+  templates
+    .iter()
+    .map(|t| PromptTemplate {
+      content: String::new(),
+      ..t.clone()
+    })
+    .collect()
 }
 
 fn slim_external_agents_for_snapshot(agents: &[ExternalAgentRecord]) -> Vec<ExternalAgentRecord> {
@@ -1829,7 +1825,13 @@ fn slim_external_agents_for_snapshot(agents: &[ExternalAgentRecord]) -> Vec<Exte
   }
   #[cfg(not(desktop))]
   {
-    agents.to_vec()
+    agents
+      .iter()
+      .map(|a| ExternalAgentRecord {
+        api_key: String::new(),
+        ..a.clone()
+      })
+      .collect()
   }
 }
 
@@ -1848,7 +1850,26 @@ fn slim_proxy_pools_for_snapshot(pools: &[ProxyPool]) -> Vec<ProxyPool> {
   }
   #[cfg(not(desktop))]
   {
-    pools.to_vec()
+    pools
+      .iter()
+      .map(|pool| ProxyPool {
+        proxies: Vec::new(),
+        subscription_url: None,
+        node_filter: None,
+        subscription_nodes: pool
+          .subscription_nodes
+          .iter()
+          .map(|node| SubscriptionNode {
+            protocol: String::new(),
+            server: String::new(),
+            port: 0,
+            outbound: serde_json::Value::Null,
+            ..node.clone()
+          })
+          .collect(),
+        ..pool.clone()
+      })
+      .collect()
   }
 }
 
@@ -2050,8 +2071,7 @@ impl SessionManager {
     let app_locked = app_lock_status.locked;
 
     Self {
-      #[cfg(desktop)]
-      emit_throttle: Arc::new(std::sync::Mutex::new(DesktopEmitThrottle::default())),
+      emit_throttle: Arc::new(std::sync::Mutex::new(EmitThrottle::default())),
       current_seq: Arc::new(AtomicU64::new(1)),
       active_view_id: Arc::new(AtomicU64::new(0)),
       #[cfg(desktop)]
@@ -3958,17 +3978,20 @@ impl SessionManager {
     } else {
       snap
     };
-    // Desktop: coalesce snapshot events in a 150ms window (leading +
-    // trailing). State changes can fire many times per second during group
-    // chat; each event used to trigger a full frontend re-render. Only the
-    // event push is throttled -- command return values are unaffected, and
-    // the trailing edge guarantees the final state is always delivered.
-    // Mobile keeps immediate delivery.
-    #[cfg(not(desktop))]
-    {
-      let _ = app.emit("manager-state-changed", snap);
-    }
-    #[cfg(desktop)]
+    // Coalesce snapshot events in a 150ms window (leading + trailing) on
+    // every platform. State changes can fire many times per second during
+    // group chat; each event used to trigger a full frontend re-render,
+    // and on mobile every immediate full-snapshot emit also churned
+    // several MB of serialization/IPC/JS-parse garbage -- a peak-memory
+    // amplifier behind the Android whole-app anomaly dialog. Only the
+    // event push is throttled -- command return values are unaffected,
+    // the leading edge delivers the first change of a burst immediately,
+    // and the trailing edge guarantees the final state is always
+    // delivered (intermediate states inside the window are dropped, the
+    // last one never is). Key states (submit-pending confirmation, reply
+    // completion, auth flips) therefore lag at most one 150ms window,
+    // exactly as on desktop; stream text rides its own event and is not
+    // throttled here.
     {
       const COALESCE_MS: u64 = 150;
       let now = std::time::Instant::now();
@@ -3985,7 +4008,7 @@ impl SessionManager {
         if elapsed_ms.is_none_or(|ms| ms >= COALESCE_MS) {
           throttle.last_emit = Some(now);
           throttle.pending = None;
-          emit_payload = build_desktop_delta_payload(&mut throttle, snap);
+          emit_payload = build_delta_payload(&mut throttle, snap);
         } else {
           throttle.pending = Some(snap.clone());
           if !throttle.scheduled {
@@ -4016,7 +4039,7 @@ impl SessionManager {
               match pending {
                 Some(pending) => {
                   guard.last_emit = Some(std::time::Instant::now());
-                  build_desktop_delta_payload(&mut guard, &pending)
+                  build_delta_payload(&mut guard, &pending)
                 }
                 None => {
                   guard.scheduled = false;

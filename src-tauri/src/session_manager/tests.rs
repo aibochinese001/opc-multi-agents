@@ -6377,3 +6377,183 @@
       now
     ));
   }
+
+  fn make_minimal_snapshot() -> ManagerSnapshot {
+    ManagerSnapshot {
+      platform: "android",
+      providers: Vec::new(),
+      accounts: Vec::new(),
+      selected_provider_id: ProviderId::muse(),
+      active_account: None,
+      switching_account: None,
+      warm_accounts: Vec::new(),
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      conflicts: Vec::new(),
+      notice: None,
+      modal_active: false,
+      settings: AppSettings::default(),
+      global_shortcut_active: false,
+      global_shortcut_error: None,
+      group_chats: Vec::new(),
+      history_starts: HashMap::new(),
+      active_group_id: None,
+      external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      proxy_pools: Vec::new(),
+      account_errors: Vec::new(),
+      cue_browser_waiting_uuid: None,
+      hark_browser_waiting_uuid: None,
+      dot_browser_waiting_uuid: None,
+      dot_oauth_authorize_url: None,
+      official_relay_url: None,
+      official_server_url: None,
+      protocol_capture_enabled: false,
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      self_hosted_sync_status: Default::default(),
+      local_device_id: String::new(),
+      local_device_name: String::new(),
+      remote_hosts: Vec::new(),
+      remote_control_sync_allowed: false,
+      cloud_account: Default::default(),
+      app_lock: Default::default(),
+    }
+  }
+
+  #[test]
+  fn delta_payload_first_emit_is_full_then_only_changed_domains() {
+    let mut throttle = EmitThrottle::default();
+    let snap = make_minimal_snapshot();
+    let first = build_delta_payload(&mut throttle, &snap).expect("first emit");
+    assert_eq!(first["__delta"], serde_json::json!(false));
+    assert_eq!(first["seq"], serde_json::json!(1));
+    assert!(first["snapshot"].is_object());
+
+    // Only the notice domain changes: the delta must carry nothing else,
+    // so unchanged bulky domains (accounts/groupChats/notes/...) are
+    // neither serialized nor re-parsed by the frontend.
+    let mut next = snap.clone();
+    next.notice = Some("hello".to_string());
+    let delta = build_delta_payload(&mut throttle, &next).expect("delta emit");
+    assert_eq!(delta["__delta"], serde_json::json!(true));
+    assert_eq!(delta["seq"], serde_json::json!(2));
+    let changed = delta["changed"].as_object().expect("changed map");
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed["notice"], serde_json::json!("hello"));
+  }
+
+  #[test]
+  fn delta_payload_no_change_emits_nothing_and_keeps_seq() {
+    let mut throttle = EmitThrottle::default();
+    let snap = make_minimal_snapshot();
+    assert!(build_delta_payload(&mut throttle, &snap).is_some());
+    // Identical snapshot: no emit, and no seq consumed (a gap would make
+    // the frontend fall back to a full snapshot pull).
+    assert!(build_delta_payload(&mut throttle, &snap).is_none());
+    let mut next = snap.clone();
+    next.modal_active = true;
+    let delta = build_delta_payload(&mut throttle, &next).expect("delta emit");
+    assert_eq!(delta["seq"], serde_json::json!(2));
+  }
+
+  #[test]
+  fn snapshot_slimming_strips_bodies_and_secrets() {
+    let notes = vec![NoteRecord {
+      id: "n1".to_string(),
+      title: "t".to_string(),
+      content: "x".repeat(4096),
+      tags: Vec::new(),
+      pinned: false,
+      source_label: None,
+      created_at_ms: 1,
+      updated_at_ms: 2,
+    }];
+    let slim_notes = slim_notes_for_snapshot(&notes);
+    assert_eq!(slim_notes[0].title, "t");
+    assert!(slim_notes[0].content.is_empty());
+
+    let templates = vec![PromptTemplate {
+      id: "tpl1".to_string(),
+      shortcut: "s".to_string(),
+      title: "t".to_string(),
+      content: "y".repeat(4096),
+      updated_at_ms: 0,
+    }];
+    let slim_templates = slim_prompt_templates_for_snapshot(&templates);
+    assert_eq!(slim_templates[0].shortcut, "s");
+    assert!(slim_templates[0].content.is_empty());
+
+    let agents = vec![ExternalAgentRecord {
+      id: "ext1".to_string(),
+      kind: ExternalAgentKind::OpenaiApi,
+      name: "agent".to_string(),
+      base_url: "https://example.invalid/v1".to_string(),
+      api_key: "secret-key".to_string(),
+      model: "model-x".to_string(),
+      command: String::new(),
+      args: Vec::new(),
+      workdir: None,
+      created_at_ms: 1,
+      provider_preset: String::new(),
+      supports_vision: false,
+      enable_computer_use: false,
+      host_device_id: None,
+      host_device_name: None,
+      updated_at_ms: 0,
+    }];
+    let slim_agents = slim_external_agents_for_snapshot(&agents);
+    assert_eq!(slim_agents[0].name, "agent");
+    assert!(slim_agents[0].api_key.is_empty());
+    if cfg!(desktop) {
+      assert!(slim_agents[0].base_url.is_empty());
+      assert!(slim_agents[0].model.is_empty());
+    } else {
+      // Mobile still displays model/baseUrl from the snapshot.
+      assert_eq!(slim_agents[0].base_url, "https://example.invalid/v1");
+      assert_eq!(slim_agents[0].model, "model-x");
+    }
+
+    let pools = vec![ProxyPool {
+      id: "pool1".to_string(),
+      name: "pool".to_string(),
+      proxies: vec!["socks5://127.0.0.1:1080".to_string()],
+      timezone: None,
+      subscription_url: Some("https://example.invalid/sub".to_string()),
+      node_filter: Some("filter".to_string()),
+      subscription_nodes: vec![SubscriptionNode {
+        id: "node1".to_string(),
+        name: "Node 1".to_string(),
+        protocol: "vless".to_string(),
+        server: "example.invalid".to_string(),
+        port: 443,
+        outbound: serde_json::json!({"type": "vless", "uuid": "secret"}),
+        enabled: true,
+      }],
+      subscription_updated_at_ms: Some(1),
+      bypass_tun: true,
+      dynamic_rotating: false,
+      updated_at_ms: 2,
+    }];
+    let slim_pools = slim_proxy_pools_for_snapshot(&pools);
+    assert_eq!(slim_pools[0].name, "pool");
+    assert!(slim_pools[0].proxies.is_empty());
+    assert!(slim_pools[0].subscription_url.is_none());
+    if cfg!(desktop) {
+      assert!(slim_pools[0].subscription_nodes.is_empty());
+    } else {
+      // Mobile keeps node id/name/enabled for the pinned-node display
+      // name, but never the outbound config.
+      assert_eq!(slim_pools[0].subscription_nodes.len(), 1);
+      let node = &slim_pools[0].subscription_nodes[0];
+      assert_eq!(node.id, "node1");
+      assert_eq!(node.name, "Node 1");
+      assert!(node.enabled);
+      assert!(node.protocol.is_empty());
+      assert!(node.server.is_empty());
+      assert_eq!(node.port, 0);
+      assert!(node.outbound.is_null());
+      assert!(slim_pools[0].node_filter.is_none());
+    }
+  }
